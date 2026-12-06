@@ -39,15 +39,15 @@ def assigned(authority, action='action', *, source=True, independent=False):
                  replica_min=1, replica_target=1, replica_max=1, resident_bytes=1024, output_bytes=1024)
     physical = make('PhysicalDataflow', dag_id=graph.dag_id, stages=(stage,), bounds=authority._bounds)
     if independent:
-        from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
+        from demiflow.execution.contracts.operator_checkpoint_spec import LEGACY_SCHEMA as SCHEMA
         from demiflow.execution.worker.operator_budget import operator_unit_memory, operator_stage_memory
         window = operator_unit_memory(bounds=authority._bounds, input_streams=0, input_ranges=0,
             pending_inputs=0, output_streams=0, output_rows=1, output_ranges=1, output_segments=1,
             row_bytes=1024, row_codec_bytes=4096, image_bytes=0, image_workspace_bytes=0,
-            work_wire_bytes=1024, source_window=True)
+            work_wire_bytes=1024, source_window=True, restore_proof=False)
         splits = tuple(make('SourceSplit', split_id=sha(action + str(i)), source_id=occurrence) for i in range(2))
         # Provider-port fixture: the scheduler still checks its real assignment
-        # and sealed unit inventory; this is not new compiler/SDK acceptance.
+        # and sealed v1 unit inventory; this is not cold restore/SDK acceptance.
         stage = replace(stage, instance_resident_bytes=512, work_buffer_bytes=512,
             output_distributions={occurrence: make('Distribution', schema='demiflow.distribution.v1',
                 kind='unknown', partitions=stage.partitions, keys=(), key_encoding_version=None,

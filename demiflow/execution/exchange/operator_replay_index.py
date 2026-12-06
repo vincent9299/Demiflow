@@ -6,18 +6,23 @@ from ..contracts.record_codec import admit_workspace, metadata_bytes, raw_worksp
 from ..storage.streams import read_document
 
 
-def _load(reference, store, bounds, *, resident_bytes=None, retained=0):
-    admit_workspace(3 * reference.size_bytes + 4096, bounds, resident_bytes=resident_bytes, retained=retained)
+def _load(reference, store, bounds, *, resident_bytes=None, retained=0, workspace_bytes=None):
+    def admit(size):
+        if workspace_bytes is not None and size > workspace_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Replay page exceeds its sealed original codec window')
+        admit_workspace(size, bounds, resident_bytes=resident_bytes, retained=retained)
+    admit(3 * reference.size_bytes + 4096)
     raw = read_document(reference, store, bounds, resident_bytes=resident_bytes, retained=retained)
-    admit_workspace(6 * raw_workspace(raw, typed=False), bounds, resident_bytes=resident_bytes, retained=retained)
+    admit(6 * raw_workspace(raw, typed=False))
     return decode_replay_page(raw, bounds=bounds)
 
 
 class OperatorReplayIndex:
     """Walk a verified work's forest with one leaf and a logarithmic stack."""
 
-    def __init__(self, index, *, store, bounds, frame_call):
+    def __init__(self, index, *, store, bounds, frame_call, workspace_bytes=None):
         self.stream, self.store, self.bounds, self.frame_call = index['stream'], store, bounds, frame_call
+        self.workspace_bytes = workspace_bytes
         self.stack = list(reversed(index['roots']))
         self.page = None
         self.closed = False
@@ -32,7 +37,7 @@ class OperatorReplayIndex:
         while self.stack:
             branch = self.stack.pop()
             self.page = self.frame_call(_load, ArtifactRef(**branch['reference']), self.store, self.bounds,
-                                       retained=self.retained_bytes + metadata_bytes(branch))
+                retained=self.retained_bytes + metadata_bytes(branch), workspace_bytes=self.workspace_bytes)
             summary = {key: branch[key] for key in ('start', 'end', 'count', 'height')}
             if self.page['stream'] != self.stream or replay_page_summary(self.page) != summary:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Replay page differs from its protected parent summary')

@@ -11,7 +11,7 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
-                               output_rows=16, output_segments=8):
+                               output_rows=16, output_segments=8, restore_proof=True):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -106,9 +106,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_bytes, cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
-                state_save_bytes=state_save)
+                state_save_bytes=state_save, restore_proof=restore_proof)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise
+            return None
+    if restore_proof:
+        from ..contracts.operator_replay_index import MAX_ROOTS
+        encoded = sum(8192 + value['output_streams'] * (4096 + 4096 * MAX_ROOTS)
+                      for value in result.values())
+        nodes = sum(64 + value['output_streams'] * (32 + 32 * MAX_ROOTS) for value in result.values())
+        if encoded > min(bounds.max_control_bytes, bounds.max_state_bytes) or nodes > 65536:
             return None
     return result

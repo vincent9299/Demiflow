@@ -49,6 +49,12 @@ def operator_verification_memory(unit_limits, *, bounds):
     # aggregate beside the largest serial save/publication format workspace.
     peak = max(peak, sum(value['capture_bytes'] for value in unit_limits.values())
         + max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values()))
+    if any('restore_metadata_bytes' in value for value in unit_limits.values()):
+        # Selection keeps all chosen heads, one growing carrier/forest and one
+        # serial page codec. The original O lane remains the sole workspace.
+        peak = max(peak, sum(value['restore_metadata_bytes'] for value in unit_limits.values())
+            + max(max(value['restore_workspace_bytes'] for value in unit_limits.values()),
+                  sum(value['restore_carrier_workspace_bytes'] for value in unit_limits.values())))
     if type(peak) is not int or not 0 < peak <= bounds.max_resident_bytes:
         return None
     return peak

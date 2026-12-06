@@ -60,10 +60,19 @@ def test_independent_compilation_admits_real_worker_driver_and_storage_proofs(tm
         assert plan.control_layout['operation_bytes'] >= plan.operator_checkpoint['driver_workspace_bytes'] > 0
         assert plan.plan_id == compute_physical_digest(plan)
         validate_physical_dataflow(graph, plan)
+        from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
+        assert plan.operator_checkpoint['schema'] == SCHEMA
+        assert all(value['restore_bytes'] > 0 for value in plan.operator_checkpoint['stages'].values())
         assert decode_wire(encode_wire(plan, type_name='PhysicalDataflow', bounds=plan.bounds),
             type_name='PhysicalDataflow', bounds=plan.bounds) == plan
         with pytest.raises(DataflowError, match='storage or verification'):
             validate_physical_dataflow(graph, replace(plan, checkpoint_storage_bytes=plan.checkpoint_storage_bytes + 1))
+        reduced = thaw_json(plan.operator_checkpoint)
+        member = next(iter(reduced['units'].values()))
+        member['limits']['restore_metadata_bytes'] -= 1
+        reduced['stages'][member['stage_id']]['restore_bytes'] -= 1
+        with pytest.raises(DataflowError, match='original owner proofs'):
+            validate_physical_dataflow(graph, replace(plan, operator_checkpoint=reduced))
         with pytest.raises(DataflowError, match='driver workspace'):
             validate_physical_dataflow(graph, replace(plan, schema='demiflow.physical_dataflow.v8', control_layout=None))
         # Compilation is passive; the already prepared old action stays old.

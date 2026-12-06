@@ -261,7 +261,7 @@ def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(t
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     if interruption == 'source':
         from demiflow.execution.journal.run_journal import RunJournal
-        from demiflow.execution.contracts.operator_restore import MEDIA
+        from demiflow.execution.contracts.operator_restore import PAGED_MEDIA as MEDIA
         retain, lost = RunJournal.retain_artifact_closure, []
         def lose_carrier_reply(journal, fence, reference, **kwargs):
             result = retain(journal, fence, reference, **kwargs)
@@ -290,7 +290,7 @@ from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
-from demiflow.execution.contracts.operator_restore import MEDIA
+from demiflow.execution.contracts.operator_restore import PAGED_MEDIA as MEDIA
 retain = RunJournal.retain_artifact_closure
 end = OperatorCheckpointJournal.end_recovery_selection
 def killed_retain(journal, fence, reference, **kwargs):

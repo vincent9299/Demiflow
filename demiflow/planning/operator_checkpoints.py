@@ -5,7 +5,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
-                                      sources, splits, source_domains=None):
+                                      sources, splits, constants_ref=None, source_domains=None):
     """Fit original unit windows and serial verification before optional slack.
 
     Only physical buffering decreases during this search. Business batches,
@@ -19,6 +19,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
     from .dataflow_place import solve_residency
+    from .dataflow_compositions import physical_instance_overhead
     failure = None
     for rows in (16, 8, 4, 2, 1):
         if rows > bounds.max_pending_events:
@@ -41,7 +42,17 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))
         proposed = tuple(proposed)
         try:
-            residency = solve_residency(proposed, exchanges, hosts=hosts, bounds=bounds,
+            # Buffer choices must leave room for the real physical shell.
+            # Otherwise a bare work can pass here, exhaust all optional slack,
+            # and fail only when final composition adds its fixed inventory.
+            charged = []
+            for stage in proposed:
+                memory = stage.resident_bytes + physical_instance_overhead(
+                    graph, (stage,), bounds=bounds, constants_ref=constants_ref)
+                charged.append(replace(stage, resident_bytes=memory,
+                    work_buffer_bytes=memory - stage.instance_resident_bytes,
+                    profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))
+            residency = solve_residency(tuple(charged), exchanges, hosts=hosts, bounds=bounds,
                 max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_reservation=PublicationReservation(floor_graph, proposed, bounds,
@@ -166,13 +177,14 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         operator_checkpoint_storage_requirement, checkpoint_business_minimum,
     )
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
+    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
     rows = {value['output_rows'] for value in actual.values()}
     segments = {value['output_segments'] for value in actual.values() if value['output_streams']}
     if len(rows) != 1 or len(segments) > 1:
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent local buffering requires its original complete owner proof')
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
-        output_rows=next(iter(rows)), output_segments=next(iter(segments), 8))
+        output_rows=next(iter(rows)), output_segments=next(iter(segments), 8), restore_proof=spec['schema'] == SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds)

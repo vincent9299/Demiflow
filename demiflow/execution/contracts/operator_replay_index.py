@@ -11,6 +11,8 @@ from .operator_checkpoint import decode_operator_output, decode_operator_ranges,
 SCHEMA = 'demiflow.operator_replay_index.v1'
 MEDIA = 'application/vnd.demiflow.operator_replay_index.v1'
 PAGE_ITEMS = 8
+MAX_INTERVALS = 16384
+MAX_ROOTS = MAX_INTERVALS.bit_length()
 
 
 def replay_entry(value, *, stream, bounds):
@@ -32,15 +34,15 @@ def replay_branch(value, *, bounds):
     for key in ('start', 'end', 'count', 'height'):
         _uint(value[key], positive=key in ('end', 'count'))
     if (value['reference']['media_type'] != MEDIA or value['start'] >= value['end']
-            or value['count'] > 16384 or value['height'] >= min(32, bounds.max_depth)
-            or value['count'] > PAGE_ITEMS * 2 ** value['height']):
+            or value['count'] > MAX_INTERVALS or value['height'] >= min(MAX_ROOTS, bounds.max_depth)
+            or not 2 ** value['height'] <= value['count'] <= PAGE_ITEMS * 2 ** value['height']):
         raise DataflowError('FENCED', 'Replay branch lost its bounded original summary')
     return value
 
 
 def replay_forest(values, *, bounds):
     """Validate disjoint ordered binary roots with at most one per height."""
-    if not isinstance(values, (tuple, list)) or len(values) > min(32, bounds.max_depth):
+    if not isinstance(values, (tuple, list)) or len(values) > min(MAX_ROOTS, bounds.max_depth):
         raise DataflowError('BUDGET_EXCEEDED', 'Replay forest exceeds its original depth window')
     prior, height, count = -1, 33, 0
     for item in values:
@@ -49,7 +51,7 @@ def replay_forest(values, *, bounds):
             raise DataflowError('FENCED', 'Replay forest repeats or reorders original intervals')
         prior, height = item['end'], item['height']
         count += item['count']
-    if count > 16384:
+    if count > MAX_INTERVALS:
         raise DataflowError('BUDGET_EXCEEDED', 'Replay forest exceeds the original index ceiling')
 
 
@@ -80,7 +82,7 @@ def decode_replay_page(value, *, bounds):
         if children[0]['end'] > children[1]['start'] or children[0]['height'] != children[1]['height']:
             raise DataflowError('FENCED', 'Replay children changed their original order or level')
     summary = replay_page_summary(value)
-    if summary['count'] > 16384 or summary['height'] >= min(32, bounds.max_depth):
+    if summary['count'] > MAX_INTERVALS or summary['height'] >= min(MAX_ROOTS, bounds.max_depth):
         raise DataflowError('BUDGET_EXCEEDED', 'Replay page exceeds the original index ceiling')
     return _freeze(value)
 

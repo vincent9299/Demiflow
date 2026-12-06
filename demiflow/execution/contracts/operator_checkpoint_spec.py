@@ -6,13 +6,15 @@ activate the protocol, construct an owner or authorize a candidate.
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _fields, _freeze, _id, _uint
 
-SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
-UNIT_LIMITS = (
+LEGACY_SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
+SCHEMA = 'demiflow.operator_checkpoint_spec.v2'
+LEGACY_UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
     'progress_bytes', 'output_bytes', 'handoff_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
     'image_bytes', 'image_workspace_bytes', 'capture_bytes', 'save_bytes',
     'work_wire_bytes', 'control_bytes', 'source_window_bytes',
 )
+UNIT_LIMITS = (*LEGACY_UNIT_LIMITS, 'restore_metadata_bytes', 'restore_workspace_bytes', 'restore_carrier_workspace_bytes')
 
 
 def validate_operator_output_limits(outputs, *, limits):
@@ -49,7 +51,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
     budget = _Budget(bounds)
     value = budget.copy(value)
     _fields(value, ('schema', 'units', 'stages', 'driver_workspace_bytes'))
-    if value['schema'] != SCHEMA:
+    if value['schema'] not in (LEGACY_SCHEMA, SCHEMA):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown operator checkpoint specification')
     _uint(value['driver_workspace_bytes'], positive=True)
     if value['driver_workspace_bytes'] > bounds.max_resident_bytes:
@@ -73,7 +75,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             if edges != sorted(set(edges)):
                 raise DataflowError('INVALID_CONTRACT', 'Operator logical edges must be sorted and unique')
         limits = unit['limits']
-        _fields(limits, UNIT_LIMITS)
+        _fields(limits, UNIT_LIMITS if value['schema'] == SCHEMA else LEGACY_UNIT_LIMITS)
         for name, count in limits.items():
             _uint(count)
             maximum = bounds.max_resident_bytes if name.endswith('_bytes') else bounds.max_pending_events
@@ -108,6 +110,16 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             + limits['source_window_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
         stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
+    if value['schema'] == SCHEMA:
+        for stage_id, stage in expected.items():
+            members = [unit['limits'] for unit in value['units'].values() if unit['stage_id'] == stage_id]
+            if any(member['restore_metadata_bytes'] < 4096 or member['restore_workspace_bytes'] < 4096
+                   or member['restore_carrier_workspace_bytes'] < 4096
+                   for member in members):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits its original cold restore owners')
+            stage['restore_bytes'] = sum(member['restore_metadata_bytes'] for member in members) + max(
+                max(member['restore_workspace_bytes'] for member in members),
+                sum(member['restore_carrier_workspace_bytes'] for member in members))
     if type(value['stages']) is not dict or value['stages'] != expected:
         raise DataflowError('FENCED', 'Operator checkpoint stage peaks differ from their original unit owners')
     for peak in expected.values():

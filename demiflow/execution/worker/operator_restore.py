@@ -14,15 +14,29 @@ def install(executor, reference, *, work):
     bounds, workspace, store = executor._services.bounds, executor._frame_workspace, executor._services.store
     heads, runtimes, cursors, states = {}, {}, {}, {}
     carrier = None
+    from ..contracts.operator_checkpoint_spec import SCHEMA as PROOF_SCHEMA
+    spec = executor._physical.operator_checkpoint
+    metadata_limit = restore_peak = None
+    if spec.get('schema') == PROOF_SCHEMA:
+        limits = [unit['limits'] for unit in spec['units'].values() if unit['stage_id'] == work.stage_id]
+        metadata_limit = sum(value['restore_metadata_bytes'] for value in limits)
+        restore_peak = metadata_limit + max(max(value['restore_workspace_bytes'] for value in limits),
+            sum(value['restore_carrier_workspace_bytes'] for value in limits))
+
+    def admit(size):
+        if restore_peak is not None and size > restore_peak:
+            raise DataflowError('BUDGET_EXCEEDED', 'Cold restore exceeds its sealed original codec window')
+        workspace.claim('business', size)
+
     def read(ref, decoder):
         with workspace.business_scope():
             retained = metadata_bytes((carrier, heads, runtimes, cursors, states))
             # The store iterator, joined byte string and caller may coexist.
             # Admit these raw copies before the first physical read; the
             # following typed-codec claim separately covers decoded copies.
-            workspace.claim('business', retained + 3 * ref.size_bytes + 4096)
+            admit(retained + 3 * ref.size_bytes + 4096)
             raw = b''.join(store.read(ref, max_bytes=min(bounds.max_state_bytes, bounds.max_control_bytes)))
-            workspace.claim('business', retained + 6 * raw_workspace(raw, typed=False))
+            admit(retained + 6 * raw_workspace(raw, typed=False))
             return decoder(raw)
     carrier = read(reference, lambda raw: validate_operator_restore(raw, assignment=executor.assignment,
         physical=executor._physical, work=work, bounds=bounds))
@@ -54,6 +68,8 @@ def install(executor, reference, *, work):
             cursor = SourceCursor(**raw)
             cursors[cursor.split_id] = cursor
     held = metadata_bytes((carrier, heads, runtimes, cursors, states)) + 4096
+    if metadata_limit is not None and held > metadata_limit:
+        raise DataflowError('BUDGET_EXCEEDED', 'Selected metadata exceeds its sealed original restore window')
     if not workspace.hold_queue(held):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Selected operator state exceeds its original Worker workspace')
     executor._operator_restore = dict(carrier=carrier, heads=heads, runtimes=runtimes)
@@ -171,9 +187,11 @@ class OperatorWorkReplay:
             yield from entries
             return
         from ..exchange.operator_replay_index import OperatorReplayIndex
+        limits = self.owner.spec['units']
+        window = max((unit['limits'].get('restore_workspace_bytes', 0) for unit in limits.values()), default=0) or None
         for item in entries:
             self.index = OperatorReplayIndex(item, store=self.runner.services.store, bounds=self.runner.bounds,
-                                             frame_call=self._frame_call)
+                                             frame_call=self._frame_call, workspace_bytes=window)
             try:
                 yield from self.index
             finally:

@@ -13,7 +13,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
-                         state_capture_bytes=0, state_save_bytes=0):
+                         state_capture_bytes=0, state_save_bytes=0, restore_proof=True):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -29,7 +29,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
               output_ranges, output_segments, cursor_nodes)
     sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes,
              state_capture_bytes, state_save_bytes)
-    if (type(source_window) is not bool
+    if (type(source_window) is not bool or type(restore_proof) is not bool
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
@@ -101,6 +101,42 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
         image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
         capture_bytes=capture, save_bytes=save)
+    if restore_proof:
+        from ..contracts.operator_replay_index import PAGE_ITEMS, MAX_ROOTS
+        # The carrier keeps one selected-unit description and at most one
+        # logarithmic forest per output stream. Runtimes contain scalar
+        # counters/EOI memberships and the original bounded source-use window.
+        carrier = control(8192 + output_streams * (4096 + 4096 * MAX_ROOTS),
+                          64 + output_streams * (32 + 32 * MAX_ROOTS))
+        runtime = control(8192 + 4096 * (input_streams + output_streams)
+            + (0 if source is None else source.encoded_bytes),
+            64 + 32 * (input_streams + output_streams) + (64 if source_window else 0))
+        # A page can repeat one wide segment description for different exact
+        # intervals. Do not assume that eight entries share their containers.
+        # 13 verifies every physical segment contains at most output_rows
+        # positions. A descriptor therefore has at most that many coverage
+        # and selection intervals, even when the entire candidate has many
+        # segments. Keep eight copies, but do not assign all candidate ranges
+        # to each of those individual descriptors.
+        page = control(4096 + PAGE_ITEMS * (8192 + 128 * output_rows),
+                       64 + PAGE_ITEMS * (64 + 6 * output_rows)) if output_streams else None
+        def cold_decode(proof):
+            # The actual cold reader admits six raw_workspace passes. Even
+            # with non-ASCII metadata that scanner uses <=9 encoded bytes +
+            # 1024 bytes per value, plus 512 fixed bytes. The common control
+            # proof already has six node trees and 28 encoded-byte copies;
+            # add the remaining 26 and fixed scratch before physical reads.
+            return proof.peak_bytes + 26 * proof.encoded_bytes + 4096
+        # Installed values retain one head, runtime and carrier. SourceCursor
+        # detaches its offset/pending refs; state/reference DTOs and lookup
+        # shells also coexist. Bound those projections explicitly instead of
+        # retaining six complete codec generations for the whole work lifetime.
+        projections = control(8192 + cursor_bytes, 64 + cursor_nodes)
+        result['restore_metadata_bytes'] = 4096 + sum(proof.decoded_resident_bytes
+            for proof in (metadata, runtime, carrier, projections))
+        result['restore_carrier_workspace_bytes'] = cold_decode(carrier)
+        result['restore_workspace_bytes'] = 4096 + max(cold_decode(metadata), cold_decode(runtime),
+            cold_decode(carrier), 0 if page is None else cold_decode(page) + row_codec_bytes + cold_decode(metadata))
     if any(value > bounds.max_resident_bytes for key, value in result.items() if key.endswith('_bytes')):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator capture and save exceed the original resident ceiling')
     return result
@@ -137,8 +173,18 @@ def operator_stage_memory(units):
     """Sum simultaneous local owners and share only the one physical Saver."""
     if type(units) not in (tuple, list) or len(units) > 65536:
         raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
-    return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes'] + value['handoff_bytes']
+    result = dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes'] + value['handoff_bytes']
         + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] + value['control_bytes']
         + value['source_window_bytes'] for value in units),
         capture_bytes=max((value['capture_bytes'] for value in units), default=0),
         save_bytes=max((max(value['save_bytes'], value['image_workspace_bytes']) for value in units), default=0))
+    if any('restore_metadata_bytes' in value for value in units):
+        if any(not {'restore_metadata_bytes', 'restore_workspace_bytes', 'restore_carrier_workspace_bytes'} <= value.keys()
+               for value in units):
+            raise DataflowError('FENCED', 'Operator stage mixes incompatible restore owner proofs')
+        # Replay can drive new computation and captures. Keep its page and all
+        # installed metadata beside both business and the original Saver.
+        result['restore_bytes'] = sum(value['restore_metadata_bytes'] for value in units) + max(
+            max((value['restore_workspace_bytes'] for value in units), default=0),
+            sum(value['restore_carrier_workspace_bytes'] for value in units))
+    return result

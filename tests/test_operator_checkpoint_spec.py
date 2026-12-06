@@ -50,6 +50,10 @@ def test_independent_units_keep_full_state_and_sum_all_live_owners():
     assert stage['resident_bytes'] == sum(value[name] for value in (small, large)
         for name in ('progress_bytes', 'output_bytes', 'handoff_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
                      'control_bytes', 'source_window_bytes'))
+    assert stage['restore_bytes'] == sum(value['restore_metadata_bytes'] for value in (small, large)) + max(
+        max(value['restore_workspace_bytes'] for value in (small, large)),
+        sum(value['restore_carrier_workspace_bytes'] for value in (small, large)))
+    assert stage['restore_bytes'] > 0
     with pytest.raises(DataflowError, match='original format limits'):
         limits(replace(bounds, max_resident_bytes=1 << 20), image=512 << 10)
 
@@ -68,6 +72,20 @@ def test_specification_is_versioned_and_topology_cannot_drop_internal_edges(tmp_
         raw = encode_wire(candidate, type_name='PhysicalDataflow', bounds=original.bounds)
         assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v15'
         assert decode_wire(raw, type_name='PhysicalDataflow', bounds=original.bounds) == candidate
+        # Historical declarations retain their exact old residency arithmetic.
+        # They are readable without acquiring or inventing the v2 cold window.
+        from demiflow.execution.contracts.operator_checkpoint_spec import LEGACY_SCHEMA
+        legacy = deepcopy(spec)
+        legacy['schema'] = LEGACY_SCHEMA
+        for member in legacy['units'].values():
+            del member['limits']['restore_metadata_bytes'], member['limits']['restore_workspace_bytes']
+            del member['limits']['restore_carrier_workspace_bytes']
+        for stage in legacy['stages'].values():
+            del stage['restore_bytes']
+        previous = replace(original, operator_checkpoint=legacy)
+        previous = replace(previous, plan_id=compute_physical_digest(previous))
+        assert decode_wire(encode_wire(previous, type_name='PhysicalDataflow', bounds=original.bounds),
+            type_name='PhysicalDataflow', bounds=original.bounds) == previous
         changed = json.loads(raw)
         changed['schema'] = 'demiflow.runtime_wire.v14'
         with pytest.raises(DataflowError, match='unsupported wire schema'):

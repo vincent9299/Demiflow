@@ -2608,7 +2608,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from .operator_checkpoints import admit_operator_checkpoint_windows
         stages, residency, operator_limits, operator_workspace, checkpoint_bytes = admit_operator_checkpoint_windows(
             declared_graph, graph, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
-            sources=snapshots, splits=splits, source_domains=source_domains)
+            sources=snapshots, splits=splits, constants_ref=constants_ref, source_domains=source_domains)
     else:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
