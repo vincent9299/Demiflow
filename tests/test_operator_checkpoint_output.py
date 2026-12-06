@@ -70,6 +70,35 @@ def test_rejected_capture_keeps_live_delta_and_full_buffer_backpressures():
     live.close()
 
 
+def test_byte_bounded_window_packs_small_rows_and_backpressures_wide_rows_before_retaining():
+    from dataclasses import replace
+    bounds = replace(make_bounds(), max_row_bytes=32768, max_batch_bytes=65536)
+    route = [stream('p0')]
+    def window():
+        return OperatorOutputBuffer(unit_id='a' * 64, bounds=bounds, memory_bytes=32768,
+            max_rows=16, frame_call=lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    small = window()
+    try:
+        for index in range(16):
+            small.append(make_record(index, {'id': index}, bounds), streams=route)
+        assert len(small.rows) == 16 and small.retained_bytes <= small.memory_bytes
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+            small.append(make_record(16, {'id': 16}, bounds), streams=route)
+        assert small.next_positions == {'out': 16}
+    finally:
+        small.close()
+    wide = window()
+    try:
+        wide.append(make_record(0, {'value': 'x' * 22000}, bounds), streams=route)
+        before = wide.retained_bytes
+        with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
+            wide.append(make_record(1, {'value': 'y' * 22000}, bounds), streams=route)
+        assert len(wide.rows) == 1 and wide.next_positions == {'out': 1}
+        assert wide.retained_bytes == before and wide.needs_save
+    finally:
+        wide.close()
+
+
 def test_output_only_candidate_uses_original_work_port_and_closes_scoped_writer(tmp_path):
     import time
     from test_operator_checkpoint_storage import worker_store
@@ -131,13 +160,22 @@ def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tm
     from types import SimpleNamespace
     from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
     from demiflow.execution.worker.operator_output import OperatorOutputSpool, merge_operator_output_deltas
-    with prepared(tmp_path, data.range(9)) as (execution, _):
+    from demiflow.execution.compiler_support.capabilities import operator_checkpoint_unit_limits
+    with prepared(tmp_path, data.range(15)) as (execution, _):
         units, workspace, wake, received = controller(size=8 << 20, bounds=execution._bounds)
         active, captured, invocations = [True], [], []
         local = slot('expander', safe=lambda: not active[0], bounds=units.bounds)
         local.capture_bytes = 64 << 10
         unit_id = operator_unit_id(local.unit, bounds=units.bounds)
-        live = buffer(units.bounds, unit_id=unit_id, max_rows=2, workspace=workspace)
+        physical = execution._physical
+        declarations = operator_checkpoint_unit_limits(execution._graph, stages=physical.stages,
+            exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
+            policy=physical.policy, bounds=units.bounds, output_rows=2)
+        source = next(node.occurrence_id for node in execution._graph.nodes if node.kind == 'source')
+        declared = declarations[source]
+        live = OperatorOutputBuffer(unit_id=unit_id, bounds=units.bounds, memory_bytes=declared['output_bytes'],
+            max_rows=2, frame_call=lambda fn, *args, **kwargs: fn(*args, **kwargs),
+            workspace=workspace, limits=declared)
         route = dict(stream('p0'), producer_unit_id=unit_id)
         def save(delta, **kwargs):
             return delta.persist(store=execution._store, partition_id='p0', check_stop=lambda: None,
@@ -158,7 +196,7 @@ def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tm
         units.add(local)
         def expand():
             invocations.append('original invocation')
-            for index in range(9):
+            for index in range(15):
                 yield make_record(77, {'original': index}, units.bounds)
         iterator = expand()
         try:
@@ -179,13 +217,13 @@ def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tm
             assert len(captured) == len(received) == len(invocations) == 1
             candidate, outputs = received[0]
             emitted, = outputs
-            assert emitted['coverage'] == ((0, 9),) and len(emitted['segments']) == 5
+            assert emitted['coverage'] == ((0, 15),) and len(emitted['segments']) == 8
             actual = []
             for segment in emitted['segments']:
                 actual.extend(OperatorReplay(segment, stream=emitted['stream'], represented=[],
                     store=execution._store, bounds=units.bounds))
             actual.sort(key=lambda pair: pair[1])
-            assert [(record.inline['original'], ordinal) for record, ordinal in actual] == [(i, i) for i in range(9)]
+            assert [(record.inline['original'], ordinal) for record, ordinal in actual] == [(i, i) for i in range(15)]
             assert {record.sequence for record, _ in actual} == {77}
             units.confirm(candidate)
             assert local.version == 1 and local.current is None and not spool.outputs

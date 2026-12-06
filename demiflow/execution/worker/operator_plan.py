@@ -98,7 +98,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             result[occurrence] = operator_unit_memory(bounds=bounds,
                 input_streams=incoming, input_ranges=0 if not incoming else 2 * (incoming + pending + output_rows),
                 pending_inputs=pending, output_streams=outgoing, output_rows=output_rows,
-                output_ranges=2 * (outgoing + output_rows) if outgoing else 0,
+                # Saved output-only windows coexist until this unit reaches
+                # its next state boundary. Every segment's route selections
+                # consume ranges, even when cumulative coverage is contiguous.
+                output_ranges=2 * (outgoing + output_rows * output_segments) if outgoing else 0,
                 output_segments=output_segments if outgoing else 0,
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_bytes, cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,

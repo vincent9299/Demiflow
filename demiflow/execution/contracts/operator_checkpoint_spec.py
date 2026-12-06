@@ -33,7 +33,9 @@ def validate_operator_output_limits(outputs, *, limits):
     ceilings = (limits['output_streams'], limits['output_ranges'], limits['output_segments'],
                 limits['output_ranges'], limits['output_ranges'])
     if any(count > maximum for count, maximum in zip(counts, ceilings)):
-        raise DataflowError('BUDGET_EXCEEDED', 'Operator output descriptors exceed their sealed owner counts')
+        raise DataflowError('BUDGET_EXCEEDED',
+            'Operator output descriptors exceed their sealed owner counts '
+            f'(actual={tuple(counts)}, limits={ceilings})')
 
 
 def freeze_operator_checkpoint_spec(value, *, stages, bounds):

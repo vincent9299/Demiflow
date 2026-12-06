@@ -78,14 +78,18 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     control_bytes = 4096 + request.peak_bytes
     snapshot = 4096 + 2 * coverage.peak_bytes
     spool_bytes = 4096 + 2 * spool.peak_bytes
-    # Fixed output route dictionaries coexist with per-row route selections.
-    output = 4096 + (output_rows * (row_bytes + 256 + 96 * output_streams)
+    # The output owner enforces both bytes and rows before retaining a Record.
+    # Keep capacity for one largest legal row, with descriptors for the full
+    # small-row window. The count is a ceiling, not a promise that all maximum
+    # size rows fit together. This permits asynchronous coalescing without
+    # reserving output_rows copies of the worst-case payload.
+    output = 4096 + (row_bytes + output_rows * (256 + 96 * output_streams)
         + 4096 * output_streams if output_streams else 0)
     # Fused delivery holders can outlive this producer's output capture. The
     # original graph continuation admits their actual business occupancy;
-    # reserve its complete bounded FIFO beside the independent output buffer.
+    # reserve its one-slot-per-edge FIFO beside the independent output buffer.
     # Do not depend on Record/native alias discounts for this passive proof.
-    handoff = 4096 + output_streams * (2048 + output_rows * (row_bytes + 4096))
+    handoff = 4096 + output_streams * (2048 + row_bytes + 4096)
     capture = 4096 + output + image_bytes + metadata.peak_bytes + state_capture_bytes
     save = 4096 + max(row_codec_bytes, state_save_bytes) + metadata.peak_bytes
     result = dict(input_streams=input_streams, input_ranges=input_ranges, pending_inputs=pending_inputs,

@@ -163,8 +163,9 @@ class OperatorCheckpointWork:
                 if template['state_adapter'] == 'kernel':
                     raise DataflowError('FENCED', 'Operator kernel started without its original input binding')
                 self.bind_kernel(occurrence, None)
-        runner.bind_operator_units(self.units, rows_per_edge=min(
-            template['limits']['output_rows'] for template in self.templates.values()))
+        # One local delivery per edge, independently of the byte-bounded output
+        # saving window. The original unit proof reserves exactly these slots.
+        runner.bind_operator_units(self.units, rows_per_edge=1)
         for occurrence, unit in self.units.items():
             template, limits = self.templates[occurrence], self.templates[occurrence]['limits']
             source = (self.executor._readers[self.splits[occurrence][0].split_id]

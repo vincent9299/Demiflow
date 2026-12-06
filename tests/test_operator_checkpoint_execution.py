@@ -39,6 +39,33 @@ def test_many_local_saves_reuse_receipts_within_the_original_metadata_limit(
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 
 
+def test_small_rows_coalesce_in_a_fixed_byte_window_without_per_row_save_transactions(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    saved, extents = OperatorCheckpointJournal.saved, []
+    def observe(ledger, manifest, **kwargs):
+        result = saved(ledger, manifest, **kwargs)
+        extents.extend(sum(end - start for start, end in segment['coverage'])
+            for output in manifest['outputs'] for segment in output['segments'])
+        return result
+    monkeypatch.setattr(OperatorCheckpointJournal, 'saved', observe)
+    with RunContext.start(tmp_path / 'run', limits={
+            'max_scratch_bytes': 256 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+            'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'timeout_s': 180,
+            'checkpoint_unconfirmed_rows': 64, 'checkpoint_unconfirmed_bytes': 262144},
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+        assert data.range(64).select_columns(['id']).take_all(max_rows=200, max_bytes=1048576) == [
+            {'id': index} for index in range(64)]
+        assert max(extents) > 1
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
+        assert min(unit['limits']['output_rows'] for unit in sealed['physical'].operator_checkpoint['units'].values()) >= 8
+        with run.journal._connection() as db:
+            assert db.execute('SELECT max(head_version) FROM runtime_operator_checkpoints').fetchone()[0] < 32
+
+
 def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
         tmp_path, monkeypatch, operator_store_capability):
     import json
