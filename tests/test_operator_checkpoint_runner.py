@@ -1,0 +1,184 @@
+"""Original fused runner tokens and per-unit capture with real user kernels."""
+from types import SimpleNamespace
+import threading
+
+import pytest
+
+from demiflow.execution.contracts import state_codec
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.exchange.operator_progress import OperatorInputProgress
+from demiflow.execution.worker.operator_output import OperatorOutputBuffer
+from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+from test_operator_checkpoint_handoff import runner_for
+from test_operator_checkpoint_worker import controller, slot, receive
+from test_runtime_v3_k import rec
+
+
+def bind(runner, kernels, *, rows=2):
+    controls, workspace, wake, received = controller(size=runner.bounds.max_resident_bytes, bounds=runner.bounds)
+    units = {}
+    def admit(size):
+        assert workspace.hold_queue(size)
+    for name, kernel in kernels.items():
+        local = slot(name, bounds=runner.bounds)
+        local.capture_bytes = 64 << 10
+        progress = OperatorInputProgress(local.unit, bounds=runner.bounds, max_streams=2, max_ranges=16,
+            max_pending=4, admit=admit)
+        outputs = OperatorOutputBuffer(unit_id=local.unit_id, bounds=runner.bounds,
+            memory_bytes=runner.bounds.max_resident_bytes, max_rows=32,
+            frame_call=runner._frame_call, workspace=workspace)
+        binding = units[name] = OperatorUnitBinding(slot=local, inputs=progress, outputs=outputs, kernel=kernel)
+        local.capture = lambda candidate, unit=binding: SimpleNamespace(value=(
+            unit.capture_inputs(), state_codec.loads(unit.kernel.snapshot(), max_bytes=runner.bounds.max_state_bytes)))
+        controls.add(local)
+        kernel.start()
+    runner.bind_operator_units(units, rows_per_edge=rows)
+    return controls, workspace, wake, received, units
+
+
+def incoming():
+    return dict(producer_unit_id='e'*64, edge_id='incoming', output_port='out', target_partition='p0', route_epoch=0)
+
+
+def cleanup(controls, workspace, units):
+    controls.stop(deadline=controls.deadline)
+    for unit in units.values():
+        unit.kernel.close()
+        unit.outputs.close()
+        workspace.release_queue(unit.inputs.reserved_bytes)
+    assert workspace.query() == workspace.limit
+
+
+def test_real_runner_captures_upstream_while_downstream_callback_holds_its_own_lock():
+    entered, release = threading.Event(), threading.Event()
+    def slow(row):
+        entered.set()
+        assert release.wait(4)
+        yield row
+    runner, (first, second), kernels = runner_for(lambda row: iter((row,)), slow, start=False)
+    controls, workspace, wake, received, units = bind(runner, kernels)
+    errors = []
+    original = rec({'expensive': 'original'}, sequence=999)
+    iterator = runner._push_steps(first, 'input', original, input_position=(incoming(), 80))
+    def execute():
+        try:
+            list(iterator)
+        except BaseException as error:
+            errors.append(error)
+    business = threading.Thread(target=execute)
+    business.start()
+    try:
+        assert entered.wait(2)
+        assert units[first].safe() and not units[second].safe()
+        assert controls.schedule()
+        receive(controls, wake)
+        assert len(received) == 1
+        candidate, (inputs, image) = received[0]
+        assert candidate['unit']['occurrence_id'] == first
+        assert inputs[0]['completed'] == ((80, 81),) and image['output_cursor'] == 1
+        output, = units[first].outputs.rows
+        assert output[1] == 0 and output[2].sequence == 999
+        controls.confirm(candidate)
+        release.set()
+        business.join(3)
+        assert not business.is_alive() and not errors
+        with units[second].slot.lock:
+            delivered, = units[second].capture_inputs()
+        assert delivered['completed'] == ((0, 1),) and delivered['pending'] == ()
+        assert delivered['stream']['producer_unit_id'] == units[first].slot.unit_id
+    finally:
+        release.set()
+        business.join(3)
+        iterator.close()
+        cleanup(controls, workspace, units)
+
+
+def test_real_runner_zero_outputs_absorbs_input_and_duplicate_never_reinvokes_business():
+    invoked = []
+    def reject(row):
+        invoked.append(row)
+        return iter(())
+    runner, (first, second), kernels = runner_for(reject, lambda row: iter((row,)), start=False)
+    controls, workspace, _, _, units = bind(runner, kernels)
+    original = rec({'v': 7}, sequence=999)
+    try:
+        assert list(runner._push_steps(first, 'input', original, input_position=(incoming(), 9))) == []
+        with units[first].slot.lock:
+            captured, = units[first].capture_inputs()
+        assert captured['completed'] == ((9, 10),) and units[second].capture_inputs() == ()
+        with pytest.raises(DataflowError, match='already absorbed'):
+            list(runner._push_steps(first, 'input', original, input_position=(incoming(), 9)))
+        assert len(invoked) == 1
+    finally:
+        cleanup(controls, workspace, units)
+
+
+def test_failed_or_cancelled_original_iterator_cannot_advance_input():
+    runner, (first, _), kernels = runner_for(lambda row: (row for _ in range(9)), lambda row: iter((row,)), start=False)
+    controls, workspace, _, _, units = bind(runner, kernels)
+    iterator = runner._push_steps(first, 'input', rec({'v': 1}), input_position=(incoming(), 0))
+    try:
+        assert next(iterator) == 1
+        assert not units[first].safe()
+        iterator.close()
+        assert not units[first].safe()
+        with pytest.raises(DataflowError, match='active continuation'):
+            units[first].capture_inputs()
+    finally:
+        iterator.close()
+        cleanup(controls, workspace, units)
+
+
+def test_fused_expansion_tracks_logical_positions_separately_from_repeated_record_sequences():
+    seen = []
+    def expand(row):
+        return (row for _ in range(9))
+    def consume(row):
+        seen.append(row)
+        return iter(())
+    runner, (first, second), kernels = runner_for(expand, consume, start=False)
+    controls, workspace, _, _, units = bind(runner, kernels, rows=1)
+    try:
+        list(runner._push_steps(first, 'input', rec({'v': 7}, sequence=999), input_position=(incoming(), 3)))
+        first_input, = units[first].capture_inputs()
+        second_input, = units[second].capture_inputs()
+        assert first_input['completed'] == ((3, 4),)
+        assert second_input['completed'] == ((0, 9),) and len(seen) == 9
+        assert [row[1] for row in units[first].outputs.rows] == list(range(9))
+    finally:
+        cleanup(controls, workspace, units)
+
+
+def test_actual_final_batch_keeps_pending_membership_until_original_finish_iterator_closes():
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.worker.dataflow_graph_runner import _KernelContinuation
+    from test_runtime_v3_k import spec, InputPort
+    runner, (first, _), kernels = runner_for(
+        lambda rows: [{'members': [row['v'] for row in rows]}], lambda row: iter((row,)), start=False)
+    kernels[first].close()
+    kernel = kernels[first] = OperatorKernel(spec('MapBatchesOp', dict(occurrence_id=first,
+        program=first, batch_size=3, batch_format='rows'), inputs=[InputPort('input', 'incremental')]),
+        services=runner.services, partition_id='p0')
+    runner.e._kernels[(first, 'p0')] = kernel
+    runner._work_binding = None
+    controls, workspace, _, _, units = bind(runner, kernels)
+    owner = None
+    try:
+        for ordinal in (0, 1):
+            list(runner._push_steps(first, 'input', rec({'v': ordinal}, sequence=999), input_position=(incoming(), ordinal)))
+        pending, = units[first].capture_inputs()
+        assert pending['represented'] == pending['pending'] == ((0, 2),) and pending['completed'] == ()
+        owner = _KernelContinuation(runner, first, kernel, port='input')
+        assert next(owner.iterator) == 1
+        assert not units[first].safe()
+        list(owner.iterator)
+        assert not units[first].safe()  # Exhaustion alone has not closed its original owner.
+        owner.done = True
+        owner.close()
+        completed, = units[first].capture_inputs()
+        assert completed['completed'] == ((0, 2),) and completed['pending'] == ()
+        assert units[first].outputs.rows[0][2].inline['members'] == (0, 1)
+    finally:
+        if owner is not None:
+            owner.close()
+        cleanup(controls, workspace, units)

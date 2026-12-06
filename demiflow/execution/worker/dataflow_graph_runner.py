@@ -312,7 +312,7 @@ class _OperatorGraphContinuation(_GraphContinuation):
                                             bounds=runner.bounds, rows_per_edge=rows_per_edge)
         self.tasks, self.executing, self.deferred_eoi = [], set(), []
 
-    def enqueue(self, edge, record):
+    def enqueue(self, edge, record, *, input_position=None):
         from demiflow.execution.contracts.record_codec import admit_workspace
         self.runner._frame_call(admit_workspace, 4096 + 512, self.runner.bounds)
         frame = self.retain(edge.consumer, record, self.runner.e._kernels.get((edge.consumer, self.runner.partition)))
@@ -322,7 +322,8 @@ class _OperatorGraphContinuation(_GraphContinuation):
             frame.close()
             self.frames.remove(frame)
             raise
-        iterator = self.runner._push_node_steps(edge.consumer, edge.input_port, record, self, frame=frame)
+        iterator = self.runner._push_node_steps(edge.consumer, edge.input_port, record, self, frame=frame,
+                                                input_position=input_position)
         self.tasks.append([edge.consumer, iterator, edge.edge_id, frame, False])
 
     def begin(self, initial, occurrence):
@@ -399,6 +400,10 @@ class _KernelContinuation(SuspendedRecords):
         self.done = self.closed = False
         self.finish_requested = self.inputs_requested = False
         self.iterator = self._iterate()
+        self.operator_unit = (getattr(runner, '_operator_units', None) or {}).get(occurrence)
+        if self.operator_unit is not None:
+            with self.operator_unit.slot.mutation():
+                self.operator_unit.begin_activity(self)
 
     @property
     def retained_bytes(self):
@@ -412,7 +417,21 @@ class _KernelContinuation(SuspendedRecords):
             self.results = (self.kernel.poll(allow_batch=self.allow_batch) if self.port is None
                 else self.runner._business_results(self.occurrence, self.kernel,
                     self.kernel.finish(self.port, wait_for_calls=False)))
-            for record in self.results:
+            while True:
+                if self.operator_unit is None:
+                    try:
+                        record = next(self.results)
+                    except StopIteration:
+                        break
+                else:
+                    ended = False
+                    with self.operator_unit.slot.mutation():
+                        try:
+                            record = next(self.results)
+                        except StopIteration:
+                            ended = True
+                    if ended:
+                        break
                 self.record = record
                 yield from self.runner._output_steps(self.occurrence, record)
                 yield 1
@@ -446,6 +465,10 @@ class _KernelContinuation(SuspendedRecords):
                 self.runner._checkpoint_window.undo_empty(self.reservation)
             else:
                 self.reservation.release()
+        if self.operator_unit is not None:
+            with self.operator_unit.slot.lock:
+                self.operator_unit.finish_activity(self, completed=self.done)
+            self.operator_unit = None
         self.reservation = self.context = self.runner = self.kernel = self.inputs = self.record = None
         self.closed = True
 
@@ -2857,6 +2880,53 @@ class WorkerGraphRunner:
         yield from self._graph_steps(record, lambda owner: self._route_output_steps(occurrence, record, owner),
                                     occurrence=occurrence)
 
+    def bind_operator_units(self, units, *, rows_per_edge):
+        """Bind admitted unit owners before their first original graph input.
+
+        Only an explicitly installed complete binding enables this protocol.
+        Remote and native region routes require their own sealed token adapters;
+        they cannot accidentally enter an untracked legacy fast path.
+        """
+        from .operator_unit import OperatorUnitBinding
+        if (getattr(self, '_operator_units', None) is not None or getattr(self, '_active_graph', None) is not None
+                or set(units) != set(self.e._node_specs)
+                or type(rows_per_edge) is not int or not 0 < rows_per_edge <= self.bounds.max_pending_events):
+            raise DataflowError('FENCED', 'Operator graph requires its complete original inactive binding')
+        if (getattr(self, '_region_members', ()) or any(edge.consumer not in units
+                for edges in self._outgoing.values() for edge in edges)):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator graph requires explicit native and remote token adapters')
+        for occurrence, unit in units.items():
+            if (type(unit) is not OperatorUnitBinding or unit.slot.unit['occurrence_id'] != occurrence
+                    or unit.slot.unit['partition_id'] != self.partition or unit.slot.bounds != self.bounds
+                    or unit.kernel is not self.e._kernels.get((occurrence, self.partition))):
+                raise DataflowError('FENCED', 'Operator graph changed its original kernel or unit ownership')
+        self._operator_units = dict(units)
+        self._operator_handoff_rows = rows_per_edge
+
+    def _retain_operator_output(self, occurrence, record, edges):
+        """Retain one original output and its tokens before any local delivery.
+
+        Capacity yields preserve the suspended original callback and Record.
+        The existing control pump can drain this unit's output-only window;
+        neither a callback re-invocation nor a completed input is synthesized.
+        """
+        unit = self._operator_units[occurrence]
+        streams = {edge.edge_id: dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
+            output_port=edge.output_port, target_partition=self.partition, route_epoch=0) for edge in edges}
+        if not streams:
+            return {}
+        while True:
+            try:
+                with unit.slot.mutation():
+                    ordinal = unit.outputs.append(record, streams=list(streams.values()))
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                self._checkpoint_wait_notification()
+                yield 0
+            else:
+                return {edge_id: (stream, ordinal) for edge_id, stream in streams.items()}
+
     def _route_output_steps(self, occurrence, record, owner):
         if (self._direct_collection is not None
                 and occurrence == self._direct_collection[0]
@@ -2881,12 +2951,18 @@ class WorkerGraphRunner:
         pending = active[occurrence] = [False, False]
         self._frame_metadata_bytes = None
         try:
+            positions = None
+            if getattr(self, '_operator_units', None) is not None:
+                if not isinstance(owner, _OperatorGraphContinuation):
+                    raise DataflowError('FENCED', 'Operator outputs require their original bounded handoff')
+                edges = [edge for edge in outgoing if edge.edge_id not in self._closed_outputs]
+                positions = yield from self._retain_operator_output(occurrence, record, edges)
             for edge in self._outgoing.get(occurrence, ()):
                 if edge.edge_id in self._closed_outputs:
                     continue
                 if edge.consumer in self.e._node_specs:
                     if isinstance(owner, _OperatorGraphContinuation):
-                        owner.enqueue(edge, record)
+                        owner.enqueue(edge, record, input_position=None if positions is None else positions[edge.edge_id])
                     else:
                         yield from self._push_node_steps(edge.consumer, edge.input_port, record, owner)
                     continue
@@ -4293,8 +4369,9 @@ class WorkerGraphRunner:
     def _push(self, occ, port, record):
         self._push_node(occ, port, record)
 
-    def _push_steps(self, occ, port, record):
-        yield from self._graph_steps(record, lambda owner: self._push_node_steps(occ, port, record, owner), occurrence=occ)
+    def _push_steps(self, occ, port, record, *, input_position=None):
+        yield from self._graph_steps(record, lambda owner: self._push_node_steps(occ, port, record, owner,
+            input_position=input_position), occurrence=occ)
 
     def _note_input(self, occurrence, count):
         if self._track_input_progress:
@@ -4304,7 +4381,7 @@ class WorkerGraphRunner:
         for _ in self._push_steps(occ, port, record):
             pass
 
-    def _push_node_steps(self, occ, port, record, owner, *, frame=None):
+    def _push_node_steps(self, occ, port, record, owner, *, frame=None, input_position=None):
         if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
             if frame is not None:
                 frame.close()
@@ -4312,6 +4389,13 @@ class WorkerGraphRunner:
             return
         kernel = self.e._kernels.get((occ, self.partition))
         frame = frame if frame is not None else owner.retain(occ, record, kernel)
+        unit = (getattr(self, '_operator_units', None) or {}).get(occ)
+        admission = None
+        if unit is not None:
+            if not isinstance(input_position, tuple) or len(input_position) != 2:
+                raise DataflowError('FENCED', 'Operator input requires its original stream and position')
+            with unit.slot.mutation():
+                admission = unit.inputs.begin(input_position[0], port, input_position[1])
         self._note_input(occ, 1)
         self._dirty_metrics.add(occ)
         if (self._track_input_progress and self._observation_rows and self.e._node_specs[occ].kind == 'transform'
@@ -4320,25 +4404,48 @@ class WorkerGraphRunner:
         if self.e._node_specs[occ].kind == 'terminal':
             previous = self._enter_node(occ)
             try:
-                self._accept_terminal_record(occ, record)
+                if unit is None:
+                    self._accept_terminal_record(occ, record)
+                else:
+                    with unit.slot.mutation():
+                        self._accept_terminal_record(occ, record)
             finally:
                 self._leave_node(previous)
             frame.close()
             owner.frames.remove(frame)
+            if unit is not None:
+                with unit.slot.mutation():
+                    unit.inputs.absorbed(admission)
             if frame.finish_requested:
                 self._finish_node(occ)
             if frame.inputs_requested:
                 self._close_inputs(occ)
             yield 1
             return
-        frame.raw = kernel.push(port, record)
+        frame.raw = kernel.push(port, record, **({} if admission is None else {'input_token': admission.token}))
         frame.results = self._business_results(occ, kernel, frame.raw)
+        ended = False
         while True:
             previous = self._enter_node(occ)
             try:
-                out = next(frame.results)
-            except StopIteration:
-                break
+                if unit is None:
+                    try:
+                        out = next(frame.results)
+                    except StopIteration:
+                        break
+                else:
+                    ended = False
+                    with unit.slot.mutation():
+                        try:
+                            out = next(frame.results)
+                        except StopIteration:
+                            ended = True
+                    if ended:
+                        break
+            except BaseException:
+                if unit is not None:
+                    unit.slot.failed = True
+                raise
             finally:
                 self._leave_node(previous)
             frame.output = out
@@ -4350,6 +4457,14 @@ class WorkerGraphRunner:
                 break
         frame.close()
         owner.frames.remove(frame)
+        if unit is not None:
+            with unit.slot.mutation():
+                if ended:
+                    unit.inputs.absorbed(admission)
+                else:
+                    # A stopped iterator needs the separately authenticated
+                    # demand-completion fact; closing it does not absorb input.
+                    unit.slot.failed = True
         if (frame.finish_requested
                 or kernel._spec.kind == 'LimitOp' and kernel._emitted >= kernel._spec.configuration['limit']):
             self._finish_node(occ)

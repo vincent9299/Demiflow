@@ -1,0 +1,50 @@
+"""Bind original runner state to one independently captured logical unit."""
+from ..contracts.dataflow_errors import DataflowError
+
+
+class OperatorUnitBinding:
+    """The runner's existing kernel, exact input progress and output owners.
+
+    These objects share only this unit's mutation lock. Construction grants no
+    memory or execution permission; 09 supplies its admitted original owners
+    before starting the kernel. An active Python input continuation remains
+    unsafe even when it temporarily releases the lock to hand off an output.
+    """
+
+    def __init__(self, *, slot, inputs, outputs, kernel):
+        if (inputs.unit != slot.unit or inputs.bounds != slot.bounds
+                or outputs.unit_id != slot.unit_id or outputs.bounds != slot.bounds
+                or slot.current is not None or slot.dirty):
+            raise DataflowError('FENCED', 'Operator binding differs from its original admitted unit')
+        if kernel is not None:
+            kernel.bind_operator_inputs()
+        self.slot, self.inputs, self.outputs, self.kernel = slot, inputs, outputs, kernel
+        self.active = None
+        self._original_safe = slot.safe
+        slot.safe = self.safe
+
+    def safe(self):
+        """Require this unit's semantic boundary, never a neighbor's lock."""
+        return (self.active is None and self.inputs.safe
+                and (self.kernel is None or self.kernel.checkpoint_ready)
+                and self._original_safe())
+
+    def begin_activity(self, owner):
+        """Retain an original poll/finish owner until its iterator really closes."""
+        if self.active is not None or owner is None:
+            raise DataflowError('FENCED', 'Operator already owns an active poll or finish')
+        self.active = owner
+
+    def finish_activity(self, owner, *, completed):
+        """Retire only the same physical continuation; cancellation confirms nothing."""
+        if self.active is not owner or owner is None:
+            raise DataflowError('FENCED', 'Operator activity lost its original continuation')
+        if not completed:
+            self.slot.failed = True
+        self.active = None
+
+    def capture_inputs(self):
+        """Read exact pending kernel membership under the caller's unit lock."""
+        if not self.safe():
+            raise DataflowError('CAPACITY_PENDING', 'Original unit still has an active continuation', retryable=True)
+        return self.inputs.capture(() if self.kernel is None else self.kernel.pending_input_tokens())

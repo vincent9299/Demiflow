@@ -13,7 +13,7 @@ from test_module_09_kernel_work_binding import bound_services
 from test_runtime_v3_k import program, rec, rid, spec
 
 
-def runner_for(first, second, *, rows=2):
+def runner_for(first, second, *, rows=2, start=True):
     names = rid('first'), rid('second')
     svc = bound_services(programs={names[0]: program(first), names[1]: program(second)})
     kernels = {name: OperatorKernel(spec('FlatMapOp', {'occurrence_id': name, 'program': name}),
@@ -30,12 +30,13 @@ def runner_for(first, second, *, rows=2):
     runner._metrics = {name: {'rows_input': 0, 'rows_output': 0} for name in kernels}
     runner.e = NS(_node_specs={name: NS(kind='transform') for name in kernels},
         _kernels={(name, 'p0'): kernel for name, kernel in kernels.items()})
-    runner._outgoing = {names[0]: (NS(edge_id='local', consumer=names[1], input_port='input'),), names[1]: ()}
+    runner._outgoing = {names[0]: (NS(edge_id='local', consumer=names[1], input_port='input', output_port='out'),), names[1]: ()}
     runner._incoming = {names[0]: (), names[1]: runner._outgoing[names[0]]}
     runner._relational_regions, runner._active_finishes = {}, {}
     runner._operator_handoff_rows = rows
-    for kernel in kernels.values():
-        kernel.start()
+    if start:
+        for kernel in kernels.values():
+            kernel.start()
     return runner, names, kernels
 
 
