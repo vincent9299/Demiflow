@@ -127,10 +127,16 @@ def refund(db, reservation_id, amount):
         'JOIN runtime_reservations r ON r.reservation_id=p.action_id AND r.name=\'artifact_staging_bytes\' '
         'WHERE s.reservation_id=? AND p.checkpoint_plan_key=p.action_id '
         'AND EXISTS (SELECT 1 FROM runtime_actions a WHERE a.action_id=json_extract(p.document,\'$.action_id\') '
-        'AND a.result IS NULL)', (reservation_id,)).fetchone()
+        'AND a.result IS NULL)',
+        (reservation_id,)).fetchone()
     if row is None:
         return 0
-    maximum = json.loads(row[1])['reserved_bytes']
+    plan = json.loads(row[1])
+    columns = {item[1] for item in db.execute('PRAGMA table_info(runtime_operator_checkpoint_plans)')}
+    if 'publication_ready' in columns and db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans '
+            'WHERE action_id=? AND publication_ready=1', (plan['action_id'],)).fetchone():
+        return 0
+    maximum = plan['reserved_bytes']
     if type(amount) is not int or not 0 <= amount < 2**63 or not 0 <= row[2] <= maximum:
         raise DataflowError('CORRUPT_ARTIFACT', 'Operator storage refund differs from its original byte proof')
     returned = min(amount, maximum - row[2])

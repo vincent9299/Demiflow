@@ -44,6 +44,11 @@ def operator_verification_memory(unit_limits, *, bounds):
     peak = max(2 * sum(value[name] for name in (
         'capture_bytes', 'save_bytes', 'spool_metadata_bytes', 'control_bytes'))
         for value in unit_limits.values())
+    # Final target publication retains every independently completed head.
+    # Captures include each head's complete metadata codec proof; keep that
+    # aggregate beside the largest serial save/publication format workspace.
+    peak = max(peak, sum(value['capture_bytes'] for value in unit_limits.values())
+        + max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values()))
     if type(peak) is not int or not 0 < peak <= bounds.max_resident_bytes:
         return None
     return peak

@@ -192,6 +192,17 @@ class OperatorCheckpointWork:
         values = (self.channel.next_wakeup(), self.controller.next_wakeup())
         return min((value for value in values if value is not None), default=None)
 
+    def finalized(self):
+        """Observe local final receipts without starting another capture round."""
+        if not self.ready or self.closed:
+            return False
+        for unit in self.units.values():
+            slot = unit.slot
+            with slot.lock:
+                if not slot.final or slot.dirty or slot.current is not None or slot.last_confirmed is None:
+                    return False
+        return True
+
     def close(self, *, deadline):
         """Join actual saving and close original local owners before refunding."""
         if self.closed:
@@ -206,17 +217,7 @@ class OperatorCheckpointWork:
             unit.close()
         # Cancelled mailbox requests still carry unknown remote effects. Only
         # drain real completed/cancelled waiters; never synthesize a receipt.
-        for request in self.channel.pending.values():
-            if request.sent and request.receipt is None:
-                try:
-                    reply = self.channel.mailbox.take_reply(request.event.operation_id)
-                except DataflowError as error:
-                    if error.code != 'UNKNOWN_EFFECT':
-                        raise
-                else:
-                    if reply is None:
-                        raise DataflowError('CAPACITY_PENDING', 'Original operator RPC still owns its pending waiter')
-        self.channel.pending.clear()
+        self.channel.retire_waiters()
         self.controller.saver.discard_stopped_completion()
         self.controller.slots.clear()
         self.controller._order.clear()

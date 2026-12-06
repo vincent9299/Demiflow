@@ -282,6 +282,7 @@ class DataflowExecution:
         self._checkpoint_source_rows_only = False
         self._scheduler: DataflowScheduler | None = None
         self._checkpoint: DataflowCheckpointCoordinator | None = None
+        self._operator_checkpoint = None
         self._endpoints: dict[str, object] = {}
         self._works = {}
         self._chunk_domains = {}
@@ -1154,6 +1155,9 @@ class DataflowExecution:
                     'rows_input': None, **old, 'rows_output': base}
         residency.bind_completion(work, owner=(lease.allocation_id, lease.boot_id, epoch))
         journal.register_worker(lease, stage.occurrences, work=work, assignment_epoch=epoch)
+        if self._operator_checkpoint is not None:
+            from .operator_execution import declare_work
+            declare_work(self, lease, stage, work, epoch)
         if restoring_metrics:
             del self._restored_chunk_metric_rows[work.work_id]
         self._works[work.work_id] = work
@@ -1507,8 +1511,12 @@ class DataflowExecution:
                 store=self._store, bounds=self._bounds, deadline=self._preparation_deadline,
                 provider=self._services.resources.provider)
             _startup_remaining(self._preparation_deadline)
-        self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store,
-            driver_service=self._services.journal_service)
+        if physical.operator_checkpoint is None:
+            self._checkpoint = DataflowCheckpointCoordinator(self._action, physical, store=self._store,
+                driver_service=self._services.journal_service)
+        else:
+            from .operator_execution import activate
+            activate(self)
         if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
                 physical_digest=physical.plan_id)
@@ -1607,6 +1615,8 @@ class DataflowExecution:
             from .confirmed import start_confirmed_execution
             start_confirmed_execution(self)
             return
+        if self._operator_checkpoint is not None and self._action.replaying:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Independent recovery requires its original per-unit restore adapter')
         # Both selections use the same already fixed mandatory control lanes.
         # Unknown owner shapes are unavailable from the outset, never a flag
         # set after an exporter is already holding memory.
@@ -1801,7 +1811,7 @@ class DataflowExecution:
         if image is not None:
             self._checkpoint.assert_source_window_recovery(image)
         self._action.context.confirm_source_window_recovery()
-        if image is None:
+        if image is None and self._checkpoint is not None:
             self._checkpoint.assert_source_window_recovery(None)
 
     def _configure_phases(self):
@@ -1827,7 +1837,7 @@ class DataflowExecution:
                 return False
             return True
         fits = phase_fits(tuple(stage.stage_id for stage in stages))
-        prior = self._checkpoint.residency
+        prior = None if self._checkpoint is None else self._checkpoint.residency
         durable = any(edge.mode == 'durable_incremental' for edge in self._physical.exchanges)
         if (not durable and prior is not None and prior.get('schema') in (
                 'demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
@@ -2098,6 +2108,10 @@ class DataflowExecution:
         refs = self._exchange.whole_input_refs(work, parked_channels=parked)
         if self._control_residency is not None:
             self._control_residency.reserve_retained((work, refs), copies=3)
+        if self._operator_checkpoint is not None:
+            if refs:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent work requires its original remote input adapter')
+            return replace(work, input_refs=refs)
         return self._checkpoint.validate_whole_work_inputs(replace(work, input_refs=refs))
 
     def _dispatch_pending_whole(self, *, startup_deadline=None):
@@ -2392,13 +2406,17 @@ class DataflowExecution:
         # A finite input may already be completely committed while its join or
         # sort still emits many rows. Actual output/ACK progress must also drive
         # the original checkpoint policy; source-only progress stalls that cut.
-        if self._checkpoint.should_checkpoint(progress_rows=progress,
+        if self._checkpoint is not None and self._checkpoint.should_checkpoint(progress_rows=progress,
                 pending_work_count=self._checkpoint_pending_work_count(),
                 elapsed_ms=max(0, int((time.monotonic() - self._checkpoint_at) * 1000)),
                 policy=self._physical.policy):
             self.request_checkpoint()
-        self._retire_confirmed_whole_completions()
-        self._advance_cut()
+        if self._operator_checkpoint is not None:
+            from .operator_execution import advance
+            advance(self)
+        else:
+            self._retire_confirmed_whole_completions()
+            self._advance_cut()
         # Resolve current progress and checkpoint pressure before authorizing
         # any new work. Both dispatchers retain the original cut/stop gates.
         self._dispatch_pending_whole()
@@ -3123,8 +3141,9 @@ class DataflowExecution:
                     if not self._source_demand_satisfied(split.source_id):
                         raise DataflowError("FENCED", "source stop lacks downstream completion proof")
                     completed.add(split.split_id)
-                self._checkpoint.observe_input_satisfied(completed)
-                self._checkpoint.observe_source_eoi(cursors)
+                if self._checkpoint is not None:
+                    self._checkpoint.observe_input_satisfied(completed)
+                    self._checkpoint.observe_source_eoi(cursors)
                 self._done.add(event.allocation_id)
         elif event.kind == 'checkpoint_wait':
             if set(payload) != {'activity_generation', 'sequence', 'partition_id', 'occurrence_id'}:
@@ -4180,6 +4199,8 @@ class DataflowExecution:
                         del self._source_windows[binding]
 
     def _seal_completed_source_window(self, completion):
+        if self._physical.operator_checkpoint is not None:
+            return  # Each source's own confirmed final manifest already settled its exact grants.
         if not completion.sources:
             return
         if getattr(completion, 'source_window_usage', None) is None:
@@ -4482,6 +4503,9 @@ class DataflowExecution:
         self._publication_thread, self._publication_future = thread, future
 
     def _poll_publication(self):
+        if self._operator_checkpoint is not None:
+            from .operator_execution import poll_publication
+            return poll_publication(self)
         future = self._publication_future
         if future.done():
             self._publication_thread.join()
@@ -4585,6 +4609,8 @@ class DataflowExecution:
         self.request_checkpoint()
 
     def request_checkpoint(self):
+        if self._operator_checkpoint is not None:
+            return  # Each actual local mutation already wakes its original Saver.
         if self._cut is not None or self._checkpoint_requested or self._stopping:
             return
         self._checkpoint_requested = True
@@ -5144,6 +5170,10 @@ class DataflowExecution:
         if self._checkpoint is not None:
             material_cleanup_complete, unconfirmed_cuts_cleared = cleanup(
                 lambda: self._checkpoint.close(driver_service=control))
+            material_cleanup_complete &= indexes_released
+        elif self._operator_checkpoint is not None:
+            from .operator_execution import close
+            material_cleanup_complete, unconfirmed_cuts_cleared = cleanup(lambda: close(self))
             material_cleanup_complete &= indexes_released
         for item in self._pending_completions.values():
             released, _ = cleanup(lambda: self._release_completed_hold(item))

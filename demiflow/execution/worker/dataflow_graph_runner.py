@@ -1920,6 +1920,16 @@ class WorkerGraphRunner:
                 processed = self._step_ready()
                 reason = self._drained_reason if self._storage_pause_id is None else None
                 if reason is not None:
+                    operator_work = getattr(self.e, '_operator_checkpoint_work', None)
+                    if operator_work is not None and not operator_work.finalized():
+                        # Business is naturally drained. Keep its original
+                        # control pump and single Saver alive until the last
+                        # independent local receipts arrive. No new round or
+                        # all-unit snapshot is requested here.
+                        with self._condition:
+                            if not self.e._cancel_event.is_set():
+                                self._condition.wait(.01)
+                        continue
                     try:
                         completion = self.capture_work_completion(reason=reason)
                     except DataflowError as exc:

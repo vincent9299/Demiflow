@@ -26,6 +26,7 @@ class _Request:
     receipt: object = None
     saved_reference: object = None
     deadline: float = 0
+    reply_consumed: bool = False
 
 
 class OperatorCheckpointChannel:
@@ -102,6 +103,36 @@ class OperatorCheckpointChannel:
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         request.deadline = deadline if self.deadline is None else min(deadline, self.deadline)
         request.payload, request.event, request.sent = payload, event, False
+        request.reply_consumed = False
+
+    def _take_reply(self, request):
+        try:
+            reply = self.mailbox.take_reply(request.event.operation_id)
+        except DataflowError as error:
+            # The original mailbox removes a cancelled asynchronous waiter
+            # before reporting its unknown remote effect. Retain that fact so
+            # physical cleanup cannot consume the same waiter a second time.
+            if error.code == 'UNKNOWN_EFFECT':
+                request.reply_consumed = True
+                request.phase = 'failed'
+            raise
+        if reply is not None:
+            request.reply_consumed = True
+        return reply
+
+    def retire_waiters(self):
+        """Consume stopped original waiters without confirming their effects."""
+        for request in self.pending.values():
+            if request.sent and not request.reply_consumed:
+                try:
+                    reply = self._take_reply(request)
+                except DataflowError as error:
+                    if error.code != 'UNKNOWN_EFFECT':
+                        raise
+                else:
+                    if reply is None:
+                        raise DataflowError('CAPACITY_PENDING', 'Original operator RPC still owns its pending waiter')
+        self.pending.clear()
 
     def _send(self, request):
         if time.monotonic() >= request.deadline:
@@ -187,7 +218,7 @@ class OperatorCheckpointChannel:
                     raise
             receipt = request.receipt
             if receipt is None:
-                reply = self.mailbox.take_reply(request.event.operation_id)
+                reply = self._take_reply(request)
                 if reply is None:
                     continue
                 if reply.status != 'ok' or reply.payload_ref is not None:

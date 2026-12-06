@@ -53,6 +53,9 @@ def migrate(db):
     )
     for statement in statements:
         db.execute(statement)
+    columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_operator_checkpoint_plans)')}
+    if 'publication_ready' not in columns:
+        db.execute('ALTER TABLE runtime_operator_checkpoint_plans ADD COLUMN publication_ready INTEGER NOT NULL DEFAULT 0')
 
 
 def _fail(message, code='FENCED'):
@@ -98,9 +101,15 @@ class OperatorCheckpointJournal:
         self.maximum = min(self.run['limits']['max_artifacts'], 16384)
         self.metadata_limit = min(self.bounds.max_state_bytes, self.run['limits']['max_control_bytes'])
 
-    def _check(self, db):
+    def _check(self, db, *, unfinished=True):
         from .checkpoint_plans import _check
-        _check(db, self.action_id, self.facts)
+        if unfinished:
+            _check(db, self.action_id, self.facts)
+        else:
+            row = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
+                             (self.action_id + '-dataflow-sealed',)).fetchone()
+            if row is None or json.loads(row[0]) != self.facts:
+                _fail('confirmed units changed their original sealed facts')
         row = db.execute('SELECT document FROM runtime_operator_checkpoint_plans WHERE action_id=?',
                          (self.action_id,)).fetchone()
         if row != (self.plan,):
@@ -470,6 +479,139 @@ class OperatorCheckpointJournal:
             if json.loads(row['unit'])['action_id'] != self.action_id:
                 _fail('head belongs to another original action')
             return decode_operator_manifest(row['head'].encode(), bounds=self.bounds)
+
+    def final_heads(self, *, read_only=False, bounds=None, workspace=None):
+        """Read independently confirmed final units, or report unfinished work.
+
+        Membership comes from the sealed whole plan. This query requests no
+        capture and does not make independently chosen versions simultaneous.
+        Chunk membership requires its original domain frontier adapter.
+        """
+        from ..contracts.operator_checkpoint import UNIT_SCHEMA
+        from dataclasses import fields
+        bounds = self.bounds if bounds is None else bounds
+        if type(bounds) is not type(self.bounds) or any(
+                getattr(bounds, field.name) > getattr(self.bounds, field.name) for field in fields(self.bounds)):
+            _fail('final head reads exceed original sealed bounds')
+        if self.physical.chunk_policies:
+            _fail('chunk completion requires its original frontier adapter', 'UNSUPPORTED_CAPABILITY')
+        expected = set()
+        for stage in self.physical.stages:
+            for occurrence in stage.occurrences:
+                node = self.nodes[occurrence]
+                splits = [split for split in self.physical.splits if split.source_id == occurrence]
+                scopes = ((stage.partitions[index % len(stage.partitions)], 'source', split.split_id)
+                          for index, split in enumerate(splits)) if node.kind == 'source' else (
+                          (partition, 'partition', partition) for partition in stage.partitions)
+                for partition, kind, scope in scopes:
+                    expected.add(operator_unit_id(dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'],
+                        action_id=self.action_id, plan_revision=self.physical.plan_revision,
+                        occurrence_id=occurrence, partition_id=partition, scope_kind=kind, scope_id=scope),
+                        bounds=self.bounds))
+        connection = self.journal._connection if read_only else lambda: self.journal._execution_read(self.fence)
+        with connection() as db:
+            self._check(db, unfinished=not read_only)
+            if read_only and not db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans '
+                    'WHERE action_id=? AND publication_ready=1', (self.action_id,)).fetchone():
+                return None
+            ids = {row[0] for row in db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE action_id=?',
+                                                (self.action_id,))}
+            if not ids <= expected:
+                _fail('completed units exceed original sealed membership')
+            if ids != expected:
+                return None
+            heads, remaining = [], min(self.metadata_limit, bounds.max_control_bytes, bounds.max_state_bytes)
+            for unit_id in sorted(expected):
+                row = _row(db, unit_id)
+                if row['status'] != 'idle' or row['head'] is None:
+                    return None
+                remaining -= _size(row['head'])
+                if remaining < 0:
+                    _fail('final unit descriptions exceed original control budget', 'BUDGET_EXCEEDED')
+                if workspace is not None:
+                    from ..contracts.record_codec import metadata_bytes, raw_workspace
+                    workspace.admit(metadata_bytes(heads) + 6 * raw_workspace(row['head'].encode(), typed=False))
+                value = decode_operator_manifest(row['head'].encode(), bounds=bounds)
+                if value['completion'] is None:
+                    return None
+                heads.append(value)
+            return tuple(heads)
+
+    def release_plan_for_publication(self, *, workspace=None):
+        """Return only unused original P after every unit is durably final.
+
+        Final heads cannot accept a new candidate. Actual durable bytes remain
+        charged and rooted; target publication uses the original free capacity.
+        """
+        from .checkpoint_plans import release
+        if self.final_heads(workspace=workspace) is None:
+            _fail('publication requires independently final original units', 'CAPACITY_PENDING')
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            if db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE action_id=? AND candidate_id IS NOT NULL',
+                          (self.action_id,)).fetchone():
+                _fail('physical save still owns its original plan', 'CAPACITY_PENDING')
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET publication_ready=1 WHERE action_id=?',
+                       (self.action_id,))
+            release(self.journal, db, self.action_id)
+
+    def retire_exited_candidates(self, *, deadline):
+        """Abandon only unfinished candidates whose original physical owner exited.
+
+        Confirmed heads and their output segments survive. Original staging
+        must have settled; partial closure registration is released through
+        its existing paged retirement, never changed into a save receipt.
+        The caller first drains the same Driver service's physical operations.
+        """
+        import time
+        from ..hosts.run_state import RunResourceState
+        resources = RunResourceState(self.journal)
+        while True:
+            if time.monotonic() >= deadline:
+                _fail('candidate retirement exceeded its original deadline', 'DEADLINE_EXCEEDED')
+            with self.journal.execution_guard(self.fence) as db:
+                found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE action_id=? '
+                    'AND candidate_id IS NOT NULL ORDER BY unit_id LIMIT 1', (self.action_id,)).fetchone()
+                if found is None:
+                    return True
+                row = _row(db, found[0])
+                candidate_id = row['candidate_id']
+                candidate = decode_operator_candidate(row['candidate'].encode(), bounds=self.bounds)
+                origin = candidate['origin']
+                if not resources.confirmed_work_exit(run_id=self.run['run_id'], fence=origin['fence'],
+                        allocation_id=origin['allocation_id'], boot_id=origin['boot_id'],
+                        registered_boot=origin['boot_id'], _db=db):
+                    _fail('candidate still lacks its original physical exit', 'CAPACITY_PENDING')
+                if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE operator_candidate_id=? '
+                        'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
+                        'WHERE d.reservation_id=s.reservation_id) LIMIT 1', (candidate_id,)).fetchone():
+                    _fail('exited candidate still owns unsettled staging', 'CAPACITY_PENDING')
+            if row['status'] == 'confirmed':
+                self.finish(candidate_id)
+                continue
+            while True:
+                if time.monotonic() >= deadline:
+                    _fail('candidate closure retirement exceeded its deadline', 'DEADLINE_EXCEEDED')
+                with self.journal.execution_guard(self.fence) as db:
+                    closure = db.execute('SELECT operation_id,root_document,release_operation_id '
+                        "FROM runtime_artifact_closures WHERE owner=? AND status!='released' ORDER BY operation_id LIMIT 1",
+                        (candidate_id,)).fetchone()
+                    if closure is None:
+                        break
+                    operation = closure[2] or identity(['operator-abandon-root-v1', candidate_id, closure[0]])
+                    db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
+                               'WHERE operation_id=?', (operation, closure[0]))
+                self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(closure[1])),
+                    owner=candidate_id, operation_id=operation)
+            with self.journal.execution_guard(self.fence) as db:
+                current = _row(db, found[0])
+                if current['candidate_id'] != candidate_id or current['status'] != row['status']:
+                    _fail('exited candidate changed during original retirement')
+                removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
+                self._charge(db, size=-removed)
+                db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
+                    "saved_ref=NULL,closures=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
+                    (removed, found[0]))
 
     def retire_output(self, stream_id, segment_id):
         """Retire a partition stream's segment after its consumer saved all input.

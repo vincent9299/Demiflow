@@ -69,6 +69,17 @@ def prepare_confirmed_execution(request, *, bounds, deadline, track_input_progre
         execution._preparation_deadline = deadline
         execution._graph, execution._physical, execution._sealed = graph, physical, sealed
         execution._prepare_sinks(graph)
+        if physical.operator_checkpoint is not None:
+            from ..checkpoint.operator_publication import confirmed_publication
+            publication = confirmed_publication(action, physical=physical, graph=graph, store=services.store,
+                sinks=execution._sinks, sink_id=execution._terminal_sink_id, bounds=bounds, deadline=deadline)
+            if publication is None:
+                return None
+            execution._verified_operator_publication = publication
+            execution._exchange = DeliveryExchange(bounds=bounds, physical=physical, store=services.store)
+            execution._confirmed_readonly = execution._prepared = True
+            keep = True
+            return execution
         execution._checkpoint = DataflowCheckpointCoordinator(action, physical, store=services.store,
             driver_service=services.journal_service)
         image = execution._checkpoint.recover(sinks=execution._sinks)
@@ -110,6 +121,24 @@ def start_confirmed_execution(execution):
     from functools import partial
     from ..outputs.terminals import TerminalSubscription
     from ..hosts.endpoints import batch_business_commands
+
+    operator = getattr(execution, '_verified_operator_publication', None)
+    if operator is not None:
+        if (execution._physical.operator_checkpoint is None or execution._scheduler is not None
+                or execution._scope_open or execution._services.resources is not None):
+            raise DataflowError('FENCED', 'Independent result read lost its original final boundary')
+        from ..outputs.terminals import published_result
+        reference, publication, work_outputs = operator
+        execution._check_stop()
+        terminal = execution._terminal = TerminalSubscription(execution._bounds, execution._exchange,
+            batch_commands=partial(batch_business_commands, ()), store=execution._store)
+        terminal.restore(publication, store=execution._store, work_outputs=work_outputs)
+        execution._confirmed_rows = execution._terminal_seen = publication['manifest']['total_rows']
+        execution._terminal_result = published_result(execution._request.kind, publication, result_ref=reference,
+            completion='source_exhausted', write_receipts={})
+        execution._source_exhausted = execution._started = True
+        execution._state = 'succeeded'
+        return
 
     image = execution._verified_completed_image
     if (image is None or not image.cut.final or execution._scheduler is not None

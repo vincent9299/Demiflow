@@ -1,0 +1,149 @@
+"""Compose independent local recovery with the original work and publication lifecycle."""
+from concurrent.futures import Future
+from contextvars import copy_context
+from contextlib import ExitStack
+from threading import Thread
+import json
+import time
+
+from ..contracts.dataflow import ArtifactRef
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import UNIT_SCHEMA
+
+
+def activate(execution):
+    """Bind the original journal service before any original worker dispatch."""
+    from ..journal.operator_checkpoints import OperatorCheckpointJournal
+    from ..checkpoint.operator_control import OperatorCheckpointControl
+    ledger = OperatorCheckpointJournal(execution._action.context.journal, execution._fence(),
+                                       execution._action.action_id)
+    ledger.activate()
+    specification = execution._physical.operator_checkpoint
+    execution._services.journal_service.bind_operator_checkpoints(OperatorCheckpointControl(
+        execution._action, ledger=ledger, store=execution._store,
+        workspace_bytes=specification['driver_workspace_bytes'], deadline=None,
+        source_windows=execution._source_window_authority()))
+    execution._operator_checkpoint = ledger
+
+
+def declare_work(execution, lease, stage, work, epoch):
+    """Declare original unit membership after 07 admission and before business."""
+    origin = dict(attempt=execution._attempt(), fence=execution._fence(), work_id=work.work_id,
+        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch)
+    for occurrence in stage.occurrences:
+        template = execution._physical.operator_checkpoint['units'][occurrence]
+        source = template['scope_kind'] == 'source'
+        scopes = (tuple(split.split_id for split in execution._physical.splits
+                        if split.source_id == occurrence and split.split_id in work.source_split_ids)
+                  if source else (work.partition_id,))
+        for scope in scopes:
+            unit = dict(schema=UNIT_SCHEMA, run_id=execution._run_id(), action_id=execution._action.action_id,
+                plan_revision=execution._physical.plan_revision, occurrence_id=occurrence,
+                partition_id=work.partition_id, scope_kind=template['scope_kind'], scope_id=scope)
+            execution._operator_checkpoint.declare(unit, origin=origin, work=work)
+
+
+def advance(execution):
+    """Publish only after actual work release and independent final receipts."""
+    if execution._publication_future is not None:
+        poll_publication(execution)
+        return
+    if execution._state == 'succeeded':
+        return
+    expected = {execution._initial_work(stage, partition).work_id
+                for stage in execution._physical.stages for partition in stage.partitions}
+    completions = execution._pending_completions
+    if not expected <= completions.keys() or any(not completions[key]['released'] for key in expected):
+        return
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        return
+    try:
+        from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
+                deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
+            heads = execution._operator_checkpoint.final_heads(workspace=memory)
+            if heads is None:
+                return
+            with memory.holding(heads):
+                execution._operator_checkpoint.release_plan_for_publication(workspace=memory)
+        from demiflow.resources.capacity import track_owned_thread
+        context, future = copy_context(), Future()
+        def publish(hold=hold):
+            try:
+                result = context.run(_publish, execution, heads, size)
+            except BaseException as error:
+                future.set_exception(error)
+            else:
+                future.set_result(result)
+            finally:
+                hold.release()
+        thread = Thread(target=publish, name='demiflow-terminal-publication', daemon=True)
+        track_owned_thread(thread)
+        thread.start()
+        execution._publication_thread, execution._publication_future = thread, future
+        hold = None
+    finally:
+        if hold is not None:
+            hold.release()
+
+
+def _publish(execution, heads, capacity):
+    from ..checkpoint.commit import CommitCoordinator
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    from ..checkpoint.operator_publication import final_position, terminal_heads
+    from ..outputs.combine import combine_prepared_sinks
+    deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
+    with OperatorVerificationWorkspace(capacity=capacity, bounds=execution._bounds, deadline=deadline).scope() as memory:
+        with memory.holding(heads), ExitStack() as retained:
+            outputs = {}
+            for sink_id, sink in execution._sinks.items():
+                selected = terminal_heads(heads, graph=execution._graph, sink_id=sink_id)
+                works = {head['candidate']['origin']['work_id']: execution._works[head['candidate']['origin']['work_id']]
+                         for head in selected}
+                refs = tuple(ArtifactRef(**head['state_refs']['terminal']) for head in selected)
+                manifest = combine_prepared_sinks(refs, sink_id=sink_id, store=execution._store,
+                    bounds=execution._bounds, expected_work=works, confirmed_prefix=None)
+                outputs[sink_id] = (sink, {**manifest, 'final': True})
+                retained.enter_context(memory.holding(outputs[sink_id][1]))
+            position = final_position(execution._action.action_id, heads, bounds=execution._bounds)
+            return CommitCoordinator(execution._action).commit(1, outputs=outputs, position=position)
+
+
+def poll_publication(execution):
+    """Retain the original target ACK after its actual publication thread exits."""
+    future = execution._publication_future
+    if future is None or not future.done():
+        return
+    execution._publication_thread.join()
+    execution._publication_future = execution._publication_thread = None
+    fact = future.result()
+    if fact['status'] != 'acked' or set(fact['prepared']['sinks']) != set(execution._sinks):
+        raise DataflowError('FENCED', 'Independent final result lacks its original target ACK')
+    from ..outputs.object_sink import row_preparation
+    from ..outputs.terminals import published_result
+    sink_id = execution._terminal_sink_id
+    prepared = row_preparation(execution._sinks[sink_id], fact['prepared']['sinks'][sink_id])
+    reference = ArtifactRef(**prepared['ref'])
+    publication = json.loads(b''.join(execution._store.read(reference, max_bytes=execution._bounds.max_control_bytes)))
+    execution._terminal_result = published_result(execution._request.kind, publication,
+        result_ref=reference, write_receipts={}, completion='source_exhausted')
+    execution._confirmed_rows = publication['manifest']['total_rows']
+    execution._source_exhausted = True
+    for item in execution._pending_completions.values():
+        item['committed'] = True
+        execution._release_completed_hold(item)
+    execution._state = 'succeeded'
+
+
+def close(execution):
+    """Retire candidate custody after the original Driver and Workers exit."""
+    service = execution._services.journal_service
+    if not service.physically_stopped() or execution._publication_future is not None:
+        raise DataflowError('CAPACITY_PENDING', 'Independent checkpoint owners have not physically stopped')
+    deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
+    run = execution._action.context
+    run.journal.cleanup_exited_worker_closures(run.fence, execution._action.action_id,
+        bounds=execution._bounds, deadline=deadline)
+    return execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
