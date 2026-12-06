@@ -17,7 +17,10 @@ SCHEMA = 'demiflow.operator_work_restore.v1'
 MEDIA = 'application/vnd.demiflow.operator_work_restore.v1'
 PAGED_SCHEMA = 'demiflow.operator_work_restore.v2'
 PAGED_MEDIA = 'application/vnd.demiflow.operator_work_restore.v2'
-MEDIA_TYPES = (MEDIA, PAGED_MEDIA)
+ROUTED_SCHEMA = 'demiflow.operator_work_restore.v3'
+ROUTED_MEDIA = 'application/vnd.demiflow.operator_work_restore.v3'
+MEDIA_TYPES = (MEDIA, PAGED_MEDIA, ROUTED_MEDIA)
+SCHEMAS = (SCHEMA, PAGED_SCHEMA, ROUTED_SCHEMA)
 
 
 def work_units(physical, work, *, run_id, action_id, bounds):
@@ -48,9 +51,10 @@ def decode_operator_restore(value, *, bounds):
     """Validate bounded references and exact replay selections without I/O."""
     from .dataflow_codec import _validate_payload
     value = _Budget(bounds).copy(value)
+    routed = value.get('schema') == ROUTED_SCHEMA
     _fields(value, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id',
-                    'plan_revision', 'work_id', 'work_digest', 'units', 'replay'))
-    if value['schema'] not in (SCHEMA, PAGED_SCHEMA):
+                    'plan_revision', 'work_id', 'work_digest', 'units', 'replay', *(['upstream'] if routed else [])))
+    if value['schema'] not in SCHEMAS:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown independent work restore carrier')
     for key in ('run_id', 'action_id', 'fence'):
         _id(value[key])
@@ -59,7 +63,12 @@ def decode_operator_restore(value, *, bounds):
     _uint(value['attempt'], positive=True); _uint(value['plan_revision'])
     if type(value['units']) is not dict or not value['units'] or len(value['units']) > bounds.max_pending_events:
         raise DataflowError('INVALID_CONTRACT', 'Independent restore requires bounded original units')
-    for key, selected in value['units'].items():
+    upstream = value.get('upstream', {})
+    if (type(upstream) is not dict or len(upstream) + len(value['units']) > bounds.max_pending_events
+            or set(upstream).intersection(value['units'])):
+        raise DataflowError('FENCED', 'Independent restore changed its bounded foreign upstream set')
+    selected_units = {**value['units'], **upstream}
+    for key, selected in selected_units.items():
         _fields(selected, ('unit', 'version', 'issued_version', 'reference'))
         unit = decode_operator_unit(selected['unit'], bounds=bounds)
         if (operator_unit_id(unit, bounds=bounds) != key
@@ -76,12 +85,12 @@ def decode_operator_restore(value, *, bounds):
         raise DataflowError('BUDGET_EXCEEDED', 'Independent replay exceeds its original selection window')
     occupied = {}
     for item in value['replay']:
-        if value['schema'] == PAGED_SCHEMA:
+        if value['schema'] != SCHEMA:
             from .operator_replay_index import replay_forest
             _fields(item, ('stream', 'roots'))
             output = decode_operator_output(dict(stream=item['stream'], coverage=[], segments=[]), bounds=bounds)
             stream = operator_stream_id(output['stream'])
-            if output['stream']['producer_unit_id'] not in value['units'] or stream in occupied:
+            if output['stream']['producer_unit_id'] not in selected_units or stream in occupied:
                 raise DataflowError('FENCED', 'Independent restore changed or repeated a replay stream')
             replay_forest(item['roots'], bounds=bounds)
             occupied[stream] = True
@@ -91,7 +100,7 @@ def decode_operator_restore(value, *, bounds):
         output = decode_operator_output(dict(stream=item['stream'], coverage=item['descriptor']['coverage'],
             segments=[item['descriptor']]), bounds=bounds)
         missing = decode_operator_ranges(item['missing'], bounds=bounds)
-        if (not missing or output['stream']['producer_unit_id'] not in value['units']
+        if (not missing or output['stream']['producer_unit_id'] not in selected_units
                 or not operator_ranges_contain(output['coverage'], missing, bounds=bounds)):
             raise DataflowError('FENCED', 'Independent replay changed its selected original range')
         stream = operator_stream_id(output['stream'])
@@ -102,7 +111,7 @@ def decode_operator_restore(value, *, bounds):
     return _freeze(value)
 
 
-def validate_operator_restore(value, *, assignment, physical, work, bounds):
+def validate_operator_restore(value, *, assignment, physical, graph, work, bounds):
     """Authenticate a carrier against the current original granted work."""
     from .dataflow_codec import wire_digest
     value = decode_operator_restore(value, bounds=bounds)
@@ -113,16 +122,38 @@ def validate_operator_restore(value, *, assignment, physical, work, bounds):
             or {key: item['unit'] for key, item in value['units'].items()} != work_units(
                 physical, work, run_id=assignment.run_id, action_id=assignment.action_id, bounds=bounds)):
         raise DataflowError('FENCED', 'Independent restore differs from its current assigned work')
+    from .operator_routes import incoming_units
+    expected = incoming_units(physical, work, run_id=assignment.run_id,
+        action_id=assignment.action_id, bounds=bounds)
+    if {key: item['unit'] for key, item in value.get('upstream', {}).items()} != expected:
+        raise DataflowError('FENCED', 'Independent restore changed its sealed foreign producers')
+    from .operator_routes import input_stream
+    own = {item['unit']['occurrence_id']: key for key, item in value['units'].items()}
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    exchanges = {spec.edge_id: spec for spec in physical.exchanges}
+    for item in value['replay']:
+        stream = item['stream']
+        edge = edges.get(stream['edge_id'])
+        if edge is None or edge.consumer not in own:
+            raise DataflowError('FENCED', 'Independent replay is outside its original consumer work')
+        original = (dict(producer_unit_id=own[edge.producer], edge_id=edge.edge_id,
+            output_port=edge.output_port, target_partition=work.partition_id, route_epoch=0)
+            if edge.producer in own else input_stream(physical, edge, exchanges[edge.edge_id],
+                run_id=assignment.run_id, action_id=assignment.action_id,
+                partition=work.partition_id, bounds=bounds))
+        if stream != original:
+            raise DataflowError('FENCED', 'Independent replay changed its sealed logical stream')
     return value
 
 
 def operator_restore_roots(value, *, bounds, media_type=None):
     """Expose every selected original head and replay segment to typed GC."""
     value = decode_operator_restore(value, bounds=bounds)
-    if media_type is not None and media_type != MEDIA_TYPES[0 if value['schema'] == SCHEMA else 1]:
+    if media_type is not None and media_type != MEDIA_TYPES[SCHEMAS.index(value['schema'])]:
         raise DataflowError('FENCED', 'Independent restore changed its material format version')
-    refs = [selected['reference'] for selected in value['units'].values() if selected['reference'] is not None]
-    if value['schema'] == PAGED_SCHEMA:
+    refs = [selected['reference'] for table in (value['units'], value.get('upstream', {}))
+            for selected in table.values() if selected['reference'] is not None]
+    if value['schema'] != SCHEMA:
         refs.extend(root['reference'] for item in value['replay'] for root in item['roots'])
     else:
         refs.extend(item['descriptor']['material'] for item in value['replay'])

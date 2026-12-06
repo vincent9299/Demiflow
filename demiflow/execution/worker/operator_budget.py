@@ -13,7 +13,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
-                         state_capture_bytes=0, state_save_bytes=0, restore_proof=True):
+                         state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -26,7 +26,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     The caller supplies state and cursor proofs, not observed sample sizes.
     """
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
-              output_ranges, output_segments, cursor_nodes)
+              output_ranges, output_segments, cursor_nodes, remote_inputs)
     sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes,
              state_capture_bytes, state_save_bytes)
     if (type(source_window) is not bool or type(restore_proof) is not bool
@@ -106,8 +106,9 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         # The carrier keeps one selected-unit description and at most one
         # logarithmic forest per output stream. Runtimes contain scalar
         # counters/EOI memberships and the original bounded source-use window.
-        carrier = control(8192 + output_streams * (4096 + 4096 * MAX_ROOTS),
-                          64 + output_streams * (32 + 32 * MAX_ROOTS))
+        carrier = control(8192 + output_streams * (4096 + 4096 * MAX_ROOTS)
+            + remote_inputs * (8192 + 4096 * MAX_ROOTS),
+            64 + output_streams * (32 + 32 * MAX_ROOTS) + remote_inputs * (64 + 32 * MAX_ROOTS))
         runtime = control(8192 + 4096 * (input_streams + output_streams)
             + (0 if source is None else source.encoded_bytes),
             64 + 32 * (input_streams + output_streams) + (64 if source_window else 0))
@@ -119,7 +120,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         # segments. Keep eight copies, but do not assign all candidate ranges
         # to each of those individual descriptors.
         page = control(4096 + PAGE_ITEMS * (8192 + 128 * output_rows),
-                       64 + PAGE_ITEMS * (64 + 6 * output_rows)) if output_streams else None
+                       64 + PAGE_ITEMS * (64 + 6 * output_rows)) if output_streams or remote_inputs else None
         def cold_decode(proof):
             # The actual cold reader admits six raw_workspace passes. Even
             # with non-ASCII metadata that scanner uses <=9 encoded bytes +

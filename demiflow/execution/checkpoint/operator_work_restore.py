@@ -1,7 +1,8 @@
 """Authenticate independently confirmed heads before original work dispatch."""
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.operator_restore import PAGED_SCHEMA, PAGED_MEDIA, decode_operator_restore, work_units
+from ..contracts.operator_restore import (PAGED_SCHEMA, PAGED_MEDIA, ROUTED_SCHEMA, ROUTED_MEDIA,
+    decode_operator_restore, work_units)
 from ..contracts.recovery_contract import document
 
 
@@ -36,9 +37,13 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     from .operator_replay_index import build_replay_index
     units = work_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
-    selected, heads, replay = {}, {}, []
+    from ..contracts.operator_routes import incoming_units, input_stream, confirmed_forward_prefix
+    foreign = incoming_units(physical, work, run_id=action.context.ref.run_id,
+        action_id=action.action_id, bounds=ledger.bounds)
+    all_units = {**units, **foreign}
+    selected, heads, replay, routes = {}, {}, [], []
     with selection:
-        for unit_id, unit in units.items():
+        for unit_id, unit in all_units.items():
             member = ledger.selected_head(unit_id, owner=owner)
             if member is None:
                 member = dict(unit=thaw_json(unit), version=0, issued_version=0, reference=None)
@@ -57,15 +62,35 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         raise DataflowError('CORRUPT_ARTIFACT', 'Selected operator material changed during verification')
                     heads[unit_id] = head
                     del checked
-        by_occurrence = {unit['occurrence_id']: key for key, unit in units.items()}
+        by_occurrence = {unit['occurrence_id']: key for key, unit in all_units.items()}
+        own_occurrences = {unit['occurrence_id'] for unit in units.values()}
+        exchanges = {spec.edge_id: spec for spec in physical.exchanges}
         with workspace.holding((selected, heads)):
             for edge in graph.edges:
                 producer = by_occurrence.get(edge.producer)
                 consumer = by_occurrence.get(edge.consumer)
-                if producer is None or consumer is None:
-                    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent work restore requires its remote route adapter')
-                stream = dict(producer_unit_id=producer, edge_id=edge.edge_id, output_port=edge.output_port,
-                              target_partition=work.partition_id, route_epoch=0)
+                spec = exchanges.get(edge.edge_id)
+                if edge.producer in own_occurrences and edge.consumer not in own_occurrences:
+                    head = heads.get(producer)
+                    if head is not None:
+                        from .operator_validation import _read_value
+                        from ..contracts.operator_runtime import decode_operator_runtime
+                        runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
+                            bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
+                        stream = input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
+                            action_id=action.action_id, partition=spec.consumer_partitions[0], bounds=ledger.bounds)
+                        through, finished = confirmed_forward_prefix(head, runtime, stream, bounds=ledger.bounds)
+                        routes.append(dict(stream=stream, producer_partition=work.partition_id,
+                            through=through, finished=finished))
+                        del runtime
+                if edge.consumer not in own_occurrences:
+                    continue
+                if producer is None:
+                    raise DataflowError('FENCED', 'Independent restore omitted an original input producer')
+                stream = (dict(producer_unit_id=producer, edge_id=edge.edge_id, output_port=edge.output_port,
+                              target_partition=work.partition_id, route_epoch=0) if edge.producer in own_occurrences
+                    else input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
+                        action_id=action.action_id, partition=work.partition_id, bounds=ledger.bounds))
                 consumer_head = heads.get(consumer)
                 represented = () if consumer_head is None else next((item['represented']
                     for item in consumer_head['inputs'] if item['stream'] == stream), ())
@@ -74,14 +99,15 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         store=store, workspace=workspace)
                     if index['roots']:
                         replay.append(index)
-            value = decode_operator_restore(dict(schema=PAGED_SCHEMA, run_id=action.context.ref.run_id,
+            value = decode_operator_restore(dict(schema=ROUTED_SCHEMA if foreign else PAGED_SCHEMA, run_id=action.context.ref.run_id,
                 action_id=action.action_id, attempt=action.context.attempt, fence=action.context.fence,
                 plan_id=physical.plan_id, plan_revision=physical.plan_revision, work_id=work.work_id,
                 work_digest=wire_digest(work, 'PartitionWork', ledger.bounds),
-                units=selected, replay=thaw_json(tuple(replay))), bounds=ledger.bounds)
+                units={key: selected[key] for key in units}, replay=thaw_json(tuple(replay)),
+                **({'upstream': {key: selected[key] for key in foreign}} if foreign else {})), bounds=ledger.bounds)
             with workspace.holding(value):
                 raw = document(thaw_json(value), ledger.bounds.max_control_bytes)
-                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=PAGED_MEDIA)
+                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=ROUTED_MEDIA if foreign else PAGED_MEDIA)
                 register_carrier(reference)
                 # The original dispatch owner is registered before the caller
                 # releases selection pins. A lost retain reply keeps its root
@@ -93,5 +119,5 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                     bounds=ledger.bounds, workspace_bytes=workspace.capacity - workspace.retained)
         prefixes = tuple((ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.configuration.get(
             'sink_id', ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.kind),
-            ArtifactRef(**head['state_refs']['terminal'])) for head in heads.values() if 'terminal' in head['state_refs'])
-    return reference, prefixes
+            ArtifactRef(**head['state_refs']['terminal'])) for key, head in heads.items() if key in units and 'terminal' in head['state_refs'])
+    return reference, prefixes, routes

@@ -1,0 +1,37 @@
+"""Verify natural whole completion against original independent receipts."""
+from ..contracts.dataflow import thaw_json
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_restore import work_units
+from ..contracts.operator_routes import forward_work_prefix
+
+
+def validate_operator_completion(*, ledger, physical, graph, work, frontiers, workspace):
+    """Compare channel counts to durably final units without another capture.
+
+    The worker's live route counter alone is not proof. Each unit must already
+    have its own confirmed final manifest in 15. The original WorkCompletion
+    remains the physical release contract; no work or target ACK is invented.
+    """
+    units = work_units(physical, work, run_id=ledger.run['run_id'], action_id=ledger.action_id, bounds=ledger.bounds)
+    facts = {}
+    for key, unit in units.items():
+        with workspace.holding(facts):
+            head = ledger.head(key, workspace=workspace)
+        if (head is None or head['completion'] is None or head['candidate']['unit'] != unit
+                or head['candidate']['origin']['work_id'] != work.work_id):
+            raise DataflowError('CAPACITY_PENDING', 'Whole completion lacks its original final unit receipts')
+        facts[unit['occurrence_id']] = dict(unit=unit, inputs=head['inputs'], outputs=head['outputs'])
+        del head
+    with workspace.holding(facts):
+        prefix = forward_work_prefix(facts, physical=physical, graph=graph, work=work, bounds=ledger.bounds)
+        specs = {spec.channel_id: spec for spec in physical.exchanges}
+        for channel, doc in frontiers.items():
+            edge = specs[channel].edge_id
+            exact = doc.get('exact_coverage')
+            if exact is None:
+                raise DataflowError('FENCED', 'Independent completion omitted its original logical prefix')
+            for direction in ('inputs', 'outputs'):
+                expected = [item for item in prefix[direction] if item['stream']['edge_id'] == edge]
+                if (thaw_json(exact['prefix'][direction]) != expected
+                        or any(item['coverage']['blocks'] for item in exact[direction])):
+                    raise DataflowError('FENCED', 'Whole completion differs from independently confirmed original ranges')

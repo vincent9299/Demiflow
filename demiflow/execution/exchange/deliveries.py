@@ -1606,6 +1606,36 @@ class DeliveryExchange:
         self._check_control_growth(len(document(list(updates.items()))))
         self._target_last.update(updates)
 
+    def restore_operator_prefix(self, fact):
+        """Install 13-verified forward progress before new physical dispatch.
+
+        Old bodies are replayed by the granted consumer work. This updates
+        only the original transport tail, so a later real EOF is checked
+        against both that prefix and subsequent live deliveries.
+        """
+        from ..contracts.operator_routes import require_operator_forward
+        stream = fact['stream']
+        spec = self._edges.get(stream['edge_id'])
+        if spec is None:
+            raise DataflowError('FENCED', 'Independent prefix has no original channel')
+        require_operator_forward(spec)
+        producer, target, through = fact['producer_partition'], stream['target_partition'], fact['through']
+        if (producer not in spec.producer_partitions or target not in spec.consumer_partitions
+                or stream['route_epoch'] != spec.route_epoch or type(through) is not int or through < 0
+                or type(fact['finished']) is not bool or self._inflight):
+            raise DataflowError('FENCED', 'Independent prefix differs from its original inactive channel')
+        key = stream['edge_id'], producer, target
+        tail = None if through == 0 else through - 1
+        if key in self._target_last and self._target_last[key] != tail:
+            raise DataflowError('FENCED', 'Independent prefix cannot replace observed transport progress')
+        if through:
+            self.restore_target_progress(spec, producer, {target: tail})
+        if fact['finished']:
+            self.restore_target_eoi((dict(scope='edge', edge_id=spec.edge_id,
+                producer_partition=producer, target_partition=target, route_epoch=spec.route_epoch,
+                last_route_sequence=tail),))
+            self.edge_eoi.add((spec.edge_id, producer))
+
     def restore_target_eoi(self, payloads):
         """Install only already verified original per-target recovery evidence."""
         updates = {}

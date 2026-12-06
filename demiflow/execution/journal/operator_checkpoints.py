@@ -518,7 +518,28 @@ class OperatorCheckpointJournal:
                 "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
                 (removed, found[0]))
 
-    def head(self, unit_id):
+    def confirmed_source_eof(self, unit, *, origin, work):
+        """Observe a durable source EOF for its current original dispatch.
+
+        13 must already have verified and pinned the work restore carrier.
+        This scalar observation reads no business material, refunds no old
+        grant and cannot convert unfinished or unconfirmed source use to EOF.
+        """
+        unit = decode_operator_unit(unit, bounds=self.bounds)
+        origin = decode_operator_origin(origin, bounds=self.bounds)
+        stage = self._unit_work(unit, work)
+        if unit['scope_kind'] != 'source' or origin['work_id'] != work.work_id:
+            _fail('source EOF observation changed its original work')
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            self._origin(db, dict(unit=unit, origin=origin), stage)
+            row = db.execute("SELECT json_type(head,'$.completion')='object' AND "
+                "json_extract(head,'$.source_cursor.end_of_input')=1 FROM runtime_operator_checkpoints "
+                'WHERE action_id=? AND unit_id=?',
+                (self.action_id, operator_unit_id(unit, bounds=self.bounds))).fetchone()
+        return row is not None and row[0] == 1
+
+    def head(self, unit_id, *, workspace=None):
         """Read one confirmed description; restoration must first pin its roots."""
         with self.journal._execution_read(self.fence) as db:
             self._check(db)
@@ -527,6 +548,9 @@ class OperatorCheckpointJournal:
                 return None
             if json.loads(row['unit'])['action_id'] != self.action_id:
                 _fail('head belongs to another original action')
+            if workspace is not None:
+                from ..contracts.record_codec import raw_workspace
+                workspace.admit(6 * raw_workspace(row['head'].encode(), typed=False))
             return decode_operator_manifest(row['head'].encode(), bounds=self.bounds)
 
     def final_heads(self, *, read_only=False, bounds=None, workspace=None):
@@ -906,7 +930,7 @@ class OperatorCheckpointJournal:
                     'THEN root_document END FROM runtime_artifact_closures '
                     "WHERE operation_id>? AND status!='released' AND "
                     "json_extract(root_document,'$.media_type') IN ('application/vnd.demiflow.operator_work_restore.v1',"
-                    "'application/vnd.demiflow.operator_work_restore.v2') "
+                    "'application/vnd.demiflow.operator_work_restore.v2','application/vnd.demiflow.operator_work_restore.v3') "
                     'ORDER BY operation_id LIMIT 1', (min(8192, self.bounds.max_control_bytes), after)).fetchone()
             if row is None:
                 return
@@ -917,11 +941,11 @@ class OperatorCheckpointJournal:
 
     def retire_previous_restore(self, value, *, reference, owner, deadline):
         """Release only an authenticated prior attempt's original dispatch owner."""
-        from ..contracts.operator_restore import decode_operator_restore, MEDIA_TYPES, SCHEMA
+        from ..contracts.operator_restore import decode_operator_restore, MEDIA_TYPES, SCHEMAS
         value = decode_operator_restore(value, bounds=self.bounds)
         if (value['run_id'] != self.run['run_id'] or value['action_id'] != self.action_id
                 or value['plan_id'] != self.physical.plan_id or value['plan_revision'] != self.physical.plan_revision
-                or reference.media_type != MEDIA_TYPES[0 if value['schema'] == SCHEMA else 1]
+                or reference.media_type != MEDIA_TYPES[SCHEMAS.index(value['schema'])]
                 or reference.digest != identity(thaw_json(value))
                 or owner != identity(['operator-work-restore-v1', value['run_id'], value['action_id'],
                                      value['attempt'], value['work_id']])):

@@ -58,9 +58,12 @@ class OperatorCheckpointWork:
         self.templates = {occ: self.spec['units'][occ] for occ in executor._node_specs}
         # Reject a missing adapter before starting user code. These modes are
         # admitted only after their own original token/recovery adapters exist.
-        if (self.work.chunk is not None or executor._input_specs or executor._output_specs
+        if (self.work.chunk is not None
                 or any(template['scope_kind'] == 'chunk' for template in self.templates.values())):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its sealed remote or chunk adapters')
+        from ..contracts.operator_routes import require_operator_forward
+        for spec in (*executor._input_specs, *executor._output_specs):
+            require_operator_forward(spec)
         from ..contracts.dataflow import shared_binding
         from ..contracts.relational_region import interpret_region
         if (any(shared_binding(node.kernel.configuration, occ) is not None

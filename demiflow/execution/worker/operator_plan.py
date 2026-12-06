@@ -32,13 +32,25 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             or type(output_segments) is not int or not 0 < output_segments <= bounds.max_pending_events):
         raise DataflowError('INVALID_CONTRACT', 'Operator output capacity requires finite original windows')
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    if (graph.jobs or len(stages) != 1 or len(stages[0].partitions) != 1
-            or set(stages[0].occurrences) != set(nodes)
-            or interpret_region(graph, stages[0]) is not None
+    if (graph.jobs or not stages or any(len(stage.partitions) != 1 for stage in stages)
+            or {occ for stage in stages for occ in stage.occurrences} != set(nodes)
+            or any(interpret_region(graph, stage) is not None for stage in stages)
             or any(shared_binding(node.kernel.configuration, node.occurrence_id) is not None
                    for node in graph.nodes)):
         return None
-    stage, = stages
+    from ..contracts.operator_routes import require_operator_forward
+    by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
+    remote_inputs = {occ: [] for occ in nodes}
+    for exchange in exchanges:
+        try:
+            require_operator_forward(exchange)
+        except DataflowError as error:
+            if error.code != 'UNSUPPORTED_CAPABILITY':
+                raise
+            return None
+        edge = next(edge for edge in graph.edges if edge.edge_id == exchange.edge_id)
+        if by_occurrence[edge.producer].stage_id != by_occurrence[edge.consumer].stage_id:
+            remote_inputs[edge.consumer].append(edge.producer)
     source_map = {source.source_id: source for source in sources}
     split_map = {}
     for split in splits:
@@ -52,9 +64,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     if row is None:
         return None
     frame, body, codec, _ = row
-    work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, stage.partitions[0],
-        tuple(split.split_id for split in splits), ())
-    wire_bytes = len(encode_wire(work, type_name='PartitionWork', bounds=bounds))
+    wire_sizes = {}
+    for stage in stages:
+        work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, stage.partitions[0],
+            tuple(split.split_id for occ in stage.occurrences for split in splits if split.source_id == occ), ())
+        wire_sizes[stage.stage_id] = len(encode_wire(work, type_name='PartitionWork', bounds=bounds))
     preserving = kinds_with('keeps_layout')
     single_forest = all(node.kind in ('source', 'terminal') or
         node.kernel.kind in preserving and node.kernel.kind != 'RandomShuffleOp' for node in graph.nodes)
@@ -72,6 +86,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     result = {}
     for node in graph.nodes:
         occurrence = node.occurrence_id
+        stage = by_occurrence[occurrence]
         incoming = sum(edge.consumer == occurrence for edge in graph.edges)
         outgoing = sum(edge.producer == occurrence for edge in graph.edges)
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
@@ -104,18 +119,27 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 output_ranges=2 * (outgoing + output_rows * output_segments) if outgoing else 0,
                 output_segments=output_segments if outgoing else 0,
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
-                work_wire_bytes=wire_bytes, cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
+                work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
-                state_save_bytes=state_save, restore_proof=restore_proof)
+                state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]))
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise
             return None
     if restore_proof:
+        # The foreign producer's head/runtime is decoded serially, then only
+        # its bounded route facts remain. Use its original full codec proof;
+        # no neighbor's business image is loaded or borrowed.
+        original_windows = {occ: value['restore_workspace_bytes'] for occ, value in result.items()}
+        for occurrence, producers in remote_inputs.items():
+            result[occurrence]['restore_workspace_bytes'] = max(
+                result[occurrence]['restore_workspace_bytes'],
+                max((original_windows[producer] for producer in producers), default=0))
         from ..contracts.operator_replay_index import MAX_ROOTS
         encoded = sum(8192 + value['output_streams'] * (4096 + 4096 * MAX_ROOTS)
-                      for value in result.values())
-        nodes = sum(64 + value['output_streams'] * (32 + 32 * MAX_ROOTS) for value in result.values())
+            + len(remote_inputs[occ]) * (8192 + 4096 * MAX_ROOTS) for occ, value in result.items())
+        nodes = sum(64 + value['output_streams'] * (32 + 32 * MAX_ROOTS)
+            + len(remote_inputs[occ]) * (64 + 32 * MAX_ROOTS) for occ, value in result.items())
         if encoded > min(bounds.max_control_bytes, bounds.max_state_bytes) or nodes > 65536:
             return None
     return result

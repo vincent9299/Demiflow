@@ -12,7 +12,7 @@ def install(executor, reference, *, work):
     if executor._operator_restore is not None or executor._physical.operator_checkpoint is None:
         raise DataflowError('FENCED', 'Independent restore cannot replace installed original work')
     bounds, workspace, store = executor._services.bounds, executor._frame_workspace, executor._services.store
-    heads, runtimes, cursors, states = {}, {}, {}, {}
+    heads, runtimes, cursors, states, upstream = {}, {}, {}, {}, {}
     carrier = None
     from ..contracts.operator_checkpoint_spec import SCHEMA as PROOF_SCHEMA
     spec = executor._physical.operator_checkpoint
@@ -30,7 +30,7 @@ def install(executor, reference, *, work):
 
     def read(ref, decoder):
         with workspace.business_scope():
-            retained = metadata_bytes((carrier, heads, runtimes, cursors, states))
+            retained = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream))
             # The store iterator, joined byte string and caller may coexist.
             # Admit these raw copies before the first physical read; the
             # following typed-codec claim separately covers decoded copies.
@@ -39,9 +39,9 @@ def install(executor, reference, *, work):
             admit(retained + 6 * raw_workspace(raw, typed=False))
             return decoder(raw)
     carrier = read(reference, lambda raw: validate_operator_restore(raw, assignment=executor.assignment,
-        physical=executor._physical, work=work, bounds=bounds))
-    from ..contracts.operator_restore import MEDIA_TYPES, SCHEMA
-    if reference.media_type != MEDIA_TYPES[0 if carrier['schema'] == SCHEMA else 1]:
+        physical=executor._physical, graph=executor._graph, work=work, bounds=bounds))
+    from ..contracts.operator_restore import MEDIA_TYPES, SCHEMAS
+    if reference.media_type != MEDIA_TYPES[SCHEMAS.index(carrier['schema'])]:
         raise DataflowError('FENCED', 'Selected carrier changed its material format version')
     for unit_id, selected in carrier['units'].items():
         if selected['reference'] is None:
@@ -67,12 +67,41 @@ def install(executor, reference, *, work):
             raw['pending_refs'] = tuple(ArtifactRef(**ref) for ref in raw['pending_refs'])
             cursor = SourceCursor(**raw)
             cursors[cursor.split_id] = cursor
-    held = metadata_bytes((carrier, heads, runtimes, cursors, states)) + 4096
+    from ..contracts.operator_routes import input_stream, confirmed_forward_prefix
+    from ..contracts.dataflow_codec import compute_whole_work_id
+    for unit_id, selected in carrier.get('upstream', {}).items():
+        unit, head, runtime = selected['unit'], None, None
+        if selected['reference'] is not None:
+            head = read(ArtifactRef(**selected['reference']), lambda raw: decode_operator_manifest(raw, bounds=bounds))
+            stage = spec['units'][unit['occurrence_id']]['stage_id']
+            original_work = compute_whole_work_id(executor.assignment.action_id, executor._physical.plan_revision,
+                stage, unit['partition_id'])
+            if (head['candidate']['unit'] != unit or head['candidate']['version'] != selected['version']
+                    or head['candidate']['origin']['work_id'] != original_work):
+                raise DataflowError('FENCED', 'Foreign input changed its independently selected original head')
+            # Keep the foreign head charged beside its runtime decoder; only
+            # fixed route facts survive installation, never its kernel image.
+            upstream[unit_id] = head
+            runtime = read(ArtifactRef(**head['state_refs']['runtime']),
+                lambda raw: decode_operator_runtime(raw, bounds=bounds))
+            del upstream[unit_id]
+        for edge in executor._graph.edges:
+            exchange = next((value for value in executor._input_specs if value.edge_id == edge.edge_id), None)
+            if edge.producer != unit['occurrence_id'] or exchange is None:
+                continue
+            stream = input_stream(executor._physical, edge, exchange, run_id=executor.assignment.run_id,
+                action_id=executor.assignment.action_id, partition=work.partition_id, bounds=bounds)
+            through, finished = (0, False) if head is None else confirmed_forward_prefix(
+                head, runtime, stream, bounds=bounds)
+            upstream[edge.edge_id] = dict(stream=stream, producer_partition=unit['partition_id'],
+                through=through, finished=finished)
+        del head, runtime
+    held = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream)) + 4096
     if metadata_limit is not None and held > metadata_limit:
         raise DataflowError('BUDGET_EXCEEDED', 'Selected metadata exceeds its sealed original restore window')
     if not workspace.hold_queue(held):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Selected operator state exceeds its original Worker workspace')
-    executor._operator_restore = dict(carrier=carrier, heads=heads, runtimes=runtimes)
+    executor._operator_restore = dict(carrier=carrier, heads=heads, runtimes=runtimes, upstream=upstream)
     executor._operator_restore_bytes = held
     executor._restored_cursors, executor._restored_states = cursors, states
 
@@ -89,6 +118,7 @@ def restore_runtime(owner, runner):
     """Install each unit's own runner facts; replay precedes new production."""
     if owner.restore is None:
         return
+    prefix = dict(inputs=[], outputs=[], output_positions=[])
     for occurrence, runtime in owner.restore['runtimes'].items():
         if runtime['closed_inputs'] or runtime['closed_outputs']:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent demand recovery requires its original evidence adapter')
@@ -103,7 +133,48 @@ def restore_runtime(owner, runner):
         runner._drained_inputs.update(tuple(value) for value in runtime['input_drained'])
         runner._finished_ports.update(runtime['finished_ports'])
         runner._emitted_eoi.update(runtime['emitted_eoi'])
+        for edge in runner._outgoing.get(occurrence, ()):
+            if edge.consumer in owner.units:
+                continue
+            spec = runner._exchange[edge.edge_id]
+            from ..contracts.operator_routes import input_stream, confirmed_forward_prefix
+            stream = input_stream(owner.executor._physical, edge, spec, run_id=owner.assignment.run_id,
+                action_id=owner.assignment.action_id, partition=spec.consumer_partitions[0], bounds=owner.bounds)
+            through, _ = confirmed_forward_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
+            runner.e._channels.routing.restore_forward_prefix(spec.channel_id, through)
+            if through:
+                runner._transport_tails[(edge.edge_id, spec.consumer_partitions[0])] = through - 1
+                prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
+                    producer_partition=runner.partition, target_partition=spec.consumer_partitions[0],
+                    route_epoch=spec.route_epoch), through_route=through, rows=through))
+        remote_ports = {edge.output_port for edge in runner._outgoing.get(occurrence, ())
+                        if edge.consumer not in owner.units}
+        prefix['output_positions'].extend(dict(occurrence_id=occurrence, partition_id=runner.partition,
+            output_port=port, end_output=through) for port, through in runtime['output_positions'].items()
+            if through and port in remote_ports)
+    from ..contracts.local_boundary import checkpoint_stream_id
+    prefix['outputs'].sort(key=lambda item: checkpoint_stream_id(item['stream']))
+    prefix['output_positions'].sort(key=lambda item: (item['occurrence_id'], item['partition_id'], item['output_port']))
+    runner.install_checkpoint_prefix(prefix)
     runner._operator_replay = OperatorWorkReplay(owner, runner)
+
+
+def completion_prefix(runner):
+    """Project final confirmed units through the original whole-work codec."""
+    owner = getattr(runner.e, '_operator_checkpoint_work', None)
+    if owner is None:
+        return
+    if not owner.finalized():
+        raise DataflowError('CAPACITY_PENDING', 'Whole completion awaits original final unit confirmations')
+    from ..contracts.operator_routes import forward_work_prefix
+    facts = {}
+    for occurrence, unit in owner.units.items():
+        with unit.slot.lock:
+            facts[occurrence] = dict(unit=unit.slot.unit, inputs=unit.capture_inputs(),
+                outputs=owner.snapshots[occurrence].previous)
+    prefix = forward_work_prefix(facts, physical=owner.executor._physical, graph=owner.executor._graph,
+        work=owner.work, bounds=owner.bounds)
+    runner.install_checkpoint_prefix(prefix)
 
 
 class OperatorWorkReplay:
@@ -141,7 +212,7 @@ class OperatorWorkReplay:
         # Old output from a downstream producer must be delivered before new
         # computation can emit its next ordinal. This is startup replay order,
         # not a running capture order or a common checkpoint boundary.
-        ranks, remaining = {}, set(self.owner.units)
+        ranks, remaining = {}, {node.occurrence_id for node in graph.nodes}
         while remaining:
             ready = [occ for occ in remaining if all(edge.producer in ranks
                      for edge in graph.edges if edge.consumer == occ)]
@@ -151,8 +222,8 @@ class OperatorWorkReplay:
                 ranks[occ] = max((ranks[edge.producer] + 1 for edge in graph.edges
                                   if edge.consumer == occ), default=0)
             remaining.difference_update(ready)
-        from ..contracts.operator_restore import PAGED_SCHEMA
-        paged = restore['carrier']['schema'] == PAGED_SCHEMA
+        from ..contracts.operator_restore import SCHEMA
+        paged = restore['carrier']['schema'] != SCHEMA
         entries = sorted(restore['carrier']['replay'], key=lambda item: (
             -ranks[edges[item['stream']['edge_id']].producer], item['stream']['edge_id'],
             0 if paged else item['missing'][0][0]))
@@ -177,17 +248,23 @@ class OperatorWorkReplay:
                 self.reader.close()
                 self.reader = None
             del item
+        for occurrence in sorted(self.owner.units, key=lambda key: -ranks[key]):
+            self._activate(occurrence)
         for edge in graph.edges:
-            if edge.producer in self.runner._finished:
+            if edge.consumer in self.owner.units and edge.producer in self.runner._finished:
                 self._activate(edge.consumer)
                 self.runner._edge_eoi(edge.edge_id, self.runner.partition)
+        # Original transport resumes after this local replay has really
+        # consumed (or restored pending membership for) the selected prefix.
+        for edge_id, fact in restore.get('upstream', {}).items():
+            self.runner._memory_frontiers.setdefault(edge_id, {})[fact['producer_partition']] = fact['through'] - 1
 
     def _entries(self, entries, *, paged):
         if not paged:
             yield from entries
             return
         from ..exchange.operator_replay_index import OperatorReplayIndex
-        limits = self.owner.spec['units']
+        limits = self.owner.templates
         window = max((unit['limits'].get('restore_workspace_bytes', 0) for unit in limits.values()), default=0) or None
         for item in entries:
             self.index = OperatorReplayIndex(item, store=self.runner.services.store, bounds=self.runner.bounds,

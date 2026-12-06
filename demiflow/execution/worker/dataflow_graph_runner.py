@@ -2981,9 +2981,11 @@ class WorkerGraphRunner:
                 or set(units) != set(self.e._node_specs)
                 or type(rows_per_edge) is not int or not 0 < rows_per_edge <= self.bounds.max_pending_events):
             raise DataflowError('FENCED', 'Operator graph requires its complete original inactive binding')
-        if (getattr(self, '_region_members', ()) or any(edge.consumer not in units
-                for edges in self._outgoing.values() for edge in edges)):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator graph requires explicit native and remote token adapters')
+        if getattr(self, '_region_members', ()):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator graph requires its native token adapter')
+        from ..contracts.operator_routes import require_operator_forward
+        for spec in (*getattr(self.e, '_input_specs', ()), *getattr(self.e, '_output_specs', ())):
+            require_operator_forward(spec)
         for occurrence, unit in units.items():
             if (type(unit) is not OperatorUnitBinding or unit.slot.unit['occurrence_id'] != occurrence
                     or unit.slot.unit['partition_id'] != self.partition or unit.slot.bounds != self.bounds
@@ -3000,8 +3002,12 @@ class WorkerGraphRunner:
         neither a callback re-invocation nor a completed input is synthesized.
         """
         unit = self._operator_units[occurrence]
-        streams = {edge.edge_id: dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
-            output_port=edge.output_port, target_partition=self.partition, route_epoch=0) for edge in edges}
+        streams = {}
+        for edge in edges:
+            spec = self._exchange[edge.edge_id] if edge.consumer not in self.e._node_specs else None
+            streams[edge.edge_id] = dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
+                output_port=edge.output_port, target_partition=self.partition if spec is None else spec.consumer_partitions[0],
+                route_epoch=0 if spec is None else spec.route_epoch)
         if not streams:
             return {}
         while True:
@@ -3098,6 +3104,8 @@ class WorkerGraphRunner:
                     routed_input = clone_record(record, inline=row, payload_ref=None,
                         encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
                 route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
+                if positions is not None and route_sequence != positions[edge.edge_id][1]:
+                    raise DataflowError('FENCED', 'Forward routing lost its independently retained output ordinal')
                 routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
                     state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
                     encode=False)
@@ -4138,12 +4146,23 @@ class WorkerGraphRunner:
                 or command['route_epoch'] != spec.route_epoch):
             raise DataflowError('FENCED', 'delivery is outside assigned physical edge')
         memory = spec.mode == 'memory_incremental'
+        operator_stream = None
+        if getattr(self, '_operator_units', None) is not None:
+            from ..contracts.operator_routes import input_stream
+            operator_stream = input_stream(self.e._physical, edge, spec,
+                run_id=self.e.assignment.run_id, action_id=self.e.assignment.action_id,
+                partition=self.partition, bounds=self.bounds)
+            if (type(command['first_route_sequence']) is not int
+                    or command['last_route_sequence'] != command['first_route_sequence'] + row_count - 1):
+                raise DataflowError('FENCED', 'Independent forward transfer lost its exact contiguous input positions')
         if memory:
             sequence = command['first_route_sequence']
             if (type(sequence) is not int or sequence < 0
                     or type(command.get('route_epoch')) is not int or command['route_epoch'] != spec.route_epoch):
                 raise DataflowError('FENCED', 'memory delivery lacks its original routing frontier')
             previous = self._memory_frontiers.get(edge_id, {}).get(command['producer_partition'], -1)
+            if operator_stream is not None and sequence != previous + 1:
+                raise DataflowError('FENCED', 'Independent forward transfer skipped its original input prefix')
             if sequence <= previous:
                 # A memory channel is ordered and has no replay owner. Reject
                 # duplicate/reordered transport before re-reading a released
@@ -4234,12 +4253,14 @@ class WorkerGraphRunner:
                 from .whole_inputs import fixed_row_progress
                 already_processed, progress = ((False, None) if memory else fixed_row_progress(self, payload, count))
                 if (memory or consumed is None) and not already_processed:
+                    position = {} if operator_stream is None else dict(
+                        input_position=(operator_stream, command['first_route_sequence'] + count))
                     if reservations is None:
-                        yield from self._push_steps(edge.consumer, edge.input_port, record)
+                        yield from self._push_steps(edge.consumer, edge.input_port, record, **position)
                     else:
                         from .checkpoint_window import growth_scope
                         with growth_scope(reservations[count]):
-                            yield from self._push_steps(edge.consumer, edge.input_port, record)
+                            yield from self._push_steps(edge.consumer, edge.input_port, record, **position)
                     if progress is not None:
                         self._record_recovered_input(*progress)
                 count += 1
@@ -4290,7 +4311,10 @@ class WorkerGraphRunner:
         A route tail is not evidence for the records inside a block. This table
         is bounded control metadata, with no body/peer/native-array retention.
         """
-        if not self._checkpoint_exact:
+        if not self._checkpoint_exact or getattr(self, '_operator_units', None) is not None:
+            # Independent heads retain exact logical positions and original
+            # bodies. Natural completion verifies those confirmed facts; do
+            # not retain another lifetime of per-delivery cut descriptors.
             return
         block = payload['block']
         if not block['row_count']:
@@ -4366,6 +4390,8 @@ class WorkerGraphRunner:
 
     def checkpoint_exchange_coverage(self):
         """Project actual boundary streams, including reachable empty streams."""
+        from .operator_restore import completion_prefix
+        completion_prefix(self)
         from demiflow.execution.exchange.streams import exchange_stream_producers, exchange_stream_targets
         from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
         from demiflow.execution.contracts.dataflow import thaw_json
@@ -4403,10 +4429,12 @@ class WorkerGraphRunner:
         return result
 
     def install_checkpoint_prefix(self, prefix):
-        """Only a validated original ACK may retire whole descriptor members.
+        """Use validated original confirmation to retire whole descriptors.
 
         The caller owns the business step, or is constructing its restored
-        runner before startup. Bodies and unconsumed gap roots are untouched.
+        runner before startup. Independent restoration derives only exact
+        forward prefixes from selected heads and actual completed replay.
+        Bodies and unconsumed gap roots are untouched.
         """
         from demiflow.execution.contracts.local_boundary import decode_checkpoint_prefix, checkpoint_stream_id
         from demiflow.execution.exchange.boundary_prefix import prefix_maps, covered_by_prefix

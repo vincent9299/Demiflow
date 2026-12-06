@@ -3465,6 +3465,9 @@ class DataflowExecution:
                 raise DataflowError('FENCED', 'Finished source lacks original downstream stop authority')
         frontiers = read_completion_frontiers(value, physical=self._physical, store=self._store, bounds=self._bounds,
                                               frame_call=None if port is None else port.frame_call)
+        if self._operator_checkpoint is not None:
+            from .operator_execution import validate_completion
+            validate_completion(self, work, frontiers)
         durable_deliveries = {key: payload for doc in frontiers.values()
                               for key, payload in doc['durable_deliveries'].items()}
         hold = identity(['driver-work-completion-v1', value.run_id, value.action_id,
@@ -5199,7 +5202,8 @@ class DataflowExecution:
         store_closed = False
         if material_cleanup_complete:
             store_closed, _ = cleanup(self._store.close)
-        if (self._source_windows and cleanup_error is None and material_cleanup_complete
+        if ((self._source_windows or self._operator_checkpoint is not None)
+                and cleanup_error is None and material_cleanup_complete
                 and unconfirmed_cuts_cleared and store_closed):
             abandoned, _ = cleanup(lambda: self._source_window_authority().abandon_source_windows(
                 self._action.action_id))

@@ -17,7 +17,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     from ..storage.block_capture import forest_seal_storage_bound
     from ..storage.staging import staging_growth_step
     from ..outputs.sinks import publication_storage_bound, completion_business_minimum
-    if (len(stages) != 1 or len(stages[0].partitions) != 1
+    if (not stages or any(len(stage.partitions) != 1 for stage in stages)
             or set(unit_limits) != {node.occurrence_id for node in graph.nodes}):
         return None
     row = checkpoint_row_format_bound(graph, exchanges=exchanges,

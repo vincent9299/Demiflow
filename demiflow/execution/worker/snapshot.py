@@ -503,6 +503,8 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
+    from .operator_restore import completion_prefix
+    completion_prefix(runner)
     capture_completion_terminal(runner, deadline=deadline)
     for reader in runner._source_readers.values():
         reader.acknowledge_output()

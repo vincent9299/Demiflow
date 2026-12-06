@@ -20,6 +20,42 @@ def terminal_heads(heads, *, graph, sink_id):
     return tuple(head for head in heads if head['candidate']['unit']['occurrence_id'] in occurrences)
 
 
+def validate_final_inputs(heads, *, graph, bounds):
+    """Require every produced original range to be completed before publishing.
+
+    Independently final versions need not have matching numbers or times.
+    Natural completion still requires exact edge conservation: neither a
+    missing downstream suffix nor durable pending input is a finished result.
+    Demand-authorized unused suffixes require their separate original adapter.
+    """
+    from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id
+    edges = {edge.edge_id: edge for edge in graph.edges}
+    units = {operator_unit_id(head['candidate']['unit'], bounds=bounds): head['candidate']['unit'] for head in heads}
+    produced, consumed = {}, {}
+    for head in heads:
+        unit = head['candidate']['unit']
+        if head['completion'] is None or head['completion']['reason'] != 'input_exhausted':
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent final publication requires its original completion adapter')
+        for direction, table in (('outputs', produced), ('inputs', consumed)):
+            for item in head[direction]:
+                stream = item['stream']
+                edge, producer = edges.get(stream['edge_id']), units.get(stream['producer_unit_id'])
+                if (edge is None or producer is None or edge.producer != producer['occurrence_id']
+                        or edge.output_port != stream['output_port']
+                        or direction == 'outputs' and producer != unit
+                        or direction == 'inputs' and (edge.consumer != unit['occurrence_id']
+                            or stream['target_partition'] != unit['partition_id'])):
+                    raise DataflowError('FENCED', 'Final original range changed its sealed graph ownership')
+                key = operator_stream_id(stream)
+                if key in table:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Final original stream has repeated owners')
+                if direction == 'inputs' and (item['pending'] or item['represented'] != item['completed']):
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Final publication still owns independently pending input')
+                table[key] = tuple(tuple(pair) for pair in item['coverage' if direction == 'outputs' else 'completed'])
+    if any(produced.get(key, ()) != consumed.get(key, ()) for key in produced.keys() | consumed.keys()):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Final publication has an unconsumed original output range')
+
+
 def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bounds, deadline):
     """Read an already ACKed final result without starting or granting work."""
     from ..journal.operator_checkpoints import OperatorCheckpointJournal
@@ -35,6 +71,7 @@ def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bou
     heads = ledger.final_heads(read_only=True, bounds=bounds)
     if heads is None:
         return None
+    validate_final_inputs(heads, graph=graph, bounds=bounds)
     fact = action.context.journal.execution_commit(identity([action.context.ref.run_id, action.action_id, 1]))
     if fact is None or fact['status'] != 'acked':
         return None

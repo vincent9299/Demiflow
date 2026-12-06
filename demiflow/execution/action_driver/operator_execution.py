@@ -41,6 +41,13 @@ def declare_work(execution, lease, stage, work, epoch):
                 plan_revision=execution._physical.plan_revision, occurrence_id=occurrence,
                 partition_id=work.partition_id, scope_kind=template['scope_kind'], scope_id=scope)
             execution._operator_checkpoint.declare(unit, origin=origin, work=work)
+            if (source and execution._work_restore_refs.get(work.work_id) is not None
+                    and execution._operator_checkpoint.confirmed_source_eof(unit, origin=origin, work=work)):
+                # 13 selected and protected this final source before dispatch.
+                # Close new read admission before leasing an unused new grant;
+                # old attempt debts remain with their original recovery gate.
+                execution._source_window_authority().complete_source_reading((execution._action.action_id,
+                    lease.allocation_id, lease.boot_id, work.work_id, epoch, occurrence, scope))
 
 
 def advance(execution):
@@ -67,6 +74,8 @@ def advance(execution):
             if heads is None:
                 return
             with memory.holding(heads):
+                from ..checkpoint.operator_publication import validate_final_inputs
+                validate_final_inputs(heads, graph=execution._graph, bounds=execution._bounds)
                 execution._operator_checkpoint.release_plan_for_publication(workspace=memory)
         from demiflow.resources.capacity import track_owned_thread
         context, future = copy_context(), Future()
@@ -87,6 +96,24 @@ def advance(execution):
     finally:
         if hold is not None:
             hold.release()
+
+
+def validate_completion(execution, work, frontiers):
+    """Borrow the original serial O lane for independent completion proof."""
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    from ..checkpoint.operator_completion import validate_operator_completion
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Independent completion awaits its original operation workspace', retryable=True)
+    try:
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
+                deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
+            with memory.holding(frontiers):
+                validate_operator_completion(ledger=execution._operator_checkpoint, physical=execution._physical,
+                    graph=execution._graph, work=work, frontiers=frontiers, workspace=memory)
+    finally:
+        hold.release()
 
 
 def _publish(execution, heads, capacity):
@@ -197,6 +224,8 @@ def prepare_recovery(execution):
             heads = ledger.final_heads(workspace=memory)
             if heads is not None:
                 with memory.holding(heads):
+                    from ..checkpoint.operator_publication import validate_final_inputs
+                    validate_final_inputs(heads, graph=execution._graph, bounds=execution._bounds)
                     ledger.release_plan_for_publication(workspace=memory)
                 for stage in execution._physical.stages:
                     for partition in stage.partitions:
@@ -220,13 +249,15 @@ def prepare_recovery(execution):
                         execution._control_residency.reserve_retained((work.work_id, reference))
                         execution._work_restore_refs[work.work_id] = reference
                     try:
-                        reference, prefixes = prepare_operator_work_restore(execution._action,
+                        reference, prefixes, routes = prepare_operator_work_restore(execution._action,
                             physical=execution._physical, graph=execution._graph, work=work, ledger=ledger,
                             store=execution._store, owner=owner, deadline=deadline, workspace=memory,
                             selection=selection, register_carrier=register)
                     finally:
                         if not selection.active:
                             execution._operator_restore_selection = None
+                    for fact in routes:
+                        execution._exchange.restore_operator_prefix(fact)
                     for sink_id, prefix in prefixes:
                         if sink_id == execution._terminal_sink_id:
                             rows = execution._terminal.restore_confirmed_work_prefix(prefix, work=work,
