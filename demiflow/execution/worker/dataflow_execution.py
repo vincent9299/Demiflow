@@ -664,8 +664,8 @@ class DataflowWorkerExecutor:
                 or self._work_binding != (work, services.assignment_epoch)
                 or services.work != work):
             raise _dataflow_error('FENCED', 'Restore lacks its current registered work reference')
-        from ..contracts.operator_restore import MEDIA as OPERATOR_RESTORE_MEDIA
-        if ref.media_type == OPERATOR_RESTORE_MEDIA:
+        from ..contracts.operator_restore import MEDIA_TYPES as OPERATOR_RESTORE_MEDIA
+        if ref.media_type in OPERATOR_RESTORE_MEDIA:
             from .operator_restore import install
             install(self, ref, work=work)
             return
@@ -967,8 +967,8 @@ class DataflowWorkerExecutor:
             except (TypeError, ValueError) as exc:
                 raise _dataflow_error('INVALID_CONTRACT', 'Invalid work restore reference') from exc
             from demiflow.execution.contracts.chunk_restore import MEDIA
-            from ..contracts.operator_restore import MEDIA as OPERATOR_RESTORE_MEDIA
-            allowed = ((OPERATOR_RESTORE_MEDIA,) if self._physical.operator_checkpoint is not None else
+            from ..contracts.operator_restore import MEDIA_TYPES as OPERATOR_RESTORE_MEDIA
+            allowed = (OPERATOR_RESTORE_MEDIA if self._physical.operator_checkpoint is not None else
                        ('application/x-demiflow-cut-contribution-v4', MEDIA))
             if restore.media_type not in allowed:
                 raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name its explicit contribution version')

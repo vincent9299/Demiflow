@@ -15,6 +15,9 @@ from .operator_checkpoint import (
 
 SCHEMA = 'demiflow.operator_work_restore.v1'
 MEDIA = 'application/vnd.demiflow.operator_work_restore.v1'
+PAGED_SCHEMA = 'demiflow.operator_work_restore.v2'
+PAGED_MEDIA = 'application/vnd.demiflow.operator_work_restore.v2'
+MEDIA_TYPES = (MEDIA, PAGED_MEDIA)
 
 
 def work_units(physical, work, *, run_id, action_id, bounds):
@@ -47,7 +50,7 @@ def decode_operator_restore(value, *, bounds):
     value = _Budget(bounds).copy(value)
     _fields(value, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id',
                     'plan_revision', 'work_id', 'work_digest', 'units', 'replay'))
-    if value['schema'] != SCHEMA:
+    if value['schema'] not in (SCHEMA, PAGED_SCHEMA):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown independent work restore carrier')
     for key in ('run_id', 'action_id', 'fence'):
         _id(value[key])
@@ -73,6 +76,16 @@ def decode_operator_restore(value, *, bounds):
         raise DataflowError('BUDGET_EXCEEDED', 'Independent replay exceeds its original selection window')
     occupied = {}
     for item in value['replay']:
+        if value['schema'] == PAGED_SCHEMA:
+            from .operator_replay_index import replay_forest
+            _fields(item, ('stream', 'roots'))
+            output = decode_operator_output(dict(stream=item['stream'], coverage=[], segments=[]), bounds=bounds)
+            stream = operator_stream_id(output['stream'])
+            if output['stream']['producer_unit_id'] not in value['units'] or stream in occupied:
+                raise DataflowError('FENCED', 'Independent restore changed or repeated a replay stream')
+            replay_forest(item['roots'], bounds=bounds)
+            occupied[stream] = True
+            continue
         _fields(item, ('stream', 'descriptor', 'missing'))
         _fields(item['descriptor'], ('segment_id', 'coverage', 'selection', 'material'))
         output = decode_operator_output(dict(stream=item['stream'], coverage=item['descriptor']['coverage'],
@@ -103,9 +116,14 @@ def validate_operator_restore(value, *, assignment, physical, work, bounds):
     return value
 
 
-def operator_restore_roots(value, *, bounds):
+def operator_restore_roots(value, *, bounds, media_type=None):
     """Expose every selected original head and replay segment to typed GC."""
     value = decode_operator_restore(value, bounds=bounds)
+    if media_type is not None and media_type != MEDIA_TYPES[0 if value['schema'] == SCHEMA else 1]:
+        raise DataflowError('FENCED', 'Independent restore changed its material format version')
     refs = [selected['reference'] for selected in value['units'].values() if selected['reference'] is not None]
-    refs.extend(item['descriptor']['material'] for item in value['replay'])
+    if value['schema'] == PAGED_SCHEMA:
+        refs.extend(root['reference'] for item in value['replay'] for root in item['roots'])
+    else:
+        refs.extend(item['descriptor']['material'] for item in value['replay'])
     return tuple(ArtifactRef(**thaw_json(ref)) for ref in refs)

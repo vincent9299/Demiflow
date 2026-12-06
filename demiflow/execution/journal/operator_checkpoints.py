@@ -24,6 +24,8 @@ PROTOCOL = 'demiflow.operator_checkpoints.v1'
 
 def migrate(db):
     """Add local facts without reinterpreting existing global checkpoints."""
+    range_index_exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+        "AND name='runtime_operator_segment_ranges'").fetchone() is not None
     statements = (
         'CREATE TABLE IF NOT EXISTS runtime_operator_checkpoint_plans ('
         'action_id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata_bytes INTEGER NOT NULL DEFAULT 0, '
@@ -48,11 +50,21 @@ def migrate(db):
         'document TEXT NOT NULL, closure_id TEXT NOT NULL, metadata_bytes INTEGER NOT NULL, PRIMARY KEY(stream_id,segment_id))',
         'CREATE INDEX IF NOT EXISTS operator_output_segments ON runtime_operator_segments(action_id,stream_id,segment_id)',
         'CREATE INDEX IF NOT EXISTS operator_segment_closure ON runtime_operator_segments(closure_id)',
+        'CREATE TABLE IF NOT EXISTS runtime_operator_segment_ranges ('
+        'stream_id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL, segment_id TEXT NOT NULL, '
+        'PRIMARY KEY(stream_id,start), CHECK(start>=0 AND end>start))',
+        'CREATE INDEX IF NOT EXISTS operator_range_segment ON runtime_operator_segment_ranges(stream_id,segment_id)',
         'CREATE TABLE IF NOT EXISTS runtime_operator_retirements ('
         'operation_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, root_document TEXT NOT NULL, owner TEXT NOT NULL)',
     )
     for statement in statements:
         db.execute(statement)
+    if not range_index_exists:
+        # A derived index of already authenticated descriptors, built once in
+        # the same schema transaction. No candidate/head/version is changed.
+        db.execute('INSERT INTO runtime_operator_segment_ranges '
+            'SELECT s.stream_id,json_extract(r.value,\'$[0]\'),json_extract(r.value,\'$[1]\'),s.segment_id '
+            'FROM runtime_operator_segments s,json_each(s.document,\'$.coverage\') r')
     columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_operator_checkpoint_plans)')}
     if 'publication_ready' not in columns:
         db.execute('ALTER TABLE runtime_operator_checkpoint_plans ADD COLUMN publication_ready INTEGER NOT NULL DEFAULT 0')
@@ -456,6 +468,8 @@ class OperatorCheckpointJournal:
                     operation = json.loads(row['closures'])[document(thaw_json(part['material'])).decode()]
                     db.execute('INSERT INTO runtime_operator_segments VALUES (?,?,?,?,?,?)',
                         (stream_id, part['segment_id'], self.action_id, raw, operation, _size(raw)))
+                    db.executemany('INSERT INTO runtime_operator_segment_ranges VALUES (?,?,?,?)',
+                        ((stream_id, start, end, part['segment_id']) for start, end in part['coverage']))
                     added += _size(raw); count += 1
             change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
             self._charge(db, size=added + change, segments=count)
@@ -696,6 +710,8 @@ class OperatorCheckpointJournal:
             db.execute('UPDATE runtime_operator_outputs SET document=?,metadata_bytes=? WHERE stream_id=?',
                        (raw, _size(raw), stream_id))
             db.execute('DELETE FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?', (stream_id, segment_id))
+            db.execute('DELETE FROM runtime_operator_segment_ranges WHERE stream_id=? AND segment_id=?',
+                       (stream_id, segment_id))
             operation = segment[1]
             if not db.execute('SELECT 1 FROM runtime_operator_segments WHERE closure_id=? LIMIT 1', (operation,)).fetchone():
                 owner = db.execute('SELECT root_document,owner,status FROM runtime_artifact_closures WHERE operation_id=?',
@@ -825,6 +841,21 @@ class OperatorCheckpointJournal:
                 (stream_id, self.action_id, after)).fetchone()
             return None if row is None else (row[0], json.loads(row[1]))
 
+    def selected_interval(self, stream_id, *, after=-1, owner):
+        """Read one ordered interval through the original descriptor index.
+
+        Segment hashes are unrelated to output order; a segment can also have
+        interleaved ranges. Index each range, without sorting all history into
+        Driver memory or treating a row sequence as a route ordinal.
+        """
+        with self.journal._execution_read(self.fence) as db:
+            self._selection(db, owner)
+            row = db.execute('SELECT r.start,r.end,s.document FROM runtime_operator_segment_ranges r '
+                'JOIN runtime_operator_segments s ON s.stream_id=r.stream_id AND s.segment_id=r.segment_id '
+                'WHERE r.stream_id=? AND r.start>? AND s.action_id=? ORDER BY r.start LIMIT 1',
+                (stream_id, after, self.action_id)).fetchone()
+            return None if row is None else ((row[0], row[1]), json.loads(row[2]))
+
     def release_selection_pin(self, reference, *, owner, operation_id):
         """Settle only this selection's exact complete or previously released pin."""
         expected = identity(['operator-recovery-pin-v1', self.fence, owner, document(asdict(reference)).decode()])
@@ -874,7 +905,8 @@ class OperatorCheckpointJournal:
                 row = db.execute('SELECT operation_id,owner,CASE WHEN length(CAST(root_document AS BLOB))<=? '
                     'THEN root_document END FROM runtime_artifact_closures '
                     "WHERE operation_id>? AND status!='released' AND "
-                    "json_extract(root_document,'$.media_type')='application/vnd.demiflow.operator_work_restore.v1' "
+                    "json_extract(root_document,'$.media_type') IN ('application/vnd.demiflow.operator_work_restore.v1',"
+                    "'application/vnd.demiflow.operator_work_restore.v2') "
                     'ORDER BY operation_id LIMIT 1', (min(8192, self.bounds.max_control_bytes), after)).fetchone()
             if row is None:
                 return
@@ -885,11 +917,12 @@ class OperatorCheckpointJournal:
 
     def retire_previous_restore(self, value, *, reference, owner, deadline):
         """Release only an authenticated prior attempt's original dispatch owner."""
-        from ..contracts.operator_restore import decode_operator_restore, MEDIA
+        from ..contracts.operator_restore import decode_operator_restore, MEDIA_TYPES, SCHEMA
         value = decode_operator_restore(value, bounds=self.bounds)
         if (value['run_id'] != self.run['run_id'] or value['action_id'] != self.action_id
                 or value['plan_id'] != self.physical.plan_id or value['plan_revision'] != self.physical.plan_revision
-                or reference.media_type != MEDIA or reference.digest != identity(thaw_json(value))
+                or reference.media_type != MEDIA_TYPES[0 if value['schema'] == SCHEMA else 1]
+                or reference.digest != identity(thaw_json(value))
                 or owner != identity(['operator-work-restore-v1', value['run_id'], value['action_id'],
                                      value['attempt'], value['work_id']])):
             _fail('prior dispatch root changed its original identity')

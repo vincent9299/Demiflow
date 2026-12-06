@@ -26,6 +26,9 @@ def install(executor, reference, *, work):
             return decoder(raw)
     carrier = read(reference, lambda raw: validate_operator_restore(raw, assignment=executor.assignment,
         physical=executor._physical, work=work, bounds=bounds))
+    from ..contracts.operator_restore import MEDIA_TYPES, SCHEMA
+    if reference.media_type != MEDIA_TYPES[0 if carrier['schema'] == SCHEMA else 1]:
+        raise DataflowError('FENCED', 'Selected carrier changed its material format version')
     for unit_id, selected in carrier['units'].items():
         if selected['reference'] is None:
             continue
@@ -93,13 +96,15 @@ class OperatorWorkReplay:
     def __init__(self, owner, runner):
         self.owner, self.runner = owner, runner
         self.reader = None
+        self.index = None
         self.iterator = self._iterate()
         self.closed = False
 
     @property
     def retained_bytes(self):
         """Keep the actual original segment reader in the business workspace."""
-        return 4096 + (0 if self.reader is None else self.reader.retained_bytes)
+        return (4096 + (0 if self.reader is None else self.reader.retained_bytes)
+                + (0 if self.index is None else self.index.retained_bytes))
 
     def _frame_call(self, function, *args, retained=0, **kwargs):
         return self.runner._frame_call(function, *args, _frame_retained=retained, **kwargs)
@@ -130,9 +135,12 @@ class OperatorWorkReplay:
                 ranks[occ] = max((ranks[edge.producer] + 1 for edge in graph.edges
                                   if edge.consumer == occ), default=0)
             remaining.difference_update(ready)
+        from ..contracts.operator_restore import PAGED_SCHEMA
+        paged = restore['carrier']['schema'] == PAGED_SCHEMA
         entries = sorted(restore['carrier']['replay'], key=lambda item: (
-            -ranks[edges[item['stream']['edge_id']].producer], item['stream']['edge_id'], item['missing'][0][0]))
-        for item in entries:
+            -ranks[edges[item['stream']['edge_id']].producer], item['stream']['edge_id'],
+            0 if paged else item['missing'][0][0]))
+        for item in self._entries(entries, paged=paged):
             edge = edges[item['stream']['edge_id']]
             head = restore['heads'].get(edge.consumer)
             represented = () if head is None else next((entry['represented'] for entry in head['inputs']
@@ -152,10 +160,25 @@ class OperatorWorkReplay:
             finally:
                 self.reader.close()
                 self.reader = None
+            del item
         for edge in graph.edges:
             if edge.producer in self.runner._finished:
                 self._activate(edge.consumer)
                 self.runner._edge_eoi(edge.edge_id, self.runner.partition)
+
+    def _entries(self, entries, *, paged):
+        if not paged:
+            yield from entries
+            return
+        from ..exchange.operator_replay_index import OperatorReplayIndex
+        for item in entries:
+            self.index = OperatorReplayIndex(item, store=self.runner.services.store, bounds=self.runner.bounds,
+                                             frame_call=self._frame_call)
+            try:
+                yield from self.index
+            finally:
+                self.index.close()
+                self.index = None
 
     def step(self):
         """Advance the existing business loop while the control pump stays live."""
@@ -174,4 +197,7 @@ class OperatorWorkReplay:
             if self.reader is not None:
                 self.reader.close()
                 self.reader = None
+            if self.index is not None:
+                self.index.close()
+                self.index = None
             self.closed = True

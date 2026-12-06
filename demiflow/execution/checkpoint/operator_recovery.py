@@ -154,6 +154,69 @@ class OperatorRecoverySelection:
         ordered.sort(key=lambda item: item['missing'][0][0])
         return tuple(ordered)
 
+    def replay_intervals(self, stream_id, *, represented):
+        """Stream ordered descriptors while the original selection holds them.
+
+        The caller must retain its typed page before dropping this selection.
+        Only one segment description is held here. Coverage is checked against
+        an advancing cursor, including gaps, before the carrier is published.
+        """
+        self._check()
+        stream = self.ledger.selected_stream(stream_id, owner=self.owner)
+        if stream is None:
+            if represented:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed input lost its original producer stream')
+            return
+        if not operator_ranges_contain(stream['coverage'], represented, bounds=self.bounds):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Consumer progress exceeds original confirmed output')
+        needed = operator_ranges_difference(stream['coverage'], represented, bounds=self.bounds)
+        if operator_ranges_difference(needed, stream['retired'], bounds=self.bounds) != needed:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Selected consumer requires positively retired original output')
+        if not needed:
+            return
+        index, position, after, count = 0, needed[0][0], -1, 0
+        while True:
+            self._check()
+            item = self.ledger.selected_interval(stream_id, after=after, owner=self.owner)
+            if item is None:
+                break
+            interval, descriptor = item
+            after = interval[0]
+            if not operator_ranges_contain(descriptor['coverage'], (interval,), bounds=self.bounds):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Original range index differs from its saved descriptor')
+            for start, end in operator_ranges_difference((interval,), represented, bounds=self.bounds):
+                if index >= len(needed) or start != position or end > needed[index][1]:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Original replay index lost or repeated required input')
+                count += 1
+                if count > 16384:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Original replay exceeds its finite interval ceiling')
+                position = end
+                if end == needed[index][1]:
+                    index += 1
+                    position = None if index == len(needed) else needed[index][0]
+                yield dict(descriptor=descriptor, missing=((start, end),))
+        if index != len(needed):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Original replay index does not cover required input')
+
+    def pin_replay_page(self, reference):
+        """Retain a new typed page before releasing its temporary child pins."""
+        from ..contracts.operator_replay_index import MEDIA
+        if reference.media_type != MEDIA:
+            raise DataflowError('FENCED', 'Replay page pin requires its original typed material')
+        self._retain(reference)
+
+    def release_replay_page(self, reference):
+        """Release temporary custody only after the parent has taken it over."""
+        from ..contracts.operator_replay_index import MEDIA
+        self._check()
+        key = document(asdict(reference)).decode()
+        if reference.media_type != MEDIA or key not in self._roots:
+            raise DataflowError('FENCED', 'Replay page release lost its original pin')
+        _, operation, _ = self._roots[key]
+        self.ledger.release_selection_pin(reference, owner=self.owner, operation_id=operation)
+        del self._roots[key]
+        self._bytes -= 4096 + 4 * len(key.encode())
+
     def close(self):
         """Release verified pins retryably before dropping the selection hold."""
         if not self._active:

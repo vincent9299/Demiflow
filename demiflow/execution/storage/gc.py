@@ -1137,9 +1137,15 @@ class _Trace:
                     raw = self.read_control_material(store, ref)
                     for dependency in project(raw, bounds=self.bounds):
                         self.add(dependency)
-                elif media == 'application/vnd.demiflow.operator_work_restore.v1':
+                elif media in ('application/vnd.demiflow.operator_work_restore.v1',
+                               'application/vnd.demiflow.operator_work_restore.v2'):
                     from ..contracts.operator_restore import operator_restore_roots
-                    for dependency in operator_restore_roots(self.read_control_material(store, ref), bounds=self.bounds):
+                    for dependency in operator_restore_roots(self.read_control_material(store, ref), bounds=self.bounds,
+                                                            media_type=media):
+                        self.add(dependency)
+                elif media == 'application/vnd.demiflow.operator_replay_index.v1':
+                    from ..contracts.operator_replay_index import replay_page_roots
+                    for dependency in replay_page_roots(self.read_control_material(store, ref), bounds=self.bounds):
                         self.add(dependency)
                 elif media == 'application/vnd.demiflow.operator_runtime.v1':
                     from ..contracts.operator_runtime import decode_operator_runtime

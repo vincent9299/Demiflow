@@ -1,8 +1,7 @@
 """Authenticate independently confirmed heads before original work dispatch."""
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.operator_checkpoint import operator_stream_id
-from ..contracts.operator_restore import SCHEMA, MEDIA, decode_operator_restore, work_units
+from ..contracts.operator_restore import PAGED_SCHEMA, PAGED_MEDIA, decode_operator_restore, work_units
 from ..contracts.recovery_contract import document
 
 
@@ -34,6 +33,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     """
     from ..contracts.dataflow_codec import wire_digest
     from .operator_validation import validate_selected_operator_manifest
+    from .operator_replay_index import build_replay_index
     units = work_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     selected, heads, replay = {}, {}, []
@@ -70,15 +70,18 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                 represented = () if consumer_head is None else next((item['represented']
                     for item in consumer_head['inputs'] if item['stream'] == stream), ())
                 with workspace.holding(replay):
-                    replay.extend(selection.replay(operator_stream_id(stream), represented=represented))
-            value = decode_operator_restore(dict(schema=SCHEMA, run_id=action.context.ref.run_id,
+                    index = build_replay_index(selection, stream=stream, represented=represented,
+                        store=store, workspace=workspace)
+                    if index['roots']:
+                        replay.append(index)
+            value = decode_operator_restore(dict(schema=PAGED_SCHEMA, run_id=action.context.ref.run_id,
                 action_id=action.action_id, attempt=action.context.attempt, fence=action.context.fence,
                 plan_id=physical.plan_id, plan_revision=physical.plan_revision, work_id=work.work_id,
                 work_digest=wire_digest(work, 'PartitionWork', ledger.bounds),
                 units=selected, replay=thaw_json(tuple(replay))), bounds=ledger.bounds)
             with workspace.holding(value):
                 raw = document(thaw_json(value), ledger.bounds.max_control_bytes)
-                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=MEDIA)
+                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=PAGED_MEDIA)
                 register_carrier(reference)
                 # The original dispatch owner is registered before the caller
                 # releases selection pins. A lost retain reply keeps its root
