@@ -178,6 +178,18 @@ def _entry(ref, *, rows, size, height):
     return {'ref': asdict(ref), 'rows': rows, 'bytes': size, 'height': height}
 
 
+def inspect_record_index(store, ref, *, bounds):
+    """Authenticate one RecordBlocks index and return its declared row count.
+
+    A typed closure traversal must additionally authenticate its descendants
+    before the index can become a durable recovery root.
+    """
+    if ref.media_type != SEGMENTS_MEDIA:
+        _fail('record index requires the original terminal segment format')
+    value = _read(store, ref, bounds)
+    return value['rows']
+
+
 def _ref(entry):
     if type(entry) is not dict or set(entry) != {'ref', 'rows', 'bytes', 'height'}:
         _fail('terminal tree entry has an unknown shape')

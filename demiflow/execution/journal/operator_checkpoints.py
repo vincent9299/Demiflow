@@ -1,0 +1,539 @@
+"""Fenced, independent operator heads in the original run journal.
+
+There is one candidate per logical unit. Confirmation consults only its direct
+input streams and replaces one head; no action sequence or participant round
+is created. Physical material must already have complete original closures.
+"""
+from dataclasses import asdict
+import json
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork, thaw_json
+from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.operator_checkpoint import (
+    MANIFEST_MEDIA, decode_operator_candidate, decode_operator_manifest,
+    encode_operator_manifest, operator_candidate_id, operator_ranges_contain,
+    operator_stream_id, operator_unit_id, validate_operator_transition,
+)
+from demiflow.execution.contracts.recovery_contract import document, identity
+
+
+PROTOCOL = 'demiflow.operator_checkpoints.v1'
+
+
+def migrate(db):
+    """Add local facts without reinterpreting existing global checkpoints."""
+    statements = (
+        'CREATE TABLE IF NOT EXISTS runtime_operator_checkpoint_plans ('
+        'action_id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata_bytes INTEGER NOT NULL DEFAULT 0, '
+        'recovery_owner TEXT, '
+        'unit_count INTEGER NOT NULL DEFAULT 0, segment_count INTEGER NOT NULL DEFAULT 0)',
+        'CREATE TABLE IF NOT EXISTS runtime_operator_checkpoints ('
+        'unit_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, unit TEXT NOT NULL, stage_id TEXT NOT NULL, '
+        'issued_version INTEGER NOT NULL, head_version INTEGER NOT NULL DEFAULT 0, head TEXT, head_ref TEXT, '
+        'head_closure TEXT, head_candidate_id TEXT, retired_head_closure TEXT, '
+        'candidate_id TEXT, candidate TEXT, saved TEXT, saved_ref TEXT, closures TEXT, '
+        'status TEXT NOT NULL, metadata_bytes INTEGER NOT NULL)',
+        'CREATE INDEX IF NOT EXISTS operator_action_units ON runtime_operator_checkpoints(action_id,unit_id)',
+        'CREATE UNIQUE INDEX IF NOT EXISTS operator_candidate ON runtime_operator_checkpoints(candidate_id) '
+        'WHERE candidate_id IS NOT NULL',
+        'CREATE UNIQUE INDEX IF NOT EXISTS operator_confirmed_candidate ON runtime_operator_checkpoints(head_candidate_id) '
+        'WHERE head_candidate_id IS NOT NULL',
+        'CREATE TABLE IF NOT EXISTS runtime_operator_outputs ('
+        'stream_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, unit_id TEXT NOT NULL, '
+        'document TEXT NOT NULL, metadata_bytes INTEGER NOT NULL)',
+        'CREATE TABLE IF NOT EXISTS runtime_operator_segments ('
+        'stream_id TEXT NOT NULL, segment_id TEXT NOT NULL, action_id TEXT NOT NULL, '
+        'document TEXT NOT NULL, closure_id TEXT NOT NULL, metadata_bytes INTEGER NOT NULL, PRIMARY KEY(stream_id,segment_id))',
+        'CREATE INDEX IF NOT EXISTS operator_output_segments ON runtime_operator_segments(action_id,stream_id,segment_id)',
+        'CREATE INDEX IF NOT EXISTS operator_segment_closure ON runtime_operator_segments(closure_id)',
+        'CREATE TABLE IF NOT EXISTS runtime_operator_retirements ('
+        'operation_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, root_document TEXT NOT NULL, owner TEXT NOT NULL)',
+    )
+    for statement in statements:
+        db.execute(statement)
+
+
+def _fail(message, code='FENCED'):
+    raise DataflowError(code, 'Operator checkpoint journal: ' + message)
+
+
+def _row(db, unit_id):
+    row = db.execute('SELECT unit,stage_id,issued_version,head_version,head,head_ref,candidate_id,'
+        'candidate,saved,saved_ref,closures,status,metadata_bytes,head_closure,retired_head_closure '
+        'FROM runtime_operator_checkpoints '
+        'WHERE unit_id=?', (unit_id,)).fetchone()
+    return None if row is None else dict(zip(('unit', 'stage_id', 'issued_version', 'head_version',
+        'head', 'head_ref', 'candidate_id', 'candidate', 'saved', 'saved_ref', 'closures', 'status',
+        'metadata_bytes', 'head_closure', 'retired_head_closure'), row))
+
+
+def _size(*values):
+    return sum(len(value.encode('utf-8')) for value in values if value is not None)
+
+
+class OperatorCheckpointJournal:
+    """A driver view of an authenticated action's original journal transactions.
+
+    Construction reads the sealed graph once. ``activate`` binds that graph to
+    this protocol before dispatch. Values never authorize Worker execution;
+    candidate admission also verifies the existing work/birth binding.
+    """
+
+    def __init__(self, journal, fence, action_id):
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        self.journal, self.fence, self.action_id = journal, fence, action_id
+        sealed = load_execution_plan(journal.directory, action_id, purpose='confirmed_results')
+        self.graph, self.physical, self.facts = sealed['graph'], sealed['physical'], sealed['facts']
+        self.bounds = self.physical.bounds
+        self.run = journal.recovery_identity()
+        self.nodes = {node.occurrence_id: node for node in self.graph.nodes}
+        self.stages = {occurrence: stage for stage in self.physical.stages for occurrence in stage.occurrences}
+        self.edges = {edge.edge_id: edge for edge in self.graph.edges}
+        self.exchanges = {edge.edge_id: edge for edge in self.physical.exchanges}
+        self.plan = document(dict(schema=PROTOCOL, run_id=self.run['run_id'], action_id=action_id,
+            plan_id=self.physical.plan_id, plan_revision=self.physical.plan_revision,
+            seal_digest=identity(self.facts)), self.bounds.max_control_bytes).decode()
+        self.maximum = min(self.run['limits']['max_artifacts'], 16384)
+        self.metadata_limit = min(self.bounds.max_state_bytes, self.run['limits']['max_control_bytes'])
+
+    def _check(self, db):
+        from .checkpoint_plans import _check
+        _check(db, self.action_id, self.facts)
+        row = db.execute('SELECT document FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                         (self.action_id,)).fetchone()
+        if row != (self.plan,):
+            _fail('action has not adopted this original protocol')
+
+    def activate(self):
+        """Bind one original action to the local protocol before any capture."""
+        from .checkpoint_plans import _check
+        with self.journal.execution_guard(self.fence) as db:
+            migrate(db)
+            _check(db, self.action_id, self.facts)
+            prior = db.execute('SELECT document FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                               (self.action_id,)).fetchone()
+            if prior is not None:
+                if prior != (self.plan,):
+                    _fail('immutable checkpoint protocol changed')
+                return
+            if (db.execute('SELECT 1 FROM runtime_commits WHERE action_id=? LIMIT 1', (self.action_id,)).fetchone()
+                    or db.execute('SELECT 1 FROM runtime_sources WHERE checkpoint_cut_key IS NOT NULL '
+                        "AND json_extract(document,'$.action_id')=? LIMIT 1", (self.action_id,)).fetchone()):
+                _fail('old checkpoint history cannot be silently migrated', 'INCOMPATIBLE_HISTORY')
+            db.execute('INSERT INTO runtime_operator_checkpoint_plans(action_id,document) VALUES (?,?)',
+                       (self.action_id, self.plan))
+
+    def _charge(self, db, *, size=0, units=0, segments=0):
+        row = db.execute('SELECT metadata_bytes,unit_count,segment_count FROM runtime_operator_checkpoint_plans '
+                         'WHERE action_id=?', (self.action_id,)).fetchone()
+        totals = (row[0] + size, row[1] + units, row[2] + segments)
+        if any(value < 0 for value in totals):
+            _fail('metadata accounting regressed', 'CORRUPT_ARTIFACT')
+        if totals[0] > self.metadata_limit or max(totals[1:]) > self.maximum:
+            _fail('local recovery metadata exceeds its admitted budget', 'BUDGET_EXCEEDED')
+        db.execute('UPDATE runtime_operator_checkpoint_plans SET metadata_bytes=?,unit_count=?,segment_count=? '
+                   'WHERE action_id=?', (*totals, self.action_id))
+
+    def _unit_work(self, unit, work):
+        if (unit['run_id'], unit['action_id'], unit['plan_revision']) != (
+                self.run['run_id'], self.action_id, self.physical.plan_revision):
+            _fail('unit belongs to another original plan')
+        stage = self.stages.get(unit['occurrence_id'])
+        if (type(work) is not PartitionWork or stage is None or work.stage_id != stage.stage_id
+                or work.partition_id != unit['partition_id'] or work.partition_id not in stage.partitions):
+            _fail('unit is outside its original work and stage')
+        node = self.nodes[unit['occurrence_id']]
+        if unit['scope_kind'] == 'source':
+            if (node.kind != 'source' or unit['scope_id'] not in work.source_split_ids
+                    or unit['scope_id'] not in {split.split_id for split in self.physical.splits
+                                               if split.source_id == node.occurrence_id}):
+                _fail('source unit is outside its original split')
+        elif node.kind == 'source':
+            _fail('source checkpoint lost its original split identity')
+        elif unit['scope_kind'] == 'chunk':
+            from demiflow.execution.contracts.dataflow_codec import compute_chunk_work_id
+            chunk = work.chunk
+            if (chunk is None or unit['scope_id'] != work.work_id
+                    or chunk.domain_id not in self.physical.chunk_policies
+                    or unit['occurrence_id'] not in self.physical.chunk_policies[chunk.domain_id].occurrences):
+                _fail('chunk unit lost its original sealed domain')
+            expected = compute_chunk_work_id(self.action_id, self.physical.plan_revision,
+                work.stage_id, work.partition_id, chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal)
+            if work.work_id != expected:
+                _fail('chunk work identity changed')
+        elif work.chunk is not None or unit['scope_id'] != work.partition_id:
+            _fail('partition state cannot borrow a chunk or another partition')
+        if work.chunk is None and work.work_id != compute_whole_work_id(self.action_id,
+                self.physical.plan_revision, work.stage_id, work.partition_id):
+            _fail('work has another original identity')
+        return stage.stage_id
+
+    def _origin(self, db, candidate, stage_id):
+        unit, origin = candidate['unit'], candidate['origin']
+        attempt = db.execute('SELECT attempt FROM runtime_owner').fetchone()[0]
+        if origin['fence'] != self.fence or origin['attempt'] != attempt:
+            _fail('candidate belongs to a fenced attempt')
+        row = db.execute('SELECT document FROM runtime_worker_bindings WHERE allocation_id=?',
+                         (origin['allocation_id'],)).fetchone()
+        binding = {} if row is None else json.loads(row[0])
+        expected = dict(action_id=self.action_id, fence=self.fence, boot_id=origin['boot_id'],
+            work_id=origin['work_id'], assignment_epoch=origin['assignment_epoch'],
+            partition_id=unit['partition_id'], business_enabled=True)
+        if (any(binding.get(key) != value for key, value in expected.items())
+                or binding.get('kernel_scope_authority', {}).get('stage_id') != stage_id):
+            _fail('candidate lost its original Worker work authorization')
+
+    def register(self, candidate, *, work):
+        """Admit one immutable save; retries cannot replace another in-flight save."""
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
+        candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+        stage_id = self._unit_work(candidate['unit'], work)
+        if candidate['origin']['work_id'] != work.work_id:
+            _fail('candidate names another work')
+        raw, unit_raw = document(thaw_json(candidate)).decode(), document(thaw_json(candidate['unit'])).decode()
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db); self._origin(db, candidate, stage_id)
+            row = _row(db, unit_id)
+            if row is not None and row['candidate_id'] == candidate_id:
+                if row['candidate'] != raw:
+                    _fail('candidate identity collided')
+                return candidate_id
+            if row is not None and row['head'] is not None and document(json.loads(row['head'])['candidate']).decode() == raw:
+                return candidate_id
+            head = 0 if row is None else row['head_version']
+            issued = 0 if row is None else row['issued_version']
+            if candidate['expected_version'] != head or candidate['version'] <= issued:
+                _fail('candidate did not name the current predecessor')
+            if row is not None and row['status'] != 'idle':
+                _fail('another candidate still owns this unit', 'CAPACITY_PENDING')
+            if row is not None and json.loads(row['head'])['completion'] is not None:
+                _fail('completed unit is immutable')
+            added = _size(raw) + (0 if row is not None else _size(unit_raw, stage_id))
+            self._charge(db, size=added, units=int(row is None))
+            if row is None:
+                db.execute('INSERT INTO runtime_operator_checkpoints '
+                    '(unit_id,action_id,unit,stage_id,issued_version,candidate_id,candidate,status,metadata_bytes) '
+                    "VALUES (?,?,?,?,?,?,?,'capturing',?)", (unit_id, self.action_id, unit_raw, stage_id,
+                    candidate['version'], candidate_id, raw, added))
+            else:
+                db.execute("UPDATE runtime_operator_checkpoints SET issued_version=?,candidate_id=?,candidate=?,"
+                    "status='capturing',metadata_bytes=metadata_bytes+? WHERE unit_id=?",
+                    (candidate['version'], candidate_id, raw, added, unit_id))
+        return candidate_id
+
+    def _materials(self, db, candidate_id, manifest, reference, closures):
+        from .artifact_closures import complete
+        roots = {document(asdict(reference)).decode()}
+        roots.update(document(thaw_json(part['material'])).decode()
+                     for output in manifest['outputs'] for part in output['segments'])
+        if type(closures) is not dict or set(closures) != roots:
+            _fail('save must retain exactly its manifest and new output segment roots')
+        document(closures, self.bounds.max_control_bytes)
+        for root, operation in closures.items():
+            row = db.execute('SELECT owner,root_document,closure_role,status FROM runtime_artifact_closures '
+                             'WHERE operation_id=?', (operation,)).fetchone()
+            if row != (candidate_id, root, 'material', 'complete') or not complete(db, operation):
+                _fail('saved material has no complete original owner')
+
+    def saved(self, manifest, *, reference, closures):
+        """Record a physically finished save whose material is already retained.
+
+        13 authenticates the bytes and positions before calling. This transaction
+        binds that exact content digest and checks every original complete pin.
+        Dependency waiting starts after physical I/O, leaving the saver free.
+        """
+        manifest = decode_operator_manifest(manifest, bounds=self.bounds)
+        raw = encode_operator_manifest(manifest, bounds=self.bounds).decode()
+        if (type(reference) is not ArtifactRef or reference.media_type != MANIFEST_MEDIA
+                or reference.size_bytes != len(raw.encode()) or reference.digest != identity(thaw_json(manifest))):
+            _fail('saved bytes differ from their immutable manifest')
+        candidate = manifest['candidate']
+        candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+        unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
+        ref_raw, closure_raw = document(asdict(reference)).decode(), document(closures).decode()
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            row = _row(db, unit_id)
+            if row is None or row['candidate_id'] != candidate_id:
+                _fail('save has no original candidate')
+            if row['status'] in ('saved', 'confirmed'):
+                if (row['saved'], row['saved_ref'], row['closures']) != (raw, ref_raw, closure_raw):
+                    _fail('saved retry changed original material')
+                return
+            self._origin(db, candidate, row['stage_id'])
+            validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds)
+            self._streams(db, manifest)
+            self._materials(db, candidate_id, manifest, reference, closures)
+            size = _size(raw, ref_raw, closure_raw)
+            self._charge(db, size=size)
+            db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
+                'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
+
+    def _streams(self, db, manifest):
+        unit = manifest['candidate']['unit']
+        for direction in ('inputs', 'outputs'):
+            for item in manifest[direction]:
+                stream = item['stream']
+                edge = self.edges.get(stream['edge_id'])
+                if edge is None:
+                    _fail('progress refers to an unsealed logical edge')
+                if direction == 'outputs':
+                    producer = unit
+                else:
+                    row = _row(db, stream['producer_unit_id'])
+                    if row is None:
+                        _fail('input producer was never registered')
+                    producer = json.loads(row['unit'])
+                    if edge.consumer != unit['occurrence_id'] or edge.input_port != item['input_port']:
+                        _fail('input is attached to another sealed consumer')
+                target_stage = self.stages[edge.consumer]
+                exchange = self.exchanges.get(edge.edge_id)
+                if (edge.producer != producer['occurrence_id'] or edge.output_port != stream['output_port']
+                        or producer['action_id'] != self.action_id
+                        or stream['target_partition'] not in target_stage.partitions
+                        or stream['route_epoch'] != (0 if exchange is None else exchange.route_epoch)):
+                    _fail('progress differs from the original edge and route')
+                if (exchange is None and stream['target_partition'] != producer['partition_id']
+                        or exchange is not None and (producer['partition_id'] not in exchange.producer_partitions
+                            or stream['target_partition'] not in exchange.consumer_partitions)):
+                    _fail('progress crosses an unsealed partition route')
+
+    def confirm(self, candidate_id):
+        """Atomically confirm one saved unit, or report direct producer waiting.
+
+        True also acknowledges an identical retry. False leaves all material
+        held and means only a declared upstream range is not yet confirmed.
+        """
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                          (self.action_id,)).fetchone()[0] is not None:
+                _fail('recovery selection still holds the original heads', 'CAPACITY_PENDING')
+            found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
+                               'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+            if found is None:
+                if db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE head_candidate_id=? AND action_id=?',
+                              (candidate_id, self.action_id)).fetchone():
+                    return True
+                _fail('confirmation has no original candidate')
+            unit_id = found[0]; row = _row(db, unit_id)
+            if row['status'] == 'confirmed':
+                return True
+            if row['status'] != 'saved':
+                _fail('candidate has not physically finished saving')
+            manifest = decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
+            candidate = manifest['candidate']
+            if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
+                _fail('confirmation lost its original fence or predecessor')
+            self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
+            for item in manifest['inputs']:
+                stream_id = operator_stream_id(item['stream'])
+                upstream = db.execute('SELECT document FROM runtime_operator_outputs WHERE stream_id=? '
+                    'AND action_id=?', (stream_id, self.action_id)).fetchone()
+                coverage = () if upstream is None else json.loads(upstream[0])['coverage']
+                if not operator_ranges_contain(coverage, item['represented'], bounds=self.bounds):
+                    return False
+            added, count = 0, 0
+            for item in manifest['outputs']:
+                stream_id = operator_stream_id(item['stream'])
+                old = db.execute('SELECT metadata_bytes,document FROM runtime_operator_outputs WHERE stream_id=?',
+                                 (stream_id,)).fetchone()
+                output = document(dict(stream=thaw_json(item['stream']), coverage=thaw_json(item['coverage']),
+                    retired=[] if old is None else json.loads(old[1])['retired'])).decode()
+                added += _size(output) - (0 if old is None else old[0])
+                db.execute('INSERT INTO runtime_operator_outputs VALUES (?,?,?,?,?) '
+                    'ON CONFLICT(stream_id) DO UPDATE SET document=excluded.document,metadata_bytes=excluded.metadata_bytes',
+                    (stream_id, self.action_id, unit_id, output, _size(output)))
+                for part in item['segments']:
+                    raw = document(thaw_json(part)).decode()
+                    if db.execute('SELECT 1 FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?',
+                                  (stream_id, part['segment_id'])).fetchone():
+                        _fail('new output segment was already confirmed')
+                    operation = json.loads(row['closures'])[document(thaw_json(part['material'])).decode()]
+                    db.execute('INSERT INTO runtime_operator_segments VALUES (?,?,?,?,?,?)',
+                        (stream_id, part['segment_id'], self.action_id, raw, operation, _size(raw)))
+                    added += _size(raw); count += 1
+            change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
+            self._charge(db, size=added + change, segments=count)
+            operation = json.loads(row['closures'])[row['saved_ref']]
+            db.execute("UPDATE runtime_operator_checkpoints SET head_version=?,head=saved,head_ref=saved_ref,"
+                "retired_head_closure=head_closure,head_closure=?,head_candidate_id=?,"
+                "status='confirmed',metadata_bytes=metadata_bytes+? WHERE unit_id=?",
+                (candidate['version'], operation, candidate_id, change, unit_id))
+            return True
+
+    def finish(self, candidate_id):
+        """Retire the replaced head, then admit this unit's next save.
+
+        A crash during cleanup leaves the candidate fact available for the same
+        retry. The current head and output index keep their original closures;
+        adopting a fact never substitutes a JSON reference for physical custody.
+        No Worker capacity or physical writer lease is released by this method.
+        """
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
+                               'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+            if found is None:
+                return
+            row = _row(db, found[0])
+            if row['status'] != 'confirmed':
+                _fail('candidate material has not been adopted')
+            operation = row['retired_head_closure']
+            retired = None if operation is None else db.execute('SELECT root_document,owner '
+                'FROM runtime_artifact_closures WHERE operation_id=?', (operation,)).fetchone()
+            if operation is not None and retired is None:
+                _fail('retired head lost its original closure', 'CORRUPT_ARTIFACT')
+        if retired is not None:
+            self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(retired[0])), owner=retired[1],
+                operation_id=identity(['operator-head-release-v1', operation]))
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            row = _row(db, found[0])
+            if row['candidate_id'] != candidate_id or row['status'] != 'confirmed':
+                _fail('candidate changed during cleanup')
+            removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
+            self._charge(db, size=-removed)
+            db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
+                "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
+                (removed, found[0]))
+
+    def head(self, unit_id):
+        """Read one confirmed description; restoration must first pin its roots."""
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            row = _row(db, unit_id)
+            if row is None or row['head'] is None:
+                return None
+            return decode_operator_manifest(row['head'].encode(), bounds=self.bounds)
+
+    def retire_output(self, stream_id, segment_id):
+        """Retire a partition stream's segment after its consumer saved all input.
+
+        This consumes exact represented ranges from the original confirmed
+        consumer. Unknown/chunk routing remains held until its scope-specific
+        consumer is proven. Recovery selection serializes only this retirement,
+        not ordinary business computation or independent physical saves.
+        """
+        from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges, UNIT_SCHEMA
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                          (self.action_id,)).fetchone()[0] is not None:
+                return False
+            segment = db.execute('SELECT document,closure_id,metadata_bytes FROM runtime_operator_segments '
+                'WHERE stream_id=? AND segment_id=? AND action_id=?', (stream_id, segment_id, self.action_id)).fetchone()
+            if segment is None:
+                return False  # Absence alone is never a retirement receipt.
+            row = db.execute('SELECT document,metadata_bytes,unit_id FROM runtime_operator_outputs WHERE stream_id=? '
+                             'AND action_id=?', (stream_id, self.action_id)).fetchone()
+            if row is None:
+                _fail('live segment lost its original stream', 'CORRUPT_ARTIFACT')
+            output, selected = json.loads(row[0]), json.loads(segment[0])
+            stream = output['stream']
+            edge = self.edges[stream['edge_id']]
+            # Chunk consumers use their original work coordinates. They cannot
+            # be replaced by a fabricated partition head or a row-count maximum.
+            if any(edge.consumer in policy.occurrences for policy in self.physical.chunk_policies.values()):
+                return False
+            consumer = dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'], action_id=self.action_id,
+                plan_revision=self.physical.plan_revision, occurrence_id=edge.consumer,
+                partition_id=stream['target_partition'], scope_kind='partition', scope_id=stream['target_partition'])
+            consumed = _row(db, operator_unit_id(consumer, bounds=self.bounds))
+            if consumed is None or consumed['head'] is None:
+                return False
+            head = decode_operator_manifest(consumed['head'].encode(), bounds=self.bounds)
+            progress = next((item for item in head['inputs'] if operator_stream_id(item['stream']) == stream_id
+                             and item['input_port'] == edge.input_port), None)
+            if progress is None or not operator_ranges_contain(progress['represented'], selected['coverage'], bounds=self.bounds):
+                return False
+            output['retired'] = thaw_json(merge_operator_ranges(output['retired'] + selected['coverage'], bounds=self.bounds))
+            raw = document(output).decode()
+            added = _size(raw) - row[1] - segment[2]
+            db.execute('UPDATE runtime_operator_outputs SET document=?,metadata_bytes=? WHERE stream_id=?',
+                       (raw, _size(raw), stream_id))
+            db.execute('DELETE FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?', (stream_id, segment_id))
+            operation = segment[1]
+            if not db.execute('SELECT 1 FROM runtime_operator_segments WHERE closure_id=? LIMIT 1', (operation,)).fetchone():
+                owner = db.execute('SELECT root_document,owner,status FROM runtime_artifact_closures WHERE operation_id=?',
+                                   (operation,)).fetchone()
+                if owner is None or owner[2] != 'complete':
+                    _fail('output segment lost its original custody', 'CORRUPT_ARTIFACT')
+                db.execute('INSERT INTO runtime_operator_retirements VALUES (?,?,?,?)',
+                           (operation, self.action_id, owner[0], owner[1]))
+                added += _size(owner[0], owner[1], operation)
+            self._charge(db, size=added, segments=-1)
+            return True
+
+    def drain_retirements(self, *, limit=16):
+        """Release a finite page of positively retired output owners, retryably."""
+        if type(limit) is not int or not 1 <= limit <= 64:
+            _fail('retirement page exceeds its bounded window', 'INVALID_CONTRACT')
+        for _ in range(limit):
+            with self.journal._execution_read(self.fence) as db:
+                self._check(db)
+                row = db.execute('SELECT operation_id,root_document,owner FROM runtime_operator_retirements '
+                    'WHERE action_id=? ORDER BY operation_id LIMIT 1', (self.action_id,)).fetchone()
+            if row is None:
+                return
+            operation, raw, owner = row
+            self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(raw)), owner=owner,
+                operation_id=identity(['operator-output-release-v1', operation]))
+            with self.journal.execution_guard(self.fence) as db:
+                self._check(db)
+                removed = db.execute('DELETE FROM runtime_operator_retirements WHERE operation_id=? AND action_id=?',
+                                     (operation, self.action_id)).rowcount
+                if removed:
+                    self._charge(db, size=-_size(raw, owner, operation))
+
+    def begin_recovery_selection(self, owner):
+        """Hold current head/index choices while 13 pins a bounded restore view."""
+        from demiflow.execution.contracts.recovery_contract import identifier
+        identifier(owner)
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            current = db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                 (self.action_id,)).fetchone()[0]
+            if current not in (None, owner):
+                _fail('another restore selection still holds the heads', 'CAPACITY_PENDING')
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=? WHERE action_id=?',
+                       (owner, self.action_id))
+
+    def end_recovery_selection(self, owner):
+        """Release only the selecting owner's hold after its roots are pinned."""
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            current = db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                 (self.action_id,)).fetchone()[0]
+            if current != owner:
+                _fail('restore selection belongs to another owner')
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL WHERE action_id=?',
+                       (self.action_id,))
+
+
+def roots(journal, *, max_document_bytes):
+    """Page local heads and live segments for the existing typed GC traversal."""
+    for table, keys, column in (
+        ('runtime_operator_checkpoints', ('unit_id',), 'head_ref'),
+        ('runtime_operator_segments', ('stream_id', 'segment_id'), 'document'),
+    ):
+        after = tuple('' for _ in keys)
+        while True:
+            with journal._connection() as db:
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name=?", (table,)).fetchone():
+                    break
+                selector = '(' + ','.join(keys) + ')' if len(keys) > 1 else keys[0]
+                values = '(' + ','.join('?' for _ in keys) + ')' if len(keys) > 1 else '?'
+                row = db.execute('SELECT ' + ','.join(keys) + ',length(CAST(' + column + ' AS BLOB)),'
+                    'CASE WHEN length(CAST(' + column + ' AS BLOB))<=? THEN ' + column + ' END FROM ' + table +
+                    ' WHERE ' + selector + '>' + values + ' AND ' + column + ' IS NOT NULL ORDER BY ' +
+                    ','.join(keys) + ' LIMIT 1', (max_document_bytes, *after)).fetchone()
+            if row is None:
+                break
+            after = row[:len(keys)]
+            if row[-1] is None or row[-2] > max_document_bytes:
+                _fail('local GC root exceeds its original metadata budget', 'CORRUPT_ARTIFACT')
+            value = json.loads(row[-1])
+            yield dict(role='material', reference=value if column == 'head_ref' else value['material'])

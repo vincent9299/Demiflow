@@ -1851,6 +1851,10 @@ class RunJournal:
         with self.execution_guard(fence) as db:
             from demiflow.execution.journal.checkpoint_gc import require_unpaused
             require_unpaused(db, value['action_id'])
+            if (db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoint_plans'").fetchone()
+                    and db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                   (value['action_id'],)).fetchone()):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Operator checkpoints cannot join a global cut')
             configuration = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])
             attempt, actual_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
             if ((value['run_id'], value['attempt'], value['fence']) != (configuration['run_id'], attempt, fence)

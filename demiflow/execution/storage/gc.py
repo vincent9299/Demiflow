@@ -1120,6 +1120,14 @@ class _Trace:
                     raw = self.read_control_material(store, ref)
                     for dependency in local_boundary_roots(raw, bounds=self.bounds):
                         self.add(dependency)
+                elif media in ('application/vnd.demiflow.operator_checkpoint_manifest.v1',
+                               'application/vnd.demiflow.operator_output_segment.v1'):
+                    from ..contracts.operator_checkpoint import (MANIFEST_MEDIA,
+                        operator_manifest_roots, operator_segment_roots)
+                    project = operator_manifest_roots if media == MANIFEST_MEDIA else operator_segment_roots
+                    raw = self.read_control_material(store, ref)
+                    for dependency in project(raw, bounds=self.bounds):
+                        self.add(dependency)
                 elif media == SEGMENTS_MEDIA:
                     from .segments import _validate_index, _ref
                     node = _validate_index(self.decode(self.read_control_material(store, ref)), self.bounds)

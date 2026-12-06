@@ -1,0 +1,448 @@
+"""Bounded operator checkpoint values, independent of a capture round.
+
+Coordinates are original producer output ordinals, not received row counts or
+physical Worker sequence numbers. A stream includes its original edge, route
+epoch and target partition. These values describe progress; only the journal's
+fenced confirmation transaction can establish a recoverable version.
+"""
+from collections.abc import Mapping
+
+from .dataflow import thaw_json
+from .local_boundary import _Budget, _digest, _fields, _freeze, _id, _ref, _uint
+from .recovery_contract import identity
+from .dataflow_errors import DataflowError
+
+
+UNIT_SCHEMA = 'demiflow.operator_checkpoint_unit.v1'
+CANDIDATE_SCHEMA = 'demiflow.operator_checkpoint_candidate.v1'
+MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v1'
+MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v1'
+SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v1'
+SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v1'
+
+
+def _fail(message, code='INVALID_CONTRACT'):
+    raise DataflowError(code, 'Operator checkpoint: ' + message)
+
+
+def _unit(value):
+    _fields(value, ('schema', 'run_id', 'action_id', 'plan_revision',
+                    'occurrence_id', 'partition_id', 'scope_kind', 'scope_id'))
+    if value['schema'] != UNIT_SCHEMA:
+        _fail('unsupported unit version', 'INCOMPATIBLE_HISTORY')
+    for name in ('run_id', 'action_id', 'occurrence_id', 'partition_id', 'scope_id'):
+        _id(value[name])
+    _uint(value['plan_revision'])
+    if value['scope_kind'] not in ('source', 'partition', 'chunk'):
+        _fail('unit requires a source split, state partition or original chunk')
+    return value
+
+
+def decode_operator_unit(value, *, bounds):
+    """Validate and detach a logical key without creating execution authority."""
+    budget = _Budget(bounds)
+    return _freeze(_unit(budget.copy(value)))
+
+
+def operator_unit_id(value, *, bounds):
+    """Identify the same logical unit across Worker births and run attempts."""
+    return identity(thaw_json(decode_operator_unit(value, bounds=bounds)))
+
+
+def _stream(value):
+    _fields(value, ('producer_unit_id', 'edge_id', 'output_port',
+                    'target_partition', 'route_epoch'))
+    _digest(value['producer_unit_id'])
+    for name in ('edge_id', 'output_port', 'target_partition'):
+        _id(value[name])
+    _uint(value['route_epoch'])
+    return value
+
+
+def operator_stream_id(value):
+    """Identify a directed logical output stream; grant no route or storage."""
+    if not isinstance(value, Mapping):
+        _fail('stream must be a closed mapping')
+    return identity(['operator-output-stream-v1', _stream(dict(value))])
+
+
+def _ranges(value, budget):
+    result, previous = [], -1
+    for pair in budget.items(value):
+        if type(pair) is not list or len(pair) != 2:
+            _fail('range requires exactly two endpoints')
+        start, end = pair
+        _uint(start); _uint(end)
+        if start >= end or start <= previous:
+            _fail('ranges must be nonempty, ordered, disjoint and coalesced')
+        result.append([start, end])
+        previous = end
+    return result
+
+
+def decode_operator_ranges(value, *, bounds):
+    """Return canonical half-open ranges, rejecting gaps disguised as maxima."""
+    budget = _Budget(bounds)
+    return _freeze(_ranges(budget.copy(value), budget))
+
+
+def _difference(left, right):
+    """Linear interval subtraction over already validated canonical ranges."""
+    result, index = [], 0
+    for start, end in left:
+        while index < len(right) and right[index][1] <= start:
+            index += 1
+        cursor, selected = start, index
+        while selected < len(right) and right[selected][0] < end:
+            low, high = right[selected]
+            if cursor < low:
+                result.append([cursor, min(low, end)])
+            cursor = max(cursor, high)
+            if cursor >= end:
+                break
+            selected += 1
+        if cursor < end:
+            result.append([cursor, end])
+        index = selected
+    return result
+
+
+def operator_ranges_difference(left, right, *, bounds):
+    """Subtract represented inputs from an output selection within one budget.
+
+    The result excludes both completed and saved pending inputs when ``right``
+    is a consumer's represented range. It never enumerates individual rows.
+    """
+    budget = _Budget(bounds)
+    values = budget.copy([left, right])
+    left, right = (_ranges(value, budget) for value in values)
+    result = _difference(left, right)
+    if len(result) > bounds.max_pending_events:
+        _fail('range difference exceeds the metadata budget', 'BUDGET_EXCEEDED')
+    budget.raw(result)
+    return _freeze(result)
+
+
+def operator_ranges_contain(container, selected, *, bounds):
+    """Check exact range containment without treating missing ordinals as done."""
+    return not operator_ranges_difference(selected, container, bounds=bounds)
+
+
+def merge_operator_ranges(values, *, bounds):
+    """Coalesce bounded range descriptions without enumerating their rows."""
+    budget = _Budget(bounds)
+    values = budget.copy(values)
+    pairs = []
+    for pair in budget.items(values):
+        if type(pair) is not list or len(pair) != 2:
+            _fail('range requires exactly two endpoints')
+        start, end = pair
+        _uint(start); _uint(end)
+        if start >= end:
+            _fail('range must be nonempty')
+        pairs.append((start, end))
+    result = []
+    for start, end in sorted(pairs):
+        if result and start <= result[-1][1]:
+            result[-1][1] = max(result[-1][1], end)
+        else:
+            result.append([start, end])
+    budget.raw(result)
+    return _freeze(result)
+
+
+def _origin(value):
+    _fields(value, ('attempt', 'fence', 'work_id', 'allocation_id', 'boot_id',
+                    'assignment_epoch'))
+    _uint(value['attempt'], positive=True)
+    _uint(value['assignment_epoch'], positive=True)
+    for name in ('fence', 'allocation_id', 'boot_id'):
+        _id(value[name])
+    _digest(value['work_id'])
+    return value
+
+
+def _candidate(value):
+    _fields(value, ('schema', 'unit', 'version', 'expected_version', 'origin'))
+    if value['schema'] != CANDIDATE_SCHEMA:
+        _fail('unsupported candidate version', 'INCOMPATIBLE_HISTORY')
+    _unit(value['unit']); _origin(value['origin'])
+    _uint(value['version'], positive=True)
+    _uint(value['expected_version'])
+    if value['version'] <= value['expected_version']:
+        _fail('candidate must advance its exact predecessor')
+    return value
+
+
+def decode_operator_candidate(value, *, bounds):
+    """Detach a candidate binding; no allocation, confirmation or I/O occurs."""
+    return _freeze(_candidate(_Budget(bounds).copy(value)))
+
+
+def operator_candidate_id(value, *, bounds):
+    """Bind a save to one unit, version, predecessor and original execution."""
+    return identity(thaw_json(decode_operator_candidate(value, bounds=bounds)))
+
+
+def _ordered(values, key):
+    keys = [key(value) for value in values]
+    if keys != sorted(set(keys)):
+        _fail('members must have unique canonical identities')
+    return values
+
+
+def _input(value, budget, unit):
+    _fields(value, ('stream', 'input_port', 'represented', 'completed', 'pending'))
+    stream = _stream(value['stream'])
+    _id(value['input_port'])
+    if stream['target_partition'] != unit['partition_id']:
+        _fail('input belongs to another logical partition', 'FENCED')
+    represented, completed, pending = (
+        _ranges(value[name], budget) for name in ('represented', 'completed', 'pending'))
+    if (_difference(completed, represented) or _difference(pending, represented)
+            or _difference(represented, completed) != pending):
+        _fail('represented input must be exactly completed plus pending')
+    value.update(represented=represented, completed=completed, pending=pending)
+    return value
+
+
+def _segment(value, budget):
+    _fields(value, ('segment_id', 'coverage', 'selection', 'material'))
+    _digest(value['segment_id'])
+    coverage = _ranges(value['coverage'], budget)
+    selection = _ranges(value['selection'], budget)
+    if (not coverage or sum(end-start for start, end in coverage)
+            != sum(end-start for start, end in selection)):
+        _fail('segment selection must represent its exact output row count')
+    value['material'] = _ref(value['material'])
+    if value['material']['media_type'] != SEGMENT_MEDIA:
+        _fail('output requires an original typed segment')
+    return value
+
+
+def _output(value, budget, unit_id):
+    _fields(value, ('stream', 'coverage', 'segments'))
+    stream = _stream(value['stream'])
+    if stream['producer_unit_id'] != unit_id:
+        _fail('output belongs to another producer unit', 'FENCED')
+    coverage = _ranges(value['coverage'], budget)
+    segments = [_segment(item, budget) for item in budget.items(value['segments'])]
+    _ordered(segments, lambda item: item['segment_id'])
+    occupied = []
+    for segment in segments:
+        if _difference(segment['coverage'], coverage):
+            _fail('segment lies outside the declared output coverage')
+        occupied.extend(segment['coverage'])
+    occupied.sort()
+    if any(a[1] > b[0] for a, b in zip(occupied, occupied[1:])):
+        _fail('two segments claim the same output ordinal')
+    value.update(coverage=coverage, segments=segments)
+    return value
+
+
+def decode_operator_manifest(value, *, bounds):
+    """Validate one immutable local boundary, not its domain or durability proof.
+
+    ``outputs.coverage`` is cumulative. Its segment list carries newly saved
+    material; confirmation checks that it covers exactly the extension from the
+    previous head. Old output bodies live under the active replay index rather
+    than becoming permanent strong roots of every subsequent manifest.
+    """
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    _fields(value, ('schema', 'candidate', 'inputs', 'outputs', 'state_refs',
+                    'source_cursor', 'completion'))
+    if value['schema'] != MANIFEST_SCHEMA:
+        _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
+    candidate = _candidate(value['candidate'])
+    unit = candidate['unit']
+    unit_id = identity(unit)
+    value['inputs'] = _ordered([_input(item, budget, unit) for item in budget.items(value['inputs'])],
+        lambda item: (operator_stream_id(item['stream']), item['input_port']))
+    value['outputs'] = _ordered([_output(item, budget, unit_id) for item in budget.items(value['outputs'])],
+        lambda item: operator_stream_id(item['stream']))
+    states = value['state_refs']
+    if type(states) is not dict or len(states) > bounds.max_nodes:
+        _fail('state reference set exceeds the node bound', 'BUDGET_EXCEEDED')
+    for key, ref in states.items():
+        _id(key); states[key] = _ref(ref)
+    if unit['scope_kind'] == 'source':
+        from .local_boundary import _cursor
+        if value['inputs'] or value['source_cursor'] is None:
+            _fail('source unit requires its cursor and has no operator inputs')
+        cursor = _cursor(value['source_cursor'], budget)
+        if cursor['split_id'] != unit['scope_id']:
+            _fail('source cursor belongs to another split', 'FENCED')
+        value['source_cursor'] = cursor
+    elif value['source_cursor'] is not None:
+        _fail('only a source unit may supply a source cursor')
+    completion = value['completion']
+    if completion is not None:
+        _fields(completion, ('reason', 'evidence_refs'))
+        if completion['reason'] not in ('input_exhausted', 'demand_satisfied'):
+            _fail('unknown local completion reason')
+        completion['evidence_refs'] = [_ref(ref) for ref in budget.items(completion['evidence_refs'])]
+        if any(item['pending'] for item in value['inputs']):
+            _fail('completed unit cannot retain an unfinished input')
+    budget.raw(value)
+    return _freeze(value)
+
+
+def decode_operator_output(value, *, bounds):
+    """Detach one stream's exact output coverage and bounded material selection."""
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    if type(value) is not dict or type(value.get('stream')) is not dict:
+        _fail('output requires its original stream')
+    _stream(value['stream'])
+    return _freeze(_output(value, budget, value['stream']['producer_unit_id']))
+
+
+def encode_operator_manifest(value, *, bounds):
+    """Encode canonical local state after checking the complete value budget."""
+    return _Budget(bounds).raw(thaw_json(decode_operator_manifest(value, bounds=bounds)))
+
+
+def operator_manifest_roots(value, *, bounds):
+    """Project strong state roots; replay output roots belong to the live index.
+
+    A manifest authenticates output descriptors, but must not pin all previously
+    consumed output bodies forever. Candidates explicitly retain new segments
+    before confirmation; the journal's output index then assumes that custody.
+    """
+    from .dataflow_codec import artifact_reference_from_fields
+    value = decode_operator_manifest(value, bounds=bounds)
+    refs = list(value['state_refs'].values())
+    if value['source_cursor'] is not None:
+        cursor = value['source_cursor']
+        if cursor['lease_ref'] is not None:
+            refs.append(cursor['lease_ref'])
+        refs.extend(cursor['pending_refs'])
+    if value['completion'] is not None:
+        refs.extend(value['completion']['evidence_refs'])
+    return tuple(artifact_reference_from_fields(dict(ref)) for ref in refs)
+
+
+def decode_operator_segment(value, *, bounds):
+    """Validate a bounded position map over an original RecordBlocks body."""
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    _fields(value, ('schema', 'producer_unit_id', 'output_port', 'positions', 'records_ref'))
+    if value['schema'] != SEGMENT_SCHEMA:
+        _fail('unsupported output segment version', 'INCOMPATIBLE_HISTORY')
+    _digest(value['producer_unit_id']); _id(value['output_port'])
+    previous = -1
+    for position in budget.items(value['positions']):
+        _uint(position)
+        if position <= previous or position >= 2**63 - 1:
+            _fail('segment positions must retain original increasing ordinals')
+        previous = position
+    if not value['positions']:
+        _fail('output segment cannot be empty')
+    value['records_ref'] = _ref(value['records_ref'])
+    # Records, their nested payloads and sidecars are validated by 14's
+    # original typed traversal; arbitrary JSON is not a RecordBlocks body.
+    if value['records_ref']['media_type'] != 'application/x-demiflow-terminal-segments.v1':
+        _fail('segment requires its original RecordBlocks index')
+    return _freeze(value)
+
+
+def operator_segment_id(value, *, bounds):
+    """Bind original producer ordinals to the exact immutable record body."""
+    return identity(thaw_json(decode_operator_segment(value, bounds=bounds)))
+
+
+def operator_segment_roots(value, *, bounds):
+    """Return the sole original record index; nested payloads remain typed."""
+    from .dataflow_codec import artifact_reference_from_fields
+    value = decode_operator_segment(value, bounds=bounds)
+    return (artifact_reference_from_fields(dict(value['records_ref'])),)
+
+
+def validate_operator_segment_selection(segment, descriptor, *, bounds):
+    """Prove that body positions selected by a route equal its output coverage."""
+    segment = decode_operator_segment(segment, bounds=bounds)
+    budget = _Budget(bounds)
+    descriptor = _segment(budget.copy(descriptor), budget)
+    positions = segment['positions']
+    if operator_segment_id(segment, bounds=bounds) != descriptor['segment_id']:
+        _fail('segment identity differs from its original positions', 'CORRUPT_ARTIFACT')
+    if any(end > len(positions) for _, end in descriptor['selection']):
+        _fail('output selection exceeds its saved position map', 'CORRUPT_ARTIFACT')
+    pairs = []
+    for start, end in descriptor['selection']:
+        for index in range(start, end):
+            position = positions[index]
+            if pairs and pairs[-1][1] == position:
+                pairs[-1][1] += 1
+            else:
+                pairs.append([position, position + 1])
+    if pairs != descriptor['coverage']:
+        _fail('output selection differs from original producer ordinals', 'CORRUPT_ARTIFACT')
+    return segment
+
+
+def _transition_error(message):
+    _fail('transition: ' + message)
+
+
+def validate_operator_transition(previous, current, *, bounds):
+    """Check exact monotonic local progress and newly materialized output ranges.
+
+    A missing previous version is valid only for an explicit first candidate.
+    Every previously represented input remains represented, including pending
+    calls. A confirmed completed unit is immutable. Return the detached current
+    manifest; do not read another operator, write storage or grant authority.
+    """
+    current = decode_operator_manifest(current, bounds=bounds)
+    candidate = current['candidate']
+    unit = candidate['unit']
+    if previous is None:
+        if candidate['expected_version'] != 0:
+            _transition_error('missing declared predecessor')
+        old_inputs, old_outputs = {}, {}
+    else:
+        previous = decode_operator_manifest(previous, bounds=bounds)
+        if (previous['candidate']['unit'] != unit
+                or previous['candidate']['version'] != candidate['expected_version']):
+            _transition_error('unit or predecessor changed')
+        if previous['completion'] is not None:
+            _transition_error('a completed unit cannot advance again')
+        old_inputs = {(operator_stream_id(item['stream']), item['input_port']): item
+                      for item in previous['inputs']}
+        old_outputs = {operator_stream_id(item['stream']): item for item in previous['outputs']}
+        old_source, source = previous['source_cursor'], current['source_cursor']
+        if old_source is not None and (source['next_sequence'] < old_source['next_sequence']
+                or old_source['end_of_input'] and not source['end_of_input']):
+            _transition_error('source progress regressed')
+    inputs = {(operator_stream_id(item['stream']), item['input_port']): item
+              for item in current['inputs']}
+    outputs = {operator_stream_id(item['stream']): item for item in current['outputs']}
+    if not old_inputs.keys() <= inputs.keys() or not old_outputs.keys() <= outputs.keys():
+        _transition_error('previous stream disappeared without a retirement proof')
+    for key, old in old_inputs.items():
+        new = inputs[key]
+        for field in ('represented', 'completed'):
+            if not operator_ranges_contain(new[field], old[field], bounds=bounds):
+                _transition_error('confirmed input progress regressed')
+    own_id = operator_unit_id(unit, bounds=bounds)
+    if any(item['stream']['producer_unit_id'] == own_id for item in current['inputs']):
+        _transition_error('an operator cannot depend on its own future output')
+    for stream_id, output in outputs.items():
+        old = old_outputs.get(stream_id)
+        coverage = () if old is None else old['coverage']
+        if not operator_ranges_contain(output['coverage'], coverage, bounds=bounds):
+            _transition_error('confirmed output progress regressed')
+        needed = operator_ranges_difference(output['coverage'], coverage, bounds=bounds)
+        supplied = merge_operator_ranges([pair for item in output['segments']
+                                          for pair in item['coverage']], bounds=bounds)
+        if needed != supplied:
+            _transition_error('new output lacks its exact material coverage')
+    completion = current['completion']
+    if completion is not None:
+        if completion['reason'] == 'demand_satisfied' and not completion['evidence_refs']:
+            _transition_error('early completion requires original demand evidence')
+        if (unit['scope_kind'] == 'source' and completion['reason'] == 'input_exhausted'
+                and not current['source_cursor']['end_of_input']):
+            _transition_error('source exhaustion requires its original EOF')
+    return current

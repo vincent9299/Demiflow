@@ -113,6 +113,12 @@ def documents(journal, *, max_document_bytes, bounds):
     from demiflow.execution.seal.plan import _validate_seal_marker
     from demiflow.execution.journal.recovery_generations import state_refs
     after, count = '', 0
+    from demiflow.execution.journal.operator_checkpoints import roots as operator_roots
+    for root in operator_roots(journal, max_document_bytes=limit):
+        count += 1
+        if count > _MAXIMUM:
+            raise UnprovenGC('Local checkpoint roots exceed the original artifact count')
+        yield root
     from .artifact_domains import SCHEMA as DOMAIN_SCHEMA, validate as domain_fact, MAX_BYTES as DOMAIN_BYTES
     while True:
         with journal._connection() as db:
