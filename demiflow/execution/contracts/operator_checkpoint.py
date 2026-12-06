@@ -189,6 +189,12 @@ def _origin(value):
     return value
 
 
+def decode_operator_origin(value, *, bounds):
+    """Detach an original work/birth binding without creating a save version."""
+    budget = _Budget(bounds)
+    return _freeze(_origin(budget.copy(value)))
+
+
 def _candidate(value):
     _fields(value, ('schema', 'unit', 'version', 'expected_version', 'origin'))
     if value['schema'] != CANDIDATE_SCHEMA:

@@ -12,6 +12,7 @@ from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import (
     MANIFEST_MEDIA, decode_operator_candidate, decode_operator_manifest,
+    decode_operator_unit, decode_operator_origin,
     encode_operator_manifest, operator_candidate_id, operator_ranges_contain,
     operator_stream_id, operator_unit_id, validate_operator_transition,
 )
@@ -192,6 +193,36 @@ class OperatorCheckpointJournal:
                 or binding.get('kernel_scope_authority', {}).get('stage_id') != stage_id):
             _fail('candidate lost its original Worker work authorization')
 
+    def declare(self, unit, *, origin, work):
+        """Record one original logical unit before dispatch, without a snapshot.
+
+        This is sealed initial membership, not version zero or a confirmed
+        empty image. A consumer may save first; confirmation still requires
+        its producer's actual durable output coverage. Repeated dispatch keeps
+        the same head and issued counter, including after a Worker change.
+        """
+        unit = decode_operator_unit(unit, bounds=self.bounds)
+        origin = decode_operator_origin(origin, bounds=self.bounds)
+        unit_id = operator_unit_id(unit, bounds=self.bounds)
+        stage_id = self._unit_work(unit, work)
+        if origin['work_id'] != work.work_id:
+            _fail('unit declaration names another original work')
+        raw = document(thaw_json(unit)).decode()
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            self._origin(db, dict(unit=unit, origin=origin), stage_id)
+            row = _row(db, unit_id)
+            if row is not None:
+                if row['unit'] != raw or row['stage_id'] != stage_id:
+                    _fail('declared unit changed its original identity')
+                return unit_id
+            size = _size(raw, stage_id)
+            self._charge(db, size=size, units=1)
+            db.execute('INSERT INTO runtime_operator_checkpoints '
+                '(unit_id,action_id,unit,stage_id,issued_version,status,metadata_bytes) '
+                "VALUES (?,?,?,?,0,'idle',?)", (unit_id, self.action_id, raw, stage_id, size))
+        return unit_id
+
     def register(self, candidate, *, work):
         """Admit one immutable save; retries cannot replace another in-flight save."""
         candidate = decode_operator_candidate(candidate, bounds=self.bounds)
@@ -216,7 +247,7 @@ class OperatorCheckpointJournal:
                 _fail('candidate did not name the current predecessor')
             if row is not None and row['status'] != 'idle':
                 _fail('another candidate still owns this unit', 'CAPACITY_PENDING')
-            if row is not None and json.loads(row['head'])['completion'] is not None:
+            if row is not None and row['head'] is not None and json.loads(row['head'])['completion'] is not None:
                 _fail('completed unit is immutable')
             added = _size(raw) + (0 if row is not None else _size(unit_raw, stage_id))
             self._charge(db, size=added, units=int(row is None))

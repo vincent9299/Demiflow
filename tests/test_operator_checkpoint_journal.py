@@ -24,7 +24,7 @@ from test_checkpoint_plan_storage import prepared, pure, root_for
 from test_runtime_v3_d import make_record
 
 
-def participants(execution):
+def participants(execution, *, declare_only=False):
     """Register actual driver work authority without launching business code."""
     ledger = OperatorCheckpointJournal(execution._action.context.journal,
         execution._action.context.fence, execution._action.action_id)
@@ -56,7 +56,10 @@ def participants(execution):
         candidate = dict(schema=CANDIDATE_SCHEMA, unit=unit, version=1, expected_version=0,
             origin=dict(attempt=execution._action.context.attempt, fence=ledger.fence,
                 work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=1))
-        ledger.register(candidate, work=work)
+        if declare_only:
+            ledger.declare(unit, origin=candidate['origin'], work=work)
+        else:
+            ledger.register(candidate, work=work)
         result[node.kind] = (candidate, work)
     return ledger, result
 
@@ -169,6 +172,35 @@ def test_wrong_origin_conflicting_candidate_and_unretained_bytes_cannot_confirm(
             ledger.confirm(operator_candidate_id(candidate, bounds=execution._bounds))
         with pytest.raises(DataflowError, match='cannot join a global cut'):
             ledger.journal.register_checkpoint_storage(ledger.fence, binding=root_for(execution, 'forbidden'), bounds=execution._bounds)
+
+
+def test_consumer_can_save_before_producer_registers_its_first_candidate(tmp_path):
+    with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, members = participants(execution, declare_only=True)
+        a, awork = members['source']
+        b, bwork = members['transform']
+        bounds = execution._bounds
+        aid = operator_unit_id(a['unit'], bounds=bounds)
+        assert ledger.head(aid) is None
+        ledger.declare(a['unit'], origin=a['origin'], work=awork)
+        bad = dict(a['origin'], boot_id='another-physical-worker')
+        with pytest.raises(DataflowError, match='authorization'):
+            ledger.declare(a['unit'], origin=bad, work=awork)
+        emitted, port, _, _ = output(execution, a, [0, 1])
+        ledger.register(b, work=bwork)
+        incoming = dict(stream=emitted['stream'], input_port=port, represented=[[0, 2]],
+            completed=[[0, 2]], pending=[])
+        bid, _, _ = persist(execution, ledger, saved_value(b, inputs=[incoming]))
+        assert not ledger.confirm(bid)
+        assert ledger.head(aid) is None  # Declaration cannot confirm even an empty prefix.
+        ledger.register(a, work=awork)
+        saved, _, _ = persist(execution, ledger, saved_value(a, outputs=[emitted], cursor=cursor(a, 2)))
+        assert ledger.confirm(saved)
+        ledger.finish(saved)
+        ledger.declare(a['unit'], origin=a['origin'], work=awork)
+        assert ledger.head(aid)['candidate']['version'] == 1
+        assert ledger.confirm(bid)
+        ledger.finish(bid)
 
 
 def test_replaced_head_and_cleanup_retry_keep_new_state_pinned(tmp_path, monkeypatch):
