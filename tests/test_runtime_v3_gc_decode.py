@@ -12,6 +12,7 @@ from demiflow.execution.contracts.errors import UnprovenGC
 def trace(*, memory=1024 * 1024, depth=64):
     value = object.__new__(_Trace)
     value.bounds = SimpleNamespace(max_resident_bytes=memory, max_depth=depth)
+    value.workspace_bytes = memory
     calls = []
     value.check = lambda: calls.append(True)
     return value, calls

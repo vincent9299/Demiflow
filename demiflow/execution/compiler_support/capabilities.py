@@ -4,10 +4,24 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
+                                    output_rows=16, output_segments=8):
+    """Read complete original state/format owner limits without running them."""
+    from demiflow.execution.worker.operator_plan import operator_checkpoint_limits
+    return operator_checkpoint_limits(graph, stages=stages, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds, output_rows=output_rows, output_segments=output_segments)
+
+
 def operator_checkpoint_stage_memory(units):
     """Read 09's sum of live unit owners and its one physical Saver peak."""
     from demiflow.execution.worker.operator_budget import operator_stage_memory
     return operator_stage_memory(units)
+
+
+def operator_checkpoint_verification_memory(unit_limits, *, bounds):
+    """Read 13's immutable verification peak for the original serial O lane."""
+    from demiflow.execution.checkpoint.operator_validation import operator_verification_memory
+    return operator_verification_memory(unit_limits, bounds=bounds)
 
 
 def closed_range_record_bounds(snapshot, *, bounds, policy):

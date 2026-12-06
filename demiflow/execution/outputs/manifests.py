@@ -22,6 +22,28 @@ _COMBINED_FIELDS = {'schema', 'kind', 'action_id', 'sink_id', 'partitions', 'tot
 _PART_FIELDS = {'partition_id', 'rows', 'bytes', 'data_ref', 'block_partition'}
 
 
+def work_manifest_format_bound(*, bounds, partitions, columns_bytes, columns_nodes):
+    """Compose the closed v4 terminal metadata with its input owner's limits.
+
+    Each typed reference needs at most 8192 encoded bytes, including longest
+    legal key/media escaping. The envelope has one schema reference and the
+    original work/chunk identities; each partition adds one data reference,
+    a block tag and int63 totals. Bodies and forest indexes are separate 14
+    owners. Column limits must describe the complete original schema, never
+    a sample row or the current observed number of columns.
+    """
+    from ..contracts.completion_bounds import control_value_format_bound
+    if (type(partitions) is not int or not 0 < partitions <= bounds.max_partitions
+            or type(columns_bytes) is not int or not 0 <= columns_bytes <= bounds.max_control_bytes
+            or type(columns_nodes) is not int or not 0 <= columns_nodes <= 65536):
+        raise DataflowError('INVALID_CONTRACT', 'Terminal format requires complete original partition and column limits')
+    proof = control_value_format_bound(encoded_bytes=16384 + 10240 * partitions + columns_bytes,
+        nodes=64 + 32 * partitions + columns_nodes)
+    if proof is None or proof.encoded_bytes > bounds.max_control_bytes:
+        return None
+    return proof
+
+
 def _fail(message):
     raise DataflowError('INVALID_CONTRACT', message)
 

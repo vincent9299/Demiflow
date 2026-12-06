@@ -329,7 +329,7 @@ def _chunk_context(journal, ref, allocation_scope_id, bounds, *, worker):
 
 
 def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bounds,
-           pending_commit_id, binding, role):
+           pending_commit_id, binding, role, workspace_bytes=None):
     from demiflow.execution.storage.gc import _Trace, _TraceBudget, UnprovenGC, hold_artifact_versions
     from .chunk_custody import complete as complete_chunk
     journal._artifact_ref_key(ref)
@@ -366,7 +366,7 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
     maximum = min(MAXIMUM, limits['max_artifacts'])
     deadline = time.monotonic() + min(bounds.timeout_ms / 1000, limits['timeout_s'])
     context = _chunk_context(journal, ref, allocation_scope_id, bounds, worker=binding is not None)
-    trace = _Trace(journal, bounds, deadline=deadline, typed_roots=True)
+    trace = _Trace(journal, bounds, deadline=deadline, typed_roots=True, workspace_bytes=workspace_bytes)
     try:
         # A registering retry must reuse exactly its original dependency choices.
         original_dependencies = json.loads(prior[6]) if prior is not None else None

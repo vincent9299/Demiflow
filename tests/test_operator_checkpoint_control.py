@@ -51,6 +51,41 @@ def request(candidate, *, sequence=1, phase='confirm', **extra):
     return make_event(candidate, payload=value)
 
 
+def test_original_verification_workspace_refuses_oversize_before_recording_saved_head(tmp_path):
+    from dataclasses import asdict
+    from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
+    with prepared(tmp_path, data.range(1)) as (execution, _):
+        ledger = OperatorCheckpointJournal(execution._action.context.journal,
+            execution._action.context.fence, execution._action.action_id)
+        ledger.activate()
+        _, members = participants(execution)
+        candidate, work = members['source']
+        ledger.register(candidate, work=work)
+        value = saved_value(candidate, cursor=cursor(candidate, 0))
+        raw = encode_operator_manifest(value, bounds=execution._bounds)
+        reference = execution._store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+        event = request(candidate, phase='saved', manifest_ref=asdict(reference))
+        held = []
+        @contextmanager
+        def workspace(size):
+            held.append(size)
+            try:
+                yield size
+            finally:
+                held.pop()
+        small = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
+            workspace_bytes=1024, deadline=None)
+        with pytest.raises(DataflowError, match='workspace|resident budget'):
+            small.dispatch(event.payload, workspace=workspace)
+        assert not held and ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds)) is None
+        ledger.require_current_candidate(candidate)
+        adequate = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
+            workspace_bytes=1 << 20, deadline=None)
+        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'saved'
+        assert adequate.dispatch(request(candidate, sequence=2).payload, workspace=workspace)['status'] == 'confirmed'
+        assert not held and thaw_json(ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds))) == value
+
+
 def test_control_wire_is_closed_versioned_and_bound_to_original_work():
     bounds = make_bounds()
     candidate = sample_candidate()
@@ -180,11 +215,11 @@ def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver
         units.add(local)
         verification_started, release_verification = threading.Event(), threading.Event()
         original_saved = control._saved
-        def slow_verification(*args):
+        def slow_verification(*args, **kwargs):
             assert closed and not units.saver.busy
             verification_started.set()
             assert release_verification.wait(5)
-            return original_saved(*args)
+            return original_saved(*args, **kwargs)
         monkeypatch.setattr(control, '_saved', slow_verification)
         def pump():
             for event in mailbox.drain(max_events=4):

@@ -178,6 +178,14 @@ def test_sealed_kernel_snapshot_restores_original_input_membership_and_output_co
         record, ordinal = next(iter(OperatorReplay(upstream['segments'][0], stream=upstream['stream'],
             represented=[], store=original, bounds=bounds)))
         node = next(node for node in execution._graph.nodes if node.occurrence_id == candidate['unit']['occurrence_id'])
+        from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+        from demiflow.execution.worker.checkpoint_budget import checkpoint_row_format_bound
+        frame, body, codec, _ = checkpoint_row_format_bound(execution._graph,
+            exchanges=execution._physical.exchanges, sources=execution._physical.sources,
+            splits=execution._physical.splits, policy=execution._physical.policy, bounds=bounds)
+        image_memory = operator_image_memory(node.kernel, occurrence_id=node.occurrence_id,
+            partition_id=work.partition_id, bounds=bounds, record_bytes=frame, record_memory_bytes=body + codec)
+        assert image_memory is not None and image_memory.pending_inputs == 0
         svc = bound_services(store=original, bounds=bounds)
         svc.work, svc.assignment_epoch = work, 1
         svc.assignment = client._root._grant_assignment
@@ -203,11 +211,21 @@ def test_sealed_kernel_snapshot_restores_original_input_membership_and_output_co
                 metrics=dict(rows_input=1, rows_output=1), finished=False, closed_inputs=[],
                 closed_outputs=[], emitted_eoi=[], finished_ports=[], input_eoi=[], input_drained=[])
         saver = OperatorSnapshot(unit, store=original, workspace=workspace, runtime=runtime,
-            metadata_bytes=256 << 10, image_bytes=1 << 20, image_workspace=4 << 20)
+            metadata_bytes=256 << 10, image_bytes=image_memory.image_bytes,
+            image_workspace=image_memory.workspace_bytes)
         controls.add(slot)
         restored = None
         try:
             kernel.start()
+            with pytest.raises(DataflowError, match='capture subwindow'):
+                kernel.snapshot(capture_bytes=1, capture_workspace=image_memory.workspace_bytes)
+            with pytest.raises(DataflowError, match='capture subwindow'):
+                kernel.snapshot(capture_bytes=image_memory.image_bytes, capture_workspace=1)
+            admitted = []
+            image = kernel.snapshot(capture_bytes=image_memory.image_bytes,
+                capture_workspace=image_memory.workspace_bytes, capture_admit=admitted.append)
+            assert len(image) <= image_memory.image_bytes and admitted
+            assert max(admitted) <= image_memory.workspace_bytes
             with slot.mutation():
                 admission = progress.begin(upstream['stream'], port, ordinal)
                 emitted = list(kernel.push(port, record, input_token=admission.token))

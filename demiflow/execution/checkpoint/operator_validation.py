@@ -10,9 +10,46 @@ from demiflow.execution.contracts.operator_checkpoint import (
     operator_segment_id, validate_operator_transition, validate_operator_segment_selection,
 )
 from demiflow.execution.storage.streams import read_document
+from contextlib import nullcontext
 
 
-def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None):
+def _hold(workspace, value):
+    return nullcontext(value) if workspace is None else workspace.holding(value)
+
+
+def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None):
+    raw = read_document(reference, store, bounds, _maximum=maximum,
+        resident_bytes=None if workspace is None else workspace.capacity)
+    if workspace is not None:
+        from ..contracts.record_codec import raw_workspace
+        # Closed decoders detach/freeze the same metadata. Admit the six
+        # parse/validation/copy owners before constructing any of those trees.
+        workspace.admit(6 * raw_workspace(raw, typed=False))
+    return decoder(raw, bounds=bounds)
+
+
+def operator_verification_memory(unit_limits, *, bounds):
+    """Compose the original serial verifier's complete immutable material peak.
+
+    The current and previous heads may coexist while runtime/terminal prefixes
+    are compared. Each side retains its complete manifest, candidate/closure
+    descriptions and one segment/index/Record decoding peak. The original unit
+    capture/save/spool/control declarations already include their format's
+    copying peaks. Conservatively retain both sides rather than discounting
+    shared images or native bodies. The original operation lane admits this
+    maximum once; it is not a per-unit Driver allocation.
+    """
+    if not unit_limits:
+        raise DataflowError('INVALID_CONTRACT', 'Operator verification requires original unit declarations')
+    peak = max(2 * sum(value[name] for name in (
+        'capture_bytes', 'save_bytes', 'spool_metadata_bytes', 'control_bytes'))
+        for value in unit_limits.values())
+    if type(peak) is not int or not 0 < peak <= bounds.max_resident_bytes:
+        return None
+    return peak
+
+
+def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None, workspace=None):
     """Read an immutable head and prove each new segment's exact selection.
 
     The caller retains the typed material closures before using this result in
@@ -20,8 +57,17 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
     """
     if reference.media_type != MANIFEST_MEDIA:
         raise DataflowError('INVALID_CONTRACT', 'Local confirmation requires its typed manifest')
-    value = decode_operator_manifest(read_document(reference, store, bounds), bounds=bounds)
+    value = _read_value(reference, store=store, bounds=bounds, decoder=decode_operator_manifest, workspace=workspace)
+    with _hold(workspace, value):
+        _validate_saved_operator_material(value, store=store, bounds=bounds, unit_spec=unit_spec,
+            node=node, workspace=workspace)
+    return value
+
+
+def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace):
     if unit_spec is not None:
+        from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
+        validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])
         adapter = unit_spec['state_adapter']
         required = {'runtime'} | ({adapter} if adapter in ('kernel', 'terminal') else set())
         if set(value['state_refs']) != required:
@@ -31,46 +77,50 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
             image = value['state_refs']['kernel']
             if image['media_type'] != IMAGE_MEDIA_TYPE or image['size_bytes'] > unit_spec['limits']['image_bytes']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator state exceeds its sealed image format or limit')
-    runtime = _runtime(value, store=store, bounds=bounds)
+    runtime = _runtime(value, store=store, bounds=bounds, workspace=workspace)
     if (unit_spec is not None and unit_spec['state_adapter'] == 'source'
             and (runtime is None or 'source_window_usage' not in runtime)):
         raise DataflowError('FENCED', 'Sealed source checkpoint omits its original stopped grant use')
     if runtime is not None:
         from ..contracts.operator_runtime import validate_operator_runtime_head
         validate_operator_runtime_head(runtime, value, bounds=bounds)
-    terminal = _terminal(value, store=store, bounds=bounds)
+    with _hold(workspace, runtime):
+        terminal = _terminal(value, store=store, bounds=bounds, workspace=workspace)
     if terminal is not None:
         if (runtime is None or terminal['rows'] != runtime['metrics']['rows_output']
                 or node is not None and (node.kind != 'terminal' or terminal['sink_id'] !=
                     node.kernel.configuration.get('sink_id', node.kernel.kind))
                 or unit_spec is not None and terminal['stage_id'] != unit_spec['stage_id']):
             raise DataflowError('FENCED', 'Terminal state differs from its original runner or sealed sink')
+    del terminal, runtime
     # Keep only the current segment's bounded position map live. Multiple
     # routes may share a segment body; their selections stay independently exact.
     for output in value['outputs']:
         for descriptor in output['segments']:
             reference = ArtifactRef(**descriptor['material'])
-            segment = decode_operator_segment(read_document(reference, store, bounds), bounds=bounds)
+            segment = _read_value(reference, store=store, bounds=bounds,
+                decoder=decode_operator_segment, workspace=workspace)
             if (operator_segment_id(segment, bounds=bounds) != descriptor['segment_id']
                     or segment['producer_unit_id'] != output['stream']['producer_unit_id']
                     or segment['output_port'] != output['stream']['output_port']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
             validate_operator_segment_selection(segment, descriptor, bounds=bounds)
             from demiflow.execution.storage.operator_records import OperatorRecords
-            records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds, verify=False)
-            count = 0
-            try:
-                for record in records:
-                    count += 1
-                    del record
-            finally:
-                records.close()
+            with _hold(workspace, segment):
+                records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds, verify=False,
+                    frame_call=None if workspace is None else workspace.frame_call)
+                count = 0
+                try:
+                    for record in records:
+                        count += 1
+                        del record
+                finally:
+                    records.close()
             if count != len(segment['positions']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
-    return value
 
 
-def _runtime(manifest, *, store, bounds):
+def _runtime(manifest, *, store, bounds, workspace=None):
     from ..contracts.operator_runtime import MEDIA, decode_operator_runtime
     raw = manifest['state_refs'].get('runtime')
     if raw is None:
@@ -78,10 +128,10 @@ def _runtime(manifest, *, store, bounds):
     reference = ArtifactRef(**raw)
     if reference.media_type != MEDIA:
         raise DataflowError('CORRUPT_ARTIFACT', 'Operator runtime state requires its original typed carrier')
-    return decode_operator_runtime(read_document(reference, store, bounds), bounds=bounds)
+    return _read_value(reference, store=store, bounds=bounds, decoder=decode_operator_runtime, workspace=workspace)
 
 
-def saved_source_window_usage(manifest, *, store, bounds):
+def saved_source_window_usage(manifest, *, store, bounds, workspace=None):
     """Read exact stopped grants from original source material, without refund.
 
     Only 13 calls 07 after validating this immutable candidate. Missing fields
@@ -89,14 +139,14 @@ def saved_source_window_usage(manifest, *, store, bounds):
     """
     if manifest['candidate']['unit']['scope_kind'] != 'source':
         return None
-    runtime = _runtime(manifest, store=store, bounds=bounds)
+    runtime = _runtime(manifest, store=store, bounds=bounds, workspace=workspace)
     if runtime is None or 'source_window_usage' not in runtime:
         return None
     from ..contracts.execution_shares import decode_source_window_usage
     return decode_source_window_usage(thaw_json(runtime['source_window_usage']), bounds=bounds)
 
 
-def _terminal(manifest, *, store, bounds):
+def _terminal(manifest, *, store, bounds, workspace=None):
     from ..outputs.manifests import MANIFEST_MEDIA, validate_work_shape
     from ..contracts.record_codec import decode_metadata
     raw = manifest['state_refs'].get('terminal')
@@ -105,8 +155,10 @@ def _terminal(manifest, *, store, bounds):
     reference = ArtifactRef(**raw)
     if reference.media_type != MANIFEST_MEDIA:
         raise DataflowError('CORRUPT_ARTIFACT', 'Terminal state requires its original typed work manifest')
-    raw = read_document(reference, store, bounds, _maximum=bounds.max_control_bytes)
-    value = validate_work_shape(decode_metadata(raw, bounds), bounds=bounds)
+    def decode(raw, *, bounds):
+        return validate_work_shape(decode_metadata(raw, bounds), bounds=bounds)
+    value = _read_value(reference, store=store, bounds=bounds, decoder=decode,
+        workspace=workspace, maximum=bounds.max_control_bytes)
     unit, origin = manifest['candidate']['unit'], manifest['candidate']['origin']
     if (unit['scope_kind'] == 'source' or value['work_id'] != origin['work_id']
             or value['action_id'] != unit['action_id'] or value['partition_id'] != unit['partition_id']
@@ -115,17 +167,20 @@ def _terminal(manifest, *, store, bounds):
     return value
 
 
-def validate_saved_operator_runtime_transition(previous, current, *, store, bounds):
+def validate_saved_operator_runtime_transition(previous, current, *, store, bounds, workspace=None):
     """Read original immutable runner states outside the confirmation transaction."""
     from ..contracts.operator_runtime import validate_operator_runtime_head
-    old = None if previous is None else _runtime(previous, store=store, bounds=bounds)
-    new = _runtime(current, store=store, bounds=bounds)
+    old = None if previous is None else _runtime(previous, store=store, bounds=bounds, workspace=workspace)
+    with _hold(workspace, old):
+        new = _runtime(current, store=store, bounds=bounds, workspace=workspace)
     if previous is not None and (old is None) != (new is None):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Operator runtime protocol changed between local versions')
     if new is not None:
         validate_operator_runtime_head(new, current, bounds=bounds, previous=old)
-    old_terminal = None if previous is None else _terminal(previous, store=store, bounds=bounds)
-    new_terminal = _terminal(current, store=store, bounds=bounds)
+    del old, new
+    old_terminal = None if previous is None else _terminal(previous, store=store, bounds=bounds, workspace=workspace)
+    with _hold(workspace, old_terminal):
+        new_terminal = _terminal(current, store=store, bounds=bounds, workspace=workspace)
     if previous is not None and (old_terminal is None) != (new_terminal is None):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Terminal state adapter changed between local versions')
     if old_terminal is not None:
@@ -141,4 +196,5 @@ def validate_saved_operator_runtime_transition(previous, current, *, store, boun
             after = parts.get(before['partition_id'])
             if after is None or before['block_partition'] != after['block_partition']:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Terminal continuation dropped its confirmed block layout')
-            verify_prefix(before, after, store=store, bounds=bounds, schema_ref=new_terminal['schema_ref'])
+            with _hold(workspace, (old_terminal, new_terminal)):
+                verify_prefix(before, after, store=store, bounds=bounds, schema_ref=new_terminal['schema_ref'])

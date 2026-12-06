@@ -34,8 +34,8 @@ class OperatorCheckpointControl:
         if (ledger.journal is not action.context.journal or ledger.action_id != action.action_id
                 or ledger.fence != action.context.fence
                 or type(workspace_bytes) is not int or not 0 < workspace_bytes <= ledger.bounds.max_resident_bytes
-                or type(deadline) not in (int, float) or not math.isfinite(deadline)
-                or deadline <= time.monotonic()):
+                or deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                    or deadline <= time.monotonic())):
             raise DataflowError('FENCED', 'Operator control requires its original action, workspace and deadline')
         self.action, self.ledger, self.store = action, ledger, store
         self.bounds = ledger.bounds
@@ -48,14 +48,19 @@ class OperatorCheckpointControl:
 
     def dispatch(self, request, *, workspace):
         """Handle one authenticated request; confirm only its direct inputs."""
-        if time.monotonic() >= self.deadline:
+        deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+        if self.deadline is not None:
+            deadline = min(deadline, self.deadline)
+        if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Operator control reached its original action deadline')
         request = decode_operator_checkpoint_control(request, bounds=self.bounds)
         candidate = request['candidate']
         if candidate['unit']['action_id'] != self.action.action_id:
             raise DataflowError('FENCED', 'Operator control belongs to another action')
         candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
-        with workspace(self.workspace_bytes):
+        from .operator_workspace import OperatorVerificationWorkspace
+        with workspace(self.workspace_bytes), OperatorVerificationWorkspace(capacity=self.workspace_bytes,
+                bounds=self.bounds, deadline=deadline).scope() as verification:
             if request['phase'] == 'register':
                 work = decode_wire(request['work_wire'].encode(), type_name='PartitionWork', bounds=self.bounds)
                 self.ledger.register(candidate, work=work)
@@ -67,7 +72,7 @@ class OperatorCheckpointControl:
                 self._seal_source_usage(candidate, uses, confirmed=False, source_done=request['source_done'])
                 status = 'captured'
             elif request['phase'] == 'saved':
-                self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']))
+                self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']), workspace=verification)
                 status = 'saved'
             else:
                 confirmed = self.ledger.confirm(candidate_id)
@@ -76,21 +81,28 @@ class OperatorCheckpointControl:
                         head = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
                         if head is None or head['candidate'] != candidate:
                             raise DataflowError('FENCED', 'Operator confirmation changed its original source coverage')
-                        self._source_usage(head, confirmed=True)
+                        with verification.holding(head):
+                            self._source_usage(head, confirmed=True, workspace=verification)
                     self.ledger.finish(candidate_id)
                 status = 'confirmed' if confirmed else 'waiting'
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
 
-    def _saved(self, candidate, candidate_id, reference):
+    def _saved(self, candidate, candidate_id, reference, *, workspace):
         specification = self.ledger.physical.operator_checkpoint
         occurrence = candidate['unit']['occurrence_id']
         value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,
             unit_spec=None if specification is None else specification['units'][occurrence],
-            node=self.ledger.nodes[occurrence])
+            node=self.ledger.nodes[occurrence], workspace=workspace)
         if value['candidate'] != candidate:
             raise DataflowError('FENCED', 'Saved operator material changed its original candidate')
-        previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
-        validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds)
+        with workspace.holding(value):
+            previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
+            with workspace.holding(previous):
+                validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds,
+                    workspace=workspace)
+            self._accept_saved(value, candidate_id, reference, workspace=workspace)
+
+    def _accept_saved(self, value, candidate_id, reference, *, workspace):
         # The head owns state, while these independent roots own only the new
         # output deltas. Do not pin the cumulative output history under a head.
         roots = {document(asdict(reference)).decode(): reference}
@@ -99,16 +111,19 @@ class OperatorCheckpointControl:
                 raw = document(thaw_json(part['material'])).decode()
                 roots[raw] = ArtifactRef(**part['material'])
         closures = {}
-        for raw, root in roots.items():
-            operation = identity(['operator-save-root-v1', candidate_id, raw])
-            self.ledger.journal.retain_artifact_closure(self.ledger.fence, root, owner=candidate_id,
-                operation_id=operation, bounds=self.bounds)
-            closures[raw] = operation
-        self._source_usage(value, confirmed=False)
-        self.ledger.saved(value, reference=reference, closures=closures)
+        with workspace.holding(roots):
+            for raw, root in roots.items():
+                operation = identity(['operator-save-root-v1', candidate_id, raw])
+                self.ledger.journal.retain_artifact_closure(self.ledger.fence, root, owner=candidate_id,
+                    operation_id=operation, bounds=self.bounds,
+                    workspace_bytes=workspace.capacity - workspace.retained)
+                closures[raw] = operation
+            with workspace.holding(closures):
+                self._source_usage(value, confirmed=False, workspace=workspace)
+                self.ledger.saved(value, reference=reference, closures=closures)
 
-    def _source_usage(self, manifest, *, confirmed):
-        uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds)
+    def _source_usage(self, manifest, *, confirmed, workspace):
+        uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds, workspace=workspace)
         if uses is None:
             return
         self._seal_source_usage(manifest['candidate'], uses, confirmed=confirmed,

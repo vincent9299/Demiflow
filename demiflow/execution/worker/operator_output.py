@@ -24,7 +24,7 @@ class OperatorOutputBuffer:
     """
 
     def __init__(self, *, unit_id, bounds, memory_bytes, max_rows, frame_call,
-                 workspace=None, next_positions=None):
+                 workspace=None, next_positions=None, limits=None):
         from ..contracts.local_boundary import _digest, _id, _uint
         _digest(unit_id)
         if (type(memory_bytes) is not int or not 1024 <= memory_bytes <= bounds.max_resident_bytes
@@ -37,6 +37,7 @@ class OperatorOutputBuffer:
             _id(port); _uint(position)
         self.unit_id, self.bounds, self.memory_bytes, self.max_rows = unit_id, bounds, memory_bytes, max_rows
         self.frame_call, self.workspace = frame_call, workspace
+        self.limits = limits
         self.next_positions = positions
         self.rows, self.streams = [], {}
         self.holding = _SpoolHolding(bounds, workspace)
@@ -73,7 +74,8 @@ class OperatorOutputBuffer:
         if position >= 2**63 - 1 or port not in self.next_positions and len(self.next_positions) >= self.bounds.max_nodes:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator output position table exhausted')
         new_streams = {key: value for key, value in detached.items() if key not in self.streams}
-        if len(self.streams) + len(new_streams) > self.bounds.max_pending_events:
+        maximum = self.bounds.max_pending_events if self.limits is None else self.limits['output_streams']
+        if len(self.streams) + len(new_streams) > maximum:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator route table exceeds its original bound')
         metadata = self.metadata + 256 + 96 * len(detached) + metadata_bytes(new_streams)
         size, update = self.holding.prepare(record)
@@ -205,8 +207,12 @@ class OperatorOutputSpool:
         peak = 4096 + 6 * json_memory((self.outputs, delta), maximum=self.metadata_bytes)
         if peak > self.metadata_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Saved output descriptors exceed their admitted original workspace')
-        self.outputs = merge_operator_output_deltas(self.outputs, delta,
+        merged = merge_operator_output_deltas(self.outputs, delta,
             unit_id=self.buffer.unit_id, bounds=self.buffer.bounds)
+        if self.buffer.limits is not None:
+            from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
+            validate_operator_output_limits(merged, limits=self.buffer.limits)
+        self.outputs = merged
 
     def accept_checkpoint(self, captured):
         """Move exact staged descriptors into an already admitted final capture.

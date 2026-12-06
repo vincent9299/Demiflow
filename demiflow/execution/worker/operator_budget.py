@@ -12,7 +12,8 @@ from ..contracts.operator_checkpoint import operator_input_progress_bound
 def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
-                         work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False):
+                         work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
+                         state_capture_bytes=0, state_save_bytes=0):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -26,7 +27,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     """
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
               output_ranges, output_segments, cursor_nodes)
-    sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes)
+    sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes,
+             state_capture_bytes, state_save_bytes)
     if (type(source_window) is not bool
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
@@ -77,15 +79,22 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     snapshot = 4096 + 2 * coverage.peak_bytes
     spool_bytes = 4096 + 2 * spool.peak_bytes
     # Fixed output route dictionaries coexist with per-row route selections.
-    output = 4096 + output_rows * (row_bytes + 256 + 96 * output_streams) + 4096 * output_streams
-    capture = 4096 + output + image_bytes + metadata.peak_bytes
-    save = 4096 + row_codec_bytes + metadata.peak_bytes
+    output = 4096 + (output_rows * (row_bytes + 256 + 96 * output_streams)
+        + 4096 * output_streams if output_streams else 0)
+    # Fused delivery holders can outlive this producer's output capture. The
+    # original graph continuation admits their actual business occupancy;
+    # reserve its complete bounded FIFO beside the independent output buffer.
+    # Do not depend on Record/native alias discounts for this passive proof.
+    handoff = 4096 + output_streams * (2048 + output_rows * (row_bytes + 4096))
+    capture = 4096 + output + image_bytes + metadata.peak_bytes + state_capture_bytes
+    save = 4096 + max(row_codec_bytes, state_save_bytes) + metadata.peak_bytes
     result = dict(input_streams=input_streams, input_ranges=input_ranges, pending_inputs=pending_inputs,
         output_streams=output_streams, output_rows=output_rows, output_ranges=output_ranges,
         output_segments=output_segments, progress_bytes=progress.peak_bytes,
         work_wire_bytes=work_wire_bytes, control_bytes=control_bytes,
         source_window_bytes=0 if source is None else 4096 + source.peak_bytes,
-        output_bytes=output, snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
+        output_bytes=output, handoff_bytes=handoff,
+        snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
         image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
         capture_bytes=capture, save_bytes=save)
     if any(value > bounds.max_resident_bytes for key, value in result.items() if key.endswith('_bytes')):
@@ -93,11 +102,38 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     return result
 
 
+def terminal_snapshot_memory(*, bounds, partitions, columns_bytes, columns_nodes):
+    """Keep the full frozen forest and original v4 manifest codec beside it.
+
+    This is one terminal's state, not a share of the state limit divided by
+    other operators. The declared forest count and column grammar come from
+    the original input/layout owners; unknown formats have no proof.
+    """
+    from dataclasses import replace
+    from ..outputs.manifests import work_manifest_format_bound
+    from ..storage.block_capture import forest_seal_storage_bound
+    from .checkpoint_budget import CheckpointMemory
+    manifest = work_manifest_format_bound(bounds=bounds, partitions=partitions,
+        columns_bytes=columns_bytes, columns_nodes=columns_nodes)
+    if manifest is None:
+        return None
+    # One already prepared reference may coexist with the frozen forest.
+    reference = control_value_format_bound(encoded_bytes=8192, nodes=16)
+    captured = bounds.max_state_bytes + reference.decoded_resident_bytes + 4096
+    index = min(bounds.max_control_bytes,
+        forest_seal_storage_bound(bounds=replace(bounds, max_partitions=partitions)))
+    scratch = 2 * min(65536, max(0, (bounds.max_batch_bytes - 1) // 2)) + 512
+    saving = 2 * captured + 2 * index + scratch + manifest.peak_bytes
+    if max(captured, saving) > bounds.max_resident_bytes:
+        return None
+    return CheckpointMemory(captured, saving)
+
+
 def operator_stage_memory(units):
     """Sum simultaneous local owners and share only the one physical Saver."""
     if type(units) not in (tuple, list) or len(units) > 65536:
         raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
-    return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes']
+    return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes'] + value['handoff_bytes']
         + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] + value['control_bytes']
         + value['source_window_bytes'] for value in units),
         capture_bytes=max((value['capture_bytes'] for value in units), default=0),

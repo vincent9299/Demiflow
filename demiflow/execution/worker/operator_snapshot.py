@@ -49,6 +49,7 @@ class OperatorSnapshotHandle:
     capture_bytes: int
     deadline: float
     terminal: object = None
+    limits: object = None
     services: object = None
     save_roots: list = field(default_factory=list)
     closed: bool = False
@@ -110,6 +111,9 @@ class OperatorSnapshotHandle:
             check_stop=lambda: _check_deadline(self.deadline), frame_call=self.frame_call)
         outputs = merge_operator_output_deltas(self.staged, delta, unit_id=self.output.unit_id, bounds=self.bounds)
         outputs = merge_operator_output_deltas(self.base, outputs, unit_id=self.output.unit_id, bounds=self.bounds)
+        if self.limits is not None:
+            from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
+            validate_operator_output_limits(outputs, limits=self.limits)
         if _coverage(outputs) != self.coverage:
             raise DataflowError('FENCED', 'Saved output differs from its immutable captured positions')
         raw = encode_operator_manifest(dict(schema=MANIFEST_SCHEMA, candidate=thaw_json(self.candidate),
@@ -226,6 +230,9 @@ class OperatorSnapshot:
                     for key, value in sorted(live.items())]
             coverage = merge_operator_output_deltas(self.previous, _coverage(staged), unit_id=unit.slot.unit_id, bounds=bounds)
             coverage = merge_operator_output_deltas(coverage, live, unit_id=unit.slot.unit_id, bounds=bounds)
+            if unit.outputs.limits is not None:
+                from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
+                validate_operator_output_limits(coverage, limits=unit.outputs.limits)
             self._admit_metadata((self.previous, coverage))
             completion = decode_operator_completion(self.completion(), bounds=bounds)
             if unit.slot.final != (completion is not None) or runtime['finished'] != unit.slot.final:
@@ -242,7 +249,8 @@ class OperatorSnapshot:
                         or terminal.outputs.work.partition_id != candidate['unit']['partition_id']):
                     raise DataflowError('FENCED', 'Terminal capture changed its original work')
             return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
-                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0, terminal=terminal)
+                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0,
+                terminal=terminal, limits=unit.outputs.limits)
         except BaseException:
             if output is not None:
                 output.close()

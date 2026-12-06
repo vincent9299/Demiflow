@@ -9,10 +9,31 @@ from .local_boundary import _Budget, _fields, _freeze, _id, _uint
 SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
 UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
-    'progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
+    'progress_bytes', 'output_bytes', 'handoff_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
     'image_bytes', 'image_workspace_bytes', 'capture_bytes', 'save_bytes',
     'work_wire_bytes', 'control_bytes', 'source_window_bytes',
 )
+
+
+def validate_operator_output_limits(outputs, *, limits):
+    """Check decoded output descriptors against their sealed owner counts.
+
+    Range ceilings apply separately to cumulative coverage and each of the
+    segment coverage/selection arrays. Shared fan-out segments still have one
+    descriptor per route; those descriptors all consume the declared budget.
+    This check grants neither output durability nor permission to reclaim it.
+    """
+    counts = [len(outputs), 0, 0, 0, 0]
+    for output in outputs:
+        counts[1] += len(output['coverage'])
+        counts[2] += len(output['segments'])
+        for segment in output['segments']:
+            counts[3] += len(segment['coverage'])
+            counts[4] += len(segment['selection'])
+    ceilings = (limits['output_streams'], limits['output_ranges'], limits['output_segments'],
+                limits['output_ranges'], limits['output_ranges'])
+    if any(count > maximum for count, maximum in zip(counts, ceilings)):
+        raise DataflowError('BUDGET_EXCEEDED', 'Operator output descriptors exceed their sealed owner counts')
 
 
 def freeze_operator_checkpoint_spec(value, *, stages, bounds):
@@ -80,6 +101,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             raise DataflowError('FENCED', 'A source-free unit cannot reserve source grant metadata')
         stage = expected.setdefault(unit['stage_id'], dict(resident_bytes=0, capture_bytes=0, save_bytes=0))
         stage['resident_bytes'] += (limits['progress_bytes'] + limits['output_bytes']
+            + limits['handoff_bytes']
             + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'] + limits['control_bytes']
             + limits['source_window_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])

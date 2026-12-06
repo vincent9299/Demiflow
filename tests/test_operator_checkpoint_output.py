@@ -38,6 +38,12 @@ def test_original_delta_transfers_once_and_replays_each_fanout_selection(tmp_pat
             saved = frozen.persist(store=execution._store, partition_id='p', check_stop=lambda: None,
                 frame_call=lambda fn, *a, **k: fn(*a, resident_bytes=bounds.max_resident_bytes, **k))
             assert len(saved) == 2
+            from demiflow.execution.contracts.operator_checkpoint_spec import validate_operator_output_limits
+            limits = dict(output_streams=2, output_ranges=2, output_segments=2)
+            validate_operator_output_limits(saved, limits=limits)
+            for name in limits:
+                with pytest.raises(DataflowError, match='sealed owner counts'):
+                    validate_operator_output_limits(saved, limits={**limits, name: 1})
             for output in saved:
                 replay = OperatorReplay(output['segments'][0], stream=output['stream'], represented=[],
                                         store=execution._store, bounds=bounds)

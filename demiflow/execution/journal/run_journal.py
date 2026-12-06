@@ -1251,12 +1251,16 @@ class RunJournal:
             return True
 
     def retain_artifact_closure(self, fence, ref, *, owner, operation_id, allocation_scope_id=None,
-                                bounds, pending_commit_id=None, binding=None, role="material"):
-        """Verify and register typed material on the original owner/GC ledger."""
+                                bounds, pending_commit_id=None, binding=None, role="material", workspace_bytes=None):
+        """Verify and register typed material on the original owner/GC ledger.
+
+        ``workspace_bytes`` caps traversal within a caller's already borrowed
+        operation window. It grants no memory and changes no artifact limit.
+        """
         from .artifact_closures import retain
         return retain(self, fence, ref, owner=owner, operation_id=operation_id,
             allocation_scope_id=allocation_scope_id, bounds=bounds,
-            pending_commit_id=pending_commit_id, binding=binding, role=role)
+            pending_commit_id=pending_commit_id, binding=binding, role=role, workspace_bytes=workspace_bytes)
 
     def closure_scope(self, ref, *, owner):
         """Read the exact complete owner's recorded scope; absence is not None."""

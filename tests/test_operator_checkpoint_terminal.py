@@ -32,6 +32,11 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
     with worker_store(tmp_path, kind='terminal', dataset=data.range(3)) as (
             execution, ledger, candidate, work, client, _, wire):
         bounds = execution._bounds
+        from demiflow.execution.compiler_support.capabilities import operator_checkpoint_unit_limits
+        physical = execution._physical
+        limits = operator_checkpoint_unit_limits(execution._graph, stages=physical.stages,
+            exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
+            policy=physical.policy, bounds=bounds, output_rows=4)[candidate['unit']['occurrence_id']]
         original = execution._store.with_journal(client)
         _, members = participants(execution)
         source, _ = members['source']
@@ -43,10 +48,10 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
         def register(value):
             ledger.register(value, work=work)
             controls.registered(value)
-        controls, workspace, wake, received = controller(size=16 << 20, bounds=bounds, register=register)
+        controls, workspace, wake, received = controller(size=64 << 20, bounds=bounds, register=register)
         slot = OperatorCheckpointSlot(candidate['unit'], bounds=bounds, origin=candidate['origin'],
             capture=lambda _: None, persist=lambda *a, **kw: None, close_capture=lambda _: None,
-            safe=lambda: True, capture_bytes=4 << 20)
+            safe=lambda: True, capture_bytes=limits['capture_bytes'])
         progress = OperatorInputProgress(slot.unit, bounds=bounds, max_streams=1, max_ranges=8,
             max_pending=1, admit=lambda size: workspace.hold_queue(size) or (_ for _ in ()).throw(AssertionError('budget')))
         def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
@@ -159,7 +164,8 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
             ref = original.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
             with pytest.raises(DataflowError, match='sealed state adapter'):
                 validate_saved_operator_manifest(ref, store=original, bounds=bounds,
-                    unit_spec=dict(state_adapter='terminal', stage_id=work.stage_id), node=node)
+                    unit_spec=dict(state_adapter='terminal', stage_id=work.stage_id,
+                        limits=dict(output_streams=0, output_ranges=0, output_segments=0)), node=node)
         finally:
             release.set()
             controls.stop(deadline=controls.deadline)

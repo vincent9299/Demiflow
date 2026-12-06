@@ -392,11 +392,17 @@ def hold_artifact_versions(journal, bounds, expected, *, deadline):
 
 
 class _Trace:
-    def __init__(self, journal, bounds, *, deadline=None, typed_roots=False):
+    def __init__(self, journal, bounds, *, deadline=None, typed_roots=False, workspace_bytes=None):
         self.journal, self.bounds = journal, bounds
         self._typed_roots = typed_roots
+        # A caller may borrow a smaller original operation window. Keep all
+        # original format/source/row bounds while sizing this trace's own
+        # buffers and metadata from that actual admitted workspace.
+        self.workspace_bytes = bounds.max_resident_bytes if workspace_bytes is None else workspace_bytes
+        if type(self.workspace_bytes) is not int or not 0 < self.workspace_bytes <= bounds.max_resident_bytes:
+            raise _TraceBudget('Material trace requires its original finite workspace')
         self.maximum = journal.recovery_identity()['limits']['max_artifacts']
-        self._metadata_limit = min(bounds.max_state_bytes, bounds.max_resident_bytes // 16)
+        self._metadata_limit = min(bounds.max_state_bytes, self.workspace_bytes // 16)
         if not typed_roots:
             self.maximum = min(self.maximum, max(1, self._metadata_limit // 2048))
         self.refs, self.pending = {}, []
@@ -451,7 +457,7 @@ class _Trace:
     def _admit_decode(self, raw, *, retained=0):
         # Bound Python container/string amplification *before* json.loads.
         # This is collector metadata, not the business row/batch admission.
-        maximum = self.bounds.max_resident_bytes // 4
+        maximum = self.workspace_bytes // 4
         estimate = retained + 8 * len(raw)
         if estimate > maximum:
             raise _TraceBudget('JSON carrier exceeds collector decode workspace')
@@ -671,7 +677,7 @@ class _Trace:
             # DTOs. Do not substitute a JSON dict for that public contract or
             # reserialize it, and never interpret provenance digests as refs.
             self._admit_decode(value)
-            projection_bounds = replace(self.bounds, max_resident_bytes=self.bounds.max_resident_bytes // 2)
+            projection_bounds = replace(self.bounds, max_resident_bytes=self.workspace_bytes // 2)
             for ref in recovery_member_origin_roots(value, bounds=projection_bounds):
                 self.check()
                 self.add(ref)
@@ -684,7 +690,7 @@ class _Trace:
             # mutable/frozen projections and canonical reference containers.
             tree, encoded, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
             admit_workspace(6 * tree + 4 * encoded, self.bounds,
-                            resident_bytes=self.bounds.max_resident_bytes // 2)
+                            resident_bytes=self.workspace_bytes // 2)
             if carrier in _RESTORE_INDEX_SCHEMAS and (type(value) is not dict
                     or value.get('schema') != _RESTORE_INDEX_SCHEMAS[carrier]):
                 from ..contracts.dataflow_errors import DataflowError
@@ -791,7 +797,7 @@ class _Trace:
                     or type(value[3]) is not str):
                 raise UnprovenGC('Typed state Record identity is invalid')
             from demiflow.execution.contracts.record_codec import metadata_bytes
-            if metadata_bytes(value) + 4 * len(value[3]) > self.bounds.max_resident_bytes // 4:
+            if metadata_bytes(value) + 4 * len(value[3]) > self.workspace_bytes // 4:
                 raise _TraceBudget('Typed state Record encoding exceeds decode workspace')
             self.record(self.decode(value[3].encode()), store_id)
             return
@@ -820,7 +826,7 @@ class _Trace:
             from demiflow.execution.contracts import state_codec
             from demiflow.execution.contracts.record_codec import json_encoding_shape
             held, size, _ = json_encoding_shape(value, max_bytes=self.bounds.max_control_bytes)
-            if held + 10 * size > self.bounds.max_resident_bytes // 4:
+            if held + 10 * size > self.workspace_bytes // 4:
                 raise _TraceBudget('Aggregate state descriptor exceeds decode workspace')
             # The original producer packs asdict(AggregateState), so state_ref
             # is its exact five-field projection, not a second state 'ref' tag.
@@ -842,7 +848,7 @@ class _Trace:
 
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
-        limit = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
+        limit = min(self.bounds.max_control_bytes, self.workspace_bytes // 32)
         for root in gc_root_documents(self.journal, max_document_bytes=limit, bounds=self.bounds):
             self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.
@@ -888,7 +894,7 @@ class _Trace:
             self._reserve_metadata(self._native_state_roles, entry_bytes)
         from demiflow.execution.storage.artifact_manifest import _read
         raw = _read(self.journal.directory / path,
-            min(self.bounds.max_state_bytes, self.bounds.max_resident_bytes // 32),
+            min(self.bounds.max_state_bytes, self.workspace_bytes // 32),
             size=reference['bytes'], digest=reference['sha256'])
         self.check(len(raw))
         if previous is None:
@@ -903,7 +909,7 @@ class _Trace:
         self._native_state_roles[path] = (reference['bytes'], follow)
 
     def read_control_material(self, store, ref):
-        maximum = min(self.bounds.max_control_bytes, self.bounds.max_resident_bytes // 32)
+        maximum = min(self.bounds.max_control_bytes, self.workspace_bytes // 32)
         if ref.size_bytes > maximum:
             raise _TraceBudget('Control material exceeds the typed closure decode bound')
         raw = b''.join(self._read(store, ref, max_bytes=max(1, maximum)))
@@ -1183,7 +1189,7 @@ class _Trace:
                             del value, single_raw
                             continue
                         del value
-                    resident = self.bounds.max_resident_bytes // 4 - (2 * len(single_raw) if single else 0)
+                    resident = self.workspace_bytes // 4 - (2 * len(single_raw) if single else 0)
                     chunk_bytes = read_chunk_bytes(self.bounds, resident)
                     # The original store iterator can hold its preceding chunk
                     # while reading the next one. Reserve both inside this slice.
@@ -1252,7 +1258,7 @@ class _Trace:
                 elif media in _STRUCTURED:
                     maximum = max(self.bounds.max_control_bytes, self.bounds.max_state_bytes,
                                   self.bounds.max_batch_bytes)
-                    maximum = min(maximum, self.bounds.max_resident_bytes // 32)
+                    maximum = min(maximum, self.workspace_bytes // 32)
                     if ref.size_bytes > maximum:
                         raise _TraceBudget('Structured carrier exceeds decode bound')
                     raw = b''.join(self._read(store, ref, max_bytes=max(1, maximum)))

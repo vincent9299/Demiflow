@@ -2518,7 +2518,27 @@ class OperatorKernel:
         The Worker owns the returned immutable bytes. Persistence may outlive
         this work and must never invoke the live kernel a second time.
         """
+        if (capture_bytes is None) != (capture_workspace is None) or capture_bytes is not None and (
+                type(capture_bytes) is not int or not 0 < capture_bytes <= self._services.bounds.max_state_bytes
+                or type(capture_workspace) is not int or not 0 < capture_workspace <= self._services.bounds.max_resident_bytes):
+            raise _err('INVALID_CONTRACT', 'Kernel capture requires its complete original image and encoding windows')
         return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
+
+    def _encode_snapshot(self, image, *, maximum, capture_bytes, capture_workspace, capture_admit, admit=None):
+        if capture_bytes is not None:
+            maximum = min(maximum, capture_bytes)
+            try:
+                state_codec.measure(image, max_bytes=maximum, workspace_bytes=capture_workspace)
+            except Exception as exc:
+                if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
+                raise
+            def admit(size):
+                if size > capture_workspace:
+                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow')
+                if capture_admit is not None:
+                    capture_admit(size)
+        return state_codec.dumps(image, max_bytes=maximum, occurrence=self._occurrence, admit=admit)
 
     def _snapshot_bytes(self, *, capture_bytes=None, capture_workspace=None, capture_admit=None):
         self._require_started()
@@ -2569,8 +2589,8 @@ class OperatorKernel:
                 raise _err('BUDGET_EXCEEDED', 'Pure image exceeds its fixed identity/counter format')
             if self._operator_inputs:
                 image['operator_inputs'] = {'version': 1, 'batch': []}
-            return state_codec.dumps(image, max_bytes=kernel_image_bound(self._spec, bounds=self._services.bounds),
-                                     occurrence=self._occurrence)
+            return self._encode_snapshot(image, maximum=kernel_image_bound(self._spec, bounds=self._services.bounds),
+                capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
         if self._measured_task:
             self._task_state_bytes(copy=True)
         if capture_bytes is not None:
@@ -2640,21 +2660,9 @@ class OperatorKernel:
             retained = self._task_state_bytes() + metadata_bytes(image)
             def admit(workspace):
                 self._admit_task_workspace(retained + workspace)
-        if capture_bytes is not None:
-            try:
-                state_codec.measure(image, max_bytes=capture_bytes, workspace_bytes=capture_workspace)
-            except Exception as exc:
-                if getattr(exc, 'code', None) == 'BUDGET_EXCEEDED':
-                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved capture subwindow') from exc
-                raise
-            def admit(size):
-                if size > capture_workspace:
-                    raise _err('CAPACITY_PENDING', 'Original stable image exceeds its reserved encoding subwindow')
-                if capture_admit is not None:
-                    capture_admit(size)
-        return state_codec.dumps(image, max_bytes=min(self._services.bounds.max_state_bytes,
+        return self._encode_snapshot(image, maximum=min(self._services.bounds.max_state_bytes,
             capture_bytes if capture_bytes is not None else kernel_image_bound(self._spec, bounds=self._services.bounds)),
-                                 occurrence=self._occurrence, admit=admit)
+            capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit, admit=admit)
 
     def _state_owner(self, instance=None, *, retain_partial=False):
         import functools

@@ -102,7 +102,18 @@ def kernel_head(kernel, raw, *, pending=((0, 2),)):
 
 
 def test_partial_batch_restore_uses_exact_duplicate_positions_then_finishes_full_batch():
-    source = batch_kernel()
+    from dataclasses import replace
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    svc = bound_services(programs={'fn': program(lambda rows: [{'members': [r['v'] for r in rows]}])})
+    svc.bounds = replace(svc.bounds, max_row_bytes=4096, max_resident_bytes=64 << 20)
+    source = batch_kernel(svc)
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    frame, body, codec, _ = _closed_row_sizes(bounds=svc.bounds, policy=policy)
+    memory = operator_image_memory(source.spec, occurrence_id=source._occurrence, partition_id='p0',
+        bounds=svc.bounds, record_bytes=frame, record_memory_bytes=body + codec)
+    assert memory is not None and memory.pending_inputs == 3
     source.start()
     target = batch_kernel(source._services)
     record = rec({'v': 7}, sequence=900)
@@ -111,7 +122,8 @@ def test_partial_batch_restore_uses_exact_duplicate_positions_then_finishes_full
         for position in (0, 1):
             assert list(source.push('input', record, input_token=(key, position))) == []
         assert source.pending_input_tokens() == ((key, 0), (key, 1))
-        raw = source.snapshot()
+        raw = source.snapshot(capture_bytes=memory.image_bytes, capture_workspace=memory.workspace_bytes)
+        assert len(raw) <= memory.image_bytes
         target.restore(kernel_head(target, raw))
         target.start()
         assert target.pending_input_tokens() == ((key, 0), (key, 1))

@@ -121,7 +121,7 @@ class OperatorCheckpointWork:
         if inputs.reserved_bytes != limits['progress_bytes']:
             raise DataflowError('FENCED', 'Operator input proof differs from its sealed original owner')
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=self.bounds, memory_bytes=limits['output_bytes'],
-            max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace)
+            max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace, limits=limits)
         try:
             source_window = None
             if source:
