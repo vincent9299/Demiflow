@@ -672,6 +672,12 @@ def grow_staging(journal, operation, *, reserved, required, maximum, spill_budge
         return admit(required)
 
 
+def _read_purpose(original, **expected):
+    if original is not None and original != expected:
+        raise DataflowError('FENCED', 'Storage observation changed its original view purpose')
+    return expected
+
+
 class ChunkArtifactPort:
     """Attach one original durable scope; this wrapper grants no storage budget."""
 
@@ -684,13 +690,17 @@ class ChunkArtifactPort:
         self._original, self._scope = original, allocation_scope_id
         self._proposal = checked.scope_proposal
 
-    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
         """Forward the same original work's read-only staging observation."""
-        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=self._scope, checkpoint_id=None,
+                              checkpoint_capture_id=None, operator_candidate_id=None))
 
-    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline, read_purpose=None):
         """Keep original kernel attribution across chunk/capture storage views."""
-        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=self._scope, checkpoint_id=None,
+                              checkpoint_capture_id=None, operator_candidate_id=None))
 
     def artifact(self, command):
         """Forward the same operation with an immutable, authenticated purpose."""
@@ -715,13 +725,17 @@ class OperatorCheckpointArtifactPort:
     def __init__(self, original, *, candidate_id):
         self._original, self._candidate = original, candidate_id
 
-    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
         """Read the same original operation; no new save permission is granted."""
-        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=None, checkpoint_id=None,
+                              checkpoint_capture_id=None, operator_candidate_id=self._candidate))
 
-    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline, read_purpose=None):
         """Preserve the original kernel's shared spill attribution."""
-        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=None, checkpoint_id=None,
+                              checkpoint_capture_id=None, operator_candidate_id=self._candidate))
 
     def artifact(self, command):
         """15 checks candidate, work, fence and bytes in each original transaction."""
@@ -743,13 +757,17 @@ class CheckpointArtifactPort:
         self._cut = checkpoint_id
         self._capture = checkpoint_capture_id
 
-    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
         """Forward the same original work's read-only staging observation."""
-        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=self._scope, checkpoint_id=self._cut,
+                              checkpoint_capture_id=self._capture, operator_candidate_id=None))
 
-    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline, read_purpose=None):
         """Keep original kernel attribution across chunk/capture storage views."""
-        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline,
+            read_purpose=_read_purpose(read_purpose, allocation_scope_id=self._scope, checkpoint_id=self._cut,
+                              checkpoint_capture_id=self._capture, operator_candidate_id=None))
 
     def artifact(self, command):
         """Forward through the original work port; 15 authenticates every write."""
@@ -953,16 +971,22 @@ class DriverArtifactPort:
         return apply_artifact_command(self._action, command, bounds=self._bounds,
                                       checkpoint_cut_key=getattr(self, '_checkpoint_cut_key', None))
 
-    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
         """Read the original registered inode/publication, without reopening it."""
         from ..contracts.record_codec import admit_workspace
         identifier(operation_id)
         admit_workspace(32768, bounds)
+        if read_purpose is not None:
+            # These views are Worker purposes. A trusted Driver observation
+            # cannot manufacture the missing original Worker authorization.
+            raise DataflowError('FENCED', 'Scoped storage observations require their original Worker port')
         return self._action.context.journal.dataflow_staging_owner(self._action.context.fence, operation_id,
             bounds=bounds, kernel_scope=kernel_scope)
 
-    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline, read_purpose=None):
         """Project the original ledger without granting worker or capture authority."""
+        if read_purpose is not None:
+            raise DataflowError('FENCED', 'Scoped storage observations require their original Worker port')
         return self._action.context.journal.kernel_spill_usage(self._action.context.fence,
             kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
 

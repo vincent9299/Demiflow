@@ -1358,6 +1358,8 @@ class DriverJournalService:
 
     # -- validation + fixed dispatch (H002) ---------------------------------
     def _authorize_worker_rpc(self, event, payload, *, execution_cleanup=False):
+        read_capture = event.kind == 'artifact_read' and any(
+            payload.get('purpose', {}).get(key) is not None for key in ('checkpoint_id', 'operator_candidate_id'))
         artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
         if event.kind == 'artifact' and type(artifact_kind) is not str:
             raise DataflowError('INVALID_CONTRACT', 'Artifact RPC requires a closed command kind')
@@ -1369,7 +1371,7 @@ class DriverJournalService:
             raise DataflowError('FENCED', 'Command has no live worker authority')
         if (event.kind == 'artifact' and (payload.get('checkpoint_id') is not None
                                         or payload.get('operator_candidate_id') is not None)
-                or event.kind == 'check_grant' and payload):
+                or read_capture or event.kind == 'check_grant' and payload):
             # All preliminary facts belong to one original journal snapshot.
             # Neither successful admission nor this read lock grants a write;
             # the actual staging mutation independently rechecks its purpose.
@@ -1414,26 +1416,39 @@ class DriverJournalService:
                     or command['candidate']['unit']['occurrence_id'] not in
                         self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
                 raise DataflowError('FENCED', 'Operator checkpoint has no original action/occurrence binding')
-        operator_capture = event.kind == 'artifact' and payload.get('operator_candidate_id') is not None
-        capture = event.kind == 'artifact' and (payload.get('checkpoint_id') is not None or operator_capture)
+        purpose = payload
+        if event.kind == 'artifact_read':
+            from ..contracts.artifact_read import decode_artifact_read
+            read = decode_artifact_read(payload, bounds=self._bounds, identity=vars(event))
+            purpose = read['purpose']
+            scope = read['kernel_scope']
+            if scope is not None and (scope['action_id'] != self._action.action_id
+                    or scope['occurrence_id'] not in self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
+                raise DataflowError('FENCED', 'Storage observation belongs to another original operator')
+        operator_capture = event.kind in ('artifact', 'artifact_read') and purpose.get('operator_candidate_id') is not None
+        capture = event.kind in ('artifact', 'artifact_read') and (purpose.get('checkpoint_id') is not None or operator_capture)
         if capture:
-            command = _artifact_command(payload, work_wire=True)
+            if event.kind == 'artifact':
+                command = _artifact_command(payload, work_wire=True)
+                cleanup_capture = command.kind not in {'begin_staging', 'grow_staging'}
+            else:
+                cleanup_capture = True
             original_binding = (event.allocation_id, event.boot_id, event.work_id,
                                 event.assignment_epoch, binding['revision'])
             if operator_capture:
                 from .operator_storage import authority
                 authority(self._journal, db, self._fence, original_binding,
-                    dict(action_id=self._action.action_id, operator_candidate_id=command.operator_candidate_id,
-                         bounds=self._bounds), cleanup=command.kind not in {'begin_staging', 'grow_staging'})
+                    dict(action_id=self._action.action_id, operator_candidate_id=purpose['operator_candidate_id'],
+                         bounds=self._bounds), cleanup=cleanup_capture)
             else:
                 self._journal.checkpoint_capture_in_transaction(db, self._fence,
-                    action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
-                    checkpoint_capture_id=command.checkpoint_capture_id, binding=original_binding,
-                    allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
-                    cleanup=command.kind not in {'begin_staging', 'grow_staging'})
+                    action_id=self._action.action_id, checkpoint_id=purpose['checkpoint_id'],
+                    checkpoint_capture_id=purpose['checkpoint_capture_id'], binding=original_binding,
+                    allocation_scope_id=purpose['allocation_scope_id'], bounds=self._bounds,
+                    cleanup=cleanup_capture)
         if not binding['business_enabled'] or source != current:
             if capture:
-                pass  # Only this original capture's five staging operations.
+                pass  # Only the original capture's staging operations and observations.
             elif operator_control and payload['phase'] in {'saved', 'confirm'} and source == current:
                 pass  # Same work may finish its already registered asynchronous save.
             elif event.kind == 'request_share_return':
@@ -1556,6 +1571,11 @@ class DriverJournalService:
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
             elif event.kind == 'operator_checkpoint':
                 value = self._operator_checkpoints.dispatch(payload, workspace=self.driver_operation_workspace)
+            elif event.kind == 'artifact_read':
+                from .storage_reads import observe
+                binding = (event.allocation_id, event.boot_id, event.work_id,
+                           event.assignment_epoch, authorization['revision'])
+                value = observe(self._action, payload, binding=binding, bounds=self._bounds)
             elif event.kind == "native_request":
                 command = _native_command(payload)
                 if command.operation_id != inner_id:

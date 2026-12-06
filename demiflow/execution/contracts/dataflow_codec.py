@@ -59,7 +59,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 from .dataflow import WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_SCHEMA_V5
 
-_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 16)})
+_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 17)})
 RUNTIME_WIRE_SCHEMAS = frozenset(_WIRE_VERSIONS)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -83,7 +83,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
     "operator_checkpoint",
-    "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
+    "ready", "progress", "cut", "effect", "artifact", "artifact_read", "reserve", "read_action",
     "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 from .checkpoint_kinds import CHECKPOINT_EVENTS
@@ -1131,6 +1131,9 @@ def _source_window_completions(type_name, payload, _state=None):
 
 
 def _check_runtime_value_budget(payload, type_name, bounds):
+    if type_name == 'WorkerEvent' and payload.get('kind') == 'artifact_read':
+        from .artifact_read import decode_artifact_read
+        decode_artifact_read(payload['payload'], bounds=bounds, identity=payload)
     if type_name == 'WorkerEvent' and payload.get('kind') == 'operator_checkpoint':
         from .operator_checkpoint_control import decode_operator_checkpoint_control
         decode_operator_checkpoint_control(payload['payload'], bounds=bounds, identity=payload)
@@ -1172,6 +1175,8 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('kind') == 'artifact_read':
+        return 'demiflow.runtime_wire.v16'
     if type_name == 'PhysicalDataflow' and payload.get('operator_checkpoint') is not None:
         return 'demiflow.runtime_wire.v15'
     if type_name == 'WorkerEvent' and payload.get('kind') == 'operator_checkpoint':
@@ -1561,6 +1566,9 @@ def _cross_workerevent(p):
             _validate_field(occurrence, _OS if p['kind'] == 'execution_share_return' else _S,
                             'WorkerEvent.control_occurrence')
     elif p['kind'] in JOURNAL_EVENT_KINDS:
+        if p['kind'] == 'artifact_read':
+            from .artifact_read import validate_artifact_read
+            validate_artifact_read(p['payload'], identity=p)
         from .dataflow_kinds import CHILD_PROCESS_EVENTS
         if p['kind'] in CHILD_PROCESS_EVENTS:
             from .worker_process import validate_child_process_control
@@ -2761,7 +2769,7 @@ class _Projection:
                 or (type_name == 'WorkerAssignment' and value.physical_binding is not None)
                 or (type_name == 'WorkCompletion' and (value.work_satisfaction is not None or value.work_satisfactions is not None))
                 or (type_name == 'ArtifactCommand' and value.kernel_scope is not None)
-                or (type_name == 'WorkerEvent' and (value.kind in ('work_satisfaction','work_frontier')
+                or (type_name == 'WorkerEvent' and (value.kind in ('work_satisfaction','work_frontier', 'artifact_read')
                     or value.kind=='artifact' and (value.payload or {}).get('kernel_scope') is not None))):
             self.requires_peak_admission = True
         if type_name == 'ExchangeSpec':

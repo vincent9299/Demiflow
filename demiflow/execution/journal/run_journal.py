@@ -2511,14 +2511,14 @@ class RunJournal:
                 and not (reconcile and binding is None and allocation_scope_id is None)):
             raise DataflowError('FENCED', 'Staging command changed its original chunk scope')
 
-    def kernel_spill_usage(self, fence, *, kernel_scope, bounds, deadline):
+    def kernel_spill_usage(self, fence, *, kernel_scope, bounds, deadline, binding=None):
         """Return same-scope original staging/stable/capture/unknown charges.
 
         Categories overlap; charged_bytes is the physical deduplicated total.
         This read never grants work, storage, recovery or checkpoint authority.
         """
         from .kernel_spill import read
-        return read(self, fence, kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+        return read(self, fence, kernel_scope=kernel_scope, bounds=bounds, deadline=deadline, binding=binding)
 
     def inspect_dataflow_staging(self, fence, reservation_id, *, binding):
         with self.execution_guard(fence) as db:
@@ -2617,7 +2617,7 @@ class RunJournal:
             db.execute('UPDATE runtime_dataflow_staging SET publication=? WHERE reservation_id=?', (raw, reservation_id))
 
     def dataflow_staging_owner(self, fence, reservation_id, *, kernel_scope=None, binding=None,
-                               checkpoint=None, bounds=None):
+                               checkpoint=None, bounds=None, allocation_scope_id=None):
         """Read the original inode/publication for same-operation retries.
 
         Worker queries recheck their original work/capture and scope; trusted
@@ -2628,7 +2628,10 @@ class RunJournal:
         identifier(reservation_id)
         with self._execution_read(fence) as db:
             if binding is not None:
-                self._staging_authority(db, fence, binding, checkpoint, cleanup=True, program_scratch=True)
+                origin, cut_key = self._staging_authority(db, fence, binding, checkpoint,
+                                                        cleanup=True, program_scratch=True)
+                self._check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding)
+                self._check_staging_scope(db, reservation_id, allocation_scope_id, binding)
             length = db.execute('SELECT length(CAST(publication AS BLOB)) FROM runtime_dataflow_staging '
                                 'WHERE reservation_id=?', (reservation_id,)).fetchone()
             if length is None:
@@ -2637,8 +2640,8 @@ class RunJournal:
                 from demiflow.execution.contracts.record_codec import admit_workspace
                 admit_workspace(8192 + 6 * (length[0] or 0), bounds)
             if binding is not None:
-                self._check_staging_worker(db, reservation_id, json.dumps(binding[:4], separators=(',', ':')))
-            if kernel_scope is not None:
+                self._check_staging_worker(db, reservation_id, origin)
+            if kernel_scope is not None or binding is not None:
                 from .kernel_spill import check
                 check(db, reservation_id, kernel_scope)
             row = db.execute('SELECT s.store_id,s.device,s.inode,s.publication,d.reservation_id IS NOT NULL '

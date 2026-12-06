@@ -160,6 +160,11 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
                 or payload['kind'] not in _ARTIFACT_KINDS):
             return None
         completion = control_completion(event.kind, payload)
+    elif event.kind == 'artifact_read':
+        from .artifact_read import validate_artifact_read
+        validate_artifact_read(payload, identity=vars(event))
+        # One fixed inode/ref tuple or six int63 charge counters; no material.
+        completion = False
     elif event.kind == 'operator_checkpoint':
         from .operator_checkpoint_control import validate_operator_checkpoint_control
         validate_operator_checkpoint_control(payload, identity=vars(event))

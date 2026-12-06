@@ -62,7 +62,7 @@ class Admission:
     physical: object
 
 
-def prepare(journal, scope, binding):
+def prepare(journal, scope, binding, *, read_bounds=None, deadline=None):
     """Read 06's authenticated original plan before taking the write lock."""
     if scope is None:
         return None
@@ -77,10 +77,13 @@ def prepare(journal, scope, binding):
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     limits = journal.recovery_identity()['limits']
-    _, read_bounds = resolve_runtime_policy({}, limits, provider='local')
+    if read_bounds is None:
+        _, read_bounds = resolve_runtime_policy({}, limits, provider='local')
+    if deadline is None:
+        deadline = time.monotonic() + read_bounds.timeout_ms / 1000
     sealed = load_execution_plan(journal.directory, action_id, bounds=read_bounds,
-        deadline=time.monotonic() + read_bounds.timeout_ms / 1000,
-        _max_carrier_bytes=limits['max_control_bytes'])
+        deadline=deadline,
+        _max_carrier_bytes=min(limits['max_control_bytes'], read_bounds.max_control_bytes))
     physical = sealed['physical']
     value = frozen(scope, physical.bounds)
     stage = next((s for s in physical.stages if s.stage_id == value['stage_id']), None)
@@ -245,7 +248,7 @@ def admit(db, scope, delta):
         raise ExecutionBudgetExceeded('kernel_spill_bytes', 'Original shared kernel spill ceiling is exhausted')
 
 
-def read(journal, fence, *, kernel_scope, bounds, deadline):
+def read(journal, fence, *, kernel_scope, bounds, deadline, binding=None):
     """Bounded read of original charge facts, with no new IO or execution right."""
     if type(deadline) not in (int,float) or not math.isfinite(deadline):
         raise DataflowError('INVALID_CONTRACT', 'Kernel spill query needs its original absolute deadline')
@@ -254,7 +257,20 @@ def read(journal, fence, *, kernel_scope, bounds, deadline):
     from demiflow.execution.contracts.record_codec import admit_workspace
     admit_workspace(4*_MAX_SCOPE_BYTES, bounds)
     value = frozen(kernel_scope, bounds)
+    if binding is not None:
+        with journal._execution_read(fence) as original:
+            known = original.execute('SELECT kernel_scope_document FROM runtime_dataflow_staging '
+                'WHERE kernel_scope_id=? LIMIT 1', (value['scope_id'],)).fetchone()
+        if known is None:
+            # An unallocated scope still needs its sealed original ceiling;
+            # otherwise an invented scope could masquerade as zero usage.
+            prepared = prepare(journal, value, binding, read_bounds=bounds, deadline=deadline)
+            del prepared  # Do not retain the decoded plan beside the SQL scan.
     with journal._execution_read(fence) as db:
+        if binding is not None:
+            journal._artifact_worker_origin(db, binding, cleanup=True)
+            if tuple(value[k] for k in ('allocation_id', 'boot_id', 'work_id', 'assignment_epoch')) != binding[:4]:
+                raise DataflowError('FENCED', 'Kernel observation changed its original work')
         db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
         try:
             known = db.execute('SELECT kernel_scope_document FROM runtime_dataflow_staging '

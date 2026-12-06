@@ -853,7 +853,7 @@ class WorkerJournalClient:
                            controller_epoch=grant.get("controller_epoch", 0),
                            payload_ref=None, payload=payload, work_id=work_id, assignment_epoch=epoch)
 
-    def _request(self, kind: str, operation_id: str, payload):
+    def _request(self, kind: str, operation_id: str, payload, *, timeout_ms=None):
         identifier(operation_id)
         capture = kind == 'artifact' and (payload.get('checkpoint_id') is not None
                                               or payload.get('checkpoint_capture_id') is not None
@@ -865,10 +865,18 @@ class WorkerJournalClient:
             # A legacy cut id alone is still ordinary work-scoped traffic.
             capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None
                        or decoded.operator_candidate_id is not None)
+        if kind == 'artifact_read':
+            from ..contracts.artifact_read import decode_artifact_read
+            decoded = decode_artifact_read(payload, bounds=self._bounds)
+            purpose = decoded['purpose']
+            capture = (purpose['operator_candidate_id'] is not None
+                       or purpose['checkpoint_id'] is not None and purpose['checkpoint_capture_id'] is not None)
         root = self._root
         event = self._event(kind, operation_id, payload)
         wire_id = event.operation_id
-        deadline_ms = self._bounds.timeout_ms
+        deadline_ms = self._bounds.timeout_ms if timeout_ms is None else timeout_ms
+        if type(deadline_ms) is not int or not 0 < deadline_ms <= self._bounds.timeout_ms:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Original journal operation has no remaining time budget')
         with root._lock:
             if self._work_closed and not capture and kind not in {'request_share_return', 'execution_share_return', 'child_process_retired'}:
                 raise DataflowError('FENCED', 'Worker journal work view has closed')
@@ -948,6 +956,18 @@ class WorkerJournalClient:
             raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure release does not match its original operation')
         return ArtifactReply(operation_id=value["operation_id"], present=value.get("present"),
                              charged_bytes=value.get("charged_bytes", 0))
+
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
+        """Read the original save's inode and publication through the Driver."""
+        from .storage_reads import observe
+        return observe(self, 'staging_status', bounds=bounds, reservation_id=operation_id,
+                       kernel_scope=kernel_scope, purpose=read_purpose)
+
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline, read_purpose=None):
+        """Read original shared charges within the caller's remaining deadline."""
+        from .storage_reads import observe
+        return observe(self, 'kernel_spill_usage', bounds=bounds, kernel_scope=kernel_scope,
+                       purpose=read_purpose, deadline=deadline)
 
     def program_scratch_identity(self):
         """Project the original physical birth for a KernelScratch lease."""
