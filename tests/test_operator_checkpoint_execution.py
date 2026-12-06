@@ -14,6 +14,31 @@ def operator_store_capability(tmp_path):
         yield
 
 
+def test_many_local_saves_reuse_receipts_within_the_original_metadata_limit(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    compact, retired = OperatorCheckpointJournal.compact_retired_metadata, []
+    def observed(ledger, **kwargs):
+        result = compact(ledger, **kwargs)
+        retired.append(result)
+        return result
+    monkeypatch.setattr(OperatorCheckpointJournal, 'compact_retired_metadata', observed)
+    with RunContext.start(tmp_path / 'run', limits={
+            'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+            'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'max_artifacts': 128, 'timeout_s': 180,
+            'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+        assert data.range(90).select_columns(['id']).take_all(max_rows=100, max_bytes=1048576) == [
+            {'id': index} for index in range(90)]
+        assert sum(item['closures'] for item in retired) > 128
+        assert sum(item['staging'] for item in retired) > 128
+        with run.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] < 128
+            assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
+
+
 def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
         tmp_path, monkeypatch, operator_store_capability):
     import json
@@ -103,7 +128,14 @@ def test_original_worker_runs_and_publishes_without_a_global_cut(
         tmp_path, monkeypatch, worker_mode, count, operator_store_capability):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.storage import operator_gc
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    original_collect, collected = operator_gc.collect_retired_operator_material, []
+    def collect(*args, **kwargs):
+        result = original_collect(*args, **kwargs)
+        collected.append(result['removed'])
+        return result
+    monkeypatch.setattr(operator_gc, 'collect_retired_operator_material', collect)
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent execution requested a global cut')
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
@@ -120,8 +152,7 @@ def test_original_worker_runs_and_publishes_without_a_global_cut(
             heads = db.execute("SELECT status,json_extract(head,'$.completion.reason') FROM runtime_operator_checkpoints").fetchall()
             assert db.execute('SELECT count(*) FROM runtime_operator_segments').fetchone() == (0,)
             if count >= 19:
-                assert db.execute("SELECT count(*) FROM runtime_dataflow_gc "
-                    "WHERE mode='operator_object' AND status='done'").fetchone()[0] > 0
+                assert sum(collected) > 0
         assert heads == [('idle', 'input_exhausted')] * 3
         reference = run.ref
         raise RuntimeError('interrupt after confirmed action')

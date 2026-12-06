@@ -51,7 +51,7 @@ def request(candidate, *, sequence=1, phase='confirm', **extra):
     return make_event(candidate, payload=value)
 
 
-def test_original_verification_workspace_refuses_oversize_before_recording_saved_head(tmp_path):
+def test_original_verification_workspace_refuses_oversize_before_recording_saved_head(tmp_path, monkeypatch):
     from dataclasses import asdict
     from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
     with prepared(tmp_path, data.range(1)) as (execution, _):
@@ -84,6 +84,21 @@ def test_original_verification_workspace_refuses_oversize_before_recording_saved
         assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'saved'
         assert adequate.dispatch(request(candidate, sequence=2).payload, workspace=workspace)['status'] == 'confirmed'
         assert not held and thaw_json(ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds))) == value
+        from demiflow.execution.checkpoint import operator_control
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Repeated save attempted to read or pin retired material')
+        monkeypatch.setattr(operator_control, 'validate_saved_operator_manifest', forbidden)
+        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'saved'
+        changed = request(candidate, phase='saved', manifest_ref=asdict(replace(reference, digest='f' * 64)))
+        with pytest.raises(DataflowError, match='retired or unknown'):
+            adequate.dispatch(changed.payload, workspace=workspace)
+        following = dict(candidate, version=2, expected_version=1)
+        ledger.register(following, work=work)
+        cid, _, _ = persist(execution, ledger, saved_value(following, cursor=cursor(following, 0)))
+        assert ledger.confirm(cid)
+        ledger.finish(cid)
+        with pytest.raises(DataflowError, match='retired or unknown'):
+            adequate.dispatch(event.payload, workspace=workspace)
 
 
 def test_control_wire_is_closed_versioned_and_bound_to_original_work():

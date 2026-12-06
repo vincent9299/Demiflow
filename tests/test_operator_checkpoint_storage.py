@@ -217,3 +217,53 @@ def test_online_gc_reconciles_original_intent_and_returns_capacity_once(tmp_path
         assert collect_retired_operator_material(execution._action, bounds=execution._bounds)['bytes'] == 0
         with ledger.journal._connection() as db:
             assert db.execute("SELECT status FROM runtime_dataflow_gc WHERE mode='operator_object'").fetchall() == [('done',)]
+
+
+def test_compaction_preserves_unresolved_physical_charge_and_current_head(tmp_path, monkeypatch):
+    import time
+    from demiflow.execution.storage import gc
+    from demiflow.execution.storage.operator_gc import collect_retired_operator_material
+    with online_worker_store(tmp_path) as (execution, ledger, candidate, work, client, store, wire):
+        ref = store.put(iter((b'old independent bytes',)), max_bytes=256, media_type='application/octet-stream')
+        legacy = execution._store.put(iter((b'ordinary original bytes',)), max_bytes=256,
+                                      media_type='application/octet-stream')
+        cid, _, _ = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(cid)
+        ledger.finish(cid)
+        following = dict(candidate, version=2, expected_version=1)
+        ledger.register(following, work=work)
+        next_id, head, _ = persist(execution, ledger, saved_value(following))
+        assert ledger.confirm(next_id)
+        ledger.finish(next_id)
+        with ledger.journal._connection() as db:
+            charge, = db.execute('SELECT charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                                 (ref.store_id, ref.digest)).fetchone()
+        first = ledger.compact_retired_metadata(deadline=time.monotonic() + 10)
+        assert first['closures'] == 1 and first['staging'] == 0
+        def interrupt(point):
+            if point == 'after_unlink':
+                raise OSError('original unlink reply lost')
+        with monkeypatch.context() as fault:
+            fault.setattr(gc, '_fault', interrupt)
+            collected = collect_retired_operator_material(execution._action, bounds=execution._bounds)
+            assert collected['blocked'] and collected['bytes'] == 0
+        assert ledger.compact_retired_metadata(deadline=time.monotonic() + 10)['staging'] == 0
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT amount FROM runtime_reservations WHERE reservation_id=?',
+                              (charge,)).fetchone() == (ref.size_bytes,)
+            assert db.execute('SELECT operator_writer_retired FROM runtime_dataflow_staging WHERE reservation_id=?',
+                              (charge,)).fetchone() == (1,)
+        # Startup recovery reads the same charge/action and authenticated seal;
+        # it has no active execution bounds or replacement GC identity.
+        recovered = gc.recover_published_gc(ledger.journal, ledger.fence, deadline=time.monotonic() + 10)
+        assert recovered['blocked'] is None and recovered['bytes'] == ref.size_bytes
+        before = _amounts(ledger.journal)
+        result = ledger.compact_retired_metadata(deadline=time.monotonic() + 10)
+        assert result == dict(closures=0, staging=1, gc=1)
+        assert _amounts(ledger.journal)[0] == before[0]
+        assert store.inspect(head) and store.inspect(legacy) and not store.inspect(ref)
+        with ledger.journal._connection() as db:
+            assert not db.execute('SELECT 1 FROM runtime_dataflow_staging WHERE reservation_id=?', (charge,)).fetchone()
+            assert not db.execute('SELECT 1 FROM runtime_dataflow_gc WHERE charge_id=?', (charge,)).fetchone()
+        with pytest.raises(DataflowError, match='no original candidate'):
+            ledger.confirm(cid)

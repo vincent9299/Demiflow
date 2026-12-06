@@ -94,10 +94,13 @@ class OperatorCheckpointControl:
                     self.last_gc_result = collect_retired_operator_material(self.action,
                         bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline)
                     self._gc_cursor = self.last_gc_result['next_cursor']
+                    self.ledger.compact_retired_metadata(deadline=deadline)
                 status = 'confirmed' if confirmed else 'waiting'
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
 
     def _saved(self, candidate, candidate_id, reference, *, workspace):
+        if self.ledger.saved_receipt(candidate, reference=reference):
+            return
         specification = self.ledger.physical.operator_checkpoint
         occurrence = candidate['unit']['occurrence_id']
         value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,

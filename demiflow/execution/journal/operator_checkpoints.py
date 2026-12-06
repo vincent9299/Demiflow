@@ -340,6 +340,39 @@ class OperatorCheckpointJournal:
             db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
                 'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
 
+    def saved_receipt(self, candidate, *, reference):
+        """Authenticate a save before any fallible material read or new pin.
+
+        Return True only for this exact already saved/current confirmed
+        reference. A retired version is rejected before its old roots can be
+        recreated; no historical per-version receipt is required.
+        """
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+        unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
+        if type(reference) is not ArtifactRef or reference.media_type != MANIFEST_MEDIA:
+            _fail('save receipt requires its original typed manifest')
+        raw = document(thaw_json(candidate)).decode()
+        ref = document(asdict(reference)).decode()
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            row = _row(db, unit_id)
+            if row is None:
+                _fail('save has no current original unit')
+            self._origin(db, candidate, row['stage_id'], require_business=False)
+            if row['candidate_id'] == candidate_id:
+                if row['candidate'] != raw:
+                    _fail('save changed its original registered candidate')
+                if row['saved_ref'] is None and row['status'] == 'capturing':
+                    return False
+                if row['saved_ref'] == ref and row['status'] in ('saved', 'confirmed'):
+                    return True
+                _fail('saved retry changed original material')
+            if (row['head'] is not None and row['head_ref'] == ref
+                    and document(json.loads(row['head'])['candidate']).decode() == raw):
+                return True
+            _fail('save belongs to a retired or unknown original candidate')
+
     def _streams(self, db, manifest):
         unit = manifest['candidate']['unit']
         for direction in ('inputs', 'outputs'):
@@ -703,6 +736,11 @@ class OperatorCheckpointJournal:
             after = self._retirement_cursor = row
         self.drain_retirements(limit=limit)
         return complete
+
+    def compact_retired_metadata(self, *, deadline, limit=32):
+        """Prune a finite original page after positive custody and physical exit."""
+        from .operator_compaction import compact
+        return compact(self, deadline=deadline, limit=limit)
 
     def drain_retirements(self, *, limit=16):
         """Release a finite page of positively retired output owners, retryably."""
