@@ -15,22 +15,72 @@ from test_operator_checkpoint_contract import unit
 from test_runtime_v3_x import make_bounds
 
 
-def controller(*, saved=None, size=65536):
+def controller(*, saved=None, size=65536, register=None):
     wake = threading.Event()
     workspace = FrameWorkspace(size, lambda *args: wake.set())
     saver = CheckpointSaver(wake.set)
     received = []
     units = OperatorCheckpoints(saver=saver, workspace=workspace, bounds=make_bounds(),
-        deadline=time.monotonic()+30, saved=saved or (lambda *args: received.append(args)), wake=wake.set)
+        deadline=time.monotonic()+30, saved=saved or (lambda *args: received.append(args)), wake=wake.set,
+        register=register)
     return units, workspace, wake, received
 
 
-def slot(name, *, capture=None, persist=None, close=None, safe=None):
+def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_version=0, issued_version=None):
     origin = dict(attempt=1, fence='fence', work_id='b'*64, allocation_id='allocation', boot_id='boot', assignment_epoch=1)
     return OperatorCheckpointSlot(unit(name), bounds=make_bounds(), origin=origin,
         capture=capture or (lambda candidate: SimpleNamespace(value=name)),
         persist=persist or (lambda handle, **kwargs: handle.value),
-        close_capture=close or (lambda handle: None), safe=safe or (lambda: True), capture_bytes=1024)
+        close_capture=close or (lambda handle: None), safe=safe or (lambda: True), capture_bytes=1024,
+        confirmed_version=confirmed_version, issued_version=issued_version)
+
+
+def test_registration_wait_and_capture_pressure_keep_same_candidate_without_holding_business_lock():
+    requests, captures, state = [], [], [0]
+    def register(candidate):
+        requests.append(candidate)
+        changed = threading.Event()
+        def business():
+            with local.mutation():
+                state[0] += 1
+            changed.set()
+        thread = threading.Thread(target=business)
+        thread.start()
+        try:
+            assert changed.wait(2), 'Registration enqueue held the operator mutation lock'
+        finally:
+            thread.join(2)
+        if len(requests) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'Original mailbox is full')
+    def capture(candidate):
+        captures.append(candidate)
+        if len(captures) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'Temporary capture overlap')
+        return SimpleNamespace(value=state[0])
+    units, workspace, wake, saved = controller(register=register)
+    local = slot('a', capture=capture, confirmed_version=2, issued_version=5)
+    units.add(local)
+    with local.mutation():
+        pass
+    try:
+        assert not units.schedule() and not captures
+        assert not units.schedule() and not captures
+        assert requests[0] == requests[1]
+        candidate = requests[0]
+        assert candidate['version'] == 6 and candidate['expected_version'] == 2
+        assert not units.schedule() and len(requests) == 2
+        units.registered(candidate)
+        assert not units.schedule() and local.current.candidate == candidate and not local.failed
+        with local.mutation():
+            state[0] = 7
+        assert units.schedule()
+        receive(units, wake)
+        assert captures == [candidate, candidate] and saved[0][1] == 7
+        units.confirm(candidate)
+        units.registered(candidate)  # A duplicate response cannot reopen it.
+        assert local.current is None and workspace.query() == workspace.limit
+    finally:
+        units.stop(deadline=units.deadline)
 
 
 def receive(units, wake):

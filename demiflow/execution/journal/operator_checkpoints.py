@@ -544,7 +544,7 @@ class OperatorCheckpointJournal:
                 return None
             if json.loads(row['unit'])['action_id'] != self.action_id:
                 _fail('selected head belongs to another original action')
-            return dict(unit=json.loads(row['unit']), version=row['head_version'],
+            return dict(unit=json.loads(row['unit']), version=row['head_version'], issued_version=row['issued_version'],
                 reference=None if row['head_ref'] is None else json.loads(row['head_ref']))
 
     def selected_stream(self, stream_id, *, owner):

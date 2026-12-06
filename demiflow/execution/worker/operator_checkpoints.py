@@ -29,6 +29,7 @@ class _Save:
     error: object = None
     state: str = 'capturing'
     notified: bool = False
+    admission_sent: bool = False
 
 
 class OperatorCheckpointSlot:
@@ -41,7 +42,7 @@ class OperatorCheckpointSlot:
     """
 
     def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
-                 capture_bytes, confirmed_version=0, accept_capture=None):
+                 capture_bytes, confirmed_version=0, issued_version=None, accept_capture=None):
         self.unit = decode_operator_unit(unit, bounds=bounds)
         self.unit_id = operator_unit_id(self.unit, bounds=bounds)
         self.bounds, self.origin = bounds, dict(origin)
@@ -51,7 +52,11 @@ class OperatorCheckpointSlot:
         self.capture_bytes = capture_bytes
         self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
         self.accept_capture = accept_capture
-        self.version = self.issued = confirmed_version
+        if issued_version is None:
+            issued_version = confirmed_version
+        if type(issued_version) is not int or not confirmed_version <= issued_version < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Issued version must retain failed original candidates')
+        self.version, self.issued = confirmed_version, issued_version
         self.generation = 0
         self.dirty = False
         self.final = False
@@ -105,9 +110,10 @@ class OperatorCheckpoints:
     saving produces one subsequent candidate after confirmation.
     """
 
-    def __init__(self, *, saver, workspace, bounds, deadline, saved, wake):
+    def __init__(self, *, saver, workspace, bounds, deadline, saved, wake, register=None):
         self.saver, self.workspace, self.bounds = saver, workspace, bounds
         self.deadline, self.saved, self.wake = deadline, saved, wake
+        self.register = register
         self.slots = {}
         self._order = []
         self._cursor = 0
@@ -132,16 +138,19 @@ class OperatorCheckpoints:
             unit_id = self._order[self._cursor]
             self._cursor = (self._cursor + 1) % len(self._order)
             slot = self.slots[unit_id]
+            if self.register is not None and not self._admit(slot):
+                continue
             if not slot.lock.acquire(blocking=False):
                 continue
             try:
-                if not slot.dirty or slot.failed or slot.current is not None or slot.mutating or not slot.safe():
+                if (not slot.dirty or slot.failed or slot.mutating or not slot.safe()
+                        or slot.current is not None and slot.current.state != 'admitted'):
                     continue
-                candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),
-                    version=slot.issued + 1, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
-                candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
-                task = _Save(slot, candidate, candidate_id, slot.generation, self.deadline)
-                slot.current = task
+                task = slot.current
+                if task is None:
+                    task = self._new_candidate(slot)
+                candidate, candidate_id = task.candidate, task.candidate_id
+                task.generation = slot.generation
                 transferred = False
                 try:
                     # Snapshot uses the saver workspace while its physical I/O
@@ -169,14 +178,22 @@ class OperatorCheckpoints:
                 except BaseException as error:
                     from .snapshot import _clear_error_stacks
                     _clear_error_stacks(error)
-                    slot.failed |= transferred
+                    transient = not transferred and isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING'
+                    slot.failed |= not transient
                     if task.handle is not None:
-                        slot.close_capture(task.handle)
+                        try:
+                            slot.close_capture(task.handle)
+                        except BaseException:
+                            slot.failed = True
+                            raise
                         task.handle = None
                     self.workspace.release_capture(candidate_id)
                     self.workspace.release_save_roots(candidate_id)
-                    slot.current = None
-                    if not transferred and isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
+                    # A registered candidate cannot be silently discarded on
+                    # temporary capture pressure or replaced by a new version.
+                    if self.register is None:
+                        slot.current = None
+                    if transient:
                         continue
                     raise
                 slot.issued = candidate['version']
@@ -186,6 +203,60 @@ class OperatorCheckpoints:
             finally:
                 slot.lock.release()
         return False
+
+    def _new_candidate(self, slot):
+        candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),
+            version=slot.issued + 1, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
+        task = _Save(slot, candidate, operator_candidate_id(candidate, bounds=self.bounds),
+                     slot.generation, self.deadline)
+        slot.current = task
+        return task
+
+    def _admit(self, slot):
+        # register enqueues an original control message; it never does a
+        # blocking RPC. Even that enqueue occurs outside the business lock.
+        if not slot.lock.acquire(blocking=False):
+            return False
+        try:
+            if slot.failed or not slot.dirty:
+                return False
+            task = slot.current
+            if task is None:
+                task = self._new_candidate(slot)
+                slot.issued = task.candidate['version']
+                task.state = 'registering'
+            if task.state == 'admitted':
+                return True
+            if task.state != 'registering' or task.admission_sent:
+                return False
+        finally:
+            slot.lock.release()
+        try:
+            self.register(task.candidate)
+        except DataflowError as error:
+            if error.code != 'CAPACITY_PENDING':
+                raise
+            return False
+        task.admission_sent = True
+        return False
+
+    def registered(self, candidate):
+        """Accept the exact original 15 admission before capturing or saving."""
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        slot = self.slots.get(operator_unit_id(candidate['unit'], bounds=self.bounds))
+        if slot is None:
+            raise DataflowError('FENCED', 'Registration names another original unit')
+        with slot.lock:
+            task = slot.current
+            if task is None:
+                if candidate == slot.last_confirmed:
+                    return
+                raise DataflowError('FENCED', 'Registration has no original local candidate')
+            if task.candidate != candidate or task.state not in ('registering', 'admitted', 'saving', 'saved'):
+                raise DataflowError('FENCED', 'Registration differs from its original candidate')
+            if task.state == 'registering':
+                task.state = 'admitted'
+        self.wake()
 
     def _persist(self, task):
         from .snapshot import _clear_error_stacks
