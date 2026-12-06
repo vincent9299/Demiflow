@@ -38,7 +38,7 @@ def test_actual_multi_target_streams_finish_without_fragmented_history(
     def forbidden(*args, **kwargs):
         raise AssertionError('Routed operator progress requested a common cut')
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
-    count = 9 if workers == 1 else 19
+    count = 19
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 1536 << 20, 'max_scratch_bytes': 1024 << 20,
             'max_state_bytes': 1 << 20, 'max_control_bytes': 32 << 20,

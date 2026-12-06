@@ -202,7 +202,7 @@ class OperatorCheckpointWork:
         # units whose first real candidate will later replace None. These IDs
         # remain inside the original per-unit control metadata reservation.
         event = self.executor._event('idle', work_binding=(self.work, self.epoch),
-            payload=dict(done=False, source_done=False, activity_generation=2**63-1,
+            payload=dict(done=False, source_done=False, source_can_advance=False, activity_generation=2**63-1,
                 operator_heads={unit.slot.unit_id: 'f'*64 for unit in self.units.values()}))
         limits = self.executor._driver_control_limits
         if limits is None or not control_event_fits(event, bounds=self.bounds, limits=limits):

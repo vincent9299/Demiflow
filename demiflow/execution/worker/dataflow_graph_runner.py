@@ -2816,9 +2816,21 @@ class WorkerGraphRunner:
             notify_idle = quiet and (self._paused or done) and not self._idle_sent
             operator = getattr(self.e, '_operator_checkpoint_work', None)
             idle_heads = None
+            source_can_advance = False
             if notify_idle and operator is not None and self._park_mode:
                 idle_heads = operator.quiet_heads()
                 notify_idle = idle_heads is not None
+                if notify_idle and not done and not self._park_requested:
+                    # This is an output-room hint on the existing quiet reply,
+                    # never permission to read. 03 must still lease the next
+                    # original source window and invalidate this generation.
+                    source_can_advance = any(
+                        split.split_id not in self._finished_splits
+                        and not operator.units[split.source_id].slot.final
+                        and any(edge.edge_id not in self._closed_outputs
+                                for edge in self._outgoing.get(split.source_id, ()))
+                        and self._park_can_output(split.source_id)
+                        for split in self._source_splits)
             # Reserve this frontier before publishing. A pause/resume/input
             # arriving during mailbox backpressure invalidates it under this
             # same lock; never overwrite that invalidation after send returns.
@@ -2847,7 +2859,8 @@ class WorkerGraphRunner:
             self._flush_metrics()
             self._send('idle', {'done': done, 'activity_generation': idle_generation,
                 'source_done': set(self._source_readers) <= self._finished_splits,
-                **({} if idle_heads is None else {'operator_heads': idle_heads})})
+                **({} if idle_heads is None else {'operator_heads': idle_heads,
+                                                'source_can_advance': source_can_advance})})
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
         if remaining():

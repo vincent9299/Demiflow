@@ -3264,6 +3264,9 @@ class DataflowExecution:
                             key[1] not in self._source_done and value['grant'] is None
                             for key, value in self._source_windows.items()):
                         self._source_credit_needs_rotation = True
+                if self._operator_checkpoint is not None and 'operator_heads' in payload:
+                    from .operator_sources import resume_quiet_source
+                    resume_quiet_source(self, endpoint, payload=payload, work=work)
         elif event.kind == "cut":
             raise DataflowError('INVALID_CONTRACT', 'Synchronous cut contributions are retired; use registered capture')
 

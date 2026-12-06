@@ -7,7 +7,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from test_operator_checkpoint_execution import operator_store_capability
 from test_operator_checkpoint_remote import independent_unfused
 
-@pytest.mark.parametrize(('mode', 'count'), [('thread', 0), ('thread', 7), ('process', 7), ('thread', 41)])
+@pytest.mark.parametrize(('mode', 'count'), [('thread', 0), ('thread', 7), ('process', 7), ('thread', 129)])
 def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypatch, operator_store_capability, mode, count):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -17,7 +17,7 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent phase rotation requested a global cut')
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
-    births, gaps, restore_objects = [], [], []
+    births, gaps, restore_holders = [], [], []
     original = dataflow.DataflowExecution._dispatch_work
     def observe(owner, lease, stage, work, **kwargs):
         result = original(owner, lease, stage, work, **kwargs)
@@ -27,9 +27,9 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
             with owner._action.context.journal._connection() as db:
                 heads = [json.loads(row[0]) for row in db.execute(
                     'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
-                restore_objects.append(db.execute('SELECT count(*) FROM runtime_dataflow_objects o '
-                    'JOIN runtime_dataflow_staging s ON s.reservation_id=o.charge_id '
-                    'WHERE s.operator_restore_id IS NOT NULL').fetchone()[0])
+                restore_holders.append(db.execute("SELECT count(*) FROM runtime_artifact_closures "
+                    "WHERE status!='released' AND json_extract(root_document,'$.media_type')="
+                    "'application/vnd.demiflow.operator_work_restore.v4'").fetchone()[0])
             by_occurrence = {head['candidate']['unit']['occurrence_id']: head for head in heads}
             for edge in owner._graph.edges:
                 producer, consumer = by_occurrence.get(edge.producer), by_occurrence.get(edge.consumer)
@@ -40,7 +40,10 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
                 represented = 0 if consumer is None else next((item['represented'][-1][1]
                     for item in consumer['inputs'] if item['stream']['edge_id'] == edge.edge_id
                     and item['represented']), 0)
-                gaps.append(produced-represented)
+                gap = produced-represented
+                spec = next(spec for spec in owner._physical.exchanges if spec.edge_id == edge.edge_id)
+                assert gap <= min(64, spec.credit_rows)
+                gaps.append(gap)
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_dispatch_work', observe)
     with RunContext.start(tmp_path / 'run', limits={
@@ -49,7 +52,7 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
             'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 150,
             'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
             execution=ExecutionConfig(workers=1, partitions=1, worker_mode=mode)) as run:
-        assert data.range(count).select_columns(['id']).take_all(max_rows=50, max_bytes=1048576) == [
+        assert data.range(count).select_columns(['id']).take_all(max_rows=140, max_bytes=1048576) == [
             {'id': index} for index in range(count)]
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
@@ -58,15 +61,17 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
             assert len(heads) == 3 and all(head['completion'] is not None for head in heads)
     assert len({work for work, _ in births}) == 3
     if count:
-        assert len(births) > 3
         assert len(set(births)) == len(births)
-
-    assert gaps and max(gaps) <= 2
-    if count == 41:
-        # Many more dispatches than resident carriers. This observes the run
-        # before final exclusive cleanup can hide an online material leak.
-        assert len(births) > 40
-        assert max(restore_objects) < len(births) // 2
+    if count <= 7:
+        assert len(births) == 3  # Renew original grants within each live body.
+    assert gaps and max(gaps) <= 64
+    if count == 129:
+        # More rows than the original aggregate output-credit ceiling still
+        # require physical rotation. Local saves alone no longer force it.
+        assert 3 < len(births) < 40
+        # One live physical work owns one selected restore carrier. The
+        # carrier's bounded index/segment pages are not extra work owners.
+        assert max(restore_holders) == 1
 
 
 def test_phase_restore_custody_survives_driver_exit_without_cleanup(
@@ -167,7 +172,8 @@ def test_phase_cold_recovery_keeps_confirmed_original_paid_results(
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
     audit = str(tmp_path / 'paid.jsonl')
     def paid(row):
-        import json, uuid
+        import json, time, uuid
+        time.sleep(0.2)  # Keep a real unfinished call while the prior result saves.
         result = dict(id=row['id'], answer=uuid.uuid4().hex)
         with open(audit, 'a') as target:
             target.write(json.dumps(result) + '\n')
@@ -256,7 +262,7 @@ def test_phase_restores_saved_partial_business_batch_without_double_absorption(
     if finalizer is not None:
         finalizer.join(10)
     assert run._lease is None, getattr(interrupted.value, '__notes__', ())
-    assert saved and not saved[0]['inputs'][0]['completed']
+    assert saved and saved[0]['inputs'][0]['pending']
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent batch phase attempted global cut or recompilation')

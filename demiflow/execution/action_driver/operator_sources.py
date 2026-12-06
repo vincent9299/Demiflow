@@ -72,3 +72,35 @@ def acknowledge_credit_send(driver, endpoint, value):
         if current['grant'].grant_id != item['grant']['grant_id']:
             raise DataflowError('FENCED', 'Source command enqueue changed its original grant')
         current['sent'] = True
+
+
+def resume_quiet_source(driver, endpoint, *, payload, work):
+    """Reuse a live source body only while its original output window permits.
+
+    The current-generation idle has already passed 13's quiet-head check.
+    Its hint grants nothing: 07 may still return ShareWait, in which case the
+    existing physical phase handoff proceeds. No extra request is introduced.
+    """
+    if not payload.get('source_can_advance', False):
+        return
+    if not work.source_split_ids:
+        raise DataflowError('FENCED', 'Source-free work cannot request continued source credit')
+    if (driver._durable_residency is None or driver._stopping or driver._cancelled
+            or driver._publication_stopping or driver._storage_pause_round is not None
+            or driver._state != 'running'):
+        return
+    workers = driver._current_work_endpoints()
+    finished = driver._completed_allocations(workers)
+    sources = {key: value for key, value in workers.items() if driver._has_source_work(value)
+               and key not in finished and key not in driver._source_done}
+    allocation = endpoint.worker_identity[0]
+    if allocation not in sources:
+        return
+    count = sum(len(driver._works[value.logical_worker_identity[1][0]].source_split_ids)
+                for value in sources.values())
+    credit = source_credits(driver, endpoint, source_count=count, resend=True)
+    if credit['units']:
+        driver._resume_endpoint(endpoint, publishing=driver._publication_future is not None,
+                                source_credit=credit)
+        driver._idle.discard(allocation)
+        driver._operator_parks.pop(allocation, None)

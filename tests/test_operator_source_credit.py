@@ -143,12 +143,57 @@ def test_original_channel_rotates_before_saved_reply_and_refunds_only_after_real
             event, = mailbox.drain(max_events=1)
             assert event.payload['phase'] == 'saved'
             reply(event)
-            assert len(authority._source_works[binding].grants) == 2
+            # A ready source now confirms in the same original saved RPC.
+            # No extra confirm message or grant refund before that durable
+            # confirmation is needed; dependent kernels still return waiting.
             channel.poll()
-            event, = mailbox.drain(max_events=1)
-            assert event.payload['phase'] == 'confirm'
-            reply(event)
+            assert not mailbox.drain(max_events=1)
             assert confirmed == [candidate] and not channel.pending
             assert list(authority._source_works[binding].grants) == [2]
         finally:
             mailbox.close()
+
+
+def test_quiet_source_hint_never_bypasses_original_credit_or_stop():
+    from demiflow.execution.action_driver.operator_sources import resume_quiet_source
+    authority = state(rows=2, size=2_000_000)
+    _, _, lease, work, prefix = assigned(authority, independent=True)
+    _, physical, _ = authority._actions[prefix[0]]
+    allocation = lease.allocation_id
+    endpoint = SimpleNamespace(worker_identity=(allocation, lease.boot_id),
+        logical_worker_identity=(None, (work.work_id, prefix[-1])))
+    sent = []
+    driver = SimpleNamespace(_physical=physical, _bounds=authority._bounds,
+        _source_window_authority=lambda: authority, _source_window_binding=lambda endpoint: prefix,
+        _works={work.work_id: work}, _source_windows={},
+        _control_residency=SimpleNamespace(reserve_retained=lambda value: None),
+        _durable_residency=object(), _stopping=False, _cancelled=False,
+        _publication_stopping=False, _storage_pause_round=None, _state='running',
+        _current_work_endpoints=lambda: {allocation: endpoint},
+        _completed_allocations=lambda workers: set(), _has_source_work=lambda endpoint: True,
+        _source_done=set(), _idle={allocation}, _operator_parks={allocation: 'original-quiet-receipt'},
+        _publication_future=None, _resume_endpoint=lambda endpoint, **kwargs: sent.append(kwargs))
+    original = source_credits(driver, endpoint, source_count=2, resend=True)
+    assert len(original['units']) == 2
+    grants = []
+    for item in original['units']:
+        binding = (*prefix, item['occurrence_id'], item['split_id'])
+        grant = decode_source_window_grant(item['grant'], bounds=authority._bounds)
+        seal(authority, binding, grant)
+        grants.append((binding, grant))
+    resume_quiet_source(driver, endpoint, payload={'source_can_advance': True}, work=work)
+    assert not sent and allocation in driver._idle and allocation in driver._operator_parks
+    ack(authority, *grants[0])
+    for blocked in ('_stopping', '_cancelled', '_publication_stopping'):
+        setattr(driver, blocked, True)
+        resume_quiet_source(driver, endpoint, payload={'source_can_advance': True}, work=work)
+        assert not sent and allocation in driver._operator_parks
+        setattr(driver, blocked, False)
+    resume_quiet_source(driver, endpoint, payload={'source_can_advance': False}, work=work)
+    assert not sent
+    resume_quiet_source(driver, endpoint, payload={'source_can_advance': True}, work=work)
+    assert len(sent) == 1 and len(sent[0]['source_credit']['units']) == 1
+    assert allocation not in driver._idle and allocation not in driver._operator_parks
+    assert authority.source_window_state(grants[0][0])['grant'].grant_id == '2'
+    assert authority.source_window_state(grants[1][0])['grant'] is None
+    assert authority._source_works[grants[1][0]].grants[1].usage == (1, 10)

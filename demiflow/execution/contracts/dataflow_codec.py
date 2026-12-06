@@ -59,7 +59,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 from .dataflow import WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_SCHEMA_V5
 
-_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 19)})
+_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 20)})
 RUNTIME_WIRE_SCHEMAS = frozenset(_WIRE_VERSIONS)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -1182,6 +1182,9 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == 'WorkerEvent' and payload.get('kind') == 'idle'
+            and 'source_can_advance' in (payload.get('payload') or {})):
+        return 'demiflow.runtime_wire.v19'
     if (type_name == 'WorkerEvent' and payload.get('kind') == 'ack'
             and (payload.get('payload') or {}).get('phase') == 'producer_handed_off'):
         return 'demiflow.runtime_wire.v18'
@@ -1512,7 +1515,7 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     from .dataflow import _validate_worker_event_binding
     _validate_worker_event_binding(p['schema'], p['kind'], p['payload'])
-    if p['kind'] == 'idle' and 'operator_heads' in (p['payload'] or {}):
+    if p['kind'] == 'idle' and ('operator_heads' in (p['payload'] or {}) or 'source_can_advance' in (p['payload'] or {})):
         from .operator_park import validate_operator_idle
         validate_operator_idle(p['payload'], work_id=p.get('work_id'), assignment_epoch=p.get('assignment_epoch'))
     if p['kind'] == 'operator_checkpoint':

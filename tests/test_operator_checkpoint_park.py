@@ -170,6 +170,23 @@ def test_quiet_work_observation_is_versioned_and_not_a_physical_idle():
         replace(event, payload=dict(event.payload, activity_generation=True))
     with pytest.raises(DataflowError):
         replace(event, payload=dict(event.payload, operator_heads={}))
+    from demiflow.execution.contracts.dataflow import thaw_json
+    renewed = replace(event, payload=dict(thaw_json(event.payload), source_can_advance=True))
+    raw = encode_wire(renewed, type_name='WorkerEvent', bounds=bounds)
+    assert decode_wire(raw, type_name='WorkerEvent', bounds=bounds) == renewed
+    value = json.loads(raw)
+    assert value['schema'] == 'demiflow.runtime_wire.v19'
+    value['schema'] = 'demiflow.runtime_wire.v18'
+    with pytest.raises(DataflowError, match='unsupported wire schema'):
+        decode_wire(json.dumps(value).encode(), type_name='WorkerEvent', bounds=bounds)
+    for invalid in (dict(source_can_advance=1), dict(source_can_advance=True, source_done=True),
+                    dict(source_can_advance=True, done=True)):
+        with pytest.raises(DataflowError):
+            replace(event, payload=dict(thaw_json(event.payload), **invalid))
+    incomplete = dict(thaw_json(renewed.payload))
+    del incomplete['operator_heads']
+    with pytest.raises(DataflowError):
+        replace(renewed, payload=incomplete)
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])

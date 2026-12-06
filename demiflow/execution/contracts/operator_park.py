@@ -30,13 +30,16 @@ def operator_work_park_bound(*, units):
 
 def validate_operator_idle(payload, *, work_id, assignment_epoch):
     """Check the closed work-bound observation without claiming durable custody."""
-    if not isinstance(payload, Mapping) or set(payload) != {
-            'done', 'source_done', 'activity_generation', 'operator_heads'}:
+    fields = {'done', 'source_done', 'activity_generation', 'operator_heads'}
+    if not isinstance(payload, Mapping) or set(payload) not in (fields, fields | {'source_can_advance'}):
         raise DataflowError('INVALID_CONTRACT', 'Independent idle requires its closed local head observation')
     _digest(work_id); _uint(assignment_epoch, positive=True)
     _uint(payload['activity_generation'])
     if type(payload['done']) is not bool or type(payload['source_done']) is not bool:
         raise DataflowError('INVALID_CONTRACT', 'Independent idle completion hints must be boolean')
+    if ('source_can_advance' in payload and (type(payload['source_can_advance']) is not bool
+            or payload['source_can_advance'] and (payload['done'] or payload['source_done']))):
+        raise DataflowError('INVALID_CONTRACT', 'Only unfinished source work may report output room')
     heads = payload['operator_heads']
     if not isinstance(heads, Mapping) or not heads:
         raise DataflowError('INVALID_CONTRACT', 'Independent idle requires its exact nonempty unit set')
