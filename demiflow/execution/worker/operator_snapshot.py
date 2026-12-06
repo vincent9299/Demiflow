@@ -220,8 +220,9 @@ class OperatorSnapshot:
                 capture_admit=lambda size: admit_workspace(size, bounds))
         source = output = terminal = store = None
         try:
-            output = unit.outputs.capture()
             staged = () if unit.slot.output_saver is None else unit.slot.output_saver.outputs
+            unit.outputs.check_segment_window(staged)
+            output = unit.outputs.capture()
             live = {}
             for _, ordinal, _, routes in output.rows:
                 for stream_id in routes:

@@ -34,7 +34,15 @@ def _limited_candidate(graph, physical, *, workers, hosts, source_domains, repli
     else:
         policies, exchanges = physical.chunk_policies, physical.exchanges
         storage = physical.checkpoint_storage_bytes
-        if storage is not None:
+        if storage is not None and physical.operator_checkpoint is not None:
+            from demiflow.execution.compiler_support.capabilities import operator_checkpoint_storage_requirement
+            storage = operator_checkpoint_storage_requirement(
+                {occ: unit['limits'] for occ, unit in physical.operator_checkpoint['units'].items()},
+                graph=graph, stages=stages, exchanges=exchanges, sources=physical.sources,
+                splits=physical.splits, policy=policy, bounds=physical.bounds)
+            if storage is None:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Reduced concurrency lost independent checkpoint storage')
+        elif storage is not None:
             storage = checkpoint_storage_requirement(graph, stages, bounds=physical.bounds,
                 sources=physical.sources, splits=physical.splits, exchanges=exchanges,
                 residency=physical.residency, policy=policy)

@@ -4,6 +4,80 @@ from dataclasses import replace
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
+                                      sources, splits, source_domains=None):
+    """Fit original unit windows and serial verification before optional slack.
+
+    Only physical buffering decreases during this search. Business batches,
+    state/row limits, logical topology and source partitions remain unchanged.
+    A selected independent protocol never falls back to an old global cut.
+    """
+    from demiflow.execution.compiler_support.capabilities import (
+        operator_checkpoint_unit_limits, operator_checkpoint_stage_memory,
+        operator_checkpoint_verification_memory, operator_checkpoint_storage_requirement,
+    )
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
+    from .dataflow_place import solve_residency
+    failure = None
+    for rows in (16, 8, 4, 2, 1):
+        if rows > bounds.max_pending_events:
+            continue
+        limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
+            sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows)
+        if limits is None:
+            continue
+        operation = operator_checkpoint_verification_memory(limits, bounds=bounds)
+        storage = operator_checkpoint_storage_requirement(limits, graph=graph, stages=stages,
+            exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds)
+        if operation is None or storage is None:
+            continue
+        proposed = []
+        for stage in stages:
+            additional = sum(operator_checkpoint_stage_memory([limits[occ] for occ in stage.occurrences]).values())
+            memory = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + additional
+            proposed.append(replace(stage, resident_bytes=memory,
+                work_buffer_bytes=stage.work_buffer_bytes + additional,
+                profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))
+        proposed = tuple(proposed)
+        try:
+            residency = solve_residency(proposed, exchanges, hosts=hosts, bounds=bounds,
+                max_active_workers=policy.max_active_workers,
+                max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                publication_reservation=PublicationReservation(floor_graph, proposed, bounds,
+                    operator_workspace_bytes=operation), source_domains=source_domains, source_snapshots=sources)
+        except DataflowError as error:
+            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                raise
+            failure = error
+            continue
+        return proposed, residency, limits, operation, storage
+    if failure is not None:
+        raise failure
+    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent checkpoints lack complete original local owner proofs')
+
+
+def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution, policy, hosts, bounds,
+                                         constants_ref, source_domains=None):
+    """Compile an explicit independent-protocol plan through original placement.
+
+    This internal entry supports protocol integration before the SDK default
+    changes. It has no runtime flag, alternate allocator or dual checkpoint
+    authority. Unsupported owner adapters fail before any execution starts.
+    """
+    from demiflow.execution.pipeline.execution_config import ExecutionConfig
+    from .dataflow_place import _compile_whole_physical, _validate_execution_terminals
+    from .dataflow_control import seal_execution_proofs
+    if type(execution) is not ExecutionConfig:
+        raise DataflowError('INVALID_CONTRACT', 'Independent compilation requires its original ExecutionConfig')
+    _validate_execution_terminals(graph)
+    physical = _compile_whole_physical(graph, snapshots, splits, execution=execution, policy=policy,
+        hosts=hosts, bounds=bounds, constants_ref=constants_ref, source_domains=source_domains,
+        _operator_checkpoints=True)
+    return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
+        source_domains=source_domains, node_groups=execution.node_groups)
+
+
 def validate_operator_checkpoint_topology(graph, physical):
     """Authenticate exact logical ownership, including every fused internal edge.
 
@@ -34,21 +108,38 @@ def bind_operator_checkpoint_spec(graph, physical, *, unit_limits, driver_worksp
     fixed instance costs. This function cannot enlarge an existing grant or
     silently fall back to global cuts if a declaration is missing.
     """
-    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
+    declaration = operator_checkpoint_declaration(graph, stages=physical.stages,
+        chunk_policies=physical.chunk_policies, unit_limits=unit_limits,
+        driver_workspace_bytes=driver_workspace_bytes)
+    if (physical.control_layout is None
+            or driver_workspace_bytes > physical.control_layout['operation_bytes']):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification lacks its original serial driver workspace')
+    candidate = replace(physical, operator_checkpoint=declaration, plan_id='0' * 64)
+    validate_operator_checkpoint_topology(graph, candidate)
+    return replace(candidate, plan_id=compute_physical_digest(candidate))
+
+
+def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limits, driver_workspace_bytes):
+    """Assemble passive unit/edge facts before sealing the final control layout.
+
+    A v8 planning candidate can carry these owner declarations. It remains
+    non-executable until the original v9 control/composition proof is sealed.
+    """
+    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    chunk_members = {occ for policy in physical.chunk_policies.values() for occ in policy.occurrences}
-    units, stages = {}, {}
-    for stage in physical.stages:
+    chunk_members = {occ for policy in chunk_policies.values() for occ in policy.occurrences}
+    units, stage_limits = {}, {}
+    for stage in stages:
         limits = [unit_limits[occ] for occ in stage.occurrences]
-        stages[stage.stage_id] = operator_checkpoint_stage_memory(limits)
+        stage_limits[stage.stage_id] = operator_checkpoint_stage_memory(limits)
         # Per-kernel business windows remain intact, including large states.
         business = sum((stage.kernel_memory_bytes or {}).get(occ,
             nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences)
-        if stage.work_buffer_bytes is None or business + sum(stages[stage.stage_id].values()) > stage.work_buffer_bytes:
+        if stage.work_buffer_bytes is None or business + sum(stage_limits[stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners do not fit beside their original business windows')
         for occurrence in stage.occurrences:
             node = nodes[occurrence]
@@ -59,24 +150,42 @@ def bind_operator_checkpoint_spec(graph, physical, *, unit_limits, driver_worksp
                 inputs=sorted(edge.edge_id for edge in graph.edges if edge.consumer == occurrence),
                 outputs=sorted(edge.edge_id for edge in graph.edges if edge.producer == occurrence),
                 limits=unit_limits[occurrence])
-    if (physical.control_layout is None
-            or driver_workspace_bytes > physical.control_layout['operation_bytes']):
-        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification lacks its original serial driver workspace')
-    candidate = replace(physical, operator_checkpoint=dict(schema=SCHEMA, units=units, stages=stages,
-        driver_workspace_bytes=driver_workspace_bytes), plan_id='0' * 64)
-    validate_operator_checkpoint_topology(graph, candidate)
-    return replace(candidate, plan_id=compute_physical_digest(candidate))
+    return dict(schema=SCHEMA, units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes)
 
 
-def validate_operator_checkpoint_resources(graph, physical):
+def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=True):
     """Recheck admitted coexistence when loading an executable sealed plan."""
     if physical.operator_checkpoint is None:
         return
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     spec = physical.operator_checkpoint
+    from demiflow.execution.compiler_support.capabilities import (
+        operator_checkpoint_unit_limits, operator_checkpoint_verification_memory,
+        operator_checkpoint_storage_requirement, checkpoint_business_minimum,
+    )
+    actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
+    rows = {value['output_rows'] for value in actual.values()}
+    segments = {value['output_segments'] for value in actual.values() if value['output_streams']}
+    if len(rows) != 1 or len(segments) > 1:
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent local buffering requires its original complete owner proof')
+    expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
+        sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
+        output_rows=next(iter(rows)), output_segments=next(iter(segments), 8))
+    if expected is None or expected != actual:
+        raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
+    operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds)
+    storage = operator_checkpoint_storage_requirement(expected, graph=graph, stages=physical.stages,
+        exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
+        policy=physical.policy, bounds=physical.bounds)
+    if (operation is None or spec['driver_workspace_bytes'] != operation or storage is None
+            or storage != physical.checkpoint_storage_bytes
+            or physical.residency.required_spill_bytes + checkpoint_business_minimum(bounds=physical.bounds)
+                > physical.bounds.max_spill_bytes):
+        raise DataflowError('FENCED', 'Operator checkpoint storage or verification differs from its original owner proof')
     reservation = PublicationReservation.from_physical(graph, physical)
-    if (physical.control_layout is None
-            or reservation.operation_bytes > physical.control_layout['operation_bytes']):
+    if (physical.control_layout is None and completion_bound
+            or physical.control_layout is not None
+                and reservation.operation_bytes > physical.control_layout['operation_bytes']):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification lost its original driver workspace')
     nodes = {node.occurrence_id: node for node in graph.nodes}
     for stage in physical.stages:

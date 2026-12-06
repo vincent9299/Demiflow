@@ -623,7 +623,8 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
 
 
 def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bounds, source_domains=None,
-                             source_snapshots=(), instance_overheads=None, capture_preferences=None):
+                             source_snapshots=(), instance_overheads=None, capture_preferences=None,
+                             operator_workspace_bytes=0):
     """Expand optional codec capacity inside each selected co-resident group.
 
     A worker in a phased group need not share its slack with unrelated phases.
@@ -634,7 +635,8 @@ def allocate_workspace_slack(graph, floor_graph, stages, residency, *, hosts, bo
     capture_preferences = capture_preferences or {}
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation, graph_workspace_bytes
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS, owns_member_windows
-    reservation = PublicationReservation(floor_graph, stages, bounds)
+    reservation = PublicationReservation(floor_graph, stages, bounds,
+        operator_workspace_bytes=operator_workspace_bytes)
     publication_extra = graph_workspace_bytes(graph) - reservation.bytes
     nodes = {n.occurrence_id: n.kernel for n in graph.nodes}
     by_id = {stage.stage_id: stage for stage in stages}

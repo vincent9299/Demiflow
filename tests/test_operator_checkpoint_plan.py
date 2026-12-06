@@ -8,6 +8,7 @@ from demiflow.execution.compiler_support.capabilities import (
     operator_checkpoint_verification_memory,
 )
 from test_checkpoint_plan_storage import prepared
+import pytest
 
 
 def test_owner_limits_include_terminal_forest_fused_handoff_and_original_input_tokens(tmp_path):
@@ -37,3 +38,33 @@ def test_owner_limits_include_terminal_forest_fused_handoff_and_original_input_t
         opaque = replace(kernel, kernel=replace(kernel.kernel,
             configuration={**thaw_json(kernel.kernel.configuration), 'callable_scope': 'worker'}))
         assert query(graph=replace(graph, nodes=tuple(opaque if node == kernel else node for node in graph.nodes))) is None
+
+
+def test_independent_compilation_admits_real_worker_driver_and_storage_proofs(tmp_path):
+    from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, encode_wire, decode_wire
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    with prepared(tmp_path, data.range(3).select_columns(['id'])) as (execution, _):
+        original, graph = execution._physical, execution._graph
+        def compile(policy=original.policy):
+            return compile_operator_checkpoint_dataflow(graph, original.sources, original.splits,
+                execution=execution._action.context.execution, policy=policy,
+                hosts=execution._services.hosts, bounds=original.bounds, constants_ref=original.constants_ref)
+        plan = compile()
+        assert plan.operator_checkpoint and plan.control_layout and plan.physical_compositions
+        assert plan.schema == 'demiflow.physical_dataflow.v9'
+        assert plan.operator_checkpoint == compile(replace(original.policy,
+            checkpoint_rows=999999, checkpoint_interval_ms=1)).operator_checkpoint
+        assert plan.residency.required_spill_bytes == plan.checkpoint_storage_bytes > 0
+        assert plan.control_layout['operation_bytes'] >= plan.operator_checkpoint['driver_workspace_bytes'] > 0
+        assert plan.plan_id == compute_physical_digest(plan)
+        validate_physical_dataflow(graph, plan)
+        assert decode_wire(encode_wire(plan, type_name='PhysicalDataflow', bounds=plan.bounds),
+            type_name='PhysicalDataflow', bounds=plan.bounds) == plan
+        with pytest.raises(DataflowError, match='storage or verification'):
+            validate_physical_dataflow(graph, replace(plan, checkpoint_storage_bytes=plan.checkpoint_storage_bytes + 1))
+        with pytest.raises(DataflowError, match='driver workspace'):
+            validate_physical_dataflow(graph, replace(plan, schema='demiflow.physical_dataflow.v8', control_layout=None))
+        # Compilation is passive; the already prepared old action stays old.
+        assert execution._physical is original and original.operator_checkpoint is None

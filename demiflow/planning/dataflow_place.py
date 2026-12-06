@@ -1234,7 +1234,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     _validate_execution_terminals(graph)
     from .operator_checkpoints import validate_operator_checkpoint_topology, validate_operator_checkpoint_resources
     validate_operator_checkpoint_topology(graph, physical)
-    validate_operator_checkpoint_resources(graph, physical)
+    validate_operator_checkpoint_resources(graph, physical, completion_bound=completion_bound)
     if physical.schema not in ("demiflow.physical_dataflow.v9", "demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
@@ -1251,7 +1251,7 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
     if physical.chunk_policies:
         from .dataflow_chunks import validate_chunk_candidate
         validate_chunk_candidate(graph, physical)
-    elif physical.checkpoint_storage_bytes is not None:
+    elif physical.checkpoint_storage_bytes is not None and physical.operator_checkpoint is None:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
@@ -2429,7 +2429,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
-                      _capture_preferences=True, _finite_finish_material=False) -> PhysicalDataflow:
+                      _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2567,7 +2567,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
                                  _finite_memory=_finite_memory, execution=execution,
-                                 _finite_finish_material=_finite_finish_material)
+                                 _finite_finish_material=_finite_finish_material, _operator_checkpoints=_operator_checkpoints)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
@@ -2603,69 +2603,76 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.
-    from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
-    from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
-    checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
-        exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=snapshots)
-    from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
-    if (checkpoint_bytes is not None and checkpoint_bytes + checkpoint_business_minimum(bounds=bounds)
-            > bounds.max_spill_bytes):
-        # Async capture is optional, including for a fused stage with no
-        # exchanges to repartition. Keep the original whole completion route.
-        checkpoint_bytes = None
-    checkpoint_exchanges = exchanges
-    if (checkpoint_bytes is not None and len(stages) > 1
-            and any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
-        # This proved finite suffix is optional. Its old material stays in
-        # business storage; P and one ordinary completion extent must remain
-        # outside those quotas in the same original run budget.
+    operator_limits, operator_workspace = None, 0
+    if _operator_checkpoints:
+        from .operator_checkpoints import admit_operator_checkpoint_windows
+        stages, residency, operator_limits, operator_workspace, checkpoint_bytes = admit_operator_checkpoint_windows(
+            declared_graph, graph, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
+            sources=snapshots, splits=splits, source_domains=source_domains)
+    else:
+        from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
+        from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
+        checkpoint_bytes = checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
+            exchanges=exchanges, residency=residency, policy=policy, splits=splits, sources=snapshots)
         from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
-        from demiflow.execution.compiler_support.capabilities import minimum_record_storage
-        ordinary = (bounds.max_spill_bytes - checkpoint_bytes - checkpoint_business_minimum(bounds=bounds)
-                    - _kernel_spill_reservation(stages, residency.simultaneous_groups,
-                        source_widths=_source_widths(stages, snapshots)))
-        if ordinary < sum(exchange.mode in _DURABLE_MODES for exchange in exchanges):
+        if (checkpoint_bytes is not None and checkpoint_bytes + checkpoint_business_minimum(bounds=bounds)
+                > bounds.max_spill_bytes):
+            # Async capture is optional, including for a fused stage with no
+            # exchanges to repartition. Keep the original whole completion route.
             checkpoint_bytes = None
-        else:
-            candidate = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
-            minimum_frame = minimum_record_storage(bounds=bounds)
-            if any(exchange.mode in _DURABLE_MODES and exchange.storage_bytes < minimum_frame
-                   for exchange in candidate):
-                checkpoint_bytes = None
-            elif checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
-                    exchanges=candidate, residency=residency, policy=policy, splits=splits, sources=snapshots) != checkpoint_bytes:
+        checkpoint_exchanges = exchanges
+        if (checkpoint_bytes is not None and len(stages) > 1
+                and any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
+            # This proved finite suffix is optional. Its old material stays in
+            # business storage; P and one ordinary completion extent must remain
+            # outside those quotas in the same original run budget.
+            from demiflow.execution.compiler_support.capabilities import checkpoint_business_minimum
+            from demiflow.execution.compiler_support.capabilities import minimum_record_storage
+            ordinary = (bounds.max_spill_bytes - checkpoint_bytes - checkpoint_business_minimum(bounds=bounds)
+                        - _kernel_spill_reservation(stages, residency.simultaneous_groups,
+                            source_widths=_source_widths(stages, snapshots)))
+            if ordinary < sum(exchange.mode in _DURABLE_MODES for exchange in exchanges):
                 checkpoint_bytes = None
             else:
-                checkpoint_exchanges = candidate
-    checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits,
-                          sources=snapshots, stages=stages, exchanges=checkpoint_exchanges, policy=policy)
-                          for stage in stages] if checkpoint_bytes is not None else [])
-    if checkpoint_memory and all(value is not None for value in checkpoint_memory):
-        checkpoint_stages = tuple(replace(stage,
-            resident_bytes=max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes,
-            work_buffer_bytes=stage.work_buffer_bytes + memory.additional_bytes,
-            profile=replace(stage.profile, requests={**stage.profile.requests,
-                'memory_bytes': max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes}))
-            for stage, memory in zip(stages, checkpoint_memory))
-        from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-        try:
-            checkpoint_residency = solve_residency(checkpoint_stages, checkpoint_exchanges, hosts=hosts, bounds=bounds,
-                max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-                publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds), source_domains=source_domains, source_snapshots=snapshots)
-        except DataflowError as error:
-            if error.code != 'RESOURCE_INFEASIBLE':
-                raise
-            # The ordinary placement has already passed its original solver.
-            # An optional asynchronous proof must not make that plan fail or
-            # leave any capture/save increment in its final worker grants.
-            checkpoint_bytes = None
+                candidate = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
+                minimum_frame = minimum_record_storage(bounds=bounds)
+                if any(exchange.mode in _DURABLE_MODES and exchange.storage_bytes < minimum_frame
+                       for exchange in candidate):
+                    checkpoint_bytes = None
+                elif checkpoint_storage_requirement(declared_graph, stages, bounds=bounds,
+                        exchanges=candidate, residency=residency, policy=policy, splits=splits, sources=snapshots) != checkpoint_bytes:
+                    checkpoint_bytes = None
+                else:
+                    checkpoint_exchanges = candidate
+        checkpoint_memory = ([checkpoint_capture_memory(declared_graph, stage, bounds=bounds, splits=splits,
+                              sources=snapshots, stages=stages, exchanges=checkpoint_exchanges, policy=policy)
+                              for stage in stages] if checkpoint_bytes is not None else [])
+        if checkpoint_memory and all(value is not None for value in checkpoint_memory):
+            checkpoint_stages = tuple(replace(stage,
+                resident_bytes=max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes,
+                work_buffer_bytes=stage.work_buffer_bytes + memory.additional_bytes,
+                profile=replace(stage.profile, requests={**stage.profile.requests,
+                    'memory_bytes': max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + memory.additional_bytes}))
+                for stage, memory in zip(stages, checkpoint_memory))
+            from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+            try:
+                checkpoint_residency = solve_residency(checkpoint_stages, checkpoint_exchanges, hosts=hosts, bounds=bounds,
+                    max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
+                    publication_reservation=PublicationReservation(graph, checkpoint_stages, bounds), source_domains=source_domains, source_snapshots=snapshots)
+            except DataflowError as error:
+                if error.code != 'RESOURCE_INFEASIBLE':
+                    raise
+                # The ordinary placement has already passed its original solver.
+                # An optional asynchronous proof must not make that plan fail or
+                # leave any capture/save increment in its final worker grants.
+                checkpoint_bytes = None
+            else:
+                stages, exchanges, residency = checkpoint_stages, checkpoint_exchanges, checkpoint_residency
         else:
-            stages, exchanges, residency = checkpoint_stages, checkpoint_exchanges, checkpoint_residency
-    else:
-        # Preserve the original whole-work recovery route where the source or
-        # cross-work capture has no enforced memory window yet. Never seal P
-        # as permission to start an unproven background saver.
-        checkpoint_bytes = None
+            # Preserve the original whole-work recovery route where the source or
+            # cross-work capture has no enforced memory window yet. Never seal P
+            # as permission to start an unproven background saver.
+            checkpoint_bytes = None
     if checkpoint_bytes is None and not _finite_finish_material and any(
             edge.edge_id in finish_material and edge.mode != 'finite_sealed' for edge in exchanges):
         # A whole finite finish has no bounded checkpoint window while it
@@ -2724,7 +2731,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages, reserved = allocate_workspace_slack(declared_graph, graph, floor_stages, residency,
             hosts=hosts, bounds=bounds, source_domains=source_domains,
             source_snapshots=snapshots, instance_overheads=fixed_costs,
-            capture_preferences=capture_preferences)
+            capture_preferences=capture_preferences, operator_workspace_bytes=operator_workspace)
         stages, exchanges = bind_layouts(declared_graph, stages, floor_exchanges)
         if finite_memory:
             from .dataflow_budget import bind_finite_spill
@@ -2743,7 +2750,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     residency = solve_residency(stages, exchanges, hosts=hosts, bounds=bounds,
         max_active_workers=policy.max_active_workers, max_cpu_millis=cpu_ceiling,
-        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved), source_domains=source_domains, source_snapshots=snapshots)
+        publication_reservation=PublicationReservation(declared_graph, stages, bounds, declared=reserved,
+            operator_workspace_bytes=operator_workspace), source_domains=source_domains, source_snapshots=snapshots)
     graph = declared_graph
     scopes = tuple(
         FiniteScope(
@@ -2761,9 +2769,14 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             raise _error('RESOURCE_INFEASIBLE', 'Original spill plus next checkpoint P and ordinary completion minimum exceed the storage budget')
         residency = replace(residency, required_spill_bytes=required)
     from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
+    operator_declaration = None
+    if operator_limits is not None:
+        from .operator_checkpoints import operator_checkpoint_declaration
+        operator_declaration = operator_checkpoint_declaration(declared_graph, stages=stages,
+            chunk_policies={}, unit_limits=operator_limits, driver_workspace_bytes=operator_workspace)
     physical = PhysicalDataflow(
         schema="demiflow.physical_dataflow.v8", native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
-        checkpoint_storage_bytes=checkpoint_bytes,
+        checkpoint_storage_bytes=checkpoint_bytes, operator_checkpoint=operator_declaration,
         jobs=jobs, value_edges=values,
         dag_id=graph.dag_id,
         plan_id="0" * 64,

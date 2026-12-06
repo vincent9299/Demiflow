@@ -24,6 +24,12 @@ def operator_checkpoint_verification_memory(unit_limits, *, bounds):
     return operator_verification_memory(unit_limits, bounds=bounds)
 
 
+def operator_checkpoint_storage_requirement(unit_limits, **kwargs):
+    """Read 13/14's next-candidate material bound for the original plan P."""
+    from demiflow.execution.checkpoint.operator_storage_budget import operator_checkpoint_storage
+    return operator_checkpoint_storage(unit_limits, **kwargs)
+
+
 def closed_range_record_bounds(snapshot, *, bounds, policy):
     """Compose the original source payload and Worker Record/codec proofs."""
     from dataclasses import replace

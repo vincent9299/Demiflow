@@ -1209,7 +1209,7 @@ class PhysicalDataflow:
 
     def __post_init__(self):
         if self.operator_checkpoint is not None:
-            if self.schema != 'demiflow.physical_dataflow.v9':
+            if self.schema not in ('demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9'):
                 raise _err('Operator checkpoints require the current physical proof format')
             from .operator_checkpoint_spec import freeze_operator_checkpoint_spec
             object.__setattr__(self, 'operator_checkpoint', freeze_operator_checkpoint_spec(

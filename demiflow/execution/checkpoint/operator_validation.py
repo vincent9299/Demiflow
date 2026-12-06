@@ -100,6 +100,8 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
             reference = ArtifactRef(**descriptor['material'])
             segment = _read_value(reference, store=store, bounds=bounds,
                 decoder=decode_operator_segment, workspace=workspace)
+            if unit_spec is not None and len(segment['positions']) > unit_spec['limits']['output_rows']:
+                raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its sealed original row window')
             if (operator_segment_id(segment, bounds=bounds) != descriptor['segment_id']
                     or segment['producer_unit_id'] != output['stream']['producer_unit_id']
                     or segment['output_port'] != output['stream']['output_port']):

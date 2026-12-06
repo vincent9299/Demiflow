@@ -103,6 +103,12 @@ class OperatorOutputBuffer:
         return FrozenOperatorOutputs(self, self.generation, tuple(self.rows),
                                      {key: dict(value) for key, value in self.streams.items()})
 
+    def check_segment_window(self, staged):
+        """Admit new segment descriptors before any physical writer starts."""
+        if self.limits is not None and (sum(len(value['segments']) for value in staged)
+                + len(self.streams) > self.limits['output_segments']):
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator output save exceeds its sealed candidate segment window')
+
     def accept(self, frozen):
         """Transfer roots once capture admission succeeds, under the unit lock."""
         if (self.closed or frozen.owner is not self or frozen.generation != self.generation
@@ -184,6 +190,7 @@ class OperatorOutputSpool:
         key = operator_candidate_id(candidate, bounds=self.buffer.bounds)
         if self.closed or self.candidate_id not in (None, key):
             raise DataflowError('FENCED', 'Output spool changed its original pending candidate')
+        self.buffer.check_segment_window(self.outputs)
         self.candidate_id = key
         return self.buffer.capture()
 

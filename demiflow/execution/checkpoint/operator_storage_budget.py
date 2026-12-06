@@ -1,0 +1,65 @@
+"""Next independent candidates in the original shared storage reservation."""
+from dataclasses import replace
+
+from ..contracts.dataflow_errors import DataflowError
+
+
+def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, splits, exchanges, policy):
+    """Bound new material for one pending candidate per declared local unit.
+
+    Existing confirmed bodies remain actually charged. They are never counted
+    as free bytes by this proof; 15 can replenish P only from truly free space.
+    Output-only saves consume the same candidate's finite segment allowance.
+    This query opens no source and writes/reserves no storage.
+    """
+    from ..worker.checkpoint_budget import checkpoint_row_format_bound
+    from ..storage.segments import chunk_storage_bound, record_tail_storage_bound
+    from ..storage.block_capture import forest_seal_storage_bound
+    from ..storage.staging import staging_growth_step
+    from ..outputs.sinks import publication_storage_bound, completion_business_minimum
+    if (len(stages) != 1 or len(stages[0].partitions) != 1
+            or set(unit_limits) != {node.occurrence_id for node in graph.nodes}):
+        return None
+    row = checkpoint_row_format_bound(graph, exchanges=exchanges,
+        sources=sources, splits=splits, policy=policy, bounds=bounds)
+    if row is None:
+        return None
+    frame = row[0]
+    document = min(bounds.max_control_bytes, bounds.max_state_bytes)
+    extent = staging_growth_step(bounds.max_spill_bytes)
+    total = 0
+    try:
+        for node in graph.nodes:
+            limits = unit_limits[node.occurrence_id]
+            rows = limits['output_rows'] * limits['output_segments']
+            position_carrier = 16384 + 21 * limits['output_rows']
+            if limits['output_segments'] and position_carrier > bounds.max_control_bytes:
+                return None
+            # Closed RecordBlocks trees include actual frames, scratch and all
+            # changed indexes. Route fan-out is overcounted, never discounted.
+            material = chunk_storage_bound(payload_bytes=frame * rows, record_count=rows, bounds=bounds)
+            # One typed position carrier per segment, one runtime carrier and
+            # one local manifest. Store.put can retain its next staging extent.
+            total += material + limits['output_segments'] * position_carrier
+            total += 2 * document + limits['image_bytes'] + extent
+            if node.kind == 'source':
+                # The closed scalar source can keep one undelivered original
+                # Record beside its cursor; immutable external refs aren't copied.
+                total += frame + document + extent
+            elif node.kind == 'terminal':
+                # The live terminal owns old bodies. Only its frozen tail and
+                # newly sealed original index/manifest are candidate material.
+                total += (2 * record_tail_storage_bound(bounds=bounds)
+                    + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
+                    + bounds.max_control_bytes + extent)
+        publication = publication_storage_bound(graph, stages, bounds=bounds)
+        if publication is None:
+            return None
+        total += publication
+    except DataflowError as error:
+        if error.code not in ('BUDGET_EXCEEDED', 'RESOURCE_INFEASIBLE'):
+            raise
+        return None
+    if total >= 2**63 or total + completion_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
+        return None
+    return total
