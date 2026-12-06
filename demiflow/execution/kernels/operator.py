@@ -1263,6 +1263,7 @@ class OperatorKernel:
         self._closing = False
         self._restored = False
         self._restore_binding = None
+        self._operator_restore_inputs = None
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
         self._ports: dict[str, _SpoolPort] = {
@@ -1291,6 +1292,8 @@ class OperatorKernel:
                 port.limit_order_segments(input_bytes)
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
+        self._operator_inputs = False
+        self._batch_input_tokens = []
         self._batch_holding = _SpoolHolding(services.bounds, getattr(services, 'native_workspace', None))
         self._invoking_batches = []
         self._batch_retained_bytes = 0
@@ -1815,10 +1818,9 @@ class OperatorKernel:
         if self._batch and self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline:
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
             if expected is None:
-                batch = tuple(self._batch)
-                self._replace_batch((), invoking=True)
+                batch, tokens = self._take_batch(range(len(self._batch)))
                 self._batch_deadline = None
-                yield from self._invoke_batch(batch)
+                yield from self._invoke_batch(batch, input_tokens=tokens)
         if self._spec.kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._flush_expired_groups(max_groups=1))
 
@@ -1890,10 +1892,40 @@ class OperatorKernel:
             return True
         return next((name for name in self._port_order if not self._ports[name].eoi), None) == port
 
+    def bind_operator_inputs(self):
+        """Bind exact input-position tracking before this kernel starts.
+
+        The Worker supplies one original stream/ordinal token per push. The
+        token remains engine metadata; business Record identity is unchanged.
+        A restored image must use the same protocol and pending membership.
+        """
+        if self._started or self._restored or self._closed:
+            raise _err('FENCED', 'Input protocol must bind before kernel start or restore')
+        self._operator_inputs = True
+
+    def pending_input_tokens(self):
+        """Return pending batch/call inputs at a caller-owned safe point.
+
+        Finite and grouping ports already absorbed their inputs into semantic
+        state. Pending native calls and partial business batches retain exact
+        input positions, even when repeated Records share an ID or object.
+        """
+        if not self._operator_inputs:
+            raise _err('FENCED', 'Kernel has no bound operator input protocol')
+        from demiflow.execution.contracts.operator_checkpoint import decode_operator_input_tokens
+        calls = () if self._calls is None else self._calls.pending_input_tokens()
+        return decode_operator_input_tokens((*self._batch_input_tokens, *calls), bounds=self._services.bounds)
+
     # -- K018 push ----------------------------------------------------------
-    def push(self, port: str, record: Record) -> Iterator[Record]:
+    def push(self, port: str, record: Record, *, input_token=None) -> Iterator[Record]:
         self._require_started()
         _check_stop(self._services)
+        if self._operator_inputs:
+            from demiflow.execution.contracts.operator_checkpoint import decode_operator_input_tokens
+            input_token, = decode_operator_input_tokens([input_token], bounds=self._services.bounds, count=1)
+            decode_operator_input_tokens((*self.pending_input_tokens(), input_token), bounds=self._services.bounds)
+        elif input_token is not None:
+            raise _err('FENCED', 'Input position supplied to an unbound kernel')
         kind = self._spec.kind
         if kind == 'union':
             if port not in self._ports or not self.input_ready(port) or self._ports[port].eoi:
@@ -1925,9 +1957,10 @@ class OperatorKernel:
                     instance=self._slot_instance(slot), services=self._services, schemas=self._schemas,
                     observe=self.observations.callback(),
                     state_bytes=self._task_state_bytes if self._measured_task else None),
-                    record.block_partition), scope=self._call_scope, input=record))
+                    record.block_partition), scope=self._call_scope, input=record,
+                    input_tokens=None if input_token is None else (input_token,)))
         elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:
-            yield from self._push_batch(record)
+            yield from self._push_batch(record, input_token=input_token)
         elif kind in _STREAM_GROUP_KINDS:
             yield from self._emit(self._push_stream_group(record))
         elif kind == "RepartitionOp":
@@ -1962,11 +1995,13 @@ class OperatorKernel:
         self._task_frontier = following
         return record
 
-    def _append_batch(self, record):
+    def _append_batch(self, record, *, input_token=None):
         size, update = self._batch_holding.prepare(record)
-        self._admit_batch_holding(size)
+        self._admit_batch_holding(size + (256 * (len(self._batch_input_tokens) + 1) if self._operator_inputs else 0))
         self._batch_holding.commit(update)
         self._batch.append(record)
+        if self._operator_inputs:
+            self._batch_input_tokens.append(input_token)
         self._batch_retained_bytes = size
 
     def _admit_batch_holding(self, size):
@@ -1994,7 +2029,33 @@ class OperatorKernel:
             old_holding.clear()
         self._batch_retained_bytes = holding.size if batch else 0
 
-    def _push_batch(self, record: Record) -> Iterator[Record]:
+    def _take_batch(self, indices):
+        """Move selected positions and their tokens under original batch roots."""
+        if (isinstance(indices, range) and indices.start == 0 and indices.step == 1
+                and 0 < indices.stop <= len(self._batch)):
+            # Ordinary whole/prefix batches need no per-row index/set. Keep
+            # their previous allocation pattern; only tracked tokens are new.
+            count = indices.stop
+            batch = tuple(self._batch) if count == len(self._batch) else tuple(self._batch[:count])
+            tokens = None if not self._operator_inputs else tuple(self._batch_input_tokens[:count])
+            remaining_tokens = self._batch_input_tokens[count:] if self._operator_inputs else []
+            self._replace_batch(self._batch[count:], invoking=True)
+            self._batch_input_tokens = remaining_tokens
+            return batch, tokens
+        indices = tuple(indices)
+        if (len(indices) > len(self._batch) or len(set(indices)) != len(indices)
+                or any(type(index) is not int or not 0 <= index < len(self._batch) for index in indices)):
+            raise _err('INVALID_CONTRACT', 'Batch selection differs from original positions')
+        selected = set(indices)
+        batch = tuple(self._batch[index] for index in indices)
+        tokens = None if not self._operator_inputs else tuple(self._batch_input_tokens[index] for index in indices)
+        remaining_tokens = [] if not self._operator_inputs else [
+            token for index, token in enumerate(self._batch_input_tokens) if index not in selected]
+        self._replace_batch([record for index, record in enumerate(self._batch) if index not in selected], invoking=True)
+        self._batch_input_tokens = remaining_tokens
+        return batch, tokens
+
+    def _push_batch(self, record: Record, *, input_token=None) -> Iterator[Record]:
         bounds = self._services.bounds
         if self._batch_membership is not None and self._batch:
             yield from self._drain_replay_batches()
@@ -2010,17 +2071,16 @@ class OperatorKernel:
             if not self._batch:
                 interval = self._spec.configuration.get('flush_interval')
                 self._batch_deadline = (self._services.clock_ms() + max(1, int(float(interval)*1000))) if interval else None
-            self._append_batch(record)
+            self._append_batch(record, input_token=input_token)
             yield from self._drain_replay_batches()
             return
         if self._batch and (self._batch[0].schema_ref != record.schema_ref
                             or self._batch[0].block_partition != record.block_partition):
             if expected is not None:
                 raise _err('INCOMPATIBLE_HISTORY', 'Native replay batch schema or block changed')
-            batch = tuple(self._batch)
-            self._replace_batch((), invoking=True)
+            batch, tokens = self._take_batch(range(len(self._batch)))
             self._batch_deadline = None
-            yield from self._invoke_batch(batch)
+            yield from self._invoke_batch(batch, input_tokens=tokens)
             expected = self._batch_membership.expected(self._batch_ordinal) if self._batch_membership else None
         if expected is not None:
             from demiflow.execution.kernels.batch_membership import member
@@ -2032,12 +2092,11 @@ class OperatorKernel:
         if not self._batch:
             interval=self._spec.configuration.get('flush_interval')
             self._batch_deadline=(self._services.clock_ms()+max(1,int(float(interval)*1000))) if interval else None
-        self._append_batch(record)
+        self._append_batch(record, input_token=input_token)
         if len(self._batch) >= (len(expected) if expected is not None else self._max_batch):
-            batch = tuple(self._batch)
-            self._replace_batch((), invoking=True)
+            batch, tokens = self._take_batch(range(len(self._batch)))
             self._batch_deadline = None
-            yield from self._invoke_batch(batch)
+            yield from self._invoke_batch(batch, input_tokens=tokens)
 
     def _drain_replay_batches(self, *, max_batches=None):
         from demiflow.execution.kernels.batch_membership import select_replay_batch
@@ -2058,29 +2117,27 @@ class OperatorKernel:
                 if count < self._max_batch and count == len(self._batch):
                     self._batch_scan = scan
                     return  # Fresh partial batch keeps its original timer.
-                batch = tuple(self._batch[:count])
-                self._replace_batch(self._batch[count:], invoking=True)
+                batch, tokens = self._take_batch(range(count))
             else:
-                selected = select_replay_batch(self._batch, expected, self._services.bounds)
+                selected = select_replay_batch(self._batch, expected, self._services.bounds, indices=True)
                 if selected is None:
                     self._batch_scan = scan
                     return
-                batch, remaining = selected
-                self._replace_batch(remaining, invoking=True)
+                batch, tokens = self._take_batch(selected)
             if not self._batch:
                 self._batch_deadline = None
             # Leave every not-yet-emitted row in the original snapshot field,
             # including across a yield/checkpoint between completed batches.
-            yield from self._invoke_batch(batch)
+            yield from self._invoke_batch(batch, input_tokens=tokens)
             emitted_batches += 1
             if max_batches is not None and emitted_batches >= max_batches:
                 return
 
-    def _invoke_batch(self, batch):
+    def _invoke_batch(self, batch, *, input_tokens=None):
         # A suspended synchronous callback still owns the original batch even
         # after it leaves the pending queue. Unknown exit keeps those roots;
         # close retires them only after callbacks and instances really exit.
-        yield from self._invoke_batch_owned(batch)
+        yield from self._invoke_batch_owned(batch, input_tokens=input_tokens)
         self._release_invoking_batches()
 
     def _release_invoking_batches(self):
@@ -2089,7 +2146,7 @@ class OperatorKernel:
             records.clear()
             holding.clear()
 
-    def _invoke_batch_owned(self, batch):
+    def _invoke_batch_owned(self, batch, *, input_tokens=None):
         ordinal = self._batch_ordinal
         following = _next_control_count(ordinal, 'batch ordinal')
         if self._batch_membership is not None:
@@ -2103,7 +2160,8 @@ class OperatorKernel:
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
                 instance=self._slot_instance(slot), services=self._services, schemas=self._schemas, ordinal=ordinal,
-                observe=self.observations.callback(len(batch))), batch[0].block_partition), scope=self._call_scope, input=batch))
+                observe=self.observations.callback(len(batch))), batch[0].block_partition), scope=self._call_scope,
+                input=batch, input_tokens=input_tokens))
 
     def _group_limits(self):
         # Retained groups occupy the original batch/state grants; one emitted
@@ -2241,10 +2299,9 @@ class OperatorKernel:
                 if self._batch_membership.expected(self._batch_ordinal) is not None:
                     raise _err('INCOMPATIBLE_HISTORY', 'Native replay ended before original batch membership was complete')
             if self._batch:
-                batch = tuple(self._batch)
-                self._replace_batch((), invoking=True)
+                batch, tokens = self._take_batch(range(len(self._batch)))
                 self._batch_deadline = None
-                yield from self._invoke_batch(batch)
+                yield from self._invoke_batch(batch, input_tokens=tokens)
         elif kind in _STREAM_GROUP_KINDS:
             for key in list(self._groups):
                 yield from self._emit(self._emit_group(key, last=True))
@@ -2287,6 +2344,7 @@ class OperatorKernel:
             finite_bytes += (self._recovery_rows.inputs.physical_resident_bytes
                              + self._recovery_rows.outputs.physical_resident_bytes)
         return (finite_bytes + self._reducer_retained_bytes + self._order_retained_bytes + batch_bytes + group_bytes
+                + 256 * len(self._batch_input_tokens)
                 + (0 if self._calls is None else self._calls.retained_bytes)
                 + (self._task_state_bytes() if self._measured_task else 0))
 
@@ -2509,6 +2567,8 @@ class OperatorKernel:
                     or any(type(image[name]) is not str or len(image[name]) > 256
                            for name in ('kind', 'occurrence_id', 'partition_id'))):
                 raise _err('BUDGET_EXCEEDED', 'Pure image exceeds its fixed identity/counter format')
+            if self._operator_inputs:
+                image['operator_inputs'] = {'version': 1, 'batch': []}
             return state_codec.dumps(image, max_bytes=kernel_image_bound(self._spec, bounds=self._services.bounds),
                                      occurrence=self._occurrence)
         if self._measured_task:
@@ -2557,6 +2617,9 @@ class OperatorKernel:
             "aggregate_state": self.aggregate_state,
         }
         region = getattr(self, '_relational_region', None)
+        if self._operator_inputs:
+            self.pending_input_tokens()  # Prove complete bounded membership before encoding.
+            image['operator_inputs'] = {'version': 1, 'batch': list(self._batch_input_tokens)}
         if region is not None and self._occurrence == region.plan.exit_occurrence:
             image['relational_region'] = region.snapshot()
         if self._recovery_rows is not None:
@@ -2645,6 +2708,8 @@ class OperatorKernel:
         """
         from demiflow.execution.contracts.dataflow import CutContribution, PartitionWork
         from demiflow.execution.contracts.chunk_checkpoint import participant
+        if self._operator_inputs:
+            raise _err('INCOMPATIBLE_HISTORY', 'Operator checkpoint requires its own authenticated unit head')
         work = getattr(self._services, 'work', None)
         epoch = getattr(self._services, 'assignment_epoch', None)
         if (type(work) is not PartitionWork or type(contribution) is not CutContribution
@@ -2660,6 +2725,37 @@ class OperatorKernel:
         if self._restored and self._restore_binding != binding:
             raise _err('INCOMPATIBLE_HISTORY', 'Restored kernel cannot change its original contribution')
         self._restore_binding = binding
+
+    def _bind_operator_restore(self, ref, *, unit, manifest):
+        """Accept 09's authenticated local head, scoped to this original work.
+
+        This is the executor-to-kernel handoff after 13/15 selected and pinned
+        the head. Neither this method nor the image body confirms a version.
+        Pending positions in the image must exactly match the selected head.
+        """
+        from demiflow.execution.contracts.dataflow import PartitionWork, thaw_json
+        from demiflow.execution.contracts.operator_checkpoint import (
+            decode_operator_unit, decode_operator_manifest, operator_stream_id,
+        )
+        bounds = self._services.bounds
+        unit = decode_operator_unit(unit, bounds=bounds)
+        manifest = decode_operator_manifest(manifest, bounds=bounds)
+        work, epoch = self._work_binding
+        if (not self._operator_inputs or type(work) is not PartitionWork
+                or type(epoch) is not int or epoch <= 0
+                or manifest['candidate']['unit'] != unit
+                or unit['occurrence_id'] != self._occurrence or unit['partition_id'] != self._partition_id
+                or unit['scope_kind'] != ('chunk' if work.chunk is not None else 'partition')
+                or unit['scope_id'] != (work.work_id if work.chunk is not None else work.partition_id)
+                or type(ref) is not ArtifactRef or manifest['state_refs'].get('kernel') is None
+                or ArtifactRef(**thaw_json(manifest['state_refs']['kernel'])) != ref):
+            raise _err('INCOMPATIBLE_HISTORY', 'Kernel ref differs from its authenticated operator head')
+        binding = (work, epoch, ref)
+        if self._restored and self._restore_binding != binding:
+            raise _err('INCOMPATIBLE_HISTORY', 'Restored kernel cannot replace its original local head')
+        self._restore_binding = binding
+        self._operator_restore_inputs = {operator_stream_id(item['stream']): item['pending']
+                                         for item in manifest['inputs'] if item['pending']}
 
     def restore(self, ref: ArtifactRef | None) -> None:
         if self._closed:
@@ -2693,6 +2789,8 @@ class OperatorKernel:
                         'output_cursor', 'batch_ordinal', 'call_ordinal'} | ({'task'} if self._task_rows else set())
             if 'native_work_id' in image:
                 expected.add('native_work_id')
+            if self._operator_inputs:
+                expected.add('operator_inputs')
             if (not _pure_image_spec(self._spec) or set(image) != expected
                     or any(type(image[name]) is not int or not 0 <= image[name] < 2**63
                            for name in ('output_cursor', 'batch_ordinal', 'call_ordinal'))):
@@ -2774,6 +2872,33 @@ class OperatorKernel:
         pending = image.get('inflight_calls', [])
         if type(pending) is not list or any(type(item) is not dict for item in pending):
             raise _err('CORRUPT_ARTIFACT', 'Invalid original pending invocation container')
+        if self._operator_inputs:
+            from demiflow.execution.contracts.operator_checkpoint import decode_operator_input_tokens
+            tracked = image.get('operator_inputs')
+            if (type(tracked) is not dict or set(tracked) != {'version', 'batch'}
+                    or type(tracked['version']) is not int or tracked['version'] != 1
+                    or any('input_tokens' not in item for item in pending)):
+                raise _err('INCOMPATIBLE_HISTORY', 'Kernel image lacks original input positions')
+            tokens = decode_operator_input_tokens(tracked['batch'], bounds=self._services.bounds, count=len(image['batch']))
+            for item in pending:
+                value = item.get('input')
+                addition = decode_operator_input_tokens(item['input_tokens'], bounds=self._services.bounds,
+                    count=len(value) if type(value) is tuple else 1)
+                if len(tokens) + len(addition) > self._services.bounds.max_pending_events:
+                    raise _err('BUDGET_EXCEEDED', 'Pending image exceeds original input position window')
+                tokens += addition
+            decode_operator_input_tokens(tokens, bounds=self._services.bounds)
+            if self._operator_restore_inputs is not None:
+                from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges
+                positions = {}
+                for stream, ordinal in tokens:
+                    positions.setdefault(stream, []).append((ordinal, ordinal + 1))
+                positions = {stream: merge_operator_ranges(ranges, bounds=self._services.bounds)
+                             for stream, ranges in positions.items()}
+                if positions != self._operator_restore_inputs:
+                    raise _err('INCOMPATIBLE_HISTORY', 'Kernel pending inputs differ from its confirmed local head')
+        elif 'operator_inputs' in image or any('input_tokens' in item for item in pending):
+            raise _err('INCOMPATIBLE_HISTORY', 'Operator input image cannot resume under a global-cut kernel')
         if any('ordinal' not in item for item in pending):
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls lack their original invocation ordinal')
         if any(type(item['ordinal']) is not int or not 0 <= item['ordinal'] <= CONTROL_INT_MAX for item in pending):
@@ -2888,6 +3013,8 @@ class OperatorKernel:
             self._ports[name]._install_restore(candidate)
         old_holding = self._batch_holding
         self._batch = list(image['batch'])
+        self._batch_input_tokens = ([tuple(token) for token in image['operator_inputs']['batch']]
+                                    if self._operator_inputs else [])
         self._batch_holding = batch_holding
         old_holding.clear()
         self._batch_retained_bytes = batch_holding.size if self._batch else 0
@@ -3061,6 +3188,7 @@ class OperatorKernel:
         self._instance = None
         # Only actual exit discharges this kernel's original retained roots.
         self._batch.clear()
+        self._batch_input_tokens.clear()
         self._batch_holding.clear()
         self._release_invoking_batches()
         self._batch_retained_bytes = 0

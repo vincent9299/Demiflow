@@ -86,6 +86,33 @@ def decode_operator_ranges(value, *, bounds):
     return _freeze(_ranges(budget.copy(value), budget))
 
 
+def decode_operator_input_tokens(value, *, bounds, count=None):
+    """Validate ordered original input positions, without inspecting Records.
+
+    Each token is ``(stream_id, output_ordinal)``. Distinct deliveries of the
+    same business Record retain distinct tokens. The caller keeps this order
+    alongside the original pending batch or invocation, never in user data.
+    Token shells cost a conservative 256 bytes each in the owner's workspace.
+    """
+    if (not isinstance(value, (list, tuple))
+            or len(value) > min(bounds.max_pending_events, bounds.max_control_bytes // 256)
+            or count is not None and len(value) != count):
+        _fail('Pending input tokens exceed their original bounded membership')
+    result, seen = [], set()
+    for token in value:
+        if (not isinstance(token, (list, tuple)) or len(token) != 2
+                or type(token[0]) is not str or len(token[0]) != 64
+                or any(char not in '0123456789abcdef' for char in token[0])
+                or type(token[1]) is not int or not 0 <= token[1] < 2**63 - 1):
+            _fail('Invalid original operator input position')
+        token = (token[0], token[1])
+        if token in seen:
+            _fail('Original input position occurs twice in pending state')
+        seen.add(token)
+        result.append(token)
+    return tuple(result)
+
+
 def _difference(left, right):
     """Linear interval subtraction over already validated canonical ranges."""
     result, index = [], 0

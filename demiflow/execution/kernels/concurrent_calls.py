@@ -269,6 +269,8 @@ class ConcurrentCalls:
                 type(resident_limit) is not int or not 0 < resident_limit <= bounds.max_resident_bytes):
             raise DataflowError('INVALID_CONTRACT', 'Invocation holdings require their original physical bound')
         self._holdings = None if bounds is None else _CallHoldings(bounds, resident_limit, native_workspace)
+        self._bounds = bounds
+        self._tracked_inputs = False
         self._business_active = set()
         self._output_waits = 0
         self._output_stopped = False
@@ -284,7 +286,35 @@ class ConcurrentCalls:
     @property
     def retained_bytes(self):
         with self._call_lock:
-            return 0 if self._holdings is None else self._holdings.physical_size
+            return ((0 if self._holdings is None else self._holdings.physical_size)
+                    + 256 * len(self.pending_input_tokens()))
+
+    def pending_input_tokens(self):
+        """Return exact original inputs still owned by live or deferred calls.
+
+        END delivery retires membership; callback return or output delivery
+        alone cannot prove that the input is no longer pending.
+        """
+        if not self._tracked_inputs:
+            return ()
+        tokens = [token for _, _, _, metadata in self.jobs
+                  for token in metadata.get('input_tokens', ())]
+        if self._deferred_restore is not None:
+            tokens.extend(token for item in self._deferred_restore[0]
+                          for token in item.get('input_tokens', ()))
+        return tuple(tokens)
+
+    def _input_tokens(self, value, input):
+        if value is None:
+            return None
+        from ..contracts.operator_checkpoint import decode_operator_input_tokens
+        if self._bounds is None:
+            raise DataflowError('INVALID_CONTRACT', 'Input positions require original bounded invocation services')
+        count = len(input) if type(input) is tuple else 1
+        tokens = decode_operator_input_tokens(value, bounds=self._bounds, count=count)
+        decode_operator_input_tokens((*self.pending_input_tokens(), *tokens), bounds=self._bounds)
+        self._tracked_inputs = True
+        return tokens
 
     def _hold_input(self, slot, value):
         if self._holdings is not None:
@@ -402,10 +432,11 @@ class ConcurrentCalls:
             raise DataflowError('BUDGET_EXCEEDED', 'Invocation input exceeds the bounded byte range')
         return size + self.output_reserve if self.byte_limit is not None else 0
 
-    def submit(self, compute, *, scope, input=None):
+    def submit(self, compute, *, scope, input=None, input_tokens=None):
         if self._input_closed or self.stop.is_set():
             raise DataflowError('INVALID_CONTRACT', 'Invocation input is closed')
         charge = self._charge(input)
+        input_tokens = self._input_tokens(input_tokens, input)
         if self.byte_limit is not None and charge > self.byte_limit:
             raise DataflowError('BUDGET_EXCEEDED', 'call input exceeds the sealed worker call window')
         while True:
@@ -417,7 +448,7 @@ class ConcurrentCalls:
         scope_value = scope(slot)
         self.slots.popleft()
         try:
-            self._launch(slot, compute, input=input, scope=scope_value, emitted=0)
+            self._launch(slot, compute, input=input, scope=scope_value, emitted=0, input_tokens=input_tokens)
         except BaseException as primary:
             if not any(job[0] == slot for job in self.jobs):
                 if self._holdings is not None:
@@ -437,19 +468,26 @@ class ConcurrentCalls:
             raise
         yield from self.poll(max_records=1)
 
-    def _launch(self, slot, compute, *, input, scope, emitted, ordinal=None):
+    def _launch(self, slot, compute, *, input, scope, emitted, ordinal=None, input_tokens=None):
         if type(scope) is tuple:
             scope, ordinal = scope
         self._hold_input(slot, input)
+        deferred_tokens = (0 if self._deferred_restore is None else
+            sum(len(item.get('input_tokens', ())) for item in self._deferred_restore[0] if item['slot'] == slot))
+        if (input_tokens is not None and self._holdings is not None
+                and self.retained_bytes + 256 * (len(input_tokens) - deferred_tokens) > self._holdings.limit):
+            raise DataflowError('BUDGET_EXCEEDED', 'Input positions exceed original invocation workspace')
         growth = GROWTH_RESERVATION.get()
         if growth is not None:
             self._growth_jobs[slot] = (growth, growth.hold(snapshot_safe=self.snapshot_pending))
         if self.execution_slots is not None:
-            self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted, ordinal=ordinal)
+            self._queue_controlled(slot, compute, input=input, scope=scope, emitted=emitted,
+                                   ordinal=ordinal, input_tokens=input_tokens)
             return
         output = queue.Queue(maxsize=1)
         metadata = {'input': input, 'scope': scope, 'emitted': emitted,
-                    **({} if ordinal is None else {'ordinal': ordinal})}
+                    **({} if ordinal is None else {'ordinal': ordinal}),
+                    **({} if input_tokens is None else {'input_tokens': input_tokens})}
         future = Future()
         def send(value):
             self._send_output(slot, output, value)
@@ -498,10 +536,11 @@ class ConcurrentCalls:
         for thread in tuple(self.pool._threads):
             track_owned_thread(thread)
 
-    def _queue_controlled(self, slot, compute, *, input, scope, emitted, ordinal):
+    def _queue_controlled(self, slot, compute, *, input, scope, emitted, ordinal, input_tokens):
         output, future = queue.Queue(maxsize=1), Future()
         metadata = {'input': input, 'scope': scope, 'emitted': emitted,
-                    **({} if ordinal is None else {'ordinal': ordinal})}
+                    **({} if ordinal is None else {'ordinal': ordinal}),
+                    **({} if input_tokens is None else {'input_tokens': input_tokens})}
         with self._call_lock:
             self._call_states[slot] = dict(compute=compute, started=False, scheduled=False,
                                            generation=None, callback_finished=False)
@@ -677,6 +716,8 @@ class ConcurrentCalls:
                      'emitted': metadata['emitted']}
             if 'ordinal' in metadata:
                 saved['ordinal'] = metadata['ordinal']
+            if 'input_tokens' in metadata:
+                saved['input_tokens'] = metadata['input_tokens']
             return saved
         saved = [image(slot, metadata) for slot, _, _, metadata in self.jobs]
         if self._deferred_restore is not None:
@@ -689,9 +730,9 @@ class ConcurrentCalls:
         if (self.pending or self._input_closed or self.stop.is_set()
                 or not isinstance(images, list) or not isinstance(slots, list)):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invalid invocation snapshot')
-        occupied = []
+        occupied, tokens = [], []
         for item in images:
-            if type(item) is not dict or set(item) not in ({'slot', 'input', 'scope', 'emitted'},
+            if type(item) is not dict or set(item) - {'input_tokens'} not in ({'slot', 'input', 'scope', 'emitted'},
                     {'slot', 'input', 'scope', 'emitted', 'ordinal'}):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid pending invocation')
             slot, scope, emitted, input = (item[k] for k in ('slot', 'scope', 'emitted', 'input'))
@@ -703,7 +744,12 @@ class ConcurrentCalls:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid invocation identity or input')
             if 'ordinal' in item and (type(item['ordinal']) is not int or not 0 <= item['ordinal'] < 2**63):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Invalid original invocation ordinal')
+            if 'input_tokens' in item:
+                tokens.extend(self._input_tokens(item['input_tokens'], input))
             occupied.append(slot)
+        if tokens:
+            from ..contracts.operator_checkpoint import decode_operator_input_tokens
+            decode_operator_input_tokens(tokens, bounds=self._bounds)
         if (any(type(slot) is not int for slot in slots)
                 or sorted(slots + occupied) != list(range(self.count))):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Invocation slot membership differs')
@@ -718,6 +764,8 @@ class ConcurrentCalls:
             for item in images:
                 value = item['input']
                 candidate.replace(('input', item['slot']), value if type(value) is tuple else (value,))
+            if candidate.physical_size + 256 * len(tokens) > self._holdings.limit:
+                raise DataflowError('BUDGET_EXCEEDED', 'Pending input positions exceed original invocation workspace')
     def restore(self, images, *, slots, compute, defer=False):
         self._validate_restore(images, slots=slots)
         self.slots = deque(slots)
@@ -730,7 +778,8 @@ class ConcurrentCalls:
         try:
             for item in images:
                 self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
-                             input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'))
+                             input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'),
+                             input_tokens=item.get('input_tokens'))
         except BaseException as error:
             # Retire only jobs whose real futures have exited. A launched call
             # that cannot stop immediately remains owned for normal cleanup.
@@ -755,7 +804,8 @@ class ConcurrentCalls:
             try:
                 with growth_scope(growth):
                     self._launch(item['slot'], lambda slot, input=item['input']: compute(slot, input),
-                                 input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'))
+                                 input=item['input'], scope=item['scope'], emitted=item['emitted'], ordinal=item.get('ordinal'),
+                                 input_tokens=item.get('input_tokens'))
             finally:
                 if growth is not None:
                     growth.release()

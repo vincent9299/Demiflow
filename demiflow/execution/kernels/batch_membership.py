@@ -20,12 +20,14 @@ def member(record, bounds):
     return [record.record_id,hashlib.sha256(raw).hexdigest()]
 
 
-def select_replay_batch(records, expected, bounds):
+def select_replay_batch(records, expected, bounds, *, indices=False):
     """Restore the original effect order without weakening payload/multiplicity.
 
     Concurrent upstream calls may finish in a different order on replay. Keep
     their original records in the kernel's bounded pending batch until every
-    recorded member is present; later-batch rows stay pending. No new journal.
+    recorded member is present; later-batch rows stay pending. ``indices``
+    returns original positions so checkpoint tokens follow duplicate members
+    without inferring membership from Record identity. No new journal.
     """
     from collections import defaultdict, deque
     positions = defaultdict(deque)
@@ -42,6 +44,8 @@ def select_replay_batch(records, expected, bounds):
             selected[slot] = index
     if any(index is None for index in selected):
         return None
+    if indices:
+        return tuple(selected)
     used = set(selected)
     return tuple(records[index] for index in selected), [r for i, r in enumerate(records) if i not in used]
 
