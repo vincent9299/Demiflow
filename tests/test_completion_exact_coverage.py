@@ -102,3 +102,35 @@ def test_forward_stream_helpers_and_completion_do_not_add_impossible_cross_pairs
         value['inputs'].append(_ranges(spec, 'p0', 'c1', 'impossible'))
         with pytest.raises(DataflowError, match='sealed stream'):
             validate_completion_coverage(value, spec=spec, partition='c1', bounds=store._bounds)
+
+
+@pytest.mark.parametrize(('routing', 'ended', 'valid'), [
+    ('forward', ('p0',), True), ('forward', ('p2',), False),
+    ('rebalance', ('p0',), False), ('rebalance', ('p0', 'p2'), True),
+])
+def test_completion_requires_exact_reachable_upstream_eoi(tmp_path, routing, ended, valid):
+    from demiflow.execution.exchange.streams import exchange_stream_producers
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = replace(_channel('input-pair', 'p0', 'p1', mode='memory_incremental'),
+            routing=routing, producer_partitions=('p0', 'p2'), consumer_partitions=('p1', 'c1'))
+        physical = _physical(store, (), spec)
+        state = exchange.open_channels(physical.exchanges, services=_services(store))
+        for producer in ended:
+            state.mark_eoi(spec.channel_id, producer)
+        exact = dict(inputs=[], outputs=[], prefix=dict(inputs=[], outputs=[], output_positions=[]))
+        for producer in exchange_stream_producers(spec, 'p1'):
+            item = _ranges(spec, producer, 'p1', producer)
+            item['coverage']['blocks'] = []
+            exact['inputs'].append(item)
+        from demiflow.execution.contracts.local_boundary import checkpoint_stream_id
+        exact['inputs'].sort(key=lambda item: checkpoint_stream_id(item['stream']))
+        frontier = dict(closed_inputs=[], emitted_eoi=[], durable_deliveries={}, consumed_deliveries={}, transport_tails={})
+        work = _completion(physical, {})
+        refs = exchange.snapshot_channels(state, cut=None, store=store, work_id=work.work_id,
+            frontier=frontier, exact_coverage=exact)
+        completion = _completion(physical, refs)
+        if valid:
+            assert exchange.read_completion_frontiers(completion, physical=physical, store=store, bounds=store._bounds)
+        else:
+            with pytest.raises(DataflowError, match='authenticated input EOI'):
+                exchange.read_completion_frontiers(completion, physical=physical, store=store, bounds=store._bounds)

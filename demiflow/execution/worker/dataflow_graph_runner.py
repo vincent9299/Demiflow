@@ -2910,10 +2910,13 @@ class WorkerGraphRunner:
         early = (self._closed_inputs or self._closed_outputs
             or any(not reader.end_of_input for reader in self._source_readers.values()))
         if early:
-            from .terminal_stop import terminal_stop_for_completion
             if getattr(self, '_terminal_stop', None) is None:
                 return None
-            terminal_stop_for_completion(self, 'terminal_satisfied')
+            # The receiver already authenticated and froze this permission.
+            # This is only a readiness poll while the asynchronous Saver may
+            # still be running. Capture revalidates the original owner before
+            # any completion IO; repeatedly decoding the entire downstream
+            # proof here starves that Saver's journal/control threads.
             return 'terminal_satisfied'
         return ('chunk_exhausted' if self._work_binding is not None
                 and self._work_binding[0].chunk is not None else 'source_exhausted')
@@ -2928,7 +2931,7 @@ class WorkerGraphRunner:
                    or (spec.edge_id, producer) in self._drained_inputs
                    for spec in self.e._input_specs
                    if self.partition in spec.consumer_partitions and spec.edge_id in self._closed_inputs
-                   for producer in spec.producer_partitions)
+                   for producer in self._input_producers(spec.edge_id))
 
     def _finish_source_split(self, split_id, source):
         self._finished_splits.add(split_id)
@@ -3047,9 +3050,9 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'Operator graph requires its complete original inactive binding')
         if getattr(self, '_region_members', ()):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator graph requires its native token adapter')
-        from ..contracts.operator_routes import require_operator_forward
+        from ..contracts.operator_routes import require_operator_single_target
         for spec in (*getattr(self.e, '_input_specs', ()), *getattr(self.e, '_output_specs', ())):
-            require_operator_forward(spec)
+            require_operator_single_target(spec)
         for occurrence, unit in units.items():
             if (type(unit) is not OperatorUnitBinding or unit.slot.unit['occurrence_id'] != occurrence
                     or unit.slot.unit['partition_id'] != self.partition or unit.slot.bounds != self.bounds
@@ -3065,12 +3068,13 @@ class WorkerGraphRunner:
         The existing control pump can drain this unit's output-only window;
         neither a callback re-invocation nor a completed input is synthesized.
         """
+        from ..contracts.operator_routes import operator_route_target
         unit = self._operator_units[occurrence]
         streams = {}
         for edge in edges:
             spec = self._exchange[edge.edge_id] if edge.consumer not in self.e._node_specs else None
             streams[edge.edge_id] = dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
-                output_port=edge.output_port, target_partition=self.partition if spec is None else spec.consumer_partitions[0],
+                output_port=edge.output_port, target_partition=self.partition if spec is None else operator_route_target(spec, self.partition),
                 route_epoch=0 if spec is None else spec.route_epoch)
         if not streams:
             return {}
@@ -4231,7 +4235,7 @@ class WorkerGraphRunner:
             from ..contracts.operator_routes import input_stream
             operator_stream = input_stream(self.e._physical, edge, spec,
                 run_id=self.e.assignment.run_id, action_id=self.e.assignment.action_id,
-                partition=self.partition, bounds=self.bounds)
+                partition=self.partition, bounds=self.bounds, producer_partition=command['producer_partition'])
             if (type(command['first_route_sequence']) is not int
                     or command['last_route_sequence'] != command['first_route_sequence'] + row_count - 1):
                 raise DataflowError('FENCED', 'Independent forward transfer lost its exact contiguous input positions')
@@ -4922,6 +4926,14 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'Stopped producer is outside the original closed input')
         self._drained_inputs.add((edge_id, producer_partition))
 
+    def _input_producers(self, edge_id):
+        """Use actual sealed routes when deciding whether this input has ended."""
+        spec = self._exchange.get(edge_id)
+        if spec is None:
+            return (self.partition,)
+        from ..exchange.streams import exchange_stream_producers
+        return exchange_stream_producers(spec, self.partition)
+
     def _edge_eoi(self, edge_id, producer_partition):
         edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
         spec = self._exchange.get(edge_id)
@@ -5079,8 +5091,7 @@ class WorkerGraphRunner:
                         continue
                     if edge.edge_id in self._finished_ports:
                         continue
-                    producers = (self._exchange[edge.edge_id].producer_partitions
-                                 if edge.edge_id in self._exchange else (self.partition,))
+                    producers = self._input_producers(edge.edge_id)
                     closed = (edge.edge_id in self._chunk_closed_ports
                               if self._work_binding is not None and self._work_binding[0].chunk is not None else
                               all((edge.edge_id, p) in self._finished_inputs for p in producers))
@@ -5277,8 +5288,7 @@ class WorkerGraphRunner:
         for edge in self._incoming.get(occurrence, ()):
             if edge.edge_id in self._closed_inputs:
                 continue
-            spec = self._exchange.get(edge.edge_id)
-            producers = (self.partition,) if spec is None else spec.producer_partitions
+            producers = self._input_producers(edge.edge_id)
             if any((edge.edge_id, producer) not in self._finished_inputs for producer in producers):
                 return
         unit.slot.complete()
@@ -5459,7 +5469,7 @@ class WorkerGraphRunner:
                 if source_chunk and spec.chunk_domain_id is not None:
                     continue
                 if (self.partition in spec.consumer_partitions and spec.edge_id not in self._closed_inputs
-                        and self.e._channels.eoi_partitions(spec.channel_id) != tuple(sorted(spec.producer_partitions))):
+                        and not set(self._input_producers(spec.edge_id)) <= set(self.e._channels.eoi_partitions(spec.channel_id))):
                     raise DataflowError('CAPACITY_PENDING', 'Whole work is missing original input EOI')
             for spec in self.e._output_specs:
                 if source_chunk and spec.chunk_domain_id is not None:

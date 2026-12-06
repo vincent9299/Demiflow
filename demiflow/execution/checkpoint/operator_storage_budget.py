@@ -17,7 +17,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     from ..storage.block_capture import forest_seal_storage_bound
     from ..storage.staging import staging_growth_step
     from ..outputs.sinks import publication_storage_bound, completion_business_minimum
-    if (not stages or any(len(stage.partitions) != 1 for stage in stages)
+    if (not stages
             or set(unit_limits) != {node.occurrence_id for node in graph.nodes}):
         return None
     row = checkpoint_row_format_bound(graph, exchanges=exchanges,
@@ -28,9 +28,11 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     document = min(bounds.max_control_bytes, bounds.max_state_bytes)
     extent = staging_growth_step(bounds.max_spill_bytes)
     total = 0
+    partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
     has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     try:
         for node in graph.nodes:
+            before = total
             limits = unit_limits[node.occurrence_id]
             rows = limits['output_rows'] * limits['output_segments']
             position_carrier = 16384 + 21 * limits['output_rows']
@@ -55,6 +57,8 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 total += (2 * record_tail_storage_bound(bounds=bounds)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                     + bounds.max_control_bytes + extent)
+            # Each original partition may own a candidate concurrently.
+            total += (partitions[node.occurrence_id] - 1) * (total - before)
         publication = publication_storage_bound(graph, stages, bounds=bounds)
         if publication is None:
             return None

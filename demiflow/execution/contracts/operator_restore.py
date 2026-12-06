@@ -147,11 +147,16 @@ def validate_operator_restore(value, *, assignment, physical, graph, work, bound
         edge = edges.get(stream['edge_id'])
         if edge is None or edge.consumer not in own:
             raise DataflowError('FENCED', 'Independent replay is outside its original consumer work')
+        upstream = value.get('upstream', {}).get(stream['producer_unit_id'])
+        if edge.producer not in own and (upstream is None
+                or upstream['unit']['occurrence_id'] != edge.producer):
+            raise DataflowError('FENCED', 'Independent replay changed its original upstream owner')
         original = (dict(producer_unit_id=own[edge.producer], edge_id=edge.edge_id,
             output_port=edge.output_port, target_partition=work.partition_id, route_epoch=0)
             if edge.producer in own else input_stream(physical, edge, exchanges[edge.edge_id],
                 run_id=assignment.run_id, action_id=assignment.action_id,
-                partition=work.partition_id, bounds=bounds))
+                partition=work.partition_id, bounds=bounds,
+                producer_partition=upstream['unit']['partition_id']))
         if stream != original:
             raise DataflowError('FENCED', 'Independent replay changed its sealed logical stream')
     return value

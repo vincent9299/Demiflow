@@ -114,7 +114,8 @@ def operator_delivery_selection(payload, *, physical, graph, run_id, action_id, 
             or payload['route_epoch'] != spec.route_epoch):
         raise DataflowError('FENCED', 'Independent custody changed its original durable forward route')
     stream = input_stream(physical, edge, spec, run_id=run_id, action_id=action_id,
-                          partition=payload['target_partition'], bounds=bounds)
+                          partition=payload['target_partition'], bounds=bounds,
+                          producer_partition=payload['producer_partition'])
     first, last = payload['first_route_sequence'], payload['last_route_sequence']
     if (type(first) is not int or type(last) is not int or first < 0
             or last >= 2**63-1 or last-first+1 != block.row_count):

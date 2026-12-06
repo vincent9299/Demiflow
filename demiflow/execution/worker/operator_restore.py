@@ -75,7 +75,7 @@ def install(executor, reference, *, work):
             raw['pending_refs'] = tuple(ArtifactRef(**ref) for ref in raw['pending_refs'])
             cursor = SourceCursor(**raw)
             cursors[cursor.split_id] = cursor
-    from ..contracts.operator_routes import input_stream, confirmed_forward_prefix
+    from ..contracts.operator_routes import input_stream, confirmed_output_prefix, operator_route_producers
     from ..contracts.dataflow_codec import compute_whole_work_id
     for unit_id, selected in carrier.get('upstream', {}).items():
         unit, head, runtime = selected['unit'], None, None
@@ -97,11 +97,14 @@ def install(executor, reference, *, work):
             exchange = next((value for value in executor._input_specs if value.edge_id == edge.edge_id), None)
             if edge.producer != unit['occurrence_id'] or exchange is None:
                 continue
+            if unit['partition_id'] not in operator_route_producers(exchange, work.partition_id):
+                continue  # This head belongs to another original input edge of the same work.
             stream = input_stream(executor._physical, edge, exchange, run_id=executor.assignment.run_id,
-                action_id=executor.assignment.action_id, partition=work.partition_id, bounds=bounds)
-            through, finished = (0, False) if head is None else confirmed_forward_prefix(
+                action_id=executor.assignment.action_id, partition=work.partition_id, bounds=bounds,
+                producer_partition=unit['partition_id'])
+            through, finished = (0, False) if head is None else confirmed_output_prefix(
                 head, runtime, stream, bounds=bounds)
-            upstream[edge.edge_id] = dict(stream=stream, producer_partition=unit['partition_id'],
+            upstream[(edge.edge_id, unit['partition_id'])] = dict(stream=stream, producer_partition=unit['partition_id'],
                 through=through, finished=finished)
         del head, runtime
     held = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream, demands)) + 4096
@@ -165,15 +168,17 @@ def restore_runtime(owner, runner):
             spec = runner._exchange[edge.edge_id]
             if edge.edge_id in runtime['closed_outputs'] and edge.edge_id not in runtime['emitted_eoi']:
                 runner.e._channels.mark_output_stopped(spec.channel_id, runner.partition)
-            from ..contracts.operator_routes import input_stream, confirmed_forward_prefix
+            from ..contracts.operator_routes import input_stream, confirmed_output_prefix, operator_route_target
+            target = operator_route_target(spec, runner.partition)
             stream = input_stream(owner.executor._physical, edge, spec, run_id=owner.assignment.run_id,
-                action_id=owner.assignment.action_id, partition=spec.consumer_partitions[0], bounds=owner.bounds)
-            through, _ = confirmed_forward_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
-            runner.e._channels.routing.restore_forward_prefix(spec.channel_id, through)
+                action_id=owner.assignment.action_id, partition=target, bounds=owner.bounds,
+                producer_partition=runner.partition)
+            through, _ = confirmed_output_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
+            runner.e._channels.routing.restore_operator_prefix(spec.channel_id, through)
             if through:
-                runner._transport_tails[(edge.edge_id, spec.consumer_partitions[0])] = through - 1
+                runner._transport_tails[(edge.edge_id, target)] = through - 1
                 prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
-                    producer_partition=runner.partition, target_partition=spec.consumer_partitions[0],
+                    producer_partition=runner.partition, target_partition=target,
                     route_epoch=spec.route_epoch), through_route=through, rows=through))
         remote_ports = {edge.output_port for edge in runner._outgoing.get(occurrence, ())
                         if edge.consumer not in owner.units}
@@ -194,14 +199,14 @@ def completion_prefix(runner):
         return
     if not owner.finalized():
         raise DataflowError('CAPACITY_PENDING', 'Whole completion awaits original final unit confirmations')
-    from ..contracts.operator_routes import forward_work_prefix
+    from ..contracts.operator_routes import operator_work_prefix
     facts = {}
     for occurrence, unit in owner.units.items():
         with unit.slot.lock:
             facts[occurrence] = dict(unit=unit.slot.unit, inputs=unit.capture_inputs(),
                 outputs=owner.snapshots[occurrence].previous, runtime=runner.capture_operator_runtime(occurrence),
                 completion=owner._completion(occurrence))
-    prefix = forward_work_prefix(facts, physical=owner.executor._physical, graph=owner.executor._graph,
+    prefix = operator_work_prefix(facts, physical=owner.executor._physical, graph=owner.executor._graph,
         work=owner.work, bounds=owner.bounds)
     runner.install_checkpoint_prefix(prefix)
 
@@ -300,7 +305,7 @@ class OperatorWorkReplay:
                 self.runner._edge_eoi(edge.edge_id, self.runner.partition)
         # Original transport resumes after this local replay has really
         # consumed (or restored pending membership for) the selected prefix.
-        for edge_id, fact in restore.get('upstream', {}).items():
+        for (edge_id, _), fact in restore.get('upstream', {}).items():
             self.runner._memory_frontiers.setdefault(edge_id, {})[fact['producer_partition']] = fact['through'] - 1
             if fact['finished']:
                 self.runner._edge_eoi(edge_id, fact['producer_partition'])

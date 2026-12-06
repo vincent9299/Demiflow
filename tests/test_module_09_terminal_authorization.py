@@ -50,6 +50,25 @@ def original():
     return executor, runner, command
 
 
+def test_waiting_for_final_save_does_not_redecode_stop_but_capture_rechecks_owner(monkeypatch):
+    from demiflow.execution.worker import terminal_stop
+    executor, runner, command = original()
+    terminal_stop.receive_terminal_stop(runner, command)
+    original_check, calls = terminal_stop.validate_terminal_stop_owner, []
+    def check(*args, **kwargs):
+        calls.append(1)
+        return original_check(*args, **kwargs)
+    monkeypatch.setattr(terminal_stop, 'validate_terminal_stop_owner', check)
+    for _ in range(100):
+        assert runner._completion_reason() == 'terminal_satisfied'
+    assert calls == []
+    assert terminal_stop_for_completion(runner, 'terminal_satisfied') == runner._terminal_stop
+    assert calls == [1]
+    runner._work_binding = (runner._work_binding[0], runner._work_binding[1] + 1)
+    with pytest.raises(DataflowError, match='another physical or logical work'):
+        terminal_stop_for_completion(runner, 'terminal_satisfied')
+
+
 def test_original_receive_is_bounded_idempotent_and_keeps_exact_completion_proof():
     executor, runner, command = original()
     available = executor._frame_workspace.query()

@@ -31,32 +31,37 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             or type(output_segments) is not int or not 0 < output_segments <= bounds.max_pending_events):
         raise DataflowError('INVALID_CONTRACT', 'Operator output capacity requires finite original windows')
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    if (graph.jobs or not stages or any(len(stage.partitions) != 1 for stage in stages)
+    if (graph.jobs or not stages
             or {occ for stage in stages for occ in stage.occurrences} != set(nodes)
             or any(interpret_region(graph, stage) is not None for stage in stages)
             or any(shared_binding(node.kernel.configuration, node.occurrence_id) is not None
                    for node in graph.nodes)):
         return None
-    from ..contracts.operator_routes import require_operator_forward
+    from ..contracts.operator_routes import require_operator_single_target, operator_route_producers
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
     remote_inputs = {occ: [] for occ in nodes}
     for exchange in exchanges:
         try:
-            require_operator_forward(exchange)
+            require_operator_single_target(exchange)
         except DataflowError as error:
             if error.code != 'UNSUPPORTED_CAPABILITY':
                 raise
             return None
         edge = next(edge for edge in graph.edges if edge.edge_id == exchange.edge_id)
         if by_occurrence[edge.producer].stage_id != by_occurrence[edge.consumer].stage_id:
-            remote_inputs[edge.consumer].append(edge.producer)
+            # Limits are shared by the occurrence's work instances. Count
+            # the largest actual incoming membership, never a sampled flow.
+            members = max(len(operator_route_producers(exchange, partition))
+                          for partition in exchange.consumer_partitions)
+            remote_inputs[edge.consumer].extend([edge.producer] * members)
     source_map = {source.source_id: source for source in sources}
     split_map = {}
     for split in splits:
         split_map.setdefault(split.source_id, []).append(split)
     if any(source.kind not in ('range', 'items', 'materialized') for source in sources):
         return None  # No native schema/backing or split-switching proof yet.
-    if any(len(split_map.get(node.occurrence_id, ())) != 1 for node in graph.nodes if node.kind == 'source'):
+    if any(len(split_map.get(node.occurrence_id, ())) != len(by_occurrence[node.occurrence_id].partitions)
+           for node in graph.nodes if node.kind == 'source'):
         return None
     row = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
         splits=splits, policy=policy, bounds=bounds)
@@ -65,9 +70,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     frame, body, codec, _ = row
     wire_sizes = {}
     for stage in stages:
-        work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, stage.partitions[0],
-            tuple(split.split_id for occ in stage.occurrences for split in splits if split.source_id == occ), ())
-        wire_sizes[stage.stage_id] = len(encode_wire(work, type_name='PartitionWork', bounds=bounds))
+        sizes = []
+        for index, partition in enumerate(stage.partitions):
+            work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, partition,
+                tuple(split.split_id for occ in stage.occurrences
+                      for offset, split in enumerate(split_map.get(occ, ()))
+                      if offset % len(stage.partitions) == index), ())
+            sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
+        wire_sizes[stage.stage_id] = max(sizes)
     from ..kernels.operator_image_budget import operator_scalar_layout
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
@@ -112,24 +122,32 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     for node in graph.nodes:
         occurrence = node.occurrence_id
         stage = by_occurrence[occurrence]
-        incoming = sum(edge.consumer == occurrence for edge in graph.edges)
+        incoming = sum(edge.consumer == occurrence and edge.producer in stage.occurrences
+                       for edge in graph.edges)
+        # Runtime EOI records retain the original full channel membership,
+        # including forward peers with no data for this partition.
+        incoming += sum(len(exchange.producer_partitions) for exchange in exchanges
+            if any(edge.edge_id == exchange.edge_id and edge.consumer == occurrence
+                   and edge.producer not in stage.occurrences for edge in graph.edges))
         outgoing = sum(edge.producer == occurrence for edge in graph.edges)
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         if node.kind == 'source':
-            split, = split_map[occurrence]
             snapshot = source_map[occurrence]
-            metadata = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
-            cursor_nodes = source_control_node_bound(snapshot, split, bounds=bounds)
-            state_capture = source_control_memory_bound(snapshot, split, bounds=bounds)
-            if metadata is None or cursor_nodes is None or state_capture is None:
-                return None
-            cursor_bytes = metadata[0]
+            for split in split_map[occurrence]:
+                metadata = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
+                nodes_bound = source_control_node_bound(snapshot, split, bounds=bounds)
+                memory_bound = source_control_memory_bound(snapshot, split, bounds=bounds)
+                if metadata is None or nodes_bound is None or memory_bound is None:
+                    return None
+                cursor_bytes = max(cursor_bytes, metadata[0])
+                cursor_nodes = max(cursor_nodes, nodes_bound)
+                state_capture = max(state_capture, memory_bound)
             state_capture += 4096  # Frozen source shell and fixed scalar cursor owners.
         elif node.kind == 'terminal':
             state_capture, state_save = terminal.capture_bytes, terminal.save_bytes
         else:
             memory = operator_image_memory(node.kernel, occurrence_id=occurrence,
-                partition_id=stage.partitions[0], bounds=bounds,
+                partition_id=max(stage.partitions, key=len), bounds=bounds,
                 record_bytes=frame, record_memory_bytes=body + codec)
             if memory is None:
                 return None

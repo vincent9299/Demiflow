@@ -37,7 +37,8 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     from .operator_replay_index import build_replay_index
     units = work_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
-    from ..contracts.operator_routes import incoming_units, input_stream, confirmed_forward_prefix
+    from ..contracts.operator_routes import (incoming_units, input_stream, confirmed_output_prefix,
+        operator_route_target, operator_route_producers)
     foreign = incoming_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     all_units = {**units, **foreign}
@@ -79,46 +80,55 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                                     bounds=ledger.bounds, decoder=decode_operator_demand, workspace=workspace)
                             demands.append(dict(closed_inputs=runtime['closed_inputs'], proof=proof))
                             del runtime, proof
-        by_occurrence = {unit['occurrence_id']: key for key, unit in all_units.items()}
+        by_occurrence = {}
+        for key, unit in all_units.items():
+            by_occurrence.setdefault(unit['occurrence_id'], []).append((key, unit))
+        own_keys = {unit['occurrence_id']: key for key, unit in units.items()}
         own_occurrences = {unit['occurrence_id'] for unit in units.values()}
         exchanges = {spec.edge_id: spec for spec in physical.exchanges}
         with workspace.holding((selected, heads, demands)):
             for edge in graph.edges:
-                producer = by_occurrence.get(edge.producer)
-                consumer = by_occurrence.get(edge.consumer)
+                consumer = own_keys.get(edge.consumer)
                 spec = exchanges.get(edge.edge_id)
                 if edge.producer in own_occurrences and edge.consumer not in own_occurrences:
-                    head = heads.get(producer)
+                    head = heads.get(own_keys[edge.producer])
                     if head is not None:
                         from .operator_validation import _read_value
                         from ..contracts.operator_runtime import decode_operator_runtime
                         runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
                             bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
                         stream = input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
-                            action_id=action.action_id, partition=spec.consumer_partitions[0], bounds=ledger.bounds)
-                        through, finished = confirmed_forward_prefix(head, runtime, stream, bounds=ledger.bounds)
+                            action_id=action.action_id, partition=operator_route_target(spec, work.partition_id),
+                            producer_partition=work.partition_id, bounds=ledger.bounds)
+                        through, finished = confirmed_output_prefix(head, runtime, stream, bounds=ledger.bounds)
                         routes.append(dict(stream=stream, producer_partition=work.partition_id,
                             through=through, finished=finished))
                         del runtime
                 if edge.consumer not in own_occurrences:
                     continue
-                if producer is None:
+                producers = by_occurrence.get(edge.producer)
+                if not producers:
                     raise DataflowError('FENCED', 'Independent restore omitted an original input producer')
-                stream = (dict(producer_unit_id=producer, edge_id=edge.edge_id, output_port=edge.output_port,
-                              target_partition=work.partition_id, route_epoch=0) if edge.producer in own_occurrences
-                    else input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
-                        action_id=action.action_id, partition=work.partition_id, bounds=ledger.bounds))
                 consumer_head = heads.get(consumer)
                 if (consumer_head is not None and consumer_head['completion'] is not None
                         and consumer_head['completion']['reason'] == 'demand_satisfied'):
                     continue  # Confirmed withdrawal is not fabricated input absorption.
-                represented = () if consumer_head is None else next((item['represented']
-                    for item in consumer_head['inputs'] if item['stream'] == stream), ())
-                with workspace.holding(replay):
-                    index = build_replay_index(selection, stream=stream, represented=represented,
-                        store=store, workspace=workspace)
-                    if index['roots']:
-                        replay.append(index)
+                for producer, producer_unit in producers:
+                    if (edge.producer not in own_occurrences
+                            and producer_unit['partition_id'] not in operator_route_producers(spec, work.partition_id)):
+                        continue  # Another input edge may select additional members of this stage.
+                    stream = (dict(producer_unit_id=producer, edge_id=edge.edge_id, output_port=edge.output_port,
+                                  target_partition=work.partition_id, route_epoch=0) if edge.producer in own_occurrences
+                        else input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
+                            action_id=action.action_id, partition=work.partition_id, bounds=ledger.bounds,
+                            producer_partition=producer_unit['partition_id']))
+                    represented = () if consumer_head is None else next((item['represented']
+                        for item in consumer_head['inputs'] if item['stream'] == stream), ())
+                    with workspace.holding(replay):
+                        index = build_replay_index(selection, stream=stream, represented=represented,
+                            store=store, workspace=workspace)
+                        if index['roots']:
+                            replay.append(index)
             value = decode_operator_restore(dict(schema=BIRTH_SCHEMA if dispatch_birth is not None else ROUTED_SCHEMA if foreign else PAGED_SCHEMA, run_id=action.context.ref.run_id,
                 action_id=action.action_id, attempt=action.context.attempt, fence=action.context.fence,
                 plan_id=physical.plan_id, plan_revision=physical.plan_revision, work_id=work.work_id,

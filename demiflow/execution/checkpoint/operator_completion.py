@@ -2,7 +2,7 @@
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_restore import work_units
-from ..contracts.operator_routes import forward_work_prefix
+from ..contracts.operator_routes import operator_work_prefix
 
 
 def validate_operator_completion(*, ledger, physical, graph, work, frontiers, workspace, store):
@@ -29,7 +29,7 @@ def validate_operator_completion(*, ledger, physical, graph, work, frontiers, wo
             runtime=runtime, completion=head['completion'])
         del head
     with workspace.holding(facts):
-        prefix = forward_work_prefix(facts, physical=physical, graph=graph, work=work, bounds=ledger.bounds)
+        prefix = operator_work_prefix(facts, physical=physical, graph=graph, work=work, bounds=ledger.bounds)
         specs = {spec.channel_id: spec for spec in physical.exchanges}
         for channel, doc in frontiers.items():
             edge = specs[channel].edge_id

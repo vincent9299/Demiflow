@@ -28,7 +28,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows)
         if limits is None:
             continue
-        operation = operator_checkpoint_verification_memory(limits, bounds=bounds)
+        operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
+            unit_counts={occ: len(stage.partitions) for stage in stages for occ in stage.occurrences})
         storage = operator_checkpoint_storage_requirement(limits, graph=graph, stages=stages,
             exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds)
         if operation is None or storage is None:
@@ -187,7 +188,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         output_rows=next(iter(rows)), output_segments=next(iter(segments), 8), restore_proof=spec['schema'] == SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
-    operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds)
+    operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
+        unit_counts={occ: len(stage.partitions) for stage in physical.stages for occ in stage.occurrences})
     storage = operator_checkpoint_storage_requirement(expected, graph=graph, stages=physical.stages,
         exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
         policy=physical.policy, bounds=physical.bounds)

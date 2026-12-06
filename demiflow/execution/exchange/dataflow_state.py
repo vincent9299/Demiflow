@@ -105,7 +105,7 @@ class RoutingCounters:
                 raise DataflowError('FENCED', 'routing channel is not bound to its original ledger')
             return self._values[channel_id]
 
-    def restore_forward_prefix(self, channel_id, through):
+    def restore_operator_prefix(self, channel_id, through):
         """Install an authenticated independent prefix before first routing.
 
         The original ledger remains the only ordinal owner. Its live counter

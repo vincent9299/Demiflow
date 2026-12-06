@@ -19,10 +19,10 @@ def operator_checkpoint_stage_memory(units):
     return operator_stage_memory(units)
 
 
-def operator_checkpoint_verification_memory(unit_limits, *, bounds):
+def operator_checkpoint_verification_memory(unit_limits, *, bounds, unit_counts=None):
     """Read 13's immutable verification peak for the original serial O lane."""
     from demiflow.execution.checkpoint.operator_validation import operator_verification_memory
-    return operator_verification_memory(unit_limits, bounds=bounds)
+    return operator_verification_memory(unit_limits, bounds=bounds, unit_counts=unit_counts)
 
 
 def operator_checkpoint_storage_requirement(unit_limits, **kwargs):

@@ -1483,8 +1483,10 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
         if ((doc["closed_inputs"] or doc["consumed_deliveries"]) and not input_owned
                 or (doc["emitted_eoi"] or doc["durable_deliveries"] or doc.get('transport_tails')) and not output_owned):
             _fail("CORRUPT_ARTIFACT", "whole completion frontier has the wrong channel direction")
-        if input_owned and not doc["closed_inputs"] and set(state["eoi"]) != set(spec.producer_partitions):
-            _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
+        if input_owned and not doc["closed_inputs"]:
+            from .streams import exchange_stream_producers
+            if not set(exchange_stream_producers(spec, partition)) <= set(state["eoi"]):
+                _fail("CAPACITY_PENDING", "whole completion is missing authenticated input EOI or closure")
         if output_owned and completion.completion_reason == "source_exhausted" and not doc["emitted_eoi"]:
             _fail("CAPACITY_PENDING", "whole completion is missing its original output EOI")
         stopped = state.get("stopped", [])

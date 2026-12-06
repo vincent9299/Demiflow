@@ -51,29 +51,31 @@ def operator_phase_inputs(*, ledger, workspace):
     selection. Actual dispatch separately pins and validates the selected
     material. Received and pending inputs count as represented, never completed.
     """
-    from ..contracts.operator_routes import input_stream, route_unit
+    from ..contracts.operator_routes import input_stream, route_unit, operator_route_producers
     from ..contracts.operator_checkpoint import operator_unit_id, operator_ranges_difference
     ready, eof = set(), set()
     edges = {edge.edge_id: edge for edge in ledger.graph.edges}
     for spec in ledger.physical.exchanges:
         edge = edges[spec.edge_id]
-        stream = input_stream(ledger.physical, edge, spec, run_id=ledger.run['run_id'],
-            action_id=ledger.action_id, partition=spec.consumer_partitions[0], bounds=ledger.bounds)
-        producer = ledger.head(stream['producer_unit_id'], workspace=workspace)
-        if producer is None:
-            continue
-        with workspace.holding(producer):
-            unit = route_unit(ledger.physical, edge.consumer, spec.consumer_partitions[0],
-                run_id=ledger.run['run_id'], action_id=ledger.action_id, bounds=ledger.bounds)
-            consumer = ledger.head(operator_unit_id(unit, bounds=ledger.bounds), workspace=workspace)
-            with workspace.holding(consumer):
-                output = next((item['coverage'] for item in producer['outputs'] if item['stream'] == stream), ())
-                represented = () if consumer is None else next((item['represented']
-                    for item in consumer['inputs'] if item['stream'] == stream), ())
-                withdrawn = (consumer is not None and consumer['completion'] is not None
-                    and consumer['completion']['reason'] == 'demand_satisfied')
-                if not withdrawn and operator_ranges_difference(output, represented, bounds=ledger.bounds):
-                    ready.add(spec.consumer_partitions[0])
-                if producer['completion'] is not None:
-                    eof.add((spec.edge_id, spec.producer_partitions[0]))
+        for target in spec.consumer_partitions:
+            for producer_partition in operator_route_producers(spec, target):
+                stream = input_stream(ledger.physical, edge, spec, run_id=ledger.run['run_id'],
+                    action_id=ledger.action_id, partition=target, producer_partition=producer_partition, bounds=ledger.bounds)
+                producer = ledger.head(stream['producer_unit_id'], workspace=workspace)
+                if producer is None:
+                    continue
+                with workspace.holding(producer):
+                    unit = route_unit(ledger.physical, edge.consumer, target,
+                        run_id=ledger.run['run_id'], action_id=ledger.action_id, bounds=ledger.bounds)
+                    consumer = ledger.head(operator_unit_id(unit, bounds=ledger.bounds), workspace=workspace)
+                    with workspace.holding(consumer):
+                        output = next((item['coverage'] for item in producer['outputs'] if item['stream'] == stream), ())
+                        represented = () if consumer is None else next((item['represented']
+                            for item in consumer['inputs'] if item['stream'] == stream), ())
+                        withdrawn = (consumer is not None and consumer['completion'] is not None
+                            and consumer['completion']['reason'] == 'demand_satisfied')
+                        if not withdrawn and operator_ranges_difference(output, represented, bounds=ledger.bounds):
+                            ready.add(target)
+                        if producer['completion'] is not None:
+                            eof.add((spec.edge_id, producer_partition))
     return frozenset(ready), frozenset(eof)

@@ -152,7 +152,7 @@ class DemandProof:
             raise DataflowError('FENCED', 'Demand work is outside its sealed stage')
         return stage
 
-    def cover(self, work, epoch, port, allowed, active):
+    def cover(self, work, epoch, port, allowed, active, *, used_rows=None):
         def key(state):
             work, epoch, port, allowed = state
             return work.work_id,epoch,port,tuple(sorted(allowed))
@@ -176,6 +176,8 @@ class DemandProof:
                     for target in exchange_stream_targets(spec,work.partition_id):
                         row=self.rows.get((edge.edge_id,work.partition_id,target))
                         if row is None or not set(row['origin_ids'])<=allowed:return None,None
+                        if used_rows is not None:
+                            used_rows.add((edge.edge_id,work.partition_id,target))
                         children.append((row['consumer_work'],row['consumer_assignment_epoch'],
                                          (edge.consumer,edge.input_port),set(row['origin_ids'])))
             return None,children
@@ -183,7 +185,7 @@ class DemandProof:
             return None if any(v is None for v in values) else set().union(*values)
         return walk((work,epoch,port,allowed),key,expand,combine)
 
-    def output(self, edge_id, producer, allowed=None, active=None):
+    def output(self, edge_id, producer, allowed=None, active=None, *, used_rows=None):
         spec = self.specs.get(edge_id)
         if spec is None:
             return None
@@ -192,8 +194,10 @@ class DemandProof:
             row = self.rows.get((edge_id,producer,target))
             if row is None or allowed is not None and not set(row['origin_ids']) <= allowed:
                 return None
+            if used_rows is not None:
+                used_rows.add((edge_id,producer,target))
             found = self.cover(row['consumer_work'],row['consumer_assignment_epoch'],
-                (edge.consumer,edge.input_port),set(row['origin_ids']),active or set())
+                (edge.consumer,edge.input_port),set(row['origin_ids']),active or set(),used_rows=used_rows)
             if found != set(row['origin_ids']):
                 return None
             result.update(found)
@@ -216,8 +220,14 @@ def input_evidence(ex, work, port, values, *, original_owner=None):
             if evidence is not None:
                 ex._control_residency.reserve_retained(evidence,copies=4)
                 evidence=typed_evidence(ex,evidence)
-                if DemandProof(ex,evidence).output(state[1],work.partition_id) is None:
+                # 11 retains every upstream of a closed consumer. Carry only
+                # this producer's real downstream paths into its stop proof.
+                proof, used_rows = DemandProof(ex,evidence), set()
+                origins = proof.output(state[1],work.partition_id,used_rows=used_rows)
+                if origins is None:
                     raise DataflowError('FENCED','Output demand omits a sealed consumer branch')
+                evidence = dict(origins=[proof.origins[sid] for sid in sorted(origins)],
+                    demand_edges=[proof.rows[row] for row in sorted(used_rows)])
             return evidence,None
         k=port_key(state)
         for value in values:

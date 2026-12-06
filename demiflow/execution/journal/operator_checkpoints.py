@@ -400,7 +400,8 @@ class OperatorCheckpointJournal:
                     if row is None:
                         _fail('input producer was never registered')
                     producer = json.loads(row['unit'])
-                    if edge.consumer != unit['occurrence_id'] or edge.input_port != item['input_port']:
+                    if (edge.consumer != unit['occurrence_id'] or edge.input_port != item['input_port']
+                            or stream['target_partition'] != unit['partition_id']):
                         _fail('input is attached to another sealed consumer')
                 target_stage = self.stages[edge.consumer]
                 exchange = self.exchanges.get(edge.edge_id)
@@ -413,6 +414,11 @@ class OperatorCheckpointJournal:
                         or exchange is not None and (producer['partition_id'] not in exchange.producer_partitions
                             or stream['target_partition'] not in exchange.consumer_partitions)):
                     _fail('progress crosses an unsealed partition route')
+                if (exchange is not None and exchange.routing == 'forward'
+                        and (len(exchange.producer_partitions) != len(exchange.consumer_partitions)
+                            or exchange.consumer_partitions[exchange.producer_partitions.index(producer['partition_id'])]
+                                != stream['target_partition'])):
+                    _fail('progress changed its original forward partition pair')
 
     def confirm(self, candidate_id):
         """Atomically confirm one saved unit, or report direct producer waiting.

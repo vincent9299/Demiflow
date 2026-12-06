@@ -63,9 +63,9 @@ class OperatorCheckpointWork:
         if (self.work.chunk is not None
                 or any(template['scope_kind'] == 'chunk' for template in self.templates.values())):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its sealed remote or chunk adapters')
-        from ..contracts.operator_routes import require_operator_forward
+        from ..contracts.operator_routes import require_operator_single_target
         for spec in (*executor._input_specs, *executor._output_specs):
-            require_operator_forward(spec)
+            require_operator_single_target(spec)
         from ..contracts.dataflow import shared_binding
         from ..contracts.relational_region import interpret_region
         if (any(shared_binding(node.kernel.configuration, occ) is not None

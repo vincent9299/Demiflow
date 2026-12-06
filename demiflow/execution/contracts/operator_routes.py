@@ -1,19 +1,39 @@
-"""Original sealed identities for independent forward-channel progress.
+"""Original sealed identities for independent single-target progress.
 
 These queries grant no transport credit and open no source. A route with
-multiple destinations needs its own exact ordinal adapter; it cannot use
-the contiguous one-producer/one-consumer proof below.
+multiple destinations needs its own exact ordinal adapter. Multiple producers
+can feed one consumer; each retains its own contiguous stream and identity.
 """
 from .dataflow_errors import DataflowError
 from .operator_checkpoint import UNIT_SCHEMA, decode_operator_unit, operator_unit_id
 
 
-def require_operator_forward(spec):
-    """Require the closed whole-work transport with one contiguous target."""
-    if (spec.mode not in ('memory_incremental', 'durable_incremental') or spec.routing != 'forward'
-            or spec.chunk_domain_id is not None
-            or len(spec.producer_partitions) != 1 or len(spec.consumer_partitions) != 1):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent route requires its original forward whole-work adapter')
+def require_operator_single_target(spec):
+    """Require one reachable target per producer, preserving original routing."""
+    single = (len(spec.producer_partitions) == len(spec.consumer_partitions) if spec.routing == 'forward'
+              else spec.routing in ('hash', 'rebalance', 'broadcast') and len(spec.consumer_partitions) == 1)
+    if (spec.mode not in ('memory_incremental', 'durable_incremental') or not single
+            or spec.chunk_domain_id is not None or not spec.producer_partitions
+            or not spec.consumer_partitions):
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent route requires its original single-target whole-work adapter')
+
+
+def operator_route_target(spec, producer_partition):
+    """Return the sole sealed destination for this original producer."""
+    require_operator_single_target(spec)
+    if producer_partition not in spec.producer_partitions:
+        raise DataflowError('FENCED', 'Independent route changed its original producer')
+    index = spec.producer_partitions.index(producer_partition) if spec.routing == 'forward' else 0
+    return spec.consumer_partitions[index]
+
+
+def operator_route_producers(spec, target_partition):
+    """Return exactly the original upstream members of this destination."""
+    require_operator_single_target(spec)
+    if target_partition not in spec.consumer_partitions:
+        raise DataflowError('FENCED', 'Independent route changed its original destination')
+    return ((spec.producer_partitions[spec.consumer_partitions.index(target_partition)],)
+            if spec.routing == 'forward' else spec.producer_partitions)
 
 
 def route_unit(physical, occurrence, partition, *, run_id, action_id, bounds):
@@ -35,12 +55,17 @@ def route_unit(physical, occurrence, partition, *, run_id, action_id, bounds):
         scope_kind=template['scope_kind'], scope_id=scope), bounds=bounds)
 
 
-def input_stream(physical, edge, spec, *, run_id, action_id, partition, bounds):
+def input_stream(physical, edge, spec, *, run_id, action_id, partition, bounds, producer_partition=None):
     """Authenticate the upstream logical token independently of Record IDs."""
-    require_operator_forward(spec)
+    require_operator_single_target(spec)
     if edge.edge_id != spec.edge_id or partition not in spec.consumer_partitions:
         raise DataflowError('FENCED', 'Independent input differs from its original channel')
-    unit = route_unit(physical, edge.producer, spec.producer_partitions[0],
+    producers = operator_route_producers(spec, partition)
+    if producer_partition is None and len(producers) == 1:
+        producer_partition, = producers
+    if producer_partition not in producers:
+        raise DataflowError('FENCED', 'Independent input lacks its exact original producer')
+    unit = route_unit(physical, edge.producer, producer_partition,
         run_id=run_id, action_id=action_id, bounds=bounds)
     return dict(producer_unit_id=operator_unit_id(unit, bounds=bounds), edge_id=edge.edge_id,
         output_port=edge.output_port, target_partition=partition, route_epoch=spec.route_epoch)
@@ -58,21 +83,22 @@ def incoming_units(physical, work, *, run_id, action_id, bounds):
             continue
         for edge in edges.intersection(template['outputs']):
             spec = exchanges[edge]
-            require_operator_forward(spec)
+            require_operator_single_target(spec)
             if work.partition_id not in spec.consumer_partitions:
                 raise DataflowError('FENCED', 'Independent upstream changed its sealed destination')
-            unit = route_unit(physical, occurrence, spec.producer_partitions[0],
-                run_id=run_id, action_id=action_id, bounds=bounds)
-            result[operator_unit_id(unit, bounds=bounds)] = unit
+            for producer in operator_route_producers(spec, work.partition_id):
+                unit = route_unit(physical, occurrence, producer,
+                    run_id=run_id, action_id=action_id, bounds=bounds)
+                result[operator_unit_id(unit, bounds=bounds)] = unit
     return result
 
 
-def confirmed_forward_prefix(head, runtime, stream, *, bounds):
+def confirmed_output_prefix(head, runtime, stream, *, bounds):
     """Require exact cumulative output coverage before deriving a channel tail."""
     from .operator_runtime import validate_operator_runtime_head
     validate_operator_runtime_head(runtime, head, bounds=bounds)
     if operator_unit_id(head['candidate']['unit'], bounds=bounds) != stream['producer_unit_id']:
-        raise DataflowError('FENCED', 'Independent forward prefix changed its original producer')
+        raise DataflowError('FENCED', 'Independent output prefix changed its original producer')
     through = runtime['output_positions'].get(stream['output_port'], 0)
     output = next((item for item in head['outputs'] if item['stream'] == stream), None)
     coverage = () if output is None else output['coverage']
@@ -80,14 +106,14 @@ def confirmed_forward_prefix(head, runtime, stream, *, bounds):
     if closed:
         through = coverage[-1][1] if coverage else 0
     if coverage != (() if through == 0 else ((0, through),)):
-        raise DataflowError('CORRUPT_ARTIFACT', 'Independent forward prefix lacks its exact original output coverage')
+        raise DataflowError('CORRUPT_ARTIFACT', 'Independent output prefix lacks its exact original output coverage')
     return through, runtime['finished'] or closed
 
 
-def forward_work_prefix(facts, *, physical, graph, work, bounds):
+def operator_work_prefix(facts, *, physical, graph, work, bounds):
     """Project confirmed whole-work facts into the original completion codec.
 
-    A forward stream has exactly one ordinal per Record. Only a contiguous
+    Each admitted stream has exactly one ordinal per Record. Only a contiguous
     completed input or produced output supplies the natural completion count.
     Final demand also accounts for represented inputs withdrawn by original
     authority, while preserving their unfinished ranges in the local head.
@@ -99,7 +125,7 @@ def forward_work_prefix(facts, *, physical, graph, work, bounds):
         if not ranges:
             return 0
         if len(ranges) != 1 or ranges[0][0] != 0:
-            raise DataflowError('CORRUPT_ARTIFACT', 'Whole forward completion has an incomplete original prefix')
+            raise DataflowError('CORRUPT_ARTIFACT', 'Whole completion has an incomplete original prefix')
         return ranges[0][1]
     result = dict(inputs=[], outputs=[], output_positions=[])
     edges = {edge.edge_id: edge for edge in graph.edges}
@@ -110,26 +136,29 @@ def forward_work_prefix(facts, *, physical, graph, work, bounds):
         for direction, occurrence in (('inputs', edge.consumer), ('outputs', edge.producer)):
             if occurrence not in facts:
                 continue
-            require_operator_forward(spec)
+            require_operator_single_target(spec)
             fact = facts[occurrence]
             unit = fact['unit']
-            stream = input_stream(physical, edge, spec, run_id=unit['run_id'], action_id=unit['action_id'],
-                partition=spec.consumer_partitions[0], bounds=bounds)
-            item = next((value for value in fact[direction] if value['stream'] == stream), None)
-            completion = fact.get('completion')
-            withdrawn = completion is not None and completion['reason'] == 'demand_satisfied'
-            if (item is not None and direction == 'inputs' and not withdrawn
-                    and (item['pending'] or item['represented'] != item['completed'])):
-                raise DataflowError('CAPACITY_PENDING', 'Whole completion still owns original pending input')
-            # This prefix describes transport admission, not successful
-            # computation. A final demand head preserves its exact pending
-            # holes while accounting for every received original Record.
-            field = 'represented' if withdrawn else 'completed'
-            count = through(() if item is None else item[field if direction == 'inputs' else 'coverage'])
-            if count:
-                result[direction].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
-                    producer_partition=spec.producer_partitions[0], target_partition=spec.consumer_partitions[0],
-                    route_epoch=spec.route_epoch), through_route=count, rows=count))
+            target = (work.partition_id if direction == 'inputs'
+                      else operator_route_target(spec, work.partition_id))
+            producers = operator_route_producers(spec, target) if direction == 'inputs' else (work.partition_id,)
+            for producer in producers:
+                stream = input_stream(physical, edge, spec, run_id=unit['run_id'], action_id=unit['action_id'],
+                    partition=target, producer_partition=producer, bounds=bounds)
+                item = next((value for value in fact[direction] if value['stream'] == stream), None)
+                completion = fact.get('completion')
+                withdrawn = completion is not None and completion['reason'] == 'demand_satisfied'
+                if (item is not None and direction == 'inputs' and not withdrawn
+                        and (item['pending'] or item['represented'] != item['completed'])):
+                    raise DataflowError('CAPACITY_PENDING', 'Whole completion still owns original pending input')
+                # A final demand retains its pending holes. This transport
+                # prefix never changes those inputs into completed work.
+                field = 'represented' if withdrawn else 'completed'
+                count = through(() if item is None else item[field if direction == 'inputs' else 'coverage'])
+                if count:
+                    result[direction].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
+                        producer_partition=producer, target_partition=target,
+                        route_epoch=spec.route_epoch), through_route=count, rows=count))
     for occurrence, fact in facts.items():
         runtime = fact.get('runtime')
         if runtime is not None:
@@ -141,7 +170,7 @@ def forward_work_prefix(facts, *, physical, graph, work, bounds):
             expected = positions.get(port, count)
             closed = runtime is not None and item['stream']['edge_id'] in runtime['closed_outputs']
             if count > expected or not closed and count != expected:
-                raise DataflowError('CORRUPT_ARTIFACT', 'Forward fan-out changed its original output count')
+                raise DataflowError('CORRUPT_ARTIFACT', 'Single-target fan-out changed its original output count')
             positions[port] = expected
         remote_ports = {edges[spec.edge_id].output_port for spec in physical.exchanges
                         if edges[spec.edge_id].producer == occurrence and edges[spec.edge_id].consumer not in facts}

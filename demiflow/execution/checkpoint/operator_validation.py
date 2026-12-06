@@ -28,7 +28,7 @@ def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None):
     return decoder(raw, bounds=bounds)
 
 
-def operator_verification_memory(unit_limits, *, bounds):
+def operator_verification_memory(unit_limits, *, bounds, unit_counts=None):
     """Compose the original serial verifier's complete immutable material peak.
 
     The current and previous heads may coexist while runtime/terminal prefixes
@@ -41,13 +41,17 @@ def operator_verification_memory(unit_limits, *, bounds):
     """
     if not unit_limits:
         raise DataflowError('INVALID_CONTRACT', 'Operator verification requires original unit declarations')
+    counts = {key: 1 for key in unit_limits} if unit_counts is None else unit_counts
+    if (set(counts) != set(unit_limits)
+            or any(type(count) is not int or not 0 < count <= bounds.max_partitions for count in counts.values())):
+        raise DataflowError('INVALID_CONTRACT', 'Operator verification requires exact declared partition counts')
     peak = max(2 * sum(value[name] for name in (
         'capture_bytes', 'save_bytes', 'spool_metadata_bytes', 'control_bytes'))
         for value in unit_limits.values())
     # Final target publication retains every independently completed head.
     # Captures include each head's complete metadata codec proof; keep that
     # aggregate beside the largest serial save/publication format workspace.
-    peak = max(peak, sum(value['capture_bytes'] for value in unit_limits.values())
+    peak = max(peak, sum(counts[key] * value['capture_bytes'] for key, value in unit_limits.items())
         + max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values()))
     # Tracing a semantic kernel image also decodes its typed state tree. The
     # original image owner supplies that peak; small pure images remain below
@@ -57,9 +61,9 @@ def operator_verification_memory(unit_limits, *, bounds):
     if any('restore_metadata_bytes' in value for value in unit_limits.values()):
         # Selection keeps all chosen heads, one growing carrier/forest and one
         # serial page codec. The original O lane remains the sole workspace.
-        peak = max(peak, sum(value['restore_metadata_bytes'] for value in unit_limits.values())
+        peak = max(peak, sum(counts[key] * value['restore_metadata_bytes'] for key, value in unit_limits.items())
             + max(max(value['restore_workspace_bytes'] for value in unit_limits.values()),
-                  sum(value['restore_carrier_workspace_bytes'] for value in unit_limits.values())))
+                  sum(counts[key] * value['restore_carrier_workspace_bytes'] for key, value in unit_limits.items())))
     if type(peak) is not int or not 0 < peak <= bounds.max_resident_bytes:
         return None
     return peak

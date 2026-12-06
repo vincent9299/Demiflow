@@ -10,7 +10,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_restore import (
     ROUTED_SCHEMA, ROUTED_MEDIA, validate_operator_restore, operator_restore_roots, work_units,
 )
-from demiflow.execution.contracts.operator_routes import incoming_units, input_stream, require_operator_forward
+from demiflow.execution.contracts.operator_routes import incoming_units, input_stream, require_operator_single_target
 from test_runtime_v3_x import make_bounds
 
 
@@ -88,15 +88,76 @@ def test_phase_dispatch_carrier_cannot_be_reused_by_another_physical_birth(chang
 def test_forward_proof_never_compresses_sparse_or_multiple_target_routing():
     _, kwargs = fixture()
     original = kwargs['physical'].exchanges[0]
-    for change in (dict(routing='hash'), dict(consumer_partitions=('pB','pC')),
+    for change in (dict(routing='hash', consumer_partitions=('pB','pC')), dict(consumer_partitions=('pB','pC')),
                    dict(producer_partitions=('pA','pD')), dict(mode='finite_sealed')):
-        with pytest.raises(DataflowError, match='forward whole-work adapter'):
-            require_operator_forward(NS(**{**vars(original), **change}))
+        with pytest.raises(DataflowError, match='single-target whole-work adapter'):
+            require_operator_single_target(NS(**{**vars(original), **change}))
+
+
+@pytest.mark.parametrize('gather', [False, True])
+def test_partition_pairing_never_substitutes_another_producers_saved_head(gather):
+    from demiflow.execution.contracts.operator_routes import operator_route_target
+    carrier, kwargs = fixture()
+    physical, work, bounds = kwargs['physical'], kwargs['work'], kwargs['bounds']
+    edge, = kwargs['graph'].edges
+    spec, = physical.exchanges
+    physical.stages[0].partitions = spec.producer_partitions = ('pA', 'pD')
+    physical.splits = (*physical.splits, NS(source_id='producer', split_id='split-2'))
+    if gather:
+        spec.routing = 'rebalance'
+    else:
+        physical.stages[1].partitions = spec.consumer_partitions = ('pB', 'pC')
+    query = dict(run_id='run', action_id='action', bounds=bounds)
+    assert operator_route_target(spec, 'pD') == ('pB' if gather else 'pC')
+    producers = incoming_units(physical, work, **query)
+    assert {unit['partition_id'] for unit in producers.values()} == ({'pA', 'pD'} if gather else {'pA'})
+    carrier['upstream'] = {key: dict(unit=thaw_json(unit), version=0, issued_version=0, reference=None)
+                           for key, unit in producers.items()}
+    carrier['replay'] = [dict(stream=input_stream(physical, edge, spec, partition='pB',
+        producer_partition=unit['partition_id'], **query), roots=[]) for unit in producers.values()]
+    assert validate_operator_restore(carrier, **kwargs)
+    if gather:
+        assert len({entry['stream']['producer_unit_id'] for entry in carrier['replay']}) == 2
+        with pytest.raises(DataflowError, match='exact original producer'):
+            input_stream(physical, edge, spec, partition='pB', **query)
+    else:
+        with pytest.raises(DataflowError, match='exact original producer'):
+            input_stream(physical, edge, spec, partition='pB', producer_partition='pD', **query)
+
+
+@pytest.mark.parametrize('direction', ['inputs', 'outputs'])
+def test_journal_rejects_cross_partition_progress_even_between_sealed_members(direction):
+    import json, sqlite3
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal, migrate
+    carrier, kwargs = fixture()
+    physical, edge = kwargs['physical'], kwargs['graph'].edges[0]
+    spec, = physical.exchanges
+    physical.stages[0].partitions = spec.producer_partitions = ('pA', 'pD')
+    physical.stages[1].partitions = spec.consumer_partitions = ('pB', 'pC')
+    producer_id, selected = next(iter(carrier['upstream'].items()))
+    producer = selected['unit']
+    consumer = next(iter(carrier['units'].values()))['unit']
+    ledger = NS(edges={edge.edge_id: edge}, action_id='action',
+        stages={'consumer': physical.stages[1]}, exchanges={edge.edge_id: spec})
+    value = dict(candidate={'unit': producer if direction == 'outputs' else consumer}, inputs=[], outputs=[])
+    value[direction] = [dict(stream=dict(carrier['replay'][0]['stream']), input_port='main')]
+    with sqlite3.connect(':memory:') as db:
+        migrate(db)
+        db.execute('INSERT INTO runtime_operator_checkpoints '
+            '(unit_id,action_id,unit,stage_id,issued_version,status,metadata_bytes) VALUES (?,?,?,?,?,?,?)',
+            (producer_id, 'action', json.dumps(producer), 'A', 1, 'idle', 0))
+        OperatorCheckpointJournal._streams(ledger, db, value)
+        if direction == 'outputs':
+            value['outputs'][0]['stream']['target_partition'] = 'pC'
+        else:
+            value['candidate']['unit'] = {**consumer, 'partition_id': 'pC', 'scope_id': 'pC'}
+        with pytest.raises(DataflowError, match='forward partition pair' if direction == 'outputs' else 'another sealed consumer'):
+            OperatorCheckpointJournal._streams(ledger, db, value)
 
 
 @pytest.mark.parametrize('pending', [False, True])
 def test_natural_completion_cannot_claim_sparse_or_pending_inputs(pending):
-    from demiflow.execution.contracts.operator_routes import forward_work_prefix
+    from demiflow.execution.contracts.operator_routes import operator_work_prefix
     carrier, kwargs = fixture()
     unit = next(iter(carrier['units'].values()))['unit']
     stream = carrier['replay'][0]['stream']
@@ -105,5 +166,5 @@ def test_natural_completion_cannot_claim_sparse_or_pending_inputs(pending):
         represented=((0, 2),) if pending else completed, completed=completed,
         pending=((1, 2),) if pending else ())])}
     with pytest.raises(DataflowError, match='pending input' if pending else 'incomplete original prefix'):
-        forward_work_prefix(facts, physical=kwargs['physical'], graph=kwargs['graph'],
+        operator_work_prefix(facts, physical=kwargs['physical'], graph=kwargs['graph'],
             work=kwargs['work'], bounds=kwargs['bounds'])

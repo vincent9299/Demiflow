@@ -318,6 +318,45 @@ def test_stopped_output_needs_explicit_original_proof_in_both_recovery_carriers(
                 material_roots=set(ordinary.values()))
 
 
+@pytest.mark.parametrize('routing', ['forward', 'rebalance'])
+def test_stopped_partition_waits_only_for_its_reachable_consumers(tmp_path, routing):
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from test_module_11_delivery_identity import Endpoint
+    with store_fixture(tmp_path) as (_, store, _):
+        spec = replace(_channel('pairs', 'p1', 'p2'), routing=routing,
+            producer_partitions=('p1', 'p3'), consumer_partitions=('p2', 'p4'))
+        ledger = DeliveryExchange(bounds=store._bounds, physical=_physical(store, (), spec), store=store)
+        endpoints = {part: Endpoint(part) for part in (*spec.producer_partitions, *spec.consumer_partitions)}
+        for part, endpoint in endpoints.items():
+            endpoint.logical_worker_identity = ((part + '-allocation', part + '-boot'), (identity(part), 1))
+        ledger.record_input_satisfied(spec.edge_id, 'p2')
+        closed = list(ledger.close_satisfied_outputs(spec, endpoints))
+        if routing == 'forward':
+            assert [target for target, _ in closed] == [endpoints['p1']]
+            assert ledger.parked_work_ready({'p1'}, (spec,))
+            assert not ledger.parked_work_ready({'p3'}, (spec,))
+            assert ledger.record_output_stopped(spec, 'p1')
+        else:
+            assert not closed
+            with pytest.raises(DataflowError, match='every original consumer'):
+                ledger.record_output_stopped(spec, 'p1')
+        with pytest.raises(DataflowError, match='every original consumer'):
+            ledger.record_output_stopped(spec, 'p3')
+        ledger.record_input_satisfied(spec.edge_id, 'p4')
+        ledger.record_output_stopped(spec, 'p1')
+        relayed = list(ledger._relay_stopped_members(spec, 'p1', endpoints))
+        assert {command['producer_partition'] for _, command in relayed} == {'p1'}
+        assert {target for target, _ in relayed} == {endpoints[p] for p in
+            (('p2',) if routing == 'forward' else ('p2', 'p4'))}
+        runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+        runner.partition, runner._exchange = 'p2', {spec.edge_id: spec}
+        runner.e = SimpleNamespace(_input_specs=(spec,))
+        runner._closed_inputs, runner._finished_inputs = {spec.edge_id}, set()
+        runner._drained_inputs = {(spec.edge_id, 'p1')}
+        assert runner._closed_inputs_drained() is (routing == 'forward')
+
+
 def test_restored_durable_wave_uses_acknowledged_completion_and_stop_before_choosing(tmp_path):
     from demiflow.execution.contracts.dataflow import (
         WORK_COMPLETION_MEDIA, CutContribution, RecoveryImage, RECOVERY_IMAGE_SCHEMA)

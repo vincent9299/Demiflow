@@ -1477,8 +1477,9 @@ class DeliveryExchange:
         return set(partitions) <= self._satisfied_consumers.get(edge_id, set())
 
     def close_satisfied_outputs(self, spec, by_partition):
-        if self.consumers_satisfied(spec.edge_id, spec.consumer_partitions):
-            for producer in spec.producer_partitions:
+        from .streams import exchange_stream_targets
+        for producer in spec.producer_partitions:
+            if self.consumers_satisfied(spec.edge_id, exchange_stream_targets(spec, producer)):
                 target = by_partition.get(producer)
                 if target is not None and not self._output_ended(spec, producer):
                     command = {'kind': 'close_output', 'edge_id': spec.edge_id}
@@ -1496,9 +1497,10 @@ class DeliveryExchange:
 
     def record_output_stopped(self, spec, producer):
         """Preserve an authenticated output tail after every consumer has closed."""
+        from .streams import exchange_stream_targets
         if (self._channels.get(spec.channel_id) != spec or spec.chunk_domain_id is not None
                 or producer not in spec.producer_partitions
-                or not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions)):
+                or not self.consumers_satisfied(spec.edge_id, exchange_stream_targets(spec, producer))):
             raise DataflowError('FENCED', 'Producer stopped without every original consumer closing')
         if self._output_ended(spec, producer):
             return False
@@ -1511,8 +1513,9 @@ class DeliveryExchange:
             yield from self._relay_stopped_members(spec, producer, by_partition)
 
     def _relay_stopped_members(self, spec, producer, by_partition):
+        from .streams import exchange_stream_targets
         pending = {}
-        for partition in spec.consumer_partitions:
+        for partition in exchange_stream_targets(spec, producer):
             target = by_partition.get(partition)
             if target is not None:
                 work, epoch = _logical_identity(target)[1]
@@ -1524,6 +1527,7 @@ class DeliveryExchange:
         yield from self._flush_eoi()
 
     def parked_work_ready(self, partitions, exchanges):
+        from .streams import exchange_stream_targets, exchange_stream_producers
         if self.waiting_for(partitions):
             return True
         for spec in exchanges:
@@ -1532,12 +1536,13 @@ class DeliveryExchange:
                             and (spec.edge_id, p) not in self.satisfied_inputs
                             for p in spec.consumer_partitions)):
                 return True  # The original sealed input still has work at this consumer.
-            if not self.consumers_satisfied(spec.edge_id, spec.consumer_partitions):
-                continue
-            if any(p in partitions and not self._output_ended(spec, p) for p in spec.producer_partitions):
+            if any(p in partitions and not self._output_ended(spec, p)
+                    and self.consumers_satisfied(spec.edge_id, exchange_stream_targets(spec, p))
+                    for p in spec.producer_partitions):
                 return True  # Apply the pending close to the original producer.
-            if (set(spec.consumer_partitions) & partitions
-                    and all(self._output_ended(spec, p) for p in spec.producer_partitions)):
+            if any(p in partitions and self.consumers_satisfied(spec.edge_id, (p,))
+                    and all(self._output_ended(spec, source) for source in exchange_stream_producers(spec, p))
+                    for p in spec.consumer_partitions):
                 return True  # Replay the stopped tail after any parked data.
         return False
 
@@ -1677,6 +1682,7 @@ class DeliveryExchange:
         self.satisfied_inputs.update(satisfied)
 
     def launch_parked(self, assignments, by_partition, exchanges):
+        from .streams import exchange_stream_targets
         assignments = tuple(assignments)
         launched = {partition: endpoint for endpoint, partitions in assignments for partition in partitions}
         if any(by_partition.get(partition) is not endpoint for partition, endpoint in launched.items()):
@@ -1684,8 +1690,10 @@ class DeliveryExchange:
         for endpoint, partitions in assignments:
             self.bind_parked_consumer(endpoint, partitions)
             for edge in exchanges:
-                if (all((edge.edge_id, p) in self.satisfied_inputs for p in edge.consumer_partitions)
-                        and any(p in partitions and not self._output_ended(edge, p) for p in edge.producer_partitions)):
+                if any(p in partitions and not self._output_ended(edge, p)
+                        and all((edge.edge_id, target) in self.satisfied_inputs
+                                for target in exchange_stream_targets(edge, p))
+                        for p in edge.producer_partitions):
                     endpoint.send_business({'kind': 'close_output', 'edge_id': edge.edge_id})
             self.return_parked_credit(endpoint, partitions)
         yield from self.redeliver_parked(launched)
@@ -1724,14 +1732,15 @@ class DeliveryExchange:
         only the original transport tail, so a later real EOF is checked
         against both that prefix and subsequent live deliveries.
         """
-        from ..contracts.operator_routes import require_operator_forward
+        from ..contracts.operator_routes import require_operator_single_target, operator_route_target
         stream = fact['stream']
         spec = self._edges.get(stream['edge_id'])
         if spec is None:
             raise DataflowError('FENCED', 'Independent prefix has no original channel')
-        require_operator_forward(spec)
+        require_operator_single_target(spec)
         producer, target, through = fact['producer_partition'], stream['target_partition'], fact['through']
         if (producer not in spec.producer_partitions or target not in spec.consumer_partitions
+                or operator_route_target(spec, producer) != target
                 or stream['route_epoch'] != spec.route_epoch or type(through) is not int or through < 0
                 or type(fact['finished']) is not bool or self._inflight):
             raise DataflowError('FENCED', 'Independent prefix differs from its original inactive channel')
@@ -1774,11 +1783,12 @@ class DeliveryExchange:
 
     def replay_edge_eoi(self, by_partition, specs):
         """Replay exact target facts; an edge-level EOF is not target evidence."""
+        from .streams import exchange_stream_targets
         for edge_id, producer in self.edge_eoi:
             spec = next((item for item in specs if item.edge_id == edge_id), None)
             if spec is None:
                 raise DataflowError('FENCED', 'restored edge EOI has no sealed exchange')
-            for partition in spec.consumer_partitions:
+            for partition in exchange_stream_targets(spec, producer):
                 target = by_partition.get(partition)
                 if target is None: continue
                 key = edge_id, producer, partition
