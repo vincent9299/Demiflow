@@ -84,6 +84,10 @@ class OperatorCheckpointControl:
                         with verification.holding(head):
                             self._source_usage(head, confirmed=True, workspace=verification)
                     self.ledger.finish(candidate_id)
+                    # Physical output remains charged. Only exact confirmed
+                    # downstream membership retires its original index/hold;
+                    # a bounded fair page keeps this control operation finite.
+                    self.ledger.retire_consumed_outputs(deadline=deadline)
                 status = 'confirmed' if confirmed else 'waiting'
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
 

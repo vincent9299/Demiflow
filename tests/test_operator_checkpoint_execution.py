@@ -107,6 +107,7 @@ def test_original_worker_runs_and_publishes_without_a_global_cut(tmp_path, monke
         assert len(facts) == 1 and facts[0]['status'] == 'acked'
         with run.journal._connection() as db:
             heads = db.execute("SELECT status,json_extract(head,'$.completion.reason') FROM runtime_operator_checkpoints").fetchall()
+            assert db.execute('SELECT count(*) FROM runtime_operator_segments').fetchone() == (0,)
         assert heads == [('idle', 'input_exhausted')] * 3
         reference = run.ref
         raise RuntimeError('interrupt after confirmed action')

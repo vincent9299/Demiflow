@@ -671,6 +671,35 @@ class OperatorCheckpointJournal:
             self._charge(db, size=added, segments=-1)
             return True
 
+    def retire_consumed_outputs(self, *, deadline, limit=4):
+        """Visit one finite fair page using only confirmed consumer membership.
+
+        The small cursor schedules inspections; it grants no retirement or
+        free space. A blocked early stream cannot starve later consumers.
+        Return whether this traversal reached the end of the current index.
+        """
+        import time
+        if type(limit) is not int or not 1 <= limit <= 64:
+            _fail('consumed-output page exceeds its original window', 'INVALID_CONTRACT')
+        after = getattr(self, '_retirement_cursor', ('', ''))
+        complete = False
+        for _ in range(limit):
+            if time.monotonic() >= deadline:
+                _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+            with self.journal._execution_read(self.fence) as db:
+                self._check(db)
+                row = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
+                    'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
+                    'ORDER BY stream_id,segment_id LIMIT 1', (self.action_id, *after)).fetchone()
+            if row is None:
+                self._retirement_cursor = ('', '')
+                complete = True
+                break
+            self.retire_output(*row)
+            after = self._retirement_cursor = row
+        self.drain_retirements(limit=limit)
+        return complete
+
     def drain_retirements(self, *, limit=16):
         """Release a finite page of positively retired output owners, retryably."""
         if type(limit) is not int or not 1 <= limit <= 64:

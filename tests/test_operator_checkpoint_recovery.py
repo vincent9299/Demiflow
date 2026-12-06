@@ -137,3 +137,60 @@ def test_restore_carrier_rejects_overlapping_original_replay_selections(tmp_path
             carrier['replay'].append(dict(thaw_json(carrier['replay'][0]), missing=[[85,100]]))
             with pytest.raises(DataflowError, match='repeats its selected original range'):
                 decode_operator_restore(carrier, bounds=ledger.bounds)
+
+
+def test_consumed_output_pages_preserve_live_recovery_selection_and_physical_charge(tmp_path):
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, emitted = confirmed_pair(execution, pending=False, complete=True)
+        stream_id = operator_stream_id(emitted['stream'])
+        reference = emitted['segments'][0]['material']
+        with OperatorRecoverySelection(ledger, store=execution._store, owner='page-pin',
+                deadline=time.monotonic() + 20):
+            assert not ledger.retire_consumed_outputs(deadline=time.monotonic() + 20, limit=1)
+            with ledger.journal._connection() as db:
+                assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
+                                  (stream_id,)).fetchone() == (1,)
+        assert ledger.retire_consumed_outputs(deadline=time.monotonic() + 20, limit=1)
+        assert not ledger.retire_consumed_outputs(deadline=time.monotonic() + 20, limit=1)
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
+                              (stream_id,)).fetchone() == (0,)
+            assert db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                              (reference['store_id'], reference['digest'])).fetchone() == (reference['size_bytes'],)
+        with OperatorRecoverySelection(ledger, store=execution._store, owner='after-page',
+                deadline=time.monotonic() + 20) as view:
+            assert view.replay(stream_id, represented=[[0, 100]]) == ()
+            with pytest.raises(DataflowError, match='positively retired'):
+                view.replay(stream_id, represented=[[0, 80]])
+
+
+@pytest.mark.parametrize('retired', [False, True])
+def test_selected_head_skips_only_positively_retired_material(tmp_path, retired):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.checkpoint.operator_validation import (
+        validate_selected_operator_manifest, validate_saved_operator_manifest,
+    )
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, emitted = confirmed_pair(execution, pending=False, complete=True)
+        stream_id = operator_stream_id(emitted['stream'])
+        if retired:
+            assert ledger.retire_output(stream_id, emitted['segments'][0]['segment_id'])
+            ledger.drain_retirements()
+        class MissingOriginal:
+            def read(self, ref, **kwargs):
+                if ref.digest == emitted['segments'][0]['material']['digest']:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'original segment is absent')
+                return execution._store.read(ref, **kwargs)
+        store = MissingOriginal()
+        with OperatorRecoverySelection(ledger, store=store, owner='verify-retired',
+                deadline=time.monotonic() + 20) as view:
+            member = ledger.selected_head(emitted['stream']['producer_unit_id'], owner=view.owner)
+            reference = ArtifactRef(**member['reference'])
+            # New candidate acceptance must always verify every new output.
+            with pytest.raises(DataflowError, match='original segment is absent'):
+                validate_saved_operator_manifest(reference, store=store, bounds=ledger.bounds)
+            if retired:
+                assert validate_selected_operator_manifest(reference, selection=view)['candidate']['version'] == 1
+            else:
+                with pytest.raises(DataflowError, match='original segment is absent'):
+                    validate_selected_operator_manifest(reference, selection=view)

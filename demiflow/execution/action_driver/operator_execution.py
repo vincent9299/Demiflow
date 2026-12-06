@@ -160,6 +160,8 @@ def close(execution):
     run.journal.cleanup_exited_worker_closures(run.fence, execution._action.action_id,
         bounds=execution._bounds, deadline=deadline)
     result = execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
+    while not execution._operator_checkpoint.retire_consumed_outputs(deadline=deadline, limit=16):
+        pass  # A finite index page; original deadline bounds the whole drain.
     for work_id, reference in tuple(execution._work_restore_refs.items()):
         if reference is not None:
             receipt = execution._store.release_closure(reference, owner=_restore_owner(execution, work_id))

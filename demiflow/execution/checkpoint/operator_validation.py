@@ -69,7 +69,42 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
     return value
 
 
-def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace):
+def validate_selected_operator_manifest(reference, *, selection, unit_spec=None, node=None, workspace=None):
+    """Verify selected state while honoring positively retired output history.
+
+    An immutable head records its original output delta as evidence. That
+    delta may leave material custody once its consumer saved every input.
+    Only the original protected ledger selection can prove this distinction;
+    missing bytes without that proof still fail normal material validation.
+    """
+    from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id, operator_ranges_contain
+    from dataclasses import asdict
+    ledger, bounds = selection.ledger, selection.bounds
+    if reference.media_type != MANIFEST_MEDIA or not selection.active:
+        raise DataflowError('FENCED', 'Selected material requires its original protected view')
+    value = _read_value(reference, store=selection.store, bounds=bounds,
+        decoder=decode_operator_manifest, workspace=workspace)
+    candidate = value['candidate']
+    selected = ledger.selected_head(operator_unit_id(candidate['unit'], bounds=bounds), owner=selection.owner)
+    if (selected is None or selected['reference'] != asdict(reference)
+            or selected['version'] != candidate['version'] or selected['unit'] != candidate['unit']):
+        raise DataflowError('FENCED', 'Restore material differs from its independently selected head')
+    retired = {}
+    with _hold(workspace, value):
+        for output in value['outputs']:
+            stream_id = operator_stream_id(output['stream'])
+            stream = ledger.selected_stream(stream_id, owner=selection.owner)
+            if (stream is None or stream['stream'] != output['stream']
+                    or not operator_ranges_contain(stream['coverage'], output['coverage'], bounds=bounds)):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Selected output lost its original stream coverage')
+            retired[stream_id] = stream['retired']
+        with _hold(workspace, retired):
+            _validate_saved_operator_material(value, store=selection.store, bounds=bounds,
+                unit_spec=unit_spec, node=node, workspace=workspace, retired=retired)
+    return value
+
+
+def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace, retired=None):
     if unit_spec is not None:
         from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
         validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])
@@ -102,6 +137,11 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
     # routes may share a segment body; their selections stay independently exact.
     for output in value['outputs']:
         for descriptor in output['segments']:
+            if retired is not None:
+                from ..contracts.operator_checkpoint import operator_stream_id, operator_ranges_contain
+                if operator_ranges_contain(retired.get(operator_stream_id(output['stream']), ()),
+                                           descriptor['coverage'], bounds=bounds):
+                    continue
             reference = ArtifactRef(**descriptor['material'])
             segment = _read_value(reference, store=store, bounds=bounds,
                 decoder=decode_operator_segment, workspace=workspace)

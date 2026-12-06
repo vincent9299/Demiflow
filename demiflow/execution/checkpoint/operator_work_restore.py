@@ -33,7 +33,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     completed inputs are excluded from original-output replay.
     """
     from ..contracts.dataflow_codec import wire_digest
-    from .operator_validation import validate_saved_operator_manifest
+    from .operator_validation import validate_selected_operator_manifest
     units = work_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     selected, heads, replay = {}, {}, []
@@ -50,7 +50,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                 if head is not None:
                     reference = ArtifactRef(**member['reference'])
                     with workspace.holding(head):
-                        checked = validate_saved_operator_manifest(reference, store=store, bounds=ledger.bounds,
+                        checked = validate_selected_operator_manifest(reference, selection=selection,
                             unit_spec=physical.operator_checkpoint['units'][unit['occurrence_id']],
                             node=ledger.nodes[unit['occurrence_id']], workspace=workspace)
                     if checked != head:
