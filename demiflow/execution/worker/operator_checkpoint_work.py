@@ -1,6 +1,5 @@
 """Install local checkpoint owners on the original assigned Worker work."""
 from functools import partial
-import time
 
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import UNIT_SCHEMA
@@ -72,17 +71,16 @@ class OperatorCheckpointWork:
             self.splits.setdefault(split.source_id, []).append(split)
         if any(len(self.splits.get(occ, ())) != 1 for occ, node in executor._node_specs.items() if node.kind == 'source'):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its source split switching adapter')
-        self.deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         try:
             self._hold(sum(template['limits']['control_bytes'] for template in self.templates.values()))
             self.channel = OperatorCheckpointChannel(mailbox=executor._mailbox, bounds=self.bounds,
-                work=self.work, deadline=self.deadline,
+                work=self.work, deadline=None,
                 work_wire_bytes=min(template['limits']['work_wire_bytes'] for template in self.templates.values()),
                 make_event=lambda **kwargs: executor._event('operator_checkpoint',
                     work_binding=(self.work, self.epoch), **kwargs))
             saver = CheckpointSaver(executor._wake_checkpoint)
             self.controller = OperatorCheckpoints(saver=saver, workspace=self.workspace, bounds=self.bounds,
-                deadline=self.deadline, register=self.channel.register, saved=self.channel.saved,
+                deadline=None, register=self.channel.register, saved=self.channel.saved,
                 wake=executor._wake_checkpoint)
             self.channel.bind(self.controller)
             executor._checkpoint_saver = saver

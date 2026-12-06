@@ -25,6 +25,7 @@ class _Request:
     delay: float = .05
     receipt: object = None
     saved_reference: object = None
+    deadline: float = 0
 
 
 class OperatorCheckpointChannel:
@@ -34,10 +35,11 @@ class OperatorCheckpointChannel:
     immutable original work binding and accept ``payload``/``operation_id``.
     Confirm polling retries only a saved dependency wait, with bounded backoff;
     it never triggers capture or creates a time-based checkpoint round.
+    A None lifetime deadline keeps each RPC bounded by Bounds.timeout_ms.
     """
 
     def __init__(self, *, mailbox, bounds, work, make_event, deadline, work_wire_bytes=None):
-        if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+        if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
                 or deadline <= time.monotonic()):
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint channel requires its finite original deadline')
         self.mailbox, self.bounds, self.work = mailbox, bounds, work
@@ -65,15 +67,19 @@ class OperatorCheckpointChannel:
         if not self.pending:
             return None
         due, now = self.deadline, time.monotonic()
+        def earlier(value):
+            nonlocal due
+            due = value if due is None else min(due, value)
         for request in self.pending.values():
             if request.receipt is not None:
-                due = min(due, now + .01)
+                earlier(now + .01)
             elif request.phase == 'waiting':
-                due = min(due, request.retry_at)
-            elif request.phase in ('register', 'captured', 'saved', 'confirm') and not request.sent:
-                # Bounded fallback for an enqueue that met a full original
-                # mailbox. Real transport replies still wake the pump early.
-                due = min(due, now + .01)
+                earlier(request.retry_at)
+            elif request.phase in ('register', 'captured', 'saved', 'confirm'):
+                earlier(request.deadline)
+                if not request.sent:
+                    # Mailbox backpressure retains this same request deadline.
+                    earlier(now + .01)
         return due
 
     def _prepare(self, request, phase, **extra):
@@ -93,10 +99,12 @@ class OperatorCheckpointChannel:
         event = self.make_event(payload=thaw_json(payload), operation_id=operation)
         decode_operator_checkpoint_control(payload, bounds=self.bounds, identity=vars(event))
         request.sequence, request.phase = sequence, phase
+        deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+        request.deadline = deadline if self.deadline is None else min(deadline, self.deadline)
         request.payload, request.event, request.sent = payload, event, False
 
     def _send(self, request):
-        if time.monotonic() >= self.deadline:
+        if time.monotonic() >= request.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Local checkpoint control reached its original deadline')
         if not request.sent:
             if not self.mailbox.begin_request(request.event, wake=self.controller.wake):
@@ -158,7 +166,9 @@ class OperatorCheckpointChannel:
         for key, request in tuple(self.pending.items()):
             if request.phase in ('registered', 'failed'):
                 continue
-            if time.monotonic() >= self.deadline:
+            if (self.deadline is not None and time.monotonic() >= self.deadline
+                    or request.receipt is None and request.phase != 'waiting'
+                    and time.monotonic() >= request.deadline):
                 raise DataflowError('DEADLINE_EXCEEDED', 'Local checkpoint reply reached its original deadline')
             if request.phase == 'waiting' and time.monotonic() >= request.retry_at:
                 self._prepare(request, 'confirm')

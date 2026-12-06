@@ -2,6 +2,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 import threading
+import time
 
 import pytest
 
@@ -58,7 +59,7 @@ def test_work_assembly_binds_real_kernel_before_start_and_releases_original_hold
             assert workspace.query() < workspace.limit
         finally:
             kernel.close()
-            owner.close(deadline=owner.deadline)
+            owner.close(deadline=time.monotonic() + bounds.timeout_ms / 1000)
             mailbox.close()
             original.close()
             assert workspace.query() == workspace.limit

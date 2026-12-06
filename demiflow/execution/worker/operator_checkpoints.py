@@ -34,6 +34,7 @@ class _Save:
     output_only: bool = False
     retry_at: float = 0
     retry_workspace_generation: int = -1
+    capture_started: bool = False
 
 
 class OperatorCheckpointSlot:
@@ -132,6 +133,9 @@ class OperatorCheckpoints:
     upstream confirmation occupies only that unit's bounded save descriptor;
     the physical saver is available to another unit. Dirty progress made while
     saving produces one subsequent candidate after confirmation.
+    ``deadline=None`` uses the existing Bounds timeout per capture/save,
+    leaving work lifetime to its original executor. A supplied absolute
+    deadline additionally limits this controller's entire lifetime.
     """
 
     def __init__(self, *, saver, workspace, bounds, deadline, saved, wake, register=None):
@@ -157,7 +161,7 @@ class OperatorCheckpoints:
         """Capture at most one ready unit without waiting for another unit lock."""
         if self._closed or self.saver.busy or self.workspace.save_occupied or not self._order:
             return False
-        if time.monotonic() >= self.deadline:
+        if self.deadline is not None and time.monotonic() >= self.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Operator checkpoint reached its original run deadline')
         for _ in self._order:
             unit_id = self._order[self._cursor]
@@ -181,10 +185,20 @@ class OperatorCheckpoints:
                         and task.retry_workspace_generation == self.workspace.queue_capacity()[0]):
                     continue
                 candidate, candidate_id = task.candidate, task.candidate_id
+                if task.generation != slot.generation and task.handle is None:
+                    # A previously untransferred capture is now a different
+                    # legal local boundary. Long business work between them
+                    # must not consume the next encoding/I/O timeout.
+                    task.capture_started = False
                 task.generation = slot.generation
                 owner = task.saving_owner = slot.output_saver if output_only else slot
                 task.output_only = output_only
                 transferred = False
+                if not task.capture_started:
+                    task.deadline = self._operation_deadline()
+                    task.capture_started = True
+                if time.monotonic() >= task.deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Operator capture exceeded its original operation deadline')
                 try:
                     # Snapshot uses the saver workspace while its physical I/O
                     # slot is idle. The business thread retains its own peak.
@@ -255,15 +269,21 @@ class OperatorCheckpoints:
         for slot in self.slots.values():
             task = slot.current
             if not slot.failed and task is not None and task.state == 'admitted' and task.retry_at:
-                value = min(self.deadline, task.retry_at)
+                value = min(task.deadline, task.retry_at)
                 due = value if due is None else min(due, value)
+            elif not slot.failed and task is not None and task.state in ('saving', 'output_saving'):
+                due = task.deadline if due is None else min(due, task.deadline)
         return due
+
+    def _operation_deadline(self):
+        deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+        return deadline if self.deadline is None else min(deadline, self.deadline)
 
     def _new_candidate(self, slot):
         candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),
             version=slot.issued + 1, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
         task = _Save(slot, candidate, operator_candidate_id(candidate, bounds=self.bounds),
-                     slot.generation, self.deadline)
+                     slot.generation, self._operation_deadline())
         slot.current = task
         return task
 
@@ -277,6 +297,8 @@ class OperatorCheckpoints:
                 return False
             task = slot.current
             if task is None:
+                if not slot.safe() and (slot.output_saver is None or not slot.output_saver.ready()):
+                    return False
                 task = self._new_candidate(slot)
                 slot.issued = task.candidate['version']
                 task.state = 'registering'
@@ -325,7 +347,7 @@ class OperatorCheckpoints:
             with self.workspace.save_scope(key=task.candidate_id,
                     retained_roots=lambda: task.handle is not None):
                 try:
-                    return task.saving_owner.persist(task.handle, candidate=task.candidate, deadline=task.deadline)
+                    result = task.saving_owner.persist(task.handle, candidate=task.candidate, deadline=task.deadline)
                 except BaseException as error:
                     _clear_error_stacks(error)
                     raise
@@ -337,6 +359,11 @@ class OperatorCheckpoints:
             if not task.output_only:
                 self.workspace.release_capture(task.candidate_id)
             self.workspace.release_save_roots(task.candidate_id)
+        # Measure the actual operation, not when the control pump next observes
+        # its receipt. A busy pump must not turn a timely write into a timeout.
+        if time.monotonic() >= task.deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Operator save completed after its original operation deadline')
+        return result
 
     def poll(self):
         """Consume physical save exit before reporting durable material to 13."""
@@ -352,6 +379,9 @@ class OperatorCheckpoints:
                 raise error
         for slot in self.slots.values():
             task = slot.current
+            if (task is not None and task.state in ('saving', 'output_saving')
+                    and time.monotonic() >= task.deadline):
+                raise DataflowError('DEADLINE_EXCEEDED', 'Operator save exceeded its original operation deadline')
             if task is not None and task.state == 'output_saved':
                 # Only this control pump owns staged descriptors. This pure
                 # transfer does not touch the live buffer/kernel or acquire a
@@ -362,6 +392,7 @@ class OperatorCheckpoints:
                     task.result = task.saving_owner = None
                     self.workspace.release_capture(task.candidate_id)
                     task.state = 'admitted'
+                    task.capture_started = False
                     self.wake()
                 except BaseException:
                     slot.failed = True
@@ -412,7 +443,7 @@ class OperatorCheckpoints:
     def stop(self, *, deadline):
         """Close admission and join real I/O before releasing failed captures."""
         self._closed = True
-        self.saver.stop(deadline=min(deadline, self.deadline))
+        self.saver.stop(deadline=deadline if self.deadline is None else min(deadline, self.deadline))
         for slot in self.slots.values():
             task = slot.current
             if task is not None and task.handle is not None:
