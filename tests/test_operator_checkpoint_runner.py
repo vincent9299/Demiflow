@@ -62,6 +62,38 @@ def cleanup(controls, workspace, units):
     assert workspace.query() == workspace.limit
 
 
+def test_full_local_output_preserves_safe_boundary_before_accepting_next_input():
+    called = []
+    def business(row):
+        called.append(row)
+        yield row
+    runner, (first, _), kernels = runner_for(business, lambda row: iter((row,)), start=False)
+    controls, workspace, _, _, units = bind(runner, kernels)
+    unit = units[first]
+    unit.outputs.max_rows = 1
+    frozen = second = None
+    try:
+        list(runner._push_steps(first, 'input', rec({'id': 0}), input_position=(incoming(), 0)))
+        assert unit.safe() and unit.outputs.needs_save and len(called) == 1
+        second = runner._push_steps(first, 'input', rec({'id': 1}), input_position=(incoming(), 1))
+        for _ in range(3):
+            assert next(second) == 0
+            assert unit.safe() and len(called) == 1
+        # A local immutable handoff makes room. Business can resume while the
+        # frozen originals still exist: no physical save/confirmation is faked.
+        with unit.slot.lock:
+            frozen = unit.outputs.capture()
+            unit.outputs.accept(frozen)
+        list(second)
+        assert len(called) == 2 and unit.safe() and frozen.rows
+    finally:
+        if second is not None:
+            second.close()
+        if frozen is not None:
+            frozen.close()
+        cleanup(controls, workspace, units)
+
+
 def test_real_runner_captures_upstream_while_downstream_callback_holds_its_own_lock():
     entered, release = threading.Event(), threading.Event()
     def slow(row):

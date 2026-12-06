@@ -37,6 +37,30 @@ class OperatorUnitBinding:
             raise DataflowError('FENCED', 'Operator already owns an active poll or finish')
         self.active = owner
 
+    def ready_for_input(self):
+        """Preserve a legal capture boundary when this unit's output is full.
+
+        Called under the unit lock before starting new input. An already
+        active expansion may still drain through its finite output spool.
+        Starting another input must not repeatedly hide a safe boundary until
+        that candidate exhausts its segment descriptors.
+        """
+        if not self.safe():
+            return True
+        if self.outputs.needs_save:
+            return False
+        spool = self.slot.output_saver
+        limits = self.outputs.limits
+        if spool is None or limits is None or not limits['output_segments']:
+            return True
+        task = self.slot.current
+        # The control pump installs a completed output-only result without a
+        # business lock. Include its maximum descriptors before that atomic
+        # transfer, so a safe new input cannot race the last available slot.
+        pending = (limits['output_streams'] if task is not None
+                   and task.state in ('output_saving', 'output_saved') else 0)
+        return sum(len(value['segments']) for value in spool.outputs) + pending < limits['output_segments']
+
     def finish_activity(self, owner, *, completed):
         """Retire only the same physical continuation; cancellation confirms nothing."""
         if self.active is not owner or owner is None:

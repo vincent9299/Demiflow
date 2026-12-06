@@ -1834,7 +1834,7 @@ class WorkerGraphRunner:
             if unit.source_window is None:
                 raise DataflowError('FENCED', 'Source unit lacks its original window owner')
             with unit.slot.lock:
-                return unit.source_window.can_read()
+                return unit.ready_for_input() and unit.source_window.can_read()
         if self._source_window.can_read():
             return True
         self._paused = True
@@ -3941,7 +3941,8 @@ class WorkerGraphRunner:
                     # A capture may have stopped the grant since the earlier
                     # readiness observation. Admission and active ownership
                     # must be atomic with that source's local capture.
-                    if unit.source_window is None or not unit.source_window.can_read():
+                    if (unit.source_window is None or not unit.ready_for_input()
+                            or not unit.source_window.can_read()):
                         return False
                     self._active_source = _SourceContinuation(self, source, split_id, reader, reservation)
             return True
@@ -4526,8 +4527,14 @@ class WorkerGraphRunner:
         if unit is not None:
             if not isinstance(input_position, tuple) or len(input_position) != 2:
                 raise DataflowError('FENCED', 'Operator input requires its original stream and position')
-            with unit.slot.mutation():
-                admission = unit.inputs.begin(input_position[0], port, input_position[1])
+            while admission is None:
+                with unit.slot.lock:
+                    if unit.ready_for_input():
+                        with unit.slot.mutation():
+                            admission = unit.inputs.begin(input_position[0], port, input_position[1])
+                if admission is None:
+                    self._checkpoint_wait_notification()
+                    yield 0
         self._note_input(occ, 1)
         self._dirty_metrics.add(occ)
         if (self._track_input_progress and self._observation_rows and self.e._node_specs[occ].kind == 'transform'
