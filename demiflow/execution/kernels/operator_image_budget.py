@@ -42,9 +42,9 @@ def plain_operator_state(spec):
 def operator_scalar_layout(spec):
     """Prove preserved scalar block lineage from the original kernel adapter.
 
-    Native prompt output uses the original input's source position, including
-    its mapping result branch. Its trusted pending-image declaration bounds
-    one input and one output; it does not use the generic row_result setting.
+    Native prompt and embedding output use each original member's source
+    position. Their trusted pending-image declarations bound matching input
+    and output counts; they do not use the generic row_result setting.
     This proof neither admits arbitrary model providers nor changes old cuts.
     """
     from ..contracts.dataflow_kinds import kinds_with
@@ -56,8 +56,9 @@ def operator_scalar_layout(spec):
     if spec.kind in kinds_with('keeps_layout') and spec.kind != 'RandomShuffleOp':
         return True
     pending = pending_image_capability(spec)
-    return (spec.kind == 'prompt' and pending is not None
-            and pending['input_rows'] == pending['output_rows'] == 1)
+    return (pending is not None and (
+        spec.kind == 'prompt' and pending['input_rows'] == pending['output_rows'] == 1
+        or spec.kind == 'embedding' and pending['input_rows'] == pending['output_rows']))
 
 
 def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,

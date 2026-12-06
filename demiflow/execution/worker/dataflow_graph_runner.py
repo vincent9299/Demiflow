@@ -3012,9 +3012,15 @@ class WorkerGraphRunner:
                 primary.add_note(f'Original graph call cleanup remains pending: {cleanup!r}')
             else:
                 self._active_graph = None
+                # A reported error or normal GeneratorExit can retain this
+                # Python frame. The closed owner has retired its real roots;
+                # these temporary aliases must not keep an input borrow live.
+                record = iterator_factory = initial = None
                 if primary is None and handoff_rows is not None:
                     for edge_id, partition in owner.deferred_eoi:
                         self._edge_eoi(edge_id, partition)
+            finally:
+                primary = None
 
     def _output(self, occurrence, record):
         for _ in self._output_steps(occurrence, record):
@@ -4377,8 +4383,14 @@ class WorkerGraphRunner:
                 if primary is None or isinstance(primary, GeneratorExit):
                     raise
                 primary.add_note(f'Original delivery roots remain pending: {cleanup!r}')
+            else:
+                # The actual decoder/borrow and after-close hook have exited.
+                # An exception traceback must retain diagnostics, not these
+                # extra Record aliases after their original owners closed.
+                record = records = raw = borrowed = prefetched = None
             finally:
                 self._frame_input_hold_bytes = previous_input_hold
+                primary = None
 
     def _remember_checkpoint_block(self, payload, *, output):
         """Keep exact original block ranges until their checkpoint proof exists.

@@ -24,6 +24,36 @@ def runner_fixture():
     return runner,frame,batch,rows
 
 
+@pytest.mark.parametrize('failure', [False, True])
+def test_closed_graph_releases_its_actual_record_without_cyclic_gc(failure):
+    import gc
+    import weakref
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    runner, frame, batch, rows = runner_fixture()
+    runner.services = NS(check_stop=lambda: None)
+    reference = weakref.ref(rows[0])
+    def steps(owner):
+        yield 0
+        raise RuntimeError('original graph failure')
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        iterator = WorkerGraphRunner._graph_steps(runner, rows[0], steps)
+        assert next(iterator) == 0
+        if failure:
+            with pytest.raises(RuntimeError, match='original graph failure') as error:
+                next(iterator)
+            assert error.value.__traceback__ is not None  # Preserve the reported failure.
+        else:
+            iterator.close()
+        del iterator, rows, batch
+        assert runner._active_graph is None and frame._native.body_bytes == 0
+        assert reference() is None
+    finally:
+        if enabled:
+            gc.enable()
+
+
 @pytest.mark.parametrize('kind',['delivery','graph','kernel','source','handoff'])
 def test_original_continuation_keeps_parent_during_unknown_close(kind):
     runner,frame,batch,rows=runner_fixture()
@@ -87,7 +117,8 @@ def test_batch_queue_transfer_keeps_parent_until_original_callback_exit():
     original=tuple(kernel._batch)
     kernel._replace_batch((),invoking=True)
     assert not kernel._batch and frame._native.body_bytes==batch.get_total_buffer_size()
-    def callback(batch):
+    def callback(batch, *, input_tokens=None):
+        assert input_tokens is None
         yield batch[0]
     kernel._invoke_batch_owned=callback
     result=kernel._invoke_batch(original)
@@ -106,7 +137,8 @@ def test_failed_batch_callback_keeps_roots_until_kernel_close():
     kernel._batch_holding=_SpoolHolding(kernel._services.bounds,frame)
     for row in rows:kernel._append_batch(row)
     batch_rows=tuple(kernel._batch);kernel._replace_batch((),invoking=True)
-    def callback(batch):
+    def callback(batch, *, input_tokens=None):
+        assert input_tokens is None
         yield batch[0]
         raise OSError('callback unknown exit')
     kernel._invoke_batch_owned=callback
