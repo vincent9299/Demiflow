@@ -352,7 +352,8 @@ def _row_shape_options(graph, exchanges):
     write_refs = sum((write_batch_checkpoint_capability(node.kernel) or {}).get('material_refs', 0)
                      for node in graph.nodes)
     from ..contracts.dataflow import MAX_RECORD_MATERIAL_REFS
-    return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
+    return dict(block_partition=any(node.kernel.kind in ('RepartitionOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp')
+                                   for node in graph.nodes),
         material_refs=min(MAX_RECORD_MATERIAL_REFS, write_refs + max((node.kernel.configuration.get('record_material_refs_max', 0)
             if node.kind == 'source' else (pending_image_capability(node.kernel) or {}).get('material_refs', 0)
             for node in graph.nodes), default=0)),

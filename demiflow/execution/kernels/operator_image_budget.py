@@ -74,7 +74,11 @@ def structural_finite_state(spec):
     from ..outputs.write_operator import whole_write_checkpoint_capability
     if whole_write_checkpoint_capability(spec):
         return True
-    return (spec.kind in ('SortOp', 'join') and spec.implementation_ref is None and spec.state == 'none'
+    structural = (spec.kind in ('SortOp', 'join', 'AggregateOp', 'RepartitionOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp')
+                  and spec.implementation_ref is None)
+    # AggregateOp folds its original immutable declarations over the saved
+    # finite input; its temporary accumulator is not a mutable kernel owner.
+    return (structural and spec.state == 'none'
         and spec.effect == 'pure' and bool(spec.inputs)
         and all(port.requirement == 'finite_complete' for port in spec.inputs)
         and not spec.configuration.get('shared_binding'))
