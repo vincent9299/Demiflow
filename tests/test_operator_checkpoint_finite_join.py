@@ -1,0 +1,74 @@
+"""Independent two-input state retains the original finite join multiplicity."""
+import json
+
+import pytest
+
+from demiflow import data
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
+from test_operator_checkpoint_execution import operator_store_capability
+from test_operator_checkpoint_file_sources import limits
+from test_operator_checkpoint_finite_sealed import independent_finite
+
+
+def join_rows(left_count=9):
+    left = [dict(k=i % 3, a=i) for i in range(left_count)]
+    right = [dict(k=i % 3, b=i) for i in range(6)]
+    result = data.from_items(left).join(data.from_items(right), on='k').take_all(
+        max_rows=18, max_bytes=65536)
+    return sorted((row['k'], row['a'], row['b']) for row in result)
+
+
+def expected():
+    return sorted((a % 3, a, b) for a in range(9) for b in range(6) if a % 3 == b % 3)
+
+
+@pytest.mark.parametrize(('mode', 'workers', 'restore', 'left_count'), [
+    ('thread', 4, False, 9), ('thread', 1, False, 0), ('process', 1, True, 9)])
+def test_join_retains_both_original_ports_and_partial_output(
+        tmp_path, monkeypatch, operator_store_capability, mode, workers, restore, left_count):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_finite)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent join requested a common cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
+                'max_control_bytes': 32 << 20}
+    execution = ExecutionConfig(workers=workers, partitions=1, worker_mode=mode)
+    selected = []
+    pump = dataflow.DataflowExecution._pump_once
+    def interrupt(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        occurrence, = [node.occurrence_id for node in owner._graph.nodes if node.kernel.kind == 'join']
+        with owner._action.context.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        for head in heads:
+            if head['candidate']['unit']['occurrence_id'] != occurrence:
+                continue
+            emitted = sum(end - start for item in head['outputs'] for start, end in item['coverage'])
+            if head['completion'] is None and 0 < emitted < 18:
+                assert {item['input_port'] for item in head['inputs']} == {'left', 'right'}
+                assert sorted(sum(end - start for start, end in item['completed']) for item in head['inputs']) == [6, 9]
+                selected.append(head)
+                raise RuntimeError('interrupt independently saved join output')
+        return result
+    if not restore:
+        with RunContext.start(tmp_path / 'run', limits=declared, execution=execution):
+            assert join_rows(left_count) == (expected() if left_count else [])
+        return
+    with pytest.raises(RuntimeError, match='independently saved join output') as failure:
+        with RunContext.start(tmp_path / 'run', limits=declared, execution=execution) as run:
+            reference = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+                join_rows()
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert selected and run._lease is None, getattr(failure.value, '__notes__', ())
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(reference, execution=execution):
+        assert join_rows() == expected()

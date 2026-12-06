@@ -71,7 +71,7 @@ def structural_finite_state(spec):
     finish cursor. Algorithm temporaries are reconstructed from those inputs.
     A user reducer, block repartition or native hook needs its own proof.
     """
-    return (spec.kind == 'SortOp' and spec.implementation_ref is None and spec.state == 'none'
+    return (spec.kind in ('SortOp', 'join') and spec.implementation_ref is None and spec.state == 'none'
         and spec.effect == 'pure' and bool(spec.inputs)
         and all(port.requirement == 'finite_complete' for port in spec.inputs)
         and not spec.configuration.get('shared_binding'))
