@@ -206,7 +206,7 @@ def verify_saved_gap(gap, *, gap_binding, physical, store, bounds):
                         remember(dependency)
                         # Account for an arbitrary public-store chunk before IO.
                         frame_call(admit_workspace, dependency.size_bytes + 256, bounds,
-                                   retained=retained_record_bytes(row))
+                                   retained=retained_record_bytes(row, bounds))
                         references.verify(dependency)
                     del row
             except (FileNotFoundError, KeyError) as error:

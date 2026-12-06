@@ -591,6 +591,34 @@ class OperatorCheckpointJournal:
                     _fail('quiet work lacks its exact settled and retained local heads')
         return heads
 
+    def publication_input_ready(self, stream, *, start=None, end=None, finished=False):
+        """Read one confirmed write dependency without loading a state image.
+
+        13 supplies the authenticated original stream and contiguous delivery
+        range. Only confirmed output coverage permits a batch to reach its
+        writer; an empty finish additionally needs the producer's final head.
+        This bounded scalar query creates no receipt, hold or acknowledgement.
+        """
+        stream_id = operator_stream_id(stream)
+        if (type(finished) is not bool or (start is None) != (end is None)
+                or start is None and not finished
+                or start is not None and (type(start) is not int or type(end) is not int
+                    or not 0 <= start < end < 2**63)):
+            _fail('publication requires its exact input range', 'INVALID_CONTRACT')
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            if finished and not db.execute('SELECT 1 FROM runtime_operator_checkpoints '
+                    'WHERE action_id=? AND unit_id=? AND head IS NOT NULL '
+                    "AND json_type(head,'$.completion')='object'",
+                    (self.action_id, stream['producer_unit_id'])).fetchone():
+                return False
+            if start is None:
+                return True
+            return db.execute('SELECT 1 FROM runtime_operator_outputs o,json_each(o.document,\'$.coverage\') r '
+                'WHERE o.action_id=? AND o.stream_id=? AND o.unit_id=? '
+                "AND json_extract(r.value,'$[0]')<=? AND json_extract(r.value,'$[1]')>=? LIMIT 1",
+                (self.action_id, stream_id, stream['producer_unit_id'], start, end)).fetchone() is not None
+
     def require_parked_output(self, receipt, *, stream, coverage):
         """Require saved original output, including positively retired ranges.
 

@@ -1905,10 +1905,12 @@ def _private_storage_reservation_is_bound(db, key, amount, run):
 
 
 def has_unowned_staging_reservation(journal):
-    """Exclude zero balances, authenticated plan and external-cache caps.
+    """Exclude zero balances, authenticated plans and known external charges.
 
     Open cuts, unknown writer purposes and historical unowned charges still
-    prevent collection. A next-cut plan is free space, never an artifact root.
+    prevent collection. Permanent external challenge bytes keep their charge;
+    a settled publication proves their pending file is gone. A next-cut plan
+    is free space, never an artifact root.
     """
     from demiflow.execution.contracts.recovery_contract import identity
     with journal._connection() as db:
@@ -1937,6 +1939,11 @@ def has_unowned_staging_reservation(journal):
             if (key.startswith('private-sqlite-')
                     and _private_storage_reservation_is_bound(db, key, amount, run)):
                 continue
+            if amount == 32:
+                from .artifact_domains import external_challenge_charge_is_settled
+                if external_challenge_charge_is_settled(db, key,
+                        maximum=min(65536, run['limits']['max_control_bytes'])):
+                    continue
             if raw is None or len(raw.encode()) > run['limits']['max_control_bytes']:
                 return True
             plan = json.loads(raw)

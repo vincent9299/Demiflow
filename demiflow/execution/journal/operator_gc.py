@@ -28,6 +28,14 @@ def require_candidate(db, *, charge_id, store_id, digest, action_id=None):
         (charge_id, store_id, digest)).fetchone()
     if row is None or row[0] != row[1] or row[0] != row[2]:
         raise DataflowError('FENCED', 'Operator object lost its unique original settled charge')
+    # A native write or another ordinary consumer may have deduplicated the
+    # same bytes. Its semantic roots are checked by original run GC, not by
+    # this local operator-owner index. Keep that material for the full proof.
+    if db.execute('SELECT 1 FROM runtime_dataflow_settlements d '
+            'LEFT JOIN runtime_dataflow_staging s USING(reservation_id) '
+            'WHERE d.store_id=? AND d.digest=? AND s.operator_action_id IS NULL LIMIT 1',
+            (store_id, digest)).fetchone():
+        raise DataflowError('FENCED', 'Operator material has an original ordinary publication alias')
     from .chunk_gc import require_unowned
     require_unowned(db, store_id, digest)
     return original
@@ -41,6 +49,9 @@ def candidates(db, *, action_id, after):
         'WHERE s.operator_action_id=? AND s.operator_writer_retired=1 AND s.allocation_scope_id IS NULL '
         'AND (o.store_id,o.digest)>(?,?) '
         'AND NOT EXISTS (SELECT 1 FROM artifact_owner a WHERE a.store_id=o.store_id AND a.digest=o.digest) '
+        'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
+        'LEFT JOIN runtime_dataflow_staging w USING(reservation_id) '
+        'WHERE d.store_id=o.store_id AND d.digest=o.digest AND w.operator_action_id IS NULL) '
         'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
         'JOIN runtime_dataflow_staging w USING(reservation_id) '
         'LEFT JOIN runtime_operator_checkpoints u ON u.candidate_id=w.operator_candidate_id '

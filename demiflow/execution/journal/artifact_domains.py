@@ -287,6 +287,30 @@ def _challenge_charge(db, operation_id, expected):
         raise DataflowError('FENCED', 'External challenge lost its original storage charge')
 
 
+def external_challenge_charge_is_settled(db, operation_id, *, maximum):
+    """Recognize permanently charged provider bytes for original run GC.
+
+    Only the complete original 32-byte publication proves that its pending
+    file is gone. This does not refund or authorize deletion of provider data.
+    An unfinished 64-byte intent, unknown charge or invalid history still
+    blocks collection. Reads stay inside the existing external fact envelope.
+    """
+    maximum = min(bound(maximum), 65536)
+    try:
+        value = _source(db, operation_id, maximum)
+        if type(value) is not dict or value.get('schema') != EXTERNAL_CHALLENGE:
+            return False
+        intent = _challenge_intent(value, operation_id, maximum)
+        if (_external_publication(db, intent, maximum) is None
+                or not db.execute('SELECT 1 FROM runtime_actions WHERE action_id=?',
+                                  (intent['action_id'],)).fetchone()
+                or _source(db, intent['action_id'] + '-dataflow-sealed', maximum) is None):
+            return False
+        return True
+    except (DataflowError, RecoveryContractError, UnprovenGC, ValueError, TypeError, KeyError, RecursionError):
+        return False
+
+
 def prepare_external_challenge(journal, fence, *, action_id, occurrence_id, declaration, bounds):
     """Persist the original nonce and admit both files before any provider IO."""
     from hashlib import sha256

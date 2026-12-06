@@ -11,6 +11,33 @@ BATCH_SCHEMA = 'demiflow.write-batch.v2'
 _FIELDS = {'schema', 'finish', 'rows', 'data_ref', 'selected'}
 
 
+def write_batch_checkpoint_capability(spec):
+    """Describe the original stateless fixed write adapter without effects.
+
+    Every input member is returned only after its original target receipt.
+    A local quiet image retains the partial batch and its original ordinal;
+    unfinished target commits remain governed by the existing write journal.
+    Stateful predicates and whole-input writes require separate owner proofs.
+    """
+    config = spec.configuration
+    facts = config.get('execution_contract', {})
+    rows = config.get('batch_size')
+    if (spec.kind != 'WriteOp' or spec.state != 'none' or spec.effect != 'committing'
+            or config.get('commit_scope') != 'batch'
+            or config.get('completion_barrier') != 'ordered_fixed_write'
+            or config.get('target_kind') not in ('lance_batch', 'material_batch')
+            or facts.get('state_ownership') != 'none'
+            or facts.get('batch_membership') != 'fixed'
+            or facts.get('snapshot_mode') != 'none'
+            or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'
+            or type(rows) is not int or not 0 < rows < 2**63
+            or config.get('callable_scope') == 'worker' or config.get('task_batch_rows')
+            or config.get('shared_binding') or config.get('flush_interval')):
+        return None
+    return dict(input_rows=rows, material_refs=int(config.get('reference_kind') == 'material'
+        and config.get('output_ref') is not None))
+
+
 def spool_batch(records, *, services, finish, selected=None):
     """Persist original record frames, with no row conversion at the worker."""
     from demiflow.execution.contracts.dataflow import stage_resident_bytes

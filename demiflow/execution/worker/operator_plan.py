@@ -39,6 +39,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         return None
     from ..contracts.operator_routes import require_operator_incremental, operator_route_producers, operator_route_targets
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
+    if any(nodes[edge.consumer].kernel.kind == 'WriteOp'
+            and by_occurrence[edge.producer].stage_id == by_occurrence[edge.consumer].stage_id
+            for edge in graph.edges):
+        return None  # Original publication admission is on this physical input boundary.
     remote_inputs = {occ: [] for occ in nodes}
     for exchange in exchanges:
         try:

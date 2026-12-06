@@ -7,6 +7,44 @@ from ..contracts.operator_checkpoint import operator_candidate_id
 from ..contracts.recovery_contract import SourcePosition, identity
 
 
+def write_delivery_ready(ledger, payload, *, finished=False):
+    """Admit an existing write input only after its producer confirms it.
+
+    03 has authenticated the original data/EOI event. The same bounded receive
+    queue retains a waiting delivery and continues processing checkpoint RPCs;
+    no new message or publication transaction is needed. Fixed writers keep
+    their original independent physical input boundary.
+    """
+    from ..contracts.operator_routes import input_stream
+    edge = next((edge for edge in ledger.graph.edges if edge.edge_id == payload.get('edge_id')), None)
+    if edge is None or ledger.nodes[edge.consumer].kernel.kind != 'WriteOp':
+        return True
+    spec = ledger.exchanges.get(edge.edge_id)
+    if spec is None:
+        raise DataflowError('FENCED', 'Write dependency lost its original exchange boundary')
+    targets = spec.consumer_partitions if finished else (payload['target_partition'],)
+    if not finished:
+        from ..contracts.transport import validate_transfer_payload
+        block = validate_transfer_payload(payload)
+        first, last = payload['first_route_sequence'], payload['last_route_sequence']
+        if (type(first) is not int or type(last) is not int or not 0 <= first <= last < 2**63-1
+                or last-first+1 != block.row_count):
+            raise DataflowError('FENCED', 'Write dependency lost its original delivery positions')
+    for target in targets:
+        from ..contracts.operator_routes import operator_route_targets
+        if target not in operator_route_targets(spec, payload['producer_partition']):
+            continue
+        stream = input_stream(ledger.physical, edge, spec, run_id=ledger.run['run_id'],
+            action_id=ledger.action_id, partition=target, bounds=ledger.bounds,
+            producer_partition=payload['producer_partition'])
+        if payload.get('route_epoch', spec.route_epoch) != spec.route_epoch:
+            raise DataflowError('FENCED', 'Write dependency changed its original route epoch')
+        if not ledger.publication_input_ready(stream, finished=finished,
+                **({} if finished else dict(start=first, end=last+1))):
+            return False
+    return True
+
+
 def final_position(action_id, heads, *, bounds):
     """Identify final publication membership without making a capture sequence."""
     return SourcePosition(identity(['operator-final-publication-v1', action_id,

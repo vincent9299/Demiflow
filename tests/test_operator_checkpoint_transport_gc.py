@@ -17,6 +17,29 @@ from test_operator_checkpoint_journal import persist, saved_value
 from test_operator_checkpoint_storage import online_worker_store
 
 
+def test_local_collection_keeps_bytes_reused_by_an_original_ordinary_writer(tmp_path):
+    from demiflow.execution.journal.operator_gc import require_candidate
+    with online_worker_store(tmp_path) as (execution, ledger, candidate, work, client, saved_store, wire):
+        raw = b'same bytes in an independent save and an ordinary write'
+        ref = saved_store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+        with closing(execution._store.with_journal(client)) as original:
+            assert original.put(iter((raw,)), max_bytes=len(raw), media_type=ref.media_type) == ref
+            cid, _, _ = persist(execution, ledger, saved_value(candidate))
+            assert ledger.confirm(cid)
+            ledger.finish(cid)
+            before = _amounts(ledger.journal)
+            result = collect_retired_operator_material(execution._action, bounds=execution._bounds,
+                deadline=time.monotonic() + 10)
+            assert result['removed'] == 0 and original.inspect(ref)
+            assert _amounts(ledger.journal) == before
+            with ledger.journal._connection() as db:
+                charge, = db.execute('SELECT charge_id FROM runtime_dataflow_objects '
+                    'WHERE store_id=? AND digest=?', (ref.store_id, ref.digest)).fetchone()
+                with pytest.raises(DataflowError, match='ordinary publication alias'):
+                    require_candidate(db, charge_id=charge, store_id=ref.store_id,
+                        digest=ref.digest, action_id=ledger.action_id)
+
+
 def test_transport_purpose_is_versioned_and_cannot_borrow_checkpoint_or_kernel_authority():
     from test_runtime_v3_x import make_bounds
     bounds = make_bounds()

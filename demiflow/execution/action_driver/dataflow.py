@@ -3088,6 +3088,11 @@ class DataflowExecution:
                     self.satisfy_terminal()
             else:
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)
+                if self._operator_checkpoint is not None:
+                    from ..checkpoint.operator_publication import write_delivery_ready
+                    if not write_delivery_ready(self._operator_checkpoint, payload):
+                        raise DataflowError('CAPACITY_PENDING',
+                            'Original write input awaits its producer confirmation', retryable=True)
                 receiver = self._by_partition.get(payload['target_partition'])
                 if receiver is not None and not receiver.binding_snapshot().work_started:
                     # 11 must not mark a one-way offer as sent before 08 can
@@ -3173,6 +3178,11 @@ class DataflowExecution:
                 spec = next(x for x in self._physical.exchanges if x.edge_id == payload["edge_id"])
                 if payload["producer_partition"] not in active_partitions:
                     raise DataflowError("FENCED", "EOI producer differs from allocation")
+                if self._operator_checkpoint is not None:
+                    from ..checkpoint.operator_publication import write_delivery_ready
+                    if not write_delivery_ready(self._operator_checkpoint, payload, finished=True):
+                        raise DataflowError('CAPACITY_PENDING',
+                            'Original write finish awaits its producer confirmation', retryable=True)
                 if self._graph_write is not None:
                     self._graph_write.observe_eoi(spec, payload['producer_partition'])
                 for target, command in self._exchange.relay_edge_eoi(payload, spec, self._by_partition,

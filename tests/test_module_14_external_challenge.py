@@ -91,6 +91,40 @@ def test_original_publication_closes_writer_before_sql_refund_and_reuses_same_ve
         assert len(opened) == 1 and journal.storage_usage() == before + 32
 
 
+def test_run_gc_recognizes_only_settled_original_external_challenge_bytes(tmp_path):
+    from demiflow.execution.journal.run_reader import has_unowned_staging_reservation
+    from demiflow.execution.journal.artifact_domains import (
+        external_challenge_charge_is_settled, _publication_key,
+    )
+    with original_provider(tmp_path) as (execution, root, intent, before):
+        journal = execution._action.context.journal
+        operation = intent['operation_id']
+        assert has_unowned_staging_reservation(journal)
+        with publish(execution):
+            pass
+        assert not has_unowned_staging_reservation(journal)
+        assert journal.storage_usage() == before + 32
+        assert paths(root, intent)[0].is_file()
+        with sqlite3.connect(journal.path) as db:
+            assert external_challenge_charge_is_settled(db, operation, maximum=65536)
+            db.execute('BEGIN')
+            db.execute('DELETE FROM runtime_sources WHERE action_id=?', (_publication_key(operation),))
+            assert not external_challenge_charge_is_settled(db, operation, maximum=65536)
+            db.rollback()
+            db.execute('BEGIN')
+            db.execute("UPDATE runtime_reservations SET amount=64 WHERE reservation_id=?", (operation,))
+            assert not external_challenge_charge_is_settled(db, operation, maximum=65536)
+            db.rollback()
+            db.execute('BEGIN')
+            db.execute('DELETE FROM runtime_sources WHERE action_id=?', (intent['action_id'] + '-dataflow-sealed',))
+            assert not external_challenge_charge_is_settled(db, operation, maximum=65536)
+            db.rollback()
+        assert not has_unowned_staging_reservation(journal)
+        journal.reserve_budget(execution._action.context.fence, 'artifact_staging_bytes',
+            'unknown-original-32-byte-charge', 32, execution._bounds.max_spill_bytes)
+        assert has_unowned_staging_reservation(journal)
+
+
 def test_unknown_pending_writer_is_never_adopted_or_refunded(tmp_path):
     with original_provider(tmp_path) as (execution, root, intent, before):
         final, pending = paths(root, intent)

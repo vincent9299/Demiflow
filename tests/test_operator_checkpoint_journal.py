@@ -133,7 +133,12 @@ def test_local_heads_wait_only_for_actual_inputs_and_keep_original_material(tmp_
         iid, _, _ = persist(execution, ledger, saved_value(independent))
         assert ledger.confirm(iid)
         aid, aref, _ = persist(execution, ledger, saved_value(a, outputs=[emitted], cursor=cursor(a, 2)))
+        assert not ledger.publication_input_ready(emitted['stream'], start=0, end=2)
         assert ledger.confirm(aid) and ledger.confirm(aid)
+        assert ledger.publication_input_ready(emitted['stream'], start=0, end=2)
+        assert not ledger.publication_input_ready(emitted['stream'], start=1, end=3)
+        assert not ledger.publication_input_ready(emitted['stream'], finished=True)
+        assert not ledger.publication_input_ready({**emitted['stream'], 'route_epoch': 1}, start=0, end=2)
         assert ledger.confirm(bid)
         before = ledger.journal.execution_commits(ledger.action_id)
         assert not before  # Local heads do not consume the action commit sequence.

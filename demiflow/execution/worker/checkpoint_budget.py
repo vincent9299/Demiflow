@@ -239,6 +239,22 @@ def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bo
                           for split in splits), default=0)
                      if source_record_metadata_bytes == required_metadata
                      else json_metadata_memory_bound(source_record_metadata_bytes))
+    # The original source provenance survives write receipt projection. Its
+    # complete grammar must coexist with appended sidecars, not merely be the
+    # larger of two separately sized Records. Existing materialized readers
+    # already allow all legal sidecars; the codec's original limit still caps
+    # the combined metadata.
+    from ..outputs.write_batches import write_batch_checkpoint_capability
+    additions = sum((write_batch_checkpoint_capability(node.kernel) or {}).get('material_refs', 0)
+                    for node in graph.nodes)
+    if additions:
+        from ..sources.chunk_metadata import _maximum_ref
+        from ..contracts.dataflow import MAX_RECORD_MATERIAL_REFS
+        extra = len(document(dict(mr=[_maximum_ref(material=True)
+            for _ in range(min(additions, MAX_RECORD_MATERIAL_REFS))]), bounds.max_control_bytes))
+        source_frame = source_frame_storage_bound(source_record_metadata_bytes=min(
+            bounds.max_control_bytes, source_record_metadata_bytes + extra), bounds=bounds)
+        source_memory += json_metadata_memory_bound(extra)
     decoded, tree = frozen_payload_memory_bound(bounds.max_row_bytes)
     frame = max(frame, source_frame)
     body = max(body, decoded + source_memory + 256, source_frame + 256)
@@ -330,10 +346,16 @@ def _capture_stage_ids(graph, stages, exchanges):
 
 def _row_shape_options(graph, exchanges):
     """Metadata preserved by the admitted source/scalar/material paths."""
+    from ..outputs.write_batches import write_batch_checkpoint_capability
+    # A write preserves the incoming sidecars and can append its one receipt
+    # material. Chained writes therefore add to the original input bound.
+    write_refs = sum((write_batch_checkpoint_capability(node.kernel) or {}).get('material_refs', 0)
+                     for node in graph.nodes)
+    from ..contracts.dataflow import MAX_RECORD_MATERIAL_REFS
     return dict(block_partition=any(node.kernel.kind == 'RepartitionOp' for node in graph.nodes),
-        material_refs=max((node.kernel.configuration.get('record_material_refs_max', 0)
+        material_refs=min(MAX_RECORD_MATERIAL_REFS, write_refs + max((node.kernel.configuration.get('record_material_refs_max', 0)
             if node.kind == 'source' else (pending_image_capability(node.kernel) or {}).get('material_refs', 0)
-            for node in graph.nodes), default=0),
+            for node in graph.nodes), default=0)),
         finite_target=max((part for spec in exchanges if spec.mode == 'finite_sealed'
                            for part in spec.consumer_partitions), key=len, default=None))
 

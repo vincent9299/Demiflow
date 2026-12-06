@@ -49,9 +49,12 @@ def operator_scalar_layout(spec):
     """
     from ..contracts.dataflow_kinds import kinds_with
     from ..operator_bindings.checkpoint import pending_image_capability
+    from ..outputs.write_batches import write_batch_checkpoint_capability
     # Streaming union yields each input record separately and drops only its
     # incoming block identity. Scalar inputs therefore remain scalar outputs.
     if spec.kind == 'union':
+        return True
+    if write_batch_checkpoint_capability(spec) is not None:
         return True
     if spec.kind in kinds_with('keeps_layout') and spec.kind != 'RandomShuffleOp':
         return True
@@ -76,6 +79,7 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         _pure_image_spec, pure_fixed_batch_image,
     )
     from ..operator_bindings.checkpoint import pending_image_capability
+    from ..outputs.write_batches import write_batch_checkpoint_capability
     if (any(type(value) is not str or not 0 < len(value) <= 256
             for value in (occurrence_id, partition_id))
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
@@ -91,6 +95,7 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         return None
     maximum, members = 2**63 - 1, 0
     pending = _pending_image_template(spec)
+    write = write_batch_checkpoint_capability(spec)
     token = ('f' * 64, maximum)
     if pending is not None:
         image, members = pending
@@ -104,8 +109,8 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         image = dict(schema_version=PURE_IMAGE_VERSION, output_cursor=maximum,
                      batch_ordinal=maximum, call_ordinal=maximum,
                      operator_inputs=dict(version=1, batch=[]))
-    elif pure_fixed_batch_image(spec):
-        members = spec.configuration['batch_size']
+    elif pure_fixed_batch_image(spec) or write is not None:
+        members = spec.configuration['batch_size'] if write is None else write['input_rows']
         if members > bounds.max_pending_events:
             return None
         image = _fixed_batch_image_template()
