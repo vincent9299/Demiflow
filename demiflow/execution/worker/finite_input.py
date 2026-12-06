@@ -1,9 +1,10 @@
 from demiflow.execution.exchange.dataflow_channels import finite_scope_members
 """Cooperative readers of original, authenticated finite input artifacts.
 
-Only immutable references and consumed frame ordinals enter the existing worker
-frontier. The handoff ACK means the worker adopted those references, not that it
-consumed them. Output/actor state and this cursor commit in the same native cut.
+The handoff ACK means adoption of immutable references, not consumption. Legacy
+cuts retain frame cursors with actor state; independent heads already retain the
+exact represented input prefix, including pending calls in that actor's image.
+Their reader reconstructs its position from those facts without another cursor.
 """
 from demiflow.execution.contracts.dataflow import stage_resident_bytes
 
@@ -33,7 +34,7 @@ def _metadata_ceiling(states, entries):
     # identity-based measurement currently counts a shared integer only once.
     integers = sum(sys.getsizeof(entry['total_rows'])
                    for members in entries.values() for entry in members)
-    return metadata_bytes((states, entries)) + integers + sys.getsizeof((None, None))
+    return metadata_bytes((states, entries)) + integers + sys.getsizeof((None, None)) + 2 * sys.getsizeof(2**63-1)
 
 
 class FiniteInputDrain:
@@ -46,6 +47,7 @@ class FiniteInputDrain:
         self._active_entry = None
         self._stream = None
         self._scanned = 0
+        self._selected = 0
         self._index_bytes = 0
         self._metadata_bytes = 0
         self._chunk = None
@@ -364,6 +366,13 @@ class FiniteInputDrain:
                 break
             edge_id, entry = current
             edge, _ = self._edge(edge_id)
+            unit = (getattr(runner, '_operator_units', None) or {}).get(edge.consumer)
+            if unit is not None and unit.kernel is not None and not unit.kernel.checkpoint_ready:
+                # An ordinary callback cannot snapshot its running invocation.
+                # Let the original kernel poll retire it before opening another
+                # input continuation; otherwise that continuation hides poll
+                # and repeatedly consumes output-only segment capacity.
+                break
             key = (edge_id, entry['producer'])
             position = self._states[edge_id]['positions']
             if edge.consumer in runner._finished or edge_id in runner._closed_inputs:
@@ -422,8 +431,25 @@ class FiniteInputDrain:
         if self._scanned > entry['total_rows']:
             raise DataflowError('CORRUPT_ARTIFACT', 'finite producer exceeds sealed row count')
         advancing = self._scanned > position[entry['producer']]
+        input_position = None
+        represented = False
+        if item['target'] == runner.partition:
+            ordinal = self._selected
+            self._selected += 1
+            unit = (getattr(runner, '_operator_units', None) or {}).get(edge.consumer)
+            if unit is not None:
+                from ..contracts.operator_routes import input_stream
+                stream = input_stream(runner.e._physical, edge, runner._exchange[edge.edge_id],
+                    run_id=runner.e.assignment.run_id, action_id=runner.e.assignment.action_id,
+                    partition=runner.partition, producer_partition=entry['producer'], bounds=runner.bounds)
+                with unit.slot.lock:
+                    through = unit.inputs.represented_prefix(stream, edge.input_port)
+                if ordinal > through:
+                    raise DataflowError('FENCED', 'Finite input skipped an unrepresented original row')
+                represented = ordinal < through
+                input_position = stream, ordinal
         record = None
-        if advancing and item['target'] == runner.partition:
+        if advancing and item['target'] == runner.partition and not represented:
             record = self._frame_call(decode_document, raw,
                 record_id=item['record_id'], sequence=item['sequence'], bounds=runner.bounds)
         del raw, item
@@ -433,7 +459,8 @@ class FiniteInputDrain:
             owner.retain(record)
             owner.empty = False
             with growth_scope(reservation):
-                yield from runner._push_steps(edge.consumer, edge.input_port, record)
+                yield from runner._push_steps(edge.consumer, edge.input_port, record,
+                    **({} if input_position is None else {'input_position': input_position}))
             del record
         if advancing:
             position[entry['producer']] = self._scanned
@@ -452,6 +479,7 @@ class FiniteInputDrain:
         self._stream = self._active = None
         self._active_entry = None
         self._scanned = 0
+        self._selected = 0
         self._index_bytes = 0
 
 

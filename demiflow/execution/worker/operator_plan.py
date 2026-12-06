@@ -52,12 +52,6 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 raise
             return None
         edge = next(edge for edge in graph.edges if edge.edge_id == exchange.edge_id)
-        if exchange.mode == 'finite_sealed':
-            from ..kernels.operator_image_budget import structural_finite_state
-            if (not structural_finite_state(nodes[edge.consumer].kernel)
-                    or not any(port.name == edge.input_port and port.requirement == 'finite_complete'
-                               for port in nodes[edge.consumer].kernel.inputs)):
-                return None  # Scalar finite readers require their original cursor adapter.
         if by_occurrence[edge.producer].stage_id != by_occurrence[edge.consumer].stage_id:
             # Limits are shared by the occurrence's work instances. Count
             # the largest actual incoming membership, never a sampled flow.

@@ -227,8 +227,10 @@ def test_phase_cold_recovery_keeps_confirmed_original_paid_results(
 
 def test_phase_restores_saved_partial_business_batch_without_double_absorption(
         tmp_path, monkeypatch, operator_store_capability):
+    import threading
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from test_checkpoint_window_sdk import separated
     separated(monkeypatch, 'durable')
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
@@ -236,6 +238,17 @@ def test_phase_restores_saved_partial_business_batch_without_double_absorption(
         return [{'members': [row['id'] for row in rows]}]
     def pipeline():
         return data.range(11).map_batches(batch, batch_size=3, batch_format='rows')
+    release = threading.Event()
+    push = WorkerGraphRunner._push_node_steps
+    def partial(runner, occurrence, *args, **kwargs):
+        yield from push(runner, occurrence, *args, **kwargs)
+        kernel = runner.e._kernels.get((occurrence, runner.partition))
+        if (kernel is not None and kernel._spec.kind == 'MapBatchesOp'
+                and kernel._batch_ordinal == 0 and len(kernel._batch) == 2):
+            # Delay the next input at an actual safe point. Coalescing may
+            # otherwise finish this tiny batch before its first saved head.
+            while not release.wait(.01):
+                runner.services.check_stop()
     original, saved = dataflow.DataflowExecution._pump_once, []
     def interrupt(owner, **kwargs):
         result = original(owner, **kwargs)
@@ -248,6 +261,7 @@ def test_phase_restores_saved_partial_business_batch_without_double_absorption(
             raise RuntimeError('interrupt independent partial phase batch')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    monkeypatch.setattr(WorkerGraphRunner, '_push_node_steps', partial)
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
     with pytest.raises(RuntimeError, match='independent partial phase batch') as interrupted:
         with RunContext.start(tmp_path / 'run', limits={
@@ -258,11 +272,13 @@ def test_phase_restores_saved_partial_business_batch_without_double_absorption(
                 'checkpoint_unconfirmed_bytes': 8192}, execution=execution) as run:
             reference = run.ref
             pipeline().take_all(max_rows=10, max_bytes=1048576)
+    release.set()
+    monkeypatch.setattr(WorkerGraphRunner, '_push_node_steps', push)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(10)
     assert run._lease is None, getattr(interrupted.value, '__notes__', ())
-    assert saved and saved[0]['inputs'][0]['pending']
+    assert saved and saved[0]['inputs'][0]['pending'] == [[0, 2]]
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent batch phase attempted global cut or recompilation')

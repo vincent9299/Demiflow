@@ -157,8 +157,33 @@ def test_borrowed_finite_progress_keeps_a_large_prefix_without_per_row_tokens():
     restored = progress(max_ranges=1, max_pending=0, initial=(saved,))
     restored.absorb_finite(original, 'input', 2**62)
     assert restored.capture(()) == (saved,)
+    assert restored.represented_prefix(original, 'input') == 2**62
     with pytest.raises(DataflowError, match='already represented'):
         restored.absorb_finite(original, 'input', 2**62 - 1)
     with pytest.raises(DataflowError, match='already absorbed'):
         restored.begin(original, 'input', 0)
     assert restored.capture(()) == (saved,)
+
+
+def test_finite_reader_prefix_includes_restored_pending_and_rejects_gaps():
+    original = stream()
+    key = operator_stream_id(original)
+    facts = progress()
+    assert facts.represented_prefix(original, 'input') == 0
+    for ordinal in range(3):
+        facts.absorbed(facts.begin(original, 'input', ordinal))
+    saved = facts.capture(((key, 1), (key, 2)))
+    restored = progress(initial=saved)
+    assert restored.represented_prefix(original, 'input') == 3
+    assert restored.capture(((key, 1), (key, 2))) == saved
+    with pytest.raises(DataflowError, match='stream or port'):
+        restored.represented_prefix(original, 'foreign')
+    restored.close()
+    with pytest.raises(DataflowError, match='Closed'):
+        restored.represented_prefix(original, 'input')
+    for positions in ((1,), (0, 2)):
+        sparse = progress()
+        for ordinal in positions:
+            sparse.absorbed(sparse.begin(original, 'input', ordinal))
+        with pytest.raises(DataflowError, match='contiguous'):
+            sparse.represented_prefix(original, 'input')

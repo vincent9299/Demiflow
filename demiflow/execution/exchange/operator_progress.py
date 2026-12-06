@@ -87,6 +87,26 @@ class OperatorInputProgress:
         self.active = None
         self._closed = True
 
+    def represented_prefix(self, stream, input_port):
+        """Read the exact absorbed prefix for an ordered original finite input.
+
+        Pending calls already belong to the restored kernel and remain in
+        this prefix. This query neither completes them nor admits new input.
+        """
+        if self._closed:
+            raise DataflowError('FENCED', 'Closed operator progress cannot restore finite input')
+        value = self._streams.get(operator_stream_id(stream))
+        if value is None:
+            return 0
+        original, port, represented = value
+        if original != stream or port != input_port:
+            raise DataflowError('FENCED', 'Finite input changed its original stream or port')
+        if not represented:
+            return 0
+        if len(represented) != 1 or represented[0][0] != 0:
+            raise DataflowError('FENCED', 'Ordered finite input lacks a contiguous represented prefix')
+        return represented[0][1]
+
     def begin(self, stream, input_port, ordinal):
         """Admit an exact input before kernel mutation, without marking it done."""
         if self._closed:

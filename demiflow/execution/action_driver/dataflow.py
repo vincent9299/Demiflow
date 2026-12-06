@@ -1155,6 +1155,10 @@ class DataflowExecution:
         except DataflowError as error:
             if (error.code == 'CAPACITY_PENDING' and error.retryable
                     and error.context.get('operator_dispatch_capacity_pending')):
+                # No epoch or send exists. The scheduler may choose another
+                # free physical birth on retry; this unused promise must not
+                # retain the previous birth or consume its completion lane.
+                residency.retire_completion(work.work_id)
                 return False  # Same ready work; no work epoch or restore selection exists yet.
             raise
         if restore_ref is not None and self._operator_checkpoint is None:
@@ -1873,12 +1877,24 @@ class DataflowExecution:
         fits = phase_fits(tuple(stage.stage_id for stage in stages))
         prior = None if self._checkpoint is None else self._checkpoint.residency
         durable = any(edge.mode == 'durable_incremental' for edge in self._physical.exchanges)
+        # An ordered union cannot consume its live input until its finite
+        # prefix reaches EOI. Borrowed finite owners require the same ordering.
+        finite_consumers = {edge.consumer for edge in self._graph.edges
+            if any(spec.edge_id == edge.edge_id and spec.mode == 'finite_sealed'
+                   for spec in self._physical.exchanges)}
+        needs_prefix = any(n.kernel.kind == 'union' and n.kernel.configuration.get('ordered')
+               and n.occurrence_id in finite_consumers
+            or n.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input'
+            for n in self._graph.nodes)
+        independent_phases = self._operator_checkpoint is not None and (not fits or needs_prefix)
         if (not durable and prior is not None and prior.get('schema') in (
                 'demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
             raise DataflowError('INCOMPATIBLE_HISTORY',
                 'Original parked partition history has no sealed durable handoff; start a new run')
-        if durable and (not fits or prior is not None and
+        if independent_phases or durable and (not fits or prior is not None and
                 prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
+            # Pure finite phases also retire through independent local heads;
+            # they cannot wait for the legacy common cut to move the cohort.
             from demiflow.execution.action_driver.durable_residency import DurableResidency
             if any(source.replay == 'attempt_only' for source in self._physical.sources):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'attempt-only source cannot park and restore within an action')
@@ -1898,15 +1914,6 @@ class DataflowExecution:
                 if selected is not None:
                     self._durable_residency.active_index = selected
         else:
-            # An ordered union cannot consume its live input until its finite prefix
-            # has reached EOI. Admit that prefix's existing finite phase first.
-            finite_consumers = {edge.consumer for edge in self._graph.edges
-                if any(spec.edge_id == edge.edge_id and spec.mode == 'finite_sealed'
-                       for spec in self._physical.exchanges)}
-            needs_prefix = any(n.kernel.kind == 'union' and n.kernel.configuration.get('ordered')
-                   and n.occurrence_id in finite_consumers
-                or n.kernel.configuration.get('completion_barrier') == 'authenticated_finite_input'
-                for n in self._graph.nodes)
             self._phases = ((tuple(s.stage_id for s in stages),) if fits and prior is None and not needs_prefix and self._fit is None
                             else pack_finite_phases(self._physical, fits=phase_fits, prior=prior))
         # Preflight EVERY phase before business side effects.
