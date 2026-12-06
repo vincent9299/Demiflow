@@ -113,9 +113,15 @@ def native_holdings(peer, *, bounds, query=True):
             elif entry.format == 'buffer_views':
                 block = BufferBlock(entry.layout, entry.views, entry, retained_buffer_bytes(entry.views))
             elif entry.format == 'records':
-                if not _record_body_views(entry.body):
+                views = _record_body_views(entry.body)
+                if not views:
                     continue
                 block = describe_buffer_block(entry.body, bounds=bounds)
+                if block is None:
+                    # A mixed typed row can use the ordinary record codec
+                    # while still owning native bytes. Describe those actual
+                    # parents only; residual accounting keeps its containers.
+                    block = raw_block(views, entry)
             else:
                 block = raw_block(entry.views, entry)
             add('published:' + key, block, entry, transient=entry.retiring)
@@ -133,9 +139,12 @@ def native_holdings(peer, *, bounds, query=True):
             if entry.format == 'buffer_views':
                 block = BufferBlock(entry.layout, entry.views, entry, retained_buffer_bytes(entry.views))
             elif entry.format == 'records':
-                if not _record_body_views(entry.core):
+                views = _record_body_views(entry.core)
+                if not views:
                     continue
                 block = describe_buffer_block(entry.core, bounds=bounds)
+                if block is None:
+                    block = raw_block(views, entry)
             else:
                 block = raw_block(entry.views, entry)
             add('borrowed:' + key, block, entry, shared=entry.shared_backing, owner=entry, transient=entry.ready)

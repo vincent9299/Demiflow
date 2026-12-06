@@ -136,14 +136,17 @@ def _spill_operation(spec, services, phase, ordinal):
                      if type(assignment) is WorkerAssignment and type(work) is PartitionWork else None)
             incoming = (() if stage is None else tuple(edge for edge in assignment.inputs
                 if work.partition_id in edge.consumer_partitions))
-            if (stage is None or stage.occurrences != (_occurrence(spec),)
+            if (stage is None or stage.occurrences[:1] != (_occurrence(spec),)
                     or work.partition_id not in stage.partitions
                     or _occurrence(spec) in (stage.kernel_spill_bytes or {})
                     or not incoming or any(edge.mode not in ('finite_sealed', 'durable_incremental')
                                            for edge in incoming)):
                 raise _err('FENCED', 'Admitted sort has no original shared kernel spill scope')
             # Ordinary reliable-input work uses its original action artifact
-            # reservation. A direct-memory candidate instead requires the
+            # reservation. A fused synchronous suffix does not change its
+            # first kernel's input owner: sealed stage order is topological.
+            # An interior kernel cannot borrow that entry's authority.
+            # A direct-memory candidate instead requires the
             # independently sealed shared kernel scope above; it cannot take
             # this path or invent that scope from max_spill_bytes.
         return {}

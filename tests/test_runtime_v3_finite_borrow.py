@@ -191,6 +191,24 @@ def test_reread_reauthenticates_original_bytes_and_respects_original_limits(tmp_
 
 
 def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path, monkeypatch):
+    from demiflow.execution.kernels import ordering
+    spill = ordering._spill_operation
+    verified = []
+    def check_spill(spec, services, phase, ordinal):
+        if not verified:
+            assignment, work = services.assignment, services.work
+            stage = next(s for s in assignment.stages if s.stage_id == work.stage_id)
+            occurrence = ordering._occurrence(spec)
+            assert len(stage.occurrences) > 1 and stage.occurrences[0] == occurrence
+            for rejected in (replace(stage, occurrences=tuple(reversed(stage.occurrences))),
+                             replace(stage, kernel_spill_bytes={occurrence: 0})):
+                changed = replace(assignment, stages=tuple(rejected if s == stage else s
+                                                           for s in assignment.stages))
+                with pytest.raises(DataflowError, match='original shared kernel spill scope'):
+                    spill(spec, SimpleNamespace(assignment=changed, work=work), phase, ordinal)
+            verified.append(True)
+        return spill(spec, services, phase, ordinal)
+    monkeypatch.setattr(ordering, '_spill_operation', check_spill)
     images = []
     finish = _SpoolPort.finish
     def observe(port):
@@ -216,6 +234,7 @@ def test_public_typed_sort_borrows_without_second_payload_copy(tmp_path, monkeyp
         assert borrowed and all(not refs and not pending for refs, pending, count in borrowed)
         assert all(count == len(rows) for refs, pending, count in borrowed)
         assert any(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
+        assert verified
 
 
 def test_external_row_and_empty_member_keep_original_payload_and_bounds(tmp_path):

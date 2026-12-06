@@ -87,7 +87,8 @@ def test_actual_frame_workspace_retires_short_query_pin_before_last_owner_exit(b
     assert exited == 1, 'FrameWorkspace retained the short query pin after its merge'
 
 
-def test_bound_account_observes_additions_before_exposure_and_real_last_exit(bounds):
+@pytest.mark.parametrize('mixed', [False, True])
+def test_bound_account_observes_additions_before_exposure_and_real_last_exit(bounds, mixed):
     from functools import partial
     from demiflow.execution.worker.frame_workspace import FrameWorkspace
     a,b=pair(bounds,shared=True)
@@ -96,7 +97,12 @@ def test_bound_account_observes_additions_before_exposure_and_real_last_exit(bou
     a.bind_native_accounting(account,bounds=bounds)
     b.bind_native_accounting(account,bounds=bounds)
     empty=meter.native_bytes
-    row=record({'array':np.arange(1024)})
+    value = {'array': np.arange(1024)}
+    if mixed:
+        value['typed'] = (b'original bytes', frozenset({1, 2}))
+    row = record(value)
+    if mixed:
+        assert describe_buffer_block((row,), bounds=bounds) is None
     locator=a.put((row,),format='records',row_count=1,encoded_bytes=row.encoded_bytes,
         carriers=('local_channel',),deadline_ms=500)
     published=meter.native_bytes
