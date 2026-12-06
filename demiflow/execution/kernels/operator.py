@@ -1790,6 +1790,18 @@ class OperatorKernel:
                  and getattr(self, '_batch_scan', None) != (id(self._batch), self._batch_ordinal, len(self._batch)))
                 or self._batch_deadline is not None and self._services.clock_ms() >= self._batch_deadline)
 
+    @property
+    def checkpoint_poll_progress(self):
+        """Passive semantic facts that the original poll can change.
+
+        Output delivery, batch invocation, timer/group drainage and call END
+        retirement are progress. Native futures merely becoming ready are not:
+        their original pending inputs remain owned until poll consumes them.
+        No snapshot, business hook or live clock is queried by this marker.
+        """
+        return (self._emitted, self._batch_ordinal, len(self._batch), self._batch_deadline,
+            len(self._groups), self._timer_deadline, 0 if self._calls is None else len(self._calls.jobs))
+
     def poll(self, *, allow_batch=True):
         for instance in self._instances:
             if instance is not None:

@@ -402,7 +402,7 @@ class _KernelContinuation(SuspendedRecords):
         self.iterator = self._iterate()
         self.operator_unit = (getattr(runner, '_operator_units', None) or {}).get(occurrence)
         if self.operator_unit is not None:
-            with self.operator_unit.slot.mutation():
+            with self.operator_unit.slot.lock:
                 self.operator_unit.begin_activity(self)
 
     @property
@@ -425,11 +425,15 @@ class _KernelContinuation(SuspendedRecords):
                         break
                 else:
                     ended = False
-                    with self.operator_unit.slot.mutation():
-                        try:
-                            record = next(self.results)
-                        except StopIteration:
-                            ended = True
+                    with self.operator_unit.slot.lock:
+                        before = self.kernel.checkpoint_poll_progress if self.port is None else None
+                        changed = (None if self.port is not None else
+                            lambda: self.kernel.checkpoint_poll_progress != before)
+                        with self.operator_unit.slot.mutation(changed=changed):
+                            try:
+                                record = next(self.results)
+                            except StopIteration:
+                                ended = True
                     if ended:
                         break
                 self.record = record

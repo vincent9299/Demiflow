@@ -94,6 +94,71 @@ def cleanup(controls, workspace, units):
     assert workspace.query() == workspace.limit
 
 
+def test_empty_kernel_polls_do_not_create_checkpoint_progress():
+    from demiflow.execution.worker.dataflow_graph_runner import _KernelContinuation
+    runner, (first, _), kernels = runner_for(lambda row: iter((row,)), lambda row: iter((row,)), start=False)
+    runner._work_binding = None
+    controls, workspace, wake, _, units = bind(runner, kernels)
+    owner = None
+    try:
+        wake.clear()
+        for _ in range(5):
+            owner = _KernelContinuation(runner, first, kernels[first])
+            assert list(owner.iterator) == []
+            owner.done = True
+            owner.close()
+        assert units[first].safe() and not units[first].slot.dirty
+        assert not controls.schedule(), 'Empty polling created an unchanged checkpoint'
+        assert not wake.is_set()
+    finally:
+        if owner is not None:
+            owner.close()
+        cleanup(controls, workspace, units)
+
+
+def test_pending_call_polls_stay_clean_but_real_end_marks_input_completed():
+    from demiflow.execution.worker.dataflow_graph_runner import _KernelContinuation
+    from test_operator_checkpoint_kernel import calls
+    entered, release = threading.Event(), threading.Event()
+    def business(row):
+        entered.set()
+        assert release.wait(3)
+        return iter(())
+    runner, (first, _), kernels = runner_for(business, lambda row: iter((row,)), start=False)
+    runner._work_binding = None
+    controls, workspace, wake, _, units = bind(runner, kernels)
+    kernel, unit = kernels[first], units[first]
+    kernel._calls = calls()  # Original call queue; original push installs its input token.
+    owner = None
+    def poll():
+        nonlocal owner
+        owner = _KernelContinuation(runner, first, kernel)
+        assert list(owner.iterator) == []
+        owner.done = True
+        owner.close()
+    try:
+        assert list(runner._push_steps(first, 'input', rec({'v': 1}),
+            input_position=(incoming(), 0))) == []
+        assert entered.wait(1) and kernel.pending_input_tokens()
+        generation = unit.slot.generation
+        for _ in range(5):
+            poll()
+        assert unit.slot.generation == generation
+        future = kernel._calls.jobs[0][2]
+        release.set()
+        future.result(timeout=2)
+        wake.clear()
+        poll()
+        assert unit.slot.generation > generation and wake.is_set()
+        progress, = unit.capture_inputs()
+        assert progress['completed'] == ((0, 1),) and progress['pending'] == ()
+    finally:
+        release.set()
+        if owner is not None:
+            owner.close()
+        cleanup(controls, workspace, units)
+
+
 def test_full_local_output_preserves_safe_boundary_before_accepting_next_input():
     called = []
     def business(row):

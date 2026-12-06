@@ -76,8 +76,13 @@ class OperatorCheckpointSlot:
         self._wake = None
 
     @contextmanager
-    def mutation(self):
-        """Protect one existing business mutation; successful changes coalesce."""
+    def mutation(self, *, changed=None):
+        """Protect business state and coalesce actual successful progress.
+
+        An original kernel poll may supply a passive change predicate, checked
+        under this same lock after polling. Empty readiness checks must not
+        manufacture a new version; input/finish mutations remain unconditional.
+        """
         notify = False
         try:
             with self.lock:
@@ -94,10 +99,11 @@ class OperatorCheckpointSlot:
                         self.failed = True
                     raise
                 else:
-                    if self.generation >= 2**63 - 1:
-                        raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
-                    self.generation += 1
-                    self.dirty = True
+                    if changed is None or changed():
+                        if self.generation >= 2**63 - 1:
+                            raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
+                        self.generation += 1
+                        self.dirty = True
                 finally:
                     self.mutating -= 1
                     # Dirty can precede a long callback/iterator. Its eventual
