@@ -1128,6 +1128,11 @@ class _Trace:
                     raw = self.read_control_material(store, ref)
                     for dependency in project(raw, bounds=self.bounds):
                         self.add(dependency)
+                elif media == 'application/vnd.demiflow.operator_runtime.v1':
+                    from ..contracts.operator_runtime import decode_operator_runtime
+                    # This closed runner grammar contains only scalar
+                    # counters/edge identities, never hidden material roots.
+                    decode_operator_runtime(self.read_control_material(store, ref), bounds=self.bounds)
                 elif media == SEGMENTS_MEDIA:
                     from .segments import _validate_index, _ref
                     node = _validate_index(self.decode(self.read_control_material(store, ref)), self.bounds)

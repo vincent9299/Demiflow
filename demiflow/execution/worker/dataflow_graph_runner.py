@@ -2961,6 +2961,34 @@ class WorkerGraphRunner:
             else:
                 return {edge_id: (stream, ordinal) for edge_id, stream in streams.items()}
 
+    def capture_operator_runtime(self, occurrence):
+        """Capture one unit's runner facts under its original mutation lock."""
+        from ..contracts.operator_runtime import SCHEMA, decode_operator_runtime
+        unit = self._operator_units[occurrence]
+        if not unit.safe():
+            raise DataflowError('CAPACITY_PENDING', 'Operator runner still owns an active continuation')
+        incoming = {edge.edge_id for edge in self._incoming.get(occurrence, ())}
+        outgoing = {edge.edge_id for edge in self._outgoing.get(occurrence, ())}
+        # Walk immutable topology and query membership, never iterate another
+        # unit's concurrently growing work-wide EOI sets.
+        if sum(len(self._exchange[edge_id].producer_partitions)
+               if edge_id in getattr(self, '_exchange', {}) else 1
+               for edge_id in incoming) > self.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator input completion exceeds its sealed membership bound')
+        members = tuple((edge_id, producer) for edge_id in sorted(incoming)
+            for producer in (self._exchange[edge_id].producer_partitions
+                             if edge_id in getattr(self, '_exchange', {}) else (self.partition,)))
+        return decode_operator_runtime(dict(schema=SCHEMA, output_positions=unit.outputs.next_positions,
+            metrics={name: self._metrics[occurrence].get(name, 0) for name in ('rows_input', 'rows_output')},
+            finished=occurrence in self._finished,
+            closed_inputs=sorted(edge for edge in incoming if edge in getattr(self, '_closed_inputs', ())),
+            closed_outputs=sorted(edge for edge in outgoing if edge in self._closed_outputs),
+            emitted_eoi=sorted(edge for edge in outgoing if edge in getattr(self, '_emitted_eoi', ())),
+            finished_ports=sorted(edge for edge in incoming if edge in getattr(self, '_finished_ports', ())),
+            input_eoi=sorted(item for item in members if item in getattr(self, '_finished_inputs', ())),
+            input_drained=sorted(item for item in members if item in getattr(self, '_drained_inputs', ()))),
+            bounds=self.bounds)
+
     def _route_output_steps(self, occurrence, record, owner):
         if (self._direct_collection is not None
                 and occurrence == self._direct_collection[0]
@@ -3086,7 +3114,8 @@ class WorkerGraphRunner:
             cached = getattr(self, '_frame_metadata_bytes', None)
             if cached is not None:
                 return cached
-            retained = 0
+            retained = sum(unit.outputs.retained_bytes
+                           for unit in (getattr(self, '_operator_units', None) or {}).values())
             from demiflow.execution.contracts.record_codec import metadata_bytes
             active_outputs = getattr(self, '_active_outputs', None)
             if active_outputs:
@@ -5001,7 +5030,15 @@ class WorkerGraphRunner:
 
         # A failed flush/seal/send still owns its original output. Retrying
         # must not skip that responsibility because of an early finished bit.
-        self._finished.add(occurrence)
+        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+        if unit is None:
+            self._finished.add(occurrence)
+        else:
+            # No neighboring kernel is entered while holding this lock. The
+            # same local boundary publishes runtime EOF and final dirty state.
+            with unit.slot.lock:
+                unit.slot.complete()
+                self._finished.add(occurrence)
         if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
             payload = self._metrics_payload(occurrence)
             payload['node_finished'] = True

@@ -11,13 +11,13 @@ import time
 from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
 from demiflow.execution.contracts.dataflow_codec import decode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
+from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id, operator_unit_id
 from demiflow.execution.contracts.operator_checkpoint_control import (
     decode_operator_checkpoint_control, operator_checkpoint_reply,
 )
 from demiflow.execution.contracts.recovery_contract import document, identity
 
-from .operator_validation import validate_saved_operator_manifest
+from .operator_validation import validate_saved_operator_manifest, validate_saved_operator_runtime_transition
 
 
 class OperatorCheckpointControl:
@@ -67,6 +67,8 @@ class OperatorCheckpointControl:
         value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds)
         if value['candidate'] != candidate:
             raise DataflowError('FENCED', 'Saved operator material changed its original candidate')
+        previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
+        validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds)
         # The head owns state, while these independent roots own only the new
         # output deltas. Do not pin the cumulative output history under a head.
         roots = {document(asdict(reference)).decode(): reference}

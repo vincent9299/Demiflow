@@ -1,0 +1,235 @@
+"""Assemble one immutable unit capture for the Worker's existing Saver."""
+from dataclasses import asdict, dataclass
+import time
+
+from ..contracts.dataflow import thaw_json
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import (
+    MANIFEST_MEDIA, MANIFEST_SCHEMA, decode_operator_candidate, decode_operator_completion, decode_operator_outputs,
+    encode_operator_manifest, merge_operator_ranges, operator_candidate_id, operator_stream_id,
+)
+from ..contracts.operator_runtime import MEDIA as RUNTIME_MEDIA, decode_operator_runtime
+from ..contracts.record_codec import admit_workspace
+from ..contracts.recovery_contract import document
+from ..kernels.operator import IMAGE_MEDIA_TYPE
+from ..sources.source_readers import capture_source_state, persist_source_state
+from .operator_output import merge_operator_output_deltas
+
+
+def _check_deadline(deadline):
+    if time.monotonic() >= deadline:
+        raise DataflowError('DEADLINE_EXCEEDED', 'Operator save reached its original deadline')
+
+
+def _coverage(outputs):
+    return tuple(dict(stream=value['stream'], coverage=value['coverage'], segments=())
+                 for value in outputs)
+
+
+@dataclass
+class OperatorSnapshotHandle:
+    """Only immutable values and original capture roots cross into the Saver.
+
+    No live kernel, reader, runner or callback is consulted while persisting.
+    Actual failed writer/capture roots remain reachable for the original stop
+    path to close; this handle never declares a version confirmed.
+    """
+    candidate: object
+    inputs: object
+    runtime: object
+    image: object
+    source: object
+    output: object
+    staged: object
+    base: object
+    coverage: object
+    completion: object
+    store: object
+    bounds: object
+    capture_bytes: int
+    deadline: float
+    closed: bool = False
+
+    @property
+    def retained_bytes(self):
+        """Complete ordinary capture holdings beside original native accounts."""
+        if self.closed:
+            return 0
+        from ..contracts.record_codec import metadata_bytes
+        return (1024 + (0 if self.image is None else len(self.image)) + self.output.retained_bytes
+            + (0 if self.source is None else self.source.unaccounted_bytes)
+            + metadata_bytes((self.candidate, self.inputs, self.runtime, self.staged, self.base,
+                              self.coverage, self.completion)))
+
+    def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
+        """Admit codecs beside this exact already held immutable capture."""
+        _check_deadline(self.deadline)
+        return function(*args, resident_bytes=self.bounds.max_resident_bytes,
+            retained=self.capture_bytes + retained + max(0, _frame_retained), **kwargs)
+
+    def persist(self):
+        """Persist one local manifest without querying a live business owner."""
+        if self.closed:
+            raise DataflowError('FENCED', 'Closed operator capture cannot persist')
+        _check_deadline(self.deadline)
+        states = {}
+        if self.image is not None:
+            states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
+                                                    media_type=IMAGE_MEDIA_TYPE))
+        raw = document(thaw_json(self.runtime), min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
+        states['runtime'] = asdict(self.store.put(iter((raw,)), max_bytes=len(raw), media_type=RUNTIME_MEDIA))
+        del raw
+        cursor = None
+        if self.source is not None:
+            cursor, building, ready = persist_source_state(self.source, store=self.store, bounds=self.bounds)
+            if building is not None or ready:
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk source requires its original chunk-state adapter')
+            cursor = dict(split_id=cursor.split_id, offset=thaw_json(cursor.offset),
+                next_sequence=cursor.next_sequence, end_of_input=cursor.end_of_input,
+                lease_ref=None if cursor.lease_ref is None else asdict(cursor.lease_ref),
+                pending_refs=[asdict(ref) for ref in cursor.pending_refs])
+        unit = self.candidate['unit']
+        delta = self.output.persist(store=self.store, partition_id=unit['partition_id'],
+            check_stop=lambda: _check_deadline(self.deadline), frame_call=self.frame_call)
+        outputs = merge_operator_output_deltas(self.staged, delta, unit_id=self.output.unit_id, bounds=self.bounds)
+        outputs = merge_operator_output_deltas(self.base, outputs, unit_id=self.output.unit_id, bounds=self.bounds)
+        if _coverage(outputs) != self.coverage:
+            raise DataflowError('FENCED', 'Saved output differs from its immutable captured positions')
+        raw = encode_operator_manifest(dict(schema=MANIFEST_SCHEMA, candidate=thaw_json(self.candidate),
+            inputs=thaw_json(self.inputs), outputs=thaw_json(outputs), state_refs=states,
+            source_cursor=cursor, completion=thaw_json(self.completion)), bounds=self.bounds)
+        _check_deadline(self.deadline)
+        return self.store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+
+    def close(self):
+        """Release captures only after their real writers/readers have exited."""
+        if self.closed:
+            return
+        self.output.close()
+        if self.source is not None:
+            self.source.close()
+        self.image = self.source = self.runtime = self.inputs = None
+        self.staged = self.base = self.coverage = self.completion = None
+        self.closed = True
+
+
+class OperatorSnapshot:
+    """Attach one unit's capture/persist/confirmation to its original owners.
+
+    ``store`` is the unscoped existing work writer. The unit and its spool have
+    already been admitted. ``metadata_bytes`` is a separate finite original
+    workspace for confirmed and one pending coverage description. Compilation
+    must include it beside the input-progress, output and shared Saver peaks.
+    """
+
+    def __init__(self, unit, *, store, workspace, runtime, metadata_bytes,
+                 image_bytes, image_workspace, source=None, previous=(), completion=lambda: None):
+        bounds = unit.slot.bounds
+        from ..sources.chunk_reader import SourceChunkReader
+        if isinstance(source, SourceChunkReader):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk source requires its original state adapter')
+        if (unit.slot.current is not None or unit.slot.on_confirm is not None
+                or unit.outputs.workspace is not workspace
+                or any(type(size) is not int or not 0 < size <= bounds.max_resident_bytes
+                       for size in (metadata_bytes, image_bytes, image_workspace))
+                or metadata_bytes < 4096
+                or (unit.slot.unit['scope_kind'] == 'source') != (source is not None)
+                or (unit.kernel is None) != (source is not None)):
+            raise DataflowError('FENCED', 'Operator snapshot requires its original unit, state adapter and workspace')
+        if not workspace.hold_queue(metadata_bytes):
+            raise DataflowError('CAPACITY_PENDING', 'Operator snapshot metadata awaits its original workspace', retryable=True)
+        self.workspace, self.metadata_bytes = workspace, metadata_bytes
+        self.unit, self.store, self.runtime = unit, store, runtime
+        self.bounds, self.source = bounds, source
+        self.image_bytes, self.image_workspace = image_bytes, image_workspace
+        self.completion = completion
+        self.pending = None
+        self.closed = False
+        try:
+            previous = decode_operator_outputs(previous, unit_id=unit.slot.unit_id, bounds=bounds)
+            self.previous = _coverage(previous)
+            self._admit_metadata(self.previous)
+        except BaseException:
+            workspace.release_queue(metadata_bytes)
+            raise
+        unit.slot.capture, unit.slot.accept_capture = self.capture, self.accept_capture
+        unit.slot.persist = self.persist
+        unit.slot.close_capture = lambda handle: handle.close()
+        unit.slot.on_confirm = self.confirm
+
+    def _admit_metadata(self, value):
+        from ..contracts.control_memory import json_memory
+        if 4096 + 6 * json_memory(value, maximum=self.metadata_bytes) > self.metadata_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator coverage exceeds its original metadata workspace')
+
+    def capture(self, candidate):
+        """Freeze only this unit while its slot holds the local mutation lock."""
+        unit, bounds = self.unit, self.bounds
+        candidate = decode_operator_candidate(candidate, bounds=bounds)
+        if (self.closed or self.pending is not None or candidate['unit'] != unit.slot.unit or not unit.safe()):
+            raise DataflowError('FENCED', 'Operator capture lacks its original safe unit')
+        inputs = unit.capture_inputs()
+        runtime = decode_operator_runtime(self.runtime(), bounds=bounds)
+        if runtime['output_positions'] != unit.outputs.next_positions:
+            raise DataflowError('FENCED', 'Runtime counters differ from the original output owner')
+        image = None
+        if unit.kernel is not None:
+            image = unit.kernel.snapshot(capture_bytes=self.image_bytes, capture_workspace=self.image_workspace,
+                capture_admit=lambda size: admit_workspace(size, bounds))
+        source = output = None
+        try:
+            output = unit.outputs.capture()
+            staged = () if unit.slot.output_saver is None else unit.slot.output_saver.outputs
+            live = {}
+            for _, ordinal, _, routes in output.rows:
+                for stream_id in routes:
+                    live.setdefault(stream_id, []).append([ordinal, ordinal + 1])
+            live = [dict(stream=output.streams[key], coverage=merge_operator_ranges(value, bounds=bounds), segments=[])
+                    for key, value in sorted(live.items())]
+            coverage = merge_operator_output_deltas(self.previous, _coverage(staged), unit_id=unit.slot.unit_id, bounds=bounds)
+            coverage = merge_operator_output_deltas(coverage, live, unit_id=unit.slot.unit_id, bounds=bounds)
+            self._admit_metadata((self.previous, coverage))
+            completion = decode_operator_completion(self.completion(), bounds=bounds)
+            if unit.slot.final != (completion is not None) or runtime['finished'] != unit.slot.final:
+                raise DataflowError('FENCED', 'Unit completion lacks its original runtime/evidence agreement')
+            store = self.store.scoped(None, bounds=bounds,
+                operator_candidate_id=operator_candidate_id(candidate, bounds=bounds))
+            if self.source is not None:
+                source = capture_source_state(self.source, bounds=bounds)
+            return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
+                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0)
+        except BaseException:
+            if output is not None:
+                output.close()
+            if source is not None:
+                source.close()
+            raise
+
+    def accept_capture(self, handle):
+        """Transfer original output roots after the controller admits capture."""
+        self.unit.outputs.accept(handle.output)
+        if self.unit.slot.output_saver is not None:
+            self.unit.slot.output_saver.accept_checkpoint(handle.staged)
+        self.pending = operator_candidate_id(handle.candidate, bounds=self.bounds), handle.coverage
+
+    def persist(self, handle, *, candidate, deadline):
+        """Run only immutable persistence in the existing physical Saver."""
+        if handle.candidate != candidate:
+            raise DataflowError('FENCED', 'Operator persistence changed its original capture')
+        handle.deadline = deadline
+        return handle.persist()
+
+    def confirm(self, candidate, reference):
+        """Advance local coverage only after the original 13/15 confirmation."""
+        key = operator_candidate_id(candidate, bounds=self.bounds)
+        if self.pending is None or self.pending[0] != key:
+            raise DataflowError('FENCED', 'Operator coverage receipt has another candidate')
+        self.previous = self.pending[1]
+        self.pending = None
+
+    def close(self):
+        """Drop metadata after the original controller/Saver has really stopped."""
+        if not self.closed:
+            self.previous = self.pending = None
+            self.workspace.release_queue(self.metadata_bytes)
+            self.closed = True

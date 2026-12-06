@@ -36,10 +36,10 @@ class WireLoopback:
 
 
 @contextmanager
-def worker_store(tmp_path):
+def worker_store(tmp_path, *, kind='transform'):
     with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         ledger, members = participants(execution)
-        candidate, work = members['transform']
+        candidate, work = members[kind]
         service = execution._services.journal_service
         lease = service._leases[candidate['origin']['allocation_id']]
         stages = tuple(stage for stage in execution._physical.stages if stage.stage_id == work.stage_id)

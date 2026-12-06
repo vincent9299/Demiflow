@@ -236,9 +236,18 @@ class FrozenOperatorOutputs:
         self.owner, self.generation, self.rows = owner, generation, rows
         self.streams = MappingProxyType({key: MappingProxyType(value) for key, value in streams.items()})
         self.unit_id, self.bounds = owner.unit_id, owner.bounds
+        self.descriptor_bytes = owner.metadata + 128 + 16 * len(rows)
         self.holding = self.writer = None
         self.accepted = self.closed = False
         self.saved = None
+
+    @property
+    def retained_bytes(self):
+        """Ordinary immutable capture roots; native parents use the shared meter."""
+        if self.closed:
+            return 0
+        holding = self.holding if self.accepted else self.owner.holding
+        return holding.physical_size + self.descriptor_bytes
 
     def persist(self, *, store, partition_id, check_stop, frame_call, assignment=None):
         """Write new segments in the original saver; return only saved facts."""

@@ -45,7 +45,7 @@ class OperatorCheckpointSlot:
 
     def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
                  capture_bytes, confirmed_version=0, issued_version=None, accept_capture=None,
-                 output_saver=None):
+                 output_saver=None, on_confirm=None):
         self.unit = decode_operator_unit(unit, bounds=bounds)
         self.unit_id = operator_unit_id(self.unit, bounds=bounds)
         self.bounds, self.origin = bounds, dict(origin)
@@ -56,6 +56,7 @@ class OperatorCheckpointSlot:
         self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
         self.accept_capture = accept_capture
         self.output_saver = output_saver
+        self.on_confirm = on_confirm
         if issued_version is None:
             issued_version = confirmed_version
         if type(issued_version) is not int or not confirmed_version <= issued_version < 2**63:
@@ -169,6 +170,9 @@ class OperatorCheckpoints:
                         try:
                             self.workspace.claim('save', slot.capture_bytes)
                             task.handle = owner.capture(candidate)
+                            actual = getattr(task.handle, 'retained_bytes', None)
+                            if actual is not None and (type(actual) is not int or not 0 <= actual <= slot.capture_bytes):
+                                raise DataflowError('BUDGET_EXCEEDED', 'Operator capture exceeds its sealed holding proof')
                             self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
                         except BaseException as error:
                             from .snapshot import _clear_error_stacks
@@ -343,6 +347,12 @@ class OperatorCheckpoints:
                 raise DataflowError('FENCED', 'Confirmation has no original local candidate')
             if (task.candidate != candidate or task.state != 'saved' or task.handle is not None):
                 raise DataflowError('FENCED', 'Confirmation precedes original save exit or changed its binding')
+            if slot.on_confirm is not None:
+                try:
+                    slot.on_confirm(candidate, task.result)
+                except BaseException:
+                    slot.failed = True
+                    raise
             slot.version = candidate['version']
             slot.last_confirmed = candidate
             slot.current = None

@@ -303,6 +303,22 @@ def _output(value, budget, unit_id):
     return value
 
 
+def _completion(value, budget):
+    if value is not None:
+        _fields(value, ('reason', 'evidence_refs'))
+        if value['reason'] not in ('input_exhausted', 'demand_satisfied'):
+            _fail('unknown local completion reason')
+        value['evidence_refs'] = [_ref(ref) for ref in budget.items(value['evidence_refs'])]
+    return value
+
+
+def decode_operator_completion(value, *, bounds):
+    """Detach bounded local completion evidence before handing it to a Saver."""
+    budget = _Budget(bounds)
+    value = _completion(budget.copy(value), budget)
+    return _freeze(value)
+
+
 def decode_operator_manifest(value, *, bounds):
     """Validate one immutable local boundary, not its domain or durability proof.
 
@@ -339,12 +355,8 @@ def decode_operator_manifest(value, *, bounds):
         value['source_cursor'] = cursor
     elif value['source_cursor'] is not None:
         _fail('only a source unit may supply a source cursor')
-    completion = value['completion']
+    completion = _completion(value['completion'], budget)
     if completion is not None:
-        _fields(completion, ('reason', 'evidence_refs'))
-        if completion['reason'] not in ('input_exhausted', 'demand_satisfied'):
-            _fail('unknown local completion reason')
-        completion['evidence_refs'] = [_ref(ref) for ref in budget.items(completion['evidence_refs'])]
         if any(item['pending'] for item in value['inputs']):
             _fail('completed unit cannot retain an unfinished input')
     budget.raw(value)

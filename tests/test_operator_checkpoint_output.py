@@ -69,6 +69,7 @@ def test_post_transfer_submit_failure_cannot_resume_with_missing_output(monkeypa
     live = buffer(units.bounds)
     live.append(make_record(0, {'x': 1}, units.bounds), streams=[stream('p0')])
     local = slot('local', capture=lambda _: live.capture(), close=lambda value: value.close())
+    local.capture_bytes = 16 << 10
     local.accept_capture = live.accept
     units.add(local)
     with local.mutation():

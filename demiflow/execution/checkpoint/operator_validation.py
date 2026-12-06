@@ -21,6 +21,10 @@ def validate_saved_operator_manifest(reference, *, store, bounds):
     if reference.media_type != MANIFEST_MEDIA:
         raise DataflowError('INVALID_CONTRACT', 'Local confirmation requires its typed manifest')
     value = decode_operator_manifest(read_document(reference, store, bounds), bounds=bounds)
+    runtime = _runtime(value, store=store, bounds=bounds)
+    if runtime is not None:
+        from ..contracts.operator_runtime import validate_operator_runtime_head
+        validate_operator_runtime_head(runtime, value, bounds=bounds)
     # Keep only the current segment's bounded position map live. Multiple
     # routes may share a segment body; their selections stay independently exact.
     for output in value['outputs']:
@@ -44,3 +48,25 @@ def validate_saved_operator_manifest(reference, *, store, bounds):
             if count != len(segment['positions']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
     return value
+
+
+def _runtime(manifest, *, store, bounds):
+    from ..contracts.operator_runtime import MEDIA, decode_operator_runtime
+    raw = manifest['state_refs'].get('runtime')
+    if raw is None:
+        return None
+    reference = ArtifactRef(**raw)
+    if reference.media_type != MEDIA:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Operator runtime state requires its original typed carrier')
+    return decode_operator_runtime(read_document(reference, store, bounds), bounds=bounds)
+
+
+def validate_saved_operator_runtime_transition(previous, current, *, store, bounds):
+    """Read original immutable runner states outside the confirmation transaction."""
+    from ..contracts.operator_runtime import validate_operator_runtime_head
+    old = None if previous is None else _runtime(previous, store=store, bounds=bounds)
+    new = _runtime(current, store=store, bounds=bounds)
+    if previous is not None and (old is None) != (new is None):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Operator runtime protocol changed between local versions')
+    if new is not None:
+        validate_operator_runtime_head(new, current, bounds=bounds, previous=old)
