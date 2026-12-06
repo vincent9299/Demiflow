@@ -8,7 +8,8 @@ from types import MappingProxyType
 
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
-    decode_operator_output, operator_segment_id, operator_stream_id,
+    decode_operator_output, decode_operator_outputs, merge_operator_ranges,
+    operator_candidate_id, operator_segment_id, operator_stream_id,
 )
 from ..contracts.record_codec import admit_workspace, metadata_bytes
 from ..kernels.operator import _SpoolHolding
@@ -41,6 +42,7 @@ class OperatorOutputBuffer:
         self.holding = _SpoolHolding(bounds, workspace)
         self.metadata = 256
         self.generation = 0
+        self.needs_save = False
         self.closed = False
 
     @property
@@ -53,6 +55,7 @@ class OperatorOutputBuffer:
         if self.closed:
             raise DataflowError('FENCED', 'Operator output owner is closed')
         if len(self.rows) >= self.max_rows:
+            self.needs_save = True
             raise DataflowError('CAPACITY_PENDING', 'Operator output awaits its independent save', retryable=True)
         if not isinstance(streams, (tuple, list)) or not 1 <= len(streams) <= self.bounds.max_edges:
             raise DataflowError('INVALID_CONTRACT', 'Output requires its bounded complete route selection')
@@ -75,6 +78,7 @@ class OperatorOutputBuffer:
         metadata = self.metadata + 256 + 96 * len(detached) + metadata_bytes(new_streams)
         size, update = self.holding.prepare(record)
         if size + metadata > self.memory_bytes:
+            self.needs_save = bool(self.rows)
             code = 'CAPACITY_PENDING' if self.rows else 'BUDGET_EXCEEDED'
             raise DataflowError(code, 'Original output exceeds its remaining independent save window',
                                 retryable=bool(self.rows))
@@ -86,6 +90,7 @@ class OperatorOutputBuffer:
         self.metadata = metadata
         self.next_positions[port] = position + 1
         self.generation += 1
+        self.needs_save = len(self.rows) >= self.max_rows
         return position
 
     def capture(self):
@@ -106,6 +111,7 @@ class OperatorOutputBuffer:
         frozen.accepted = True
         self.holding = replacement
         self.rows, self.streams, self.metadata = [], {}, 256
+        self.needs_save = False
         self.generation += 1
         frozen.owner = None
 
@@ -114,8 +120,112 @@ class OperatorOutputBuffer:
         if not self.closed:
             self.rows.clear()
             self.holding.clear()
+            self.holding = None
             self.streams.clear()
             self.metadata = 0
+            self.closed = True
+
+
+def merge_operator_output_deltas(previous, delta, *, unit_id, bounds):
+    """Combine only new saved segments; preserve exact per-route selections.
+
+    The complete metadata is bounded by the original manifest contract. A
+    fragmented oversized candidate fails explicitly; it cannot become an
+    unbounded in-memory list or be silently reduced to its largest ordinal.
+    """
+    old = decode_operator_outputs(previous, unit_id=unit_id, bounds=bounds)
+    new = decode_operator_outputs(delta, unit_id=unit_id, bounds=bounds)
+    if len(old) + len(new) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Saved output deltas exceed their original metadata bound')
+    by_stream = {operator_stream_id(value['stream']): value for value in old}
+    for value in new:
+        key = operator_stream_id(value['stream'])
+        prior = by_stream.get(key)
+        if prior is None:
+            by_stream[key] = value
+            continue
+        if len(prior['segments']) + len(value['segments']) > bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Saved segments exceed their original candidate bound')
+        by_stream[key] = dict(stream=value['stream'],
+            coverage=merge_operator_ranges((*prior['coverage'], *value['coverage']), bounds=bounds),
+            segments=sorted((*prior['segments'], *value['segments']), key=lambda part: part['segment_id']))
+    return decode_operator_outputs([by_stream[key] for key in sorted(by_stream)], unit_id=unit_id, bounds=bounds)
+
+
+class OperatorOutputSpool:
+    """Stage full output windows before a long input reaches a safe state point.
+
+    This uses the same registered candidate and physical Saver as the final
+    state save. Staged deltas are original durable material, never a confirmed
+    head. ``save`` only writes the supplied frozen delta and returns descriptors;
+    it must use that candidate's existing staging purpose and original deadline.
+    """
+
+    def __init__(self, buffer, *, save, metadata_bytes):
+        if (buffer.workspace is None or type(metadata_bytes) is not int
+                or not 4096 <= metadata_bytes <= buffer.bounds.max_resident_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Output spool requires its original fixed metadata workspace')
+        if not buffer.workspace.hold_queue(metadata_bytes):
+            raise DataflowError('CAPACITY_PENDING', 'Original output-spool metadata workspace is occupied', retryable=True)
+        self.buffer, self.save = buffer, save
+        self.metadata_bytes = metadata_bytes
+        self.closed = False
+        self.outputs = ()
+        self.candidate_id = None
+
+    def ready(self):
+        """Whether an actual finite output window needs asynchronous drainage."""
+        return not self.closed and self.buffer.needs_save and bool(self.buffer.rows)
+
+    def capture(self, candidate):
+        """Freeze only output roots; do not inspect a live input or kernel."""
+        key = operator_candidate_id(candidate, bounds=self.buffer.bounds)
+        if self.closed or self.candidate_id not in (None, key):
+            raise DataflowError('FENCED', 'Output spool changed its original pending candidate')
+        self.candidate_id = key
+        return self.buffer.capture()
+
+    def accept_capture(self, frozen):
+        """Transfer the admitted full window to the same existing Saver."""
+        self.buffer.accept(frozen)
+
+    def persist(self, frozen, *, candidate, deadline):
+        """Write immutable deltas without capturing or calling the live kernel."""
+        return self.save(frozen, candidate=candidate, deadline=deadline)
+
+    def close_capture(self, frozen):
+        """Release original output holders only after their physical write exits."""
+        frozen.close()
+
+    def saved(self, delta, *, candidate):
+        """Adopt bounded descriptors after physical save exit; advance no head."""
+        if self.closed or operator_candidate_id(candidate, bounds=self.buffer.bounds) != self.candidate_id:
+            raise DataflowError('FENCED', 'Saved output spool has another original candidate')
+        from ..contracts.control_memory import json_memory
+        peak = 4096 + 6 * json_memory((self.outputs, delta), maximum=self.metadata_bytes)
+        if peak > self.metadata_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'Saved output descriptors exceed their admitted original workspace')
+        self.outputs = merge_operator_output_deltas(self.outputs, delta,
+            unit_id=self.buffer.unit_id, bounds=self.buffer.bounds)
+
+    def accept_checkpoint(self, captured):
+        """Move exact staged descriptors into an already admitted final capture.
+
+        09 includes the current ``outputs`` tuple in its immutable capture,
+        then calls this under the same unit lock after capture admission. New
+        output ownership may begin only with a subsequently registered candidate.
+        """
+        if self.closed or captured is not self.outputs:
+            raise DataflowError('FENCED', 'Final checkpoint did not capture the original output spool')
+        self.outputs = ()
+        self.candidate_id = None
+
+    def close(self):
+        """Release metadata after 09 has joined the Saver and stopped capture."""
+        if not self.closed:
+            self.outputs = ()
+            self.buffer.workspace.release_queue(self.metadata_bytes)
+            self.candidate_id = None
             self.closed = True
 
 

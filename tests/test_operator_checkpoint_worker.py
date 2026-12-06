@@ -15,20 +15,20 @@ from test_operator_checkpoint_contract import unit
 from test_runtime_v3_x import make_bounds
 
 
-def controller(*, saved=None, size=65536, register=None):
+def controller(*, saved=None, size=65536, register=None, bounds=None):
     wake = threading.Event()
     workspace = FrameWorkspace(size, lambda *args: wake.set())
     saver = CheckpointSaver(wake.set)
     received = []
-    units = OperatorCheckpoints(saver=saver, workspace=workspace, bounds=make_bounds(),
+    units = OperatorCheckpoints(saver=saver, workspace=workspace, bounds=bounds or make_bounds(),
         deadline=time.monotonic()+30, saved=saved or (lambda *args: received.append(args)), wake=wake.set,
         register=register)
     return units, workspace, wake, received
 
 
-def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_version=0, issued_version=None):
+def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_version=0, issued_version=None, bounds=None):
     origin = dict(attempt=1, fence='fence', work_id='b'*64, allocation_id='allocation', boot_id='boot', assignment_epoch=1)
-    return OperatorCheckpointSlot(unit(name), bounds=make_bounds(), origin=origin,
+    return OperatorCheckpointSlot(unit(name), bounds=bounds or make_bounds(), origin=origin,
         capture=capture or (lambda candidate: SimpleNamespace(value=name)),
         persist=persist or (lambda handle, **kwargs: handle.value),
         close_capture=close or (lambda handle: None), safe=safe or (lambda: True), capture_bytes=1024,

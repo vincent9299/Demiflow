@@ -85,3 +85,73 @@ def test_post_transfer_submit_failure_cannot_resume_with_missing_output(monkeypa
         assert workspace.query() == workspace.limit
     finally:
         units.stop(deadline=units.deadline); live.close()
+
+
+def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tmp_path):
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
+    from demiflow.execution.worker.operator_output import OperatorOutputSpool, merge_operator_output_deltas
+    with prepared(tmp_path, data.range(9)) as (execution, _):
+        units, workspace, wake, received = controller(size=8 << 20, bounds=execution._bounds)
+        active, captured, invocations = [True], [], []
+        local = slot('expander', safe=lambda: not active[0], bounds=units.bounds)
+        local.capture_bytes = 64 << 10
+        unit_id = operator_unit_id(local.unit, bounds=units.bounds)
+        live = buffer(units.bounds, unit_id=unit_id, max_rows=2, workspace=workspace)
+        route = dict(stream('p0'), producer_unit_id=unit_id)
+        def save(delta, **kwargs):
+            return delta.persist(store=execution._store, partition_id='p0', check_stop=lambda: None,
+                frame_call=lambda fn, *a, **k: fn(*a, resident_bytes=units.bounds.max_resident_bytes, **k))
+        spool = OperatorOutputSpool(live, save=save, metadata_bytes=2 << 20)
+        local.output_saver = spool
+        def capture(candidate):
+            assert not active[0]
+            captured.append(candidate)
+            return SimpleNamespace(delta=live.capture(), staged=spool.outputs)
+        def accept(handle):
+            live.accept(handle.delta)
+            spool.accept_checkpoint(handle.staged)
+        local.capture, local.accept_capture = capture, accept
+        local.persist = lambda handle, **kwargs: merge_operator_output_deltas(
+            handle.staged, save(handle.delta, **kwargs), unit_id=unit_id, bounds=units.bounds)
+        local.close_capture = lambda handle: handle.delta.close()
+        units.add(local)
+        def expand():
+            invocations.append('original invocation')
+            for index in range(9):
+                yield make_record(77, {'original': index}, units.bounds)
+        iterator = expand()
+        try:
+            for record in iterator:
+                with local.mutation():
+                    live.append(record, streams=[route])
+                if live.needs_save:
+                    assert units.schedule()
+                    receive(units, wake)
+                    assert not live.rows and not received and not captured
+                    assert local.current.state == 'admitted'
+                    assert local.current.candidate['version'] == 1
+                    assert workspace.query() == workspace.limit - spool.metadata_bytes and not units.saver.busy
+            active[0] = False
+            local.complete()
+            assert units.schedule()
+            receive(units, wake)
+            assert len(captured) == len(received) == len(invocations) == 1
+            candidate, outputs = received[0]
+            emitted, = outputs
+            assert emitted['coverage'] == ((0, 9),) and len(emitted['segments']) == 5
+            actual = []
+            for segment in emitted['segments']:
+                actual.extend(OperatorReplay(segment, stream=emitted['stream'], represented=[],
+                    store=execution._store, bounds=units.bounds))
+            actual.sort(key=lambda pair: pair[1])
+            assert [(record.inline['original'], ordinal) for record, ordinal in actual] == [(i, i) for i in range(9)]
+            assert {record.sequence for record, _ in actual} == {77}
+            units.confirm(candidate)
+            assert local.version == 1 and local.current is None and not spool.outputs
+        finally:
+            iterator.close()
+            units.stop(deadline=units.deadline)
+            spool.close()
+            live.close()
+            assert workspace.query() == workspace.limit

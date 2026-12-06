@@ -30,6 +30,8 @@ class _Save:
     state: str = 'capturing'
     notified: bool = False
     admission_sent: bool = False
+    saving_owner: object = None
+    output_only: bool = False
 
 
 class OperatorCheckpointSlot:
@@ -42,7 +44,8 @@ class OperatorCheckpointSlot:
     """
 
     def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
-                 capture_bytes, confirmed_version=0, issued_version=None, accept_capture=None):
+                 capture_bytes, confirmed_version=0, issued_version=None, accept_capture=None,
+                 output_saver=None):
         self.unit = decode_operator_unit(unit, bounds=bounds)
         self.unit_id = operator_unit_id(self.unit, bounds=bounds)
         self.bounds, self.origin = bounds, dict(origin)
@@ -52,6 +55,7 @@ class OperatorCheckpointSlot:
         self.capture_bytes = capture_bytes
         self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
         self.accept_capture = accept_capture
+        self.output_saver = output_saver
         if issued_version is None:
             issued_version = confirmed_version
         if type(issued_version) is not int or not confirmed_version <= issued_version < 2**63:
@@ -143,14 +147,19 @@ class OperatorCheckpoints:
             if not slot.lock.acquire(blocking=False):
                 continue
             try:
-                if (not slot.dirty or slot.failed or slot.mutating or not slot.safe()
+                if (not slot.dirty or slot.failed or slot.mutating
                         or slot.current is not None and slot.current.state != 'admitted'):
+                    continue
+                output_only = not slot.safe()
+                if output_only and (slot.output_saver is None or not slot.output_saver.ready()):
                     continue
                 task = slot.current
                 if task is None:
                     task = self._new_candidate(slot)
                 candidate, candidate_id = task.candidate, task.candidate_id
                 task.generation = slot.generation
+                owner = task.saving_owner = slot.output_saver if output_only else slot
+                task.output_only = output_only
                 transferred = False
                 try:
                     # Snapshot uses the saver workspace while its physical I/O
@@ -159,7 +168,7 @@ class OperatorCheckpoints:
                             retained_roots=lambda: task.handle is not None):
                         try:
                             self.workspace.claim('save', slot.capture_bytes)
-                            task.handle = slot.capture(candidate)
+                            task.handle = owner.capture(candidate)
                             self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
                         except BaseException as error:
                             from .snapshot import _clear_error_stacks
@@ -168,12 +177,12 @@ class OperatorCheckpoints:
                     # Immutable capture ownership is now explicit. No physical
                     # writer exists yet; the capture's transient codec exited.
                     self.workspace.release_save_roots(candidate_id)
-                    if slot.accept_capture is not None:
+                    if owner.accept_capture is not None:
                         # Only admitted immutable material may replace live
                         # delta ownership. Once transfer begins, a failure is
                         # fatal to this attempt, even if labelled capacity.
                         transferred = True
-                        slot.accept_capture(task.handle)
+                        owner.accept_capture(task.handle)
                     self.saver.submit(task, operation=self._persist)
                 except BaseException as error:
                     from .snapshot import _clear_error_stacks
@@ -182,7 +191,7 @@ class OperatorCheckpoints:
                     slot.failed |= not transient
                     if task.handle is not None:
                         try:
-                            slot.close_capture(task.handle)
+                            owner.close_capture(task.handle)
                         except BaseException:
                             slot.failed = True
                             raise
@@ -197,8 +206,9 @@ class OperatorCheckpoints:
                         continue
                     raise
                 slot.issued = candidate['version']
-                slot.dirty = False
-                task.state = 'saving'
+                if not output_only:
+                    slot.dirty = False
+                task.state = 'output_saving' if output_only else 'saving'
                 return True
             finally:
                 slot.lock.release()
@@ -252,7 +262,8 @@ class OperatorCheckpoints:
                 if candidate == slot.last_confirmed:
                     return
                 raise DataflowError('FENCED', 'Registration has no original local candidate')
-            if task.candidate != candidate or task.state not in ('registering', 'admitted', 'saving', 'saved'):
+            if task.candidate != candidate or task.state not in (
+                    'registering', 'admitted', 'saving', 'saved', 'output_saving', 'output_saved'):
                 raise DataflowError('FENCED', 'Registration differs from its original candidate')
             if task.state == 'registering':
                 task.state = 'admitted'
@@ -264,16 +275,17 @@ class OperatorCheckpoints:
             with self.workspace.save_scope(key=task.candidate_id,
                     retained_roots=lambda: task.handle is not None):
                 try:
-                    return task.slot.persist(task.handle, candidate=task.candidate, deadline=task.deadline)
+                    return task.saving_owner.persist(task.handle, candidate=task.candidate, deadline=task.deadline)
                 except BaseException as error:
                     _clear_error_stacks(error)
                     raise
         finally:
             # A failing close keeps handle/capture and its save workspace held.
             # Cleanup must retry after actual writer exit, never on a timer.
-            task.slot.close_capture(task.handle)
+            task.saving_owner.close_capture(task.handle)
             task.handle = None
-            self.workspace.release_capture(task.candidate_id)
+            if not task.output_only:
+                self.workspace.release_capture(task.candidate_id)
             self.workspace.release_save_roots(task.candidate_id)
 
     def poll(self):
@@ -284,12 +296,27 @@ class OperatorCheckpoints:
             if not isinstance(task, _Save) or task.slot.current is not task:
                 raise DataflowError('FENCED', 'Operator saver returned another capture owner')
             task.result, task.error = result, error
-            task.state = 'failed' if error is not None else 'saved'
+            task.state = 'failed' if error is not None else 'output_saved' if task.output_only else 'saved'
             if error is not None:
                 task.slot.failed = True
                 raise error
         for slot in self.slots.values():
             task = slot.current
+            if task is not None and task.state == 'output_saved':
+                # Only this control pump owns staged descriptors. This pure
+                # transfer does not touch the live buffer/kernel or acquire a
+                # business lock. Its fixed metadata hold replaces the saved
+                # result's capture hold before another unit uses the Saver.
+                try:
+                    task.saving_owner.saved(task.result, candidate=task.candidate)
+                    task.result = task.saving_owner = None
+                    self.workspace.release_capture(task.candidate_id)
+                    task.state = 'admitted'
+                    self.wake()
+                except BaseException:
+                    slot.failed = True
+                    raise
+                return True
             if task is not None and task.state == 'saved' and not task.notified:
                 try:
                     self.saved(task.candidate, task.result)
@@ -328,7 +355,10 @@ class OperatorCheckpoints:
         for slot in self.slots.values():
             task = slot.current
             if task is not None and task.handle is not None:
-                slot.close_capture(task.handle)
+                task.saving_owner.close_capture(task.handle)
                 task.handle = None
                 self.workspace.release_capture(task.candidate_id)
                 self.workspace.release_save_roots(task.candidate_id)
+            if task is not None and task.output_only:
+                task.result = None
+                self.workspace.release_capture(task.candidate_id)

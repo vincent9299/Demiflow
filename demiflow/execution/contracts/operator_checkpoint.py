@@ -361,6 +361,15 @@ def decode_operator_output(value, *, bounds):
     return _freeze(_output(value, budget, value['stream']['producer_unit_id']))
 
 
+def decode_operator_outputs(value, *, unit_id, bounds):
+    """Validate a complete bounded delta set, including shared fanout bodies."""
+    _digest(unit_id)
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    return _freeze(_ordered([_output(item, budget, unit_id) for item in budget.items(value)],
+                           lambda item: operator_stream_id(item['stream'])))
+
+
 def encode_operator_manifest(value, *, bounds):
     """Encode canonical local state after checking the complete value budget."""
     return _Budget(bounds).raw(thaw_json(decode_operator_manifest(value, bounds=bounds)))
