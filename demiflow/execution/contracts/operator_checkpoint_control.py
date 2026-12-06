@@ -16,6 +16,18 @@ CONTROL_SCHEMA = 'demiflow.operator_checkpoint_control.v1'
 CONTROL_KIND = 'operator_checkpoint'
 
 
+def operator_checkpoint_control_bound(*, work_wire_bytes):
+    """Bound one local candidate and its original RPC reconstruction copies.
+
+    The closed candidate/event/ref grammar has at most 192 value nodes and
+    16384 bytes beside the escaped original work string. Six copies include
+    local descriptors, mailbox validation and raw encoding workspaces.
+    """
+    from .completion_bounds import control_value_format_bound
+    _uint(work_wire_bytes, positive=True)
+    return control_value_format_bound(encoded_bytes=16384 + 6 * work_wire_bytes, nodes=192)
+
+
 def validate_operator_checkpoint_control(value, *, identity=None):
     """Check the closed envelope and its original work before dispatch.
 

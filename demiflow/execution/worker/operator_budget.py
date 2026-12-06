@@ -12,7 +12,7 @@ from ..contracts.operator_checkpoint import operator_input_progress_bound
 def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
-                         cursor_bytes=0, cursor_nodes=0):
+                         work_wire_bytes, cursor_bytes=0, cursor_nodes=0):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -26,10 +26,11 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     """
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
               output_ranges, output_segments, cursor_nodes)
-    sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes)
+    sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes)
     if (any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
+            or not 0 < work_wire_bytes <= bounds.max_control_bytes
             or image_bytes > bounds.max_state_bytes
             or bool(cursor_bytes) != bool(cursor_nodes)
             or bool(image_bytes) != bool(image_workspace_bytes)):
@@ -57,6 +58,16 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     metadata = control(8192 + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes,
         128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
         + 32 * output_segments + cursor_nodes)
+    # Candidate, slot and one asynchronous RPC coexist until confirmation.
+    # Registration embeds the original work wire as a JSON string; its worst
+    # escape expansion is six. The closed candidate/event/ref grammar adds
+    # <=192 value nodes. Existing mailbox capacity remains independently
+    # enforced; this hold covers the new local owners and codec copies too.
+    from ..contracts.operator_checkpoint_control import operator_checkpoint_control_bound
+    request = operator_checkpoint_control_bound(work_wire_bytes=work_wire_bytes)
+    if request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator request exceeds its original control format window')
+    control_bytes = 4096 + request.peak_bytes
     snapshot = 4096 + 2 * coverage.peak_bytes
     spool_bytes = 4096 + 2 * spool.peak_bytes
     # Fixed output route dictionaries coexist with per-row route selections.
@@ -66,6 +77,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     result = dict(input_streams=input_streams, input_ranges=input_ranges, pending_inputs=pending_inputs,
         output_streams=output_streams, output_rows=output_rows, output_ranges=output_ranges,
         output_segments=output_segments, progress_bytes=progress.peak_bytes,
+        work_wire_bytes=work_wire_bytes, control_bytes=control_bytes,
         output_bytes=output, snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
         image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
         capture_bytes=capture, save_bytes=save)
@@ -79,6 +91,6 @@ def operator_stage_memory(units):
     if type(units) not in (tuple, list) or len(units) > 65536:
         raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
     return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes']
-        + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] for value in units),
+        + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] + value['control_bytes'] for value in units),
         capture_bytes=max((value['capture_bytes'] for value in units), default=0),
         save_bytes=max((max(value['save_bytes'], value['image_workspace_bytes']) for value in units), default=0))

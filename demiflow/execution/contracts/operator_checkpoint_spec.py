@@ -11,6 +11,7 @@ UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
     'progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
     'image_bytes', 'image_workspace_bytes', 'capture_bytes', 'save_bytes',
+    'work_wire_bytes', 'control_bytes',
 )
 
 
@@ -57,8 +58,14 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit exceeds its original finite envelope')
         if (limits['image_bytes'] > bounds.max_state_bytes or not limits['output_rows']
                 or limits['capture_bytes'] < limits['image_bytes'] + limits['output_bytes']
+                or not 0 < limits['work_wire_bytes'] <= bounds.max_control_bytes or limits['control_bytes'] < 4096
                 or limits['snapshot_metadata_bytes'] < 4096 or limits['spool_metadata_bytes'] < 4096):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits simultaneous capture or metadata')
+        from .operator_checkpoint_control import operator_checkpoint_control_bound
+        request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'])
+        if (request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
+                or limits['control_bytes'] < 4096 + request.peak_bytes):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits its original asynchronous control owners')
         if ((unit['state_adapter'] == 'kernel') != bool(limits['image_bytes'])
                 or bool(limits['image_bytes']) != bool(limits['image_workspace_bytes'])
                 or unit['state_adapter'] == 'source' and any(limits[name] for name in
@@ -66,7 +73,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             raise DataflowError('INVALID_CONTRACT', 'Operator state and input limits differ from their original adapter')
         stage = expected.setdefault(unit['stage_id'], dict(resident_bytes=0, capture_bytes=0, save_bytes=0))
         stage['resident_bytes'] += (limits['progress_bytes'] + limits['output_bytes']
-            + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'])
+            + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'] + limits['control_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
         stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
     if type(value['stages']) is not dict or value['stages'] != expected:
