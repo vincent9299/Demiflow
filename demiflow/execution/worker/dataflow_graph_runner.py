@@ -288,6 +288,100 @@ class _GraphContinuation(SuspendedRecords):
         self.closed = True
 
 
+class _OperatorGraphContinuation(_GraphContinuation):
+    """Advance original kernel iterators with bounded local edge handoffs.
+
+    A producer reaches its own next safe point before a queued slow consumer
+    starts. Expansion backpressures through the same bounded graph; no extra
+    business thread, kernel instance or serialized Record is introduced.
+    """
+    def __init__(self, runner, record, *, rows_per_edge):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        edge_count = sum(edge.consumer in runner.e._node_specs
+                         for edges in runner._outgoing.values() for edge in edges)
+        if (type(rows_per_edge) is not int or rows_per_edge < 1
+                or edge_count * rows_per_edge > runner.bounds.max_pending_events):
+            raise DataflowError('BUDGET_EXCEEDED', 'Fused handoff exceeds its original finite slots')
+        self._handoff_bytes = 512 * (1 + len(runner._outgoing) + edge_count)
+        runner._frame_call(admit_workspace, 4096 + self._handoff_bytes, runner.bounds)
+        super().__init__(runner, record)
+        from demiflow.execution.exchange.operator_handoff import LocalOperatorHandoff
+        self.edges = {occ: tuple(edge.edge_id for edge in edges if edge.consumer in runner.e._node_specs)
+                      for occ, edges in runner._outgoing.items()}
+        self.handoff = LocalOperatorHandoff(tuple(edge for edges in self.edges.values() for edge in edges),
+                                            bounds=runner.bounds, rows_per_edge=rows_per_edge)
+        self.tasks, self.executing, self.deferred_eoi = [], set(), []
+
+    def enqueue(self, edge, record):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        self.runner._frame_call(admit_workspace, 4096 + 512, self.runner.bounds)
+        frame = self.retain(edge.consumer, record, self.runner.e._kernels.get((edge.consumer, self.runner.partition)))
+        try:
+            self.handoff.offer(edge.edge_id, frame)
+        except BaseException:
+            frame.close()
+            self.frames.remove(frame)
+            raise
+        iterator = self.runner._push_node_steps(edge.consumer, edge.input_port, record, self, frame=frame)
+        self.tasks.append([edge.consumer, iterator, edge.edge_id, frame, False])
+
+    def begin(self, initial, occurrence):
+        """Own the initial iterator before any of its business code can run."""
+        task = [occurrence, initial, None, None, True]
+        self.tasks.insert(0, task)
+        self.executing.add(occurrence)
+        return self.steps()
+
+    def steps(self):
+        """Give each original iterator bounded turns without recursive pushes."""
+        while self.tasks:
+            selected = next((item for item in self.tasks
+                if (item[4] or item[0] not in self.executing)
+                and self.handoff.can_publish(edge for edge in self.edges.get(item[0], ())
+                                              if edge not in self.runner._closed_outputs)), None)
+            if selected is None:
+                raise DataflowError('CAPACITY_PENDING', 'Local graph has no admitted downstream handoff', retryable=True)
+            if not selected[4]:
+                self.handoff.claim(selected[2], selected[3])
+                selected[4] = True
+                self.executing.add(selected[0])
+            try:
+                count = next(selected[1])
+            except StopIteration:
+                self.tasks.remove(selected)
+                self.executing.remove(selected[0])
+            else:
+                yield count
+
+    def retained_bytes(self, codec_args=()):
+        if self.closed:
+            return 0
+        return (super().retained_bytes(codec_args) + self._handoff_bytes + 512 * len(self.tasks)
+                + 128 * len(self.deferred_eoi))
+
+    def close(self):
+        if self.closed:
+            return
+        failures = []
+        for task in tuple(reversed(self.tasks)):
+            try:
+                self.context.run(task[1].close)
+            except BaseException as error:
+                failures.append(error)
+            else:
+                self.tasks.remove(task)
+        try:
+            self.handoff.close(lambda frame: self.context.run(frame.close))
+        except BaseException as error:
+            failures.append(error)
+        if failures:
+            if len(failures) == 1:
+                raise failures[0]
+            raise BaseExceptionGroup('Original local graph iterators remain owned', failures)
+        super().close()
+        self.executing.clear()
+
+
 class _KernelContinuation(SuspendedRecords):
     """One original poll/finish iterator, context and reservation until exit."""
     def __init__(self, runner, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
@@ -2720,15 +2814,18 @@ class WorkerGraphRunner:
             self._dirty_metrics.discard(occ)
         self._metrics_at = time.monotonic()
 
-    def _graph_steps(self, record, iterator_factory):
+    def _graph_steps(self, record, iterator_factory, *, occurrence=None):
         if getattr(self, '_active_graph', None) is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original graph call stack is still active')
         from demiflow.execution.contracts.record_codec import admit_workspace
         self._frame_call(admit_workspace, 4096, self.bounds)
-        owner = self._active_graph = _GraphContinuation(self, record)
+        handoff_rows = getattr(self, '_operator_handoff_rows', None)
+        owner = self._active_graph = (_GraphContinuation(self, record) if handoff_rows is None else
+            _OperatorGraphContinuation(self, record, rows_per_edge=handoff_rows))
         primary = None
         try:
-            owner.iterator = iterator_factory(owner)
+            initial = iterator_factory(owner)
+            owner.iterator = initial if handoff_rows is None else owner.begin(initial, occurrence)
             while True:
                 self.services.check_stop()
                 try:
@@ -2748,13 +2845,17 @@ class WorkerGraphRunner:
                 primary.add_note(f'Original graph call cleanup remains pending: {cleanup!r}')
             else:
                 self._active_graph = None
+                if primary is None and handoff_rows is not None:
+                    for edge_id, partition in owner.deferred_eoi:
+                        self._edge_eoi(edge_id, partition)
 
     def _output(self, occurrence, record):
         for _ in self._output_steps(occurrence, record):
             pass
 
     def _output_steps(self, occurrence, record):
-        yield from self._graph_steps(record, lambda owner: self._route_output_steps(occurrence, record, owner))
+        yield from self._graph_steps(record, lambda owner: self._route_output_steps(occurrence, record, owner),
+                                    occurrence=occurrence)
 
     def _route_output_steps(self, occurrence, record, owner):
         if (self._direct_collection is not None
@@ -2784,7 +2885,10 @@ class WorkerGraphRunner:
                 if edge.edge_id in self._closed_outputs:
                     continue
                 if edge.consumer in self.e._node_specs:
-                    yield from self._push_node_steps(edge.consumer, edge.input_port, record, owner)
+                    if isinstance(owner, _OperatorGraphContinuation):
+                        owner.enqueue(edge, record)
+                    else:
+                        yield from self._push_node_steps(edge.consumer, edge.input_port, record, owner)
                     continue
                 spec = self._exchange[edge.edge_id]
                 if self._work_binding is not None and self._work_binding[0].chunk is not None:
@@ -4190,7 +4294,7 @@ class WorkerGraphRunner:
         self._push_node(occ, port, record)
 
     def _push_steps(self, occ, port, record):
-        yield from self._graph_steps(record, lambda owner: self._push_node_steps(occ, port, record, owner))
+        yield from self._graph_steps(record, lambda owner: self._push_node_steps(occ, port, record, owner), occurrence=occ)
 
     def _note_input(self, occurrence, count):
         if self._track_input_progress:
@@ -4200,11 +4304,14 @@ class WorkerGraphRunner:
         for _ in self._push_steps(occ, port, record):
             pass
 
-    def _push_node_steps(self, occ, port, record, owner):
+    def _push_node_steps(self, occ, port, record, owner, *, frame=None):
         if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
+            if frame is not None:
+                frame.close()
+                owner.frames.remove(frame)
             return
         kernel = self.e._kernels.get((occ, self.partition))
-        frame = owner.retain(occ, record, kernel)
+        frame = frame if frame is not None else owner.retain(occ, record, kernel)
         self._note_input(occ, 1)
         self._dirty_metrics.add(occ)
         if (self._track_input_progress and self._observation_rows and self.e._node_specs[occ].kind == 'transform'
@@ -4725,7 +4832,12 @@ class WorkerGraphRunner:
                 if edge.edge_id in self._closed_outputs:
                     continue
                 if edge.consumer in self.e._node_specs:
-                    self._edge_eoi(edge.edge_id, self.partition)
+                    if isinstance(graph, _OperatorGraphContinuation):
+                        notice = (edge.edge_id, self.partition)
+                        if notice not in graph.deferred_eoi:
+                            graph.deferred_eoi.append(notice)
+                    else:
+                        self._edge_eoi(edge.edge_id, self.partition)
                 elif self._exchange[edge.edge_id].mode == 'finite_sealed':
                     self._seal_finite_producer(self._exchange[edge.edge_id])
                 else:
