@@ -28,22 +28,49 @@ def state(*, rows=4, size=40, mode='hard', headroom=0, attempt=1, recovery_pendi
         bounds=bounds(max_nodes=64, max_partitions=8, max_pending_events=32, **limits))
 
 
-def assigned(authority, action='action', *, source=True):
+def assigned(authority, action='action', *, source=True, independent=False):
     occurrence = sha(action + '-source')
     node = make('GraphNode', occurrence_id=occurrence, kind='source' if source else 'transform',
                 kernel=make('KernelSpec', kind='source' if source else 'map', configuration={}))
     graph = make('DataflowGraph', action_id=action, dag_id=sha(action), nodes=(node,), edges=(),
                  sources=(occurrence,) if source else ())
-    stage = make('StageSpec', stage_id='stage', occurrences=(occurrence,), partitions=('p0', 'p1'),
+    stage = make('StageSpec', stage_id='stage', occurrences=(occurrence,),
+                 partitions=('p0',) if independent else ('p0', 'p1'),
                  replica_min=1, replica_target=1, replica_max=1, resident_bytes=1024, output_bytes=1024)
     physical = make('PhysicalDataflow', dag_id=graph.dag_id, stages=(stage,), bounds=authority._bounds)
+    if independent:
+        from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
+        from demiflow.execution.worker.operator_budget import operator_unit_memory, operator_stage_memory
+        window = operator_unit_memory(bounds=authority._bounds, input_streams=0, input_ranges=0,
+            pending_inputs=0, output_streams=0, output_rows=1, output_ranges=1, output_segments=1,
+            row_bytes=1024, row_codec_bytes=4096, image_bytes=0, image_workspace_bytes=0,
+            work_wire_bytes=1024, source_window=True)
+        splits = tuple(make('SourceSplit', split_id=sha(action + str(i)), source_id=occurrence) for i in range(2))
+        # Provider-port fixture: the scheduler still checks its real assignment
+        # and sealed unit inventory; this is not new compiler/SDK acceptance.
+        stage = replace(stage, instance_resident_bytes=512, work_buffer_bytes=512,
+            output_distributions={occurrence: make('Distribution', schema='demiflow.distribution.v1',
+                kind='unknown', partitions=stage.partitions, keys=(), key_encoding_version=None,
+                partition_function=None, order='none', boundaries_ref=None)})
+        from demiflow.execution.scheduler.driver_control import control_base_capacity, control_budget_layout
+        layout = dict(control_budget_layout(capacity_bytes=control_base_capacity(authority._bounds,
+            operation_bytes=1024), raw_window_bytes=1024, operation_bytes=1024,
+            completion_peak_bytes=1024, control_retained_bytes=1024))
+        layout.update(schema='demiflow.control_budget_layout.v2', raw_window_bytes=1024,
+                      completion_peak_bytes=1024, control_retained_bytes=1024)
+        physical = replace(physical, schema='demiflow.physical_dataflow.v9', stages=(stage,),
+            control_layout=layout, splits=splits, operator_checkpoint=dict(schema=SCHEMA,
+            units={occurrence: dict(stage_id='stage', scope_kind='source', state_adapter='source',
+                inputs=[], outputs=[], limits=window)}, stages={'stage': operator_stage_memory([window])},
+            driver_workspace_bytes=1024))
     authority.register_action(action, graph, physical)
     resources = ResourceObservations()
     resources.state.resource_owner = lambda: ('run', authority.quota_epoch, 'fence')
     scheduler = DataflowScheduler(physical, resources=resources, action_id=action, execution_shares=authority,
                                   sealed=make_sealed(physical), hosts=(make_host(physical),))
     work = make('PartitionWork', work_id=compute_whole_work_id(action, physical.plan_revision, 'stage', 'p0'),
-                stage_id='stage', partition_id='p0', source_split_ids=(), input_refs=())
+                stage_id='stage', partition_id='p0',
+                source_split_ids=tuple(split.split_id for split in physical.splits), input_refs=())
     ready = make('ReadyWork', stage_id='stage', partition_id='p0', resident_bytes=stage.resident_bytes,
                  operation_id=sha(action + '-prepare'))
     lease = scheduler.place(ready, prepare=resources.prepare, deadline_ms=1000)
@@ -62,6 +89,34 @@ def seal(authority, binding, grant, rows=1, size=10):
 
 def ack(authority, binding, grant):
     authority.acknowledge_source_window(binding, grant_id=grant.grant_id, commit_id=sha('actual-commit'))
+
+
+def test_independent_source_splits_share_the_original_run_budget_and_confirm_separately():
+    authority = state(rows=4, size=40)
+    _, _, instance, work, original = assigned(authority, independent=True)
+    left, right = sorted(authority._source_works)
+    assert left[:5] == right[:5] == original and left[5] == right[5] and left[6] != right[6]
+    first = lease(authority, left, rows=2, size=20)
+    second = lease(authority, right, rows=2, size=20)
+    seal(authority, left, first)
+    assert isinstance(lease(authority, left, operation=2, rows=2, size=20), ShareWait)
+    ack(authority, left, first)
+    following = lease(authority, left, operation=2, rows=2, size=20)
+    assert following.grant_id == '2'
+    assert authority._source_works[right].grants[1].usage is None
+    assert sum(g.bytes for source in authority._source_works.values() for g in source.grants.values()) == 40
+    for guessed in (original, (*left[:6], sha('not-assigned')), (*left[:5], sha('other-source'), left[6])):
+        with pytest.raises(DataflowError):
+            lease(authority, guessed)
+    authority.complete_work((instance.allocation_id, instance.boot_id), work_id=work.work_id,
+                            assignment_epoch=original[4])
+    assert all(not source.active for source in authority._source_works.values())
+    assert sum(len(source.grants) for source in authority._source_works.values()) == 2
+    seal(authority, left, following)
+    seal(authority, right, second)
+    ack(authority, left, following)
+    ack(authority, right, second)
+    assert not any(source.grants for source in authority._source_works.values())
 
 
 def test_window_without_node_caps_uses_original_action_and_assignment():

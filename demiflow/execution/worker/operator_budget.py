@@ -12,7 +12,7 @@ from ..contracts.operator_checkpoint import operator_input_progress_bound
 def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
-                         work_wire_bytes, cursor_bytes=0, cursor_nodes=0):
+                         work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -27,7 +27,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
               output_ranges, output_segments, cursor_nodes)
     sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes)
-    if (any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
+    if (type(source_window) is not bool
+            or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
             or not 0 < work_wire_bytes <= bounds.max_control_bytes
@@ -40,6 +41,10 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator manifest ranges exceed the original combined envelope')
     progress = operator_input_progress_bound(streams=input_streams, ranges=input_ranges,
         pending=pending_inputs, bounds=bounds)
+    from ..contracts.execution_shares import source_unit_window_bound
+    source = source_unit_window_bound(bounds=bounds) if source_window else None
+    if source_window and source is None:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Source unit lacks its original grant metadata proof')
 
     def control(encoded, nodes):
         proof = control_value_format_bound(encoded_bytes=encoded, nodes=nodes)
@@ -55,9 +60,10 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                        32 + 32 * output_streams + 6 * output_ranges)
     spool = control(coverage.encoded_bytes + 4096 * output_segments,
                     32 + 32 * output_streams + 6 * output_ranges + 32 * output_segments)
-    metadata = control(8192 + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes,
+    metadata = control(8192 + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
+        + (0 if source is None else source.encoded_bytes),
         128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
-        + 32 * output_segments + cursor_nodes)
+        + 32 * output_segments + cursor_nodes + (64 if source_window else 0))
     # Candidate, slot and one asynchronous RPC coexist until confirmation.
     # Registration embeds the original work wire as a JSON string; its worst
     # escape expansion is six. The closed candidate/event/ref grammar adds
@@ -78,6 +84,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         output_streams=output_streams, output_rows=output_rows, output_ranges=output_ranges,
         output_segments=output_segments, progress_bytes=progress.peak_bytes,
         work_wire_bytes=work_wire_bytes, control_bytes=control_bytes,
+        source_window_bytes=0 if source is None else 4096 + source.peak_bytes,
         output_bytes=output, snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
         image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
         capture_bytes=capture, save_bytes=save)
@@ -91,6 +98,7 @@ def operator_stage_memory(units):
     if type(units) not in (tuple, list) or len(units) > 65536:
         raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
     return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes']
-        + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] + value['control_bytes'] for value in units),
+        + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] + value['control_bytes']
+        + value['source_window_bytes'] for value in units),
         capture_bytes=max((value['capture_bytes'] for value in units), default=0),
         save_bytes=max((max(value['save_bytes'], value['image_workspace_bytes']) for value in units), default=0))

@@ -240,6 +240,7 @@ class FrozenOperatorOutputs:
         self.holding = self.writer = None
         self.accepted = self.closed = False
         self.saved = None
+        self.candidate_store = None
 
     @property
     def retained_bytes(self):
@@ -303,12 +304,40 @@ class FrozenOperatorOutputs:
             for value in sorted(output, key=lambda value: operator_stream_id(value['stream'])))
         return self.saved
 
+    def persist_candidate(self, *, store, candidate, capture_bytes, deadline, assignment=None):
+        """Save an output-only window using its registered candidate's original port.
+
+        The scoped writer remains attached through failed native/cache cleanup.
+        The caller already holds capture_bytes on the original Saver workspace;
+        no live runner accounting or business callback is used here.
+        """
+        from ..contracts.operator_checkpoint import operator_unit_id
+        import time
+        if (operator_unit_id(candidate['unit'], bounds=self.bounds) != self.unit_id
+                or self.candidate_store is not None):
+            raise DataflowError('FENCED', 'Output persistence changed its original candidate owner')
+        def check():
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Output save exceeded its original candidate deadline')
+        def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
+            check()
+            return function(*args, resident_bytes=self.bounds.max_resident_bytes,
+                retained=capture_bytes + retained + _frame_retained, **kwargs)
+        check()
+        self.candidate_store = store.scoped(None, bounds=self.bounds,
+            operator_candidate_id=operator_candidate_id(candidate, bounds=self.bounds))
+        return self.persist(store=self.candidate_store, partition_id=candidate['unit']['partition_id'],
+            check_stop=check, frame_call=frame_call, assignment=assignment)
+
     def close(self):
         """Keep the frozen originals until every physical save root exits."""
         if not self.closed:
             if self.writer is not None:
                 self.writer.close()
                 self.writer = None
+            if self.candidate_store is not None:
+                self.candidate_store.close()
+                self.candidate_store = None
             self.rows = ()
             if self.holding is not None:
                 self.holding.clear()

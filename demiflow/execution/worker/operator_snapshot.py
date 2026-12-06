@@ -129,6 +129,7 @@ class OperatorSnapshotHandle:
             self.source.close()
         if self.terminal is not None:
             self.terminal.close()
+        self.store.close()
         self.image = self.source = self.runtime = self.inputs = None
         self.terminal = self.services = None
         self.staged = self.base = self.coverage = self.completion = None
@@ -145,7 +146,8 @@ class OperatorSnapshot:
     """
 
     def __init__(self, unit, *, store, workspace, runtime, metadata_bytes,
-                 image_bytes, image_workspace, source=None, terminal=None, previous=(), completion=lambda: None):
+                 image_bytes, image_workspace, source=None, terminal=None, source_window=None,
+                 previous=(), completion=lambda: None, captured=None):
         bounds = unit.slot.bounds
         from ..sources.chunk_reader import SourceChunkReader
         if isinstance(source, SourceChunkReader):
@@ -158,6 +160,7 @@ class OperatorSnapshot:
                 or (unit.kernel is not None and (not image_bytes or not image_workspace))
                 or (unit.kernel is None and (image_bytes or image_workspace))
                 or (terminal is not None and not callable(terminal))
+                or (source_window is not None and source is None)
                 or metadata_bytes < 4096
                 or (unit.slot.unit['scope_kind'] == 'source') != (source is not None)
                 or sum((unit.kernel is not None, source is not None, terminal is not None)) != 1):
@@ -168,6 +171,8 @@ class OperatorSnapshot:
         self.unit, self.store, self.runtime = unit, store, runtime
         self.bounds, self.source = bounds, source
         self.terminal = terminal
+        self.source_window = source_window
+        self.captured = captured
         self.image_bytes, self.image_workspace = image_bytes, image_workspace
         self.completion = completion
         self.pending = None
@@ -196,14 +201,20 @@ class OperatorSnapshot:
         if (self.closed or self.pending is not None or candidate['unit'] != unit.slot.unit or not unit.safe()):
             raise DataflowError('FENCED', 'Operator capture lacks its original safe unit')
         inputs = unit.capture_inputs()
-        runtime = decode_operator_runtime(self.runtime(), bounds=bounds)
+        runtime = thaw_json(self.runtime())
+        if self.source_window is not None:
+            from ..contracts.execution_shares import encode_source_window_usage
+            if 'source_window_usage' in runtime:
+                raise DataflowError('FENCED', 'Source usage must come from its original live grant owner')
+            runtime['source_window_usage'] = encode_source_window_usage(self.source_window.snapshot(), bounds=bounds)
+        runtime = decode_operator_runtime(runtime, bounds=bounds)
         if runtime['output_positions'] != unit.outputs.next_positions:
             raise DataflowError('FENCED', 'Runtime counters differ from the original output owner')
         image = None
         if unit.kernel is not None:
             image = unit.kernel.snapshot(capture_bytes=self.image_bytes, capture_workspace=self.image_workspace,
                 capture_admit=lambda size: admit_workspace(size, bounds))
-        source = output = terminal = None
+        source = output = terminal = store = None
         try:
             output = unit.outputs.capture()
             staged = () if unit.slot.output_saver is None else unit.slot.output_saver.outputs
@@ -239,14 +250,23 @@ class OperatorSnapshot:
                 source.close()
             if terminal is not None:
                 terminal.close()
+            if store is not None:
+                store.close()
             raise
 
     def accept_capture(self, handle):
         """Transfer original output roots after the controller admits capture."""
+        key = operator_candidate_id(handle.candidate, bounds=self.bounds)
+        if self.source_window is not None:
+            from ..contracts.execution_shares import decode_source_window_usage
+            expected = decode_source_window_usage(thaw_json(handle.runtime['source_window_usage']), bounds=self.bounds)
+            self.source_window.freeze(cut_id=key, expected=expected)
+            if self.captured is not None:
+                self.captured(handle.candidate, handle.runtime['source_window_usage'], done=handle.completion is not None)
         self.unit.outputs.accept(handle.output)
         if self.unit.slot.output_saver is not None:
             self.unit.slot.output_saver.accept_checkpoint(handle.staged)
-        self.pending = operator_candidate_id(handle.candidate, bounds=self.bounds), handle.coverage
+        self.pending = key, handle.coverage
 
     def persist(self, handle, *, candidate, deadline):
         """Run only immutable persistence in the existing physical Saver."""
@@ -260,6 +280,8 @@ class OperatorSnapshot:
         key = operator_candidate_id(candidate, bounds=self.bounds)
         if self.pending is None or self.pending[0] != key:
             raise DataflowError('FENCED', 'Operator coverage receipt has another candidate')
+        if self.source_window is not None:
+            self.source_window.acknowledge(key)
         self.previous = self.pending[1]
         self.pending = None
 
@@ -267,6 +289,6 @@ class OperatorSnapshot:
         """Drop metadata after the original controller/Saver has really stopped."""
         if not self.closed:
             self.previous = self.pending = None
-            self.runtime = self.source = self.terminal = self.completion = None
+            self.runtime = self.source = self.terminal = self.completion = self.source_window = self.captured = None
             self.workspace.release_queue(self.metadata_bytes)
             self.closed = True

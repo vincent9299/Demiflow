@@ -17,9 +17,15 @@ def decode_operator_runtime(value, *, bounds):
     """
     budget = _Budget(bounds)
     value = budget.copy(value)
-    _fields(value, ('schema', 'output_positions', 'metrics', 'finished', *_PORTS, *_PAIRS))
+    source_fields = ('source_window_usage',) if 'source_window_usage' in value else ()
+    _fields(value, ('schema', 'output_positions', 'metrics', 'finished', *_PORTS, *_PAIRS, *source_fields))
     if value['schema'] != SCHEMA or type(value['finished']) is not bool:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown operator runner state')
+    if source_fields:
+        from .execution_shares import decode_source_window_usage
+        uses = decode_source_window_usage(value['source_window_usage'], bounds=bounds)
+        if len(uses) > 2 or [int(use.grant.grant_id) for use in uses] != sorted(int(use.grant.grant_id) for use in uses):
+            raise DataflowError('INVALID_CONTRACT', 'Source unit usage must be an ordered bounded grant window')
     positions = value['output_positions']
     if type(positions) is not dict or len(positions) > bounds.max_nodes:
         raise DataflowError('BUDGET_EXCEEDED', 'Operator output counters exceed their original bound')
@@ -48,6 +54,8 @@ def decode_operator_runtime(value, *, bounds):
 def validate_operator_runtime_head(runtime, manifest, *, bounds, previous=None):
     """Cross-check exact output counters and monotone local runner facts."""
     runtime = decode_operator_runtime(runtime, bounds=bounds)
+    if 'source_window_usage' in runtime and manifest['candidate']['unit']['scope_kind'] != 'source':
+        raise DataflowError('FENCED', 'A source-free operator cannot carry source grant use')
     if runtime['finished'] != (manifest['completion'] is not None):
         raise DataflowError('CORRUPT_ARTIFACT', 'Operator runtime completion differs from its manifest')
     for output in manifest['outputs']:

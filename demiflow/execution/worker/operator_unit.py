@@ -11,14 +11,16 @@ class OperatorUnitBinding:
     unsafe even when it temporarily releases the lock to hand off an output.
     """
 
-    def __init__(self, *, slot, inputs, outputs, kernel):
+    def __init__(self, *, slot, inputs, outputs, kernel, source_window=None):
         if (inputs.unit != slot.unit or inputs.bounds != slot.bounds
                 or outputs.unit_id != slot.unit_id or outputs.bounds != slot.bounds
-                or slot.current is not None or slot.dirty):
+                or slot.current is not None or slot.dirty
+                or source_window is not None and slot.unit['scope_kind'] != 'source'):
             raise DataflowError('FENCED', 'Operator binding differs from its original admitted unit')
         if kernel is not None:
             kernel.bind_operator_inputs()
         self.slot, self.inputs, self.outputs, self.kernel = slot, inputs, outputs, kernel
+        self.source_window = source_window
         self.active = None
         self._original_safe = slot.safe
         slot.safe = self.safe
@@ -48,3 +50,20 @@ class OperatorUnitBinding:
         if not self.safe():
             raise DataflowError('CAPACITY_PENDING', 'Original unit still has an active continuation', retryable=True)
         return self.inputs.capture(() if self.kernel is None else self.kernel.pending_input_tokens())
+
+    def close(self):
+        """Drop local holders after original business and physical saving exit.
+
+        Kernel/source lifecycles remain with the executor. No abandoned input
+        is absorbed or checkpoint confirmed while releasing these references.
+        """
+        self.outputs.close()
+        self.inputs.close()
+        self.active = None
+        self.slot.failed = True
+        self.slot.current = self.slot.last_confirmed = None
+        self.slot.capture = self.slot.persist = self.slot.close_capture = None
+        self.slot.accept_capture = self.slot.on_confirm = self.slot.output_saver = None
+        self.slot.safe = self.slot._wake = None
+        self.kernel = None
+        self.source_window = None

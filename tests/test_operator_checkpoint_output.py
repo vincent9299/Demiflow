@@ -64,6 +64,39 @@ def test_rejected_capture_keeps_live_delta_and_full_buffer_backpressures():
     live.close()
 
 
+def test_output_only_candidate_uses_original_work_port_and_closes_scoped_writer(tmp_path):
+    import time
+    from test_operator_checkpoint_storage import worker_store
+    from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
+    with worker_store(tmp_path) as (execution, ledger, candidate, work, client, _, wire):
+        bounds = execution._bounds
+        original = execution._store.with_journal(client)
+        unit_id = operator_unit_id(candidate['unit'], bounds=bounds)
+        live = buffer(bounds, unit_id=unit_id)
+        edge = next(edge for edge in execution._graph.edges if edge.producer == candidate['unit']['occurrence_id'])
+        route = dict(producer_unit_id=unit_id, edge_id=edge.edge_id, output_port=edge.output_port,
+            target_partition=ledger.stages[edge.consumer].partitions[0], route_epoch=0)
+        record = make_record(0, {'answer': 'original'}, bounds)
+        live.append(record, streams=[route])
+        frozen = live.capture()
+        live.accept(frozen)
+        try:
+            saved = frozen.persist_candidate(store=original, candidate=candidate,
+                capture_bytes=64 << 10, deadline=time.monotonic() + 10,
+                assignment=client._root._grant_assignment)
+            part, = saved[0]['segments']
+            assert list(OperatorReplay(part, stream=route, represented=[], store=original, bounds=bounds)) == [(record, 0)]
+            scoped = frozen.candidate_store
+            frozen.close()
+            assert frozen.candidate_store is None and scoped._writer_closed
+            assert not original._writer_closed
+            assert set(wire.frames) == {'demiflow.runtime_wire.v15'}
+        finally:
+            frozen.close()
+            live.close()
+            original.close()
+
+
 def test_post_transfer_submit_failure_cannot_resume_with_missing_output(monkeypatch):
     units, workspace, wake, _ = controller()
     live = buffer(units.bounds)

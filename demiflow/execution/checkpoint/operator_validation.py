@@ -32,6 +32,9 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
             if image['media_type'] != IMAGE_MEDIA_TYPE or image['size_bytes'] > unit_spec['limits']['image_bytes']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator state exceeds its sealed image format or limit')
     runtime = _runtime(value, store=store, bounds=bounds)
+    if (unit_spec is not None and unit_spec['state_adapter'] == 'source'
+            and (runtime is None or 'source_window_usage' not in runtime)):
+        raise DataflowError('FENCED', 'Sealed source checkpoint omits its original stopped grant use')
     if runtime is not None:
         from ..contracts.operator_runtime import validate_operator_runtime_head
         validate_operator_runtime_head(runtime, value, bounds=bounds)
@@ -76,6 +79,21 @@ def _runtime(manifest, *, store, bounds):
     if reference.media_type != MEDIA:
         raise DataflowError('CORRUPT_ARTIFACT', 'Operator runtime state requires its original typed carrier')
     return decode_operator_runtime(read_document(reference, store, bounds), bounds=bounds)
+
+
+def saved_source_window_usage(manifest, *, store, bounds):
+    """Read exact stopped grants from original source material, without refund.
+
+    Only 13 calls 07 after validating this immutable candidate. Missing fields
+    remain distinguishable from a source that legitimately consumed no grant.
+    """
+    if manifest['candidate']['unit']['scope_kind'] != 'source':
+        return None
+    runtime = _runtime(manifest, store=store, bounds=bounds)
+    if runtime is None or 'source_window_usage' not in runtime:
+        return None
+    from ..contracts.execution_shares import decode_source_window_usage
+    return decode_source_window_usage(thaw_json(runtime['source_window_usage']), bounds=bounds)
 
 
 def _terminal(manifest, *, store, bounds):

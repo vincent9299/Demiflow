@@ -18,6 +18,8 @@ from demiflow.execution.worker.operator_checkpoints import OperatorCheckpointSlo
 from demiflow.execution.worker.operator_output import OperatorOutputBuffer
 from demiflow.execution.worker.operator_snapshot import OperatorSnapshot
 from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+from demiflow.execution.worker.source_chunks import SourceWindowUse
+from demiflow.execution.contracts.execution_shares import SourceWindowGrant, source_unit_window_bound
 from test_operator_checkpoint_journal import persist
 from test_operator_checkpoint_storage import worker_store
 from test_operator_checkpoint_worker import controller, receive
@@ -37,6 +39,11 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
             safe=lambda: True, capture_bytes=1 << 20)
         progress = OperatorInputProgress(slot.unit, bounds=bounds, max_streams=0, max_ranges=0,
             max_pending=0, admit=lambda size: workspace.hold_queue(size) or (_ for _ in ()).throw(AssertionError('budget')))
+        source_bytes = 4096 + source_unit_window_bound(bounds=bounds).peak_bytes
+        assert workspace.hold_queue(source_bytes)
+        def admit_source(size):
+            assert size <= source_bytes
+        source_window = SourceWindowUse(bounds=bounds, admit=admit_source)
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=bounds, memory_bytes=1 << 20,
             max_rows=4, frame_call=lambda function, *a, **kw: function(*a, **kw), workspace=workspace)
         unit = OperatorUnitBinding(slot=slot, inputs=progress, outputs=outputs, kernel=None)
@@ -57,17 +64,20 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
                 finished=False, closed_inputs=[], closed_outputs=[], emitted_eoi=[], finished_ports=[],
                 input_eoi=[], input_drained=[])
         saver = OperatorSnapshot(unit, store=original, workspace=workspace, runtime=runtime,
-            metadata_bytes=256 << 10, image_bytes=0, image_workspace=0, source=reader)
+            metadata_bytes=256 << 10, image_bytes=0, image_workspace=0, source=reader, source_window=source_window)
         controls.add(slot)
         try:
             previous = None
             for ordinal in range(2):
                 with slot.mutation():
+                    source_window.install(SourceWindowGrant(str(ordinal + 1), 1, bounds.max_row_bytes))
                     record = reader.next_record().record
+                    source_window.accept(record)
                     outputs.append(record, streams=[stream])
                     reader.acknowledge_output()
                 assert not controls.schedule()  # The exact original candidate registers first.
                 assert controls.schedule()
+                assert not source_window.can_read() and source_window._current is None
                 receive(controls, wake)
                 saved_candidate, reference = received[-1]
                 value = validate_saved_operator_manifest(reference, store=original, bounds=bounds)
@@ -84,11 +94,15 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
                 restored_runtime = decode_operator_runtime(read_document(
                     ArtifactRef(**value['state_refs']['runtime']), original, bounds), bounds=bounds)
                 assert restored_runtime['output_positions'] == {edge.output_port: ordinal + 1}
+                usage, = restored_runtime['source_window_usage']
+                assert usage['grant']['grant_id'] == str(ordinal + 1)
+                assert usage['consumed_rows'] == 1 and usage['consumed_bytes'] == record.encoded_bytes
                 key, checked_ref, _ = persist(execution, ledger, value)
                 assert checked_ref == reference and ledger.confirm(key)
                 ledger.finish(key)
                 controls.confirm(saved_candidate)
                 assert slot.version == ordinal + 1 and saver.pending is None
+                assert not source_window.snapshot()
                 assert not saver.previous[0]['segments']  # Never pin the entire historic output chain.
                 previous = value
             assert previous is not None and set(wire.frames) == {'demiflow.runtime_wire.v15'}
@@ -98,6 +112,7 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
             reader.close()
             outputs.close()
             workspace.release_queue(progress.reserved_bytes)
+            workspace.release_queue(source_bytes)
             original.close()
             assert workspace.query() == workspace.limit
 

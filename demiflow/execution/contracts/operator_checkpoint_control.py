@@ -38,8 +38,9 @@ def validate_operator_checkpoint_control(value, *, identity=None):
     if _plain_mapping(value) is None:
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control requires an inline mapping')
     phase = value.get('phase')
-    extra = {'work_wire'} if phase == 'register' else {'manifest_ref'} if phase == 'saved' else set()
-    if (phase not in ('register', 'saved', 'confirm') or value.get('schema') != CONTROL_SCHEMA
+    extra = ({'work_wire'} if phase == 'register' else {'manifest_ref'} if phase == 'saved'
+             else {'source_window_usage', 'source_done'} if phase == 'captured' else set())
+    if (phase not in ('register', 'captured', 'saved', 'confirm') or value.get('schema') != CONTROL_SCHEMA
             or set(value) != {'schema', 'phase', 'operation_id', 'sequence', 'candidate'} | extra):
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control has unexpected fields')
     _digest(value['operation_id']); _uint(value['sequence'], positive=True)
@@ -64,6 +65,12 @@ def validate_operator_checkpoint_control(value, *, identity=None):
                 or set(ref) != {'digest', 'key', 'store_id', 'size_bytes', 'media_type'}
                 or ArtifactRef(**dict(ref)).media_type != MANIFEST_MEDIA):
             raise DataflowError('INVALID_CONTRACT', 'Saved operator control requires its typed original manifest')
+    if phase == 'captured':
+        from .execution_shares import _validate_source_window_usage
+        _validate_source_window_usage(value['source_window_usage'], frozen=True)
+        if (candidate['unit'].get('scope_kind') != 'source' or len(value['source_window_usage']) > 2
+                or type(value['source_done']) is not bool):
+            raise DataflowError('FENCED', 'Stopped source use requires its original source unit')
 
 
 def decode_operator_checkpoint_control(value, *, bounds, identity=None):
@@ -83,7 +90,8 @@ def decode_operator_checkpoint_control(value, *, bounds, identity=None):
 def operator_checkpoint_reply(request, status, *, bounds):
     """Return a small exact-candidate receipt, including explicit dependency wait."""
     request = decode_operator_checkpoint_control(request, bounds=bounds)
-    allowed = {'register': {'registered'}, 'saved': {'saved'}, 'confirm': {'waiting', 'confirmed'}}
+    allowed = {'register': {'registered'}, 'captured': {'captured'},
+               'saved': {'saved'}, 'confirm': {'waiting', 'confirmed'}}
     if type(status) is not str or status not in allowed[request['phase']]:
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
     return dict(schema=CONTROL_SCHEMA, operation_id=request['operation_id'],

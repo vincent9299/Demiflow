@@ -88,6 +88,7 @@ class _SourceWork:
     reply: object = None
     acknowledged: int = 0
     grants: dict = field(default_factory=dict)
+    reading_finished: bool = False
 
 
 class ExecutionShareState:
@@ -286,7 +287,7 @@ class ExecutionShareState:
         key = (_ident(allocation_id), _ident(boot_id))
         with self._lock:
             self._check_holder_admission(action_id, key)
-            source_binding = None
+            source_bindings = ()
             if self._source_window is not None:
                 if type(work) is not PartitionWork:
                     raise _invalid('source admission requires the scheduler original work')
@@ -298,24 +299,38 @@ class ExecutionShareState:
                 if set(stage.occurrences).intersection(graph.sources):
                     if work.chunk is not None:
                         raise _fenced('compute chunk cannot own an original source stage')
-                    source_binding = (action_id, *key, work.work_id, assignment_epoch)
-                    if source_binding in self._source_works:
+                    prefix = (action_id, *key, work.work_id, assignment_epoch)
+                    if physical.operator_checkpoint is None:
+                        source_bindings = (prefix,)
+                    else:
+                        # The original scheduler registers exact source/split
+                        # owners. A worker cannot invent an extra grant domain
+                        # by supplying a well-shaped unit ID later.
+                        splits = {split.split_id: split for split in physical.splits}
+                        sources = set(stage.occurrences).intersection(graph.sources)
+                        if (not work.source_split_ids or len(set(work.source_split_ids)) != len(work.source_split_ids)
+                                or any(split not in splits or splits[split].source_id not in sources
+                                       for split in work.source_split_ids)):
+                            raise _fenced('operator source work changed its original split inventory')
+                        source_bindings = tuple((*prefix, splits[split].source_id, split)
+                                                for split in work.source_split_ids)
+                    if any(binding in self._source_works for binding in source_bindings):
                         raise _fenced('source work was already assigned')
                     # Inactive, fully ACKed predecessors need no per-work history.
                     retained = {binding: value for binding, value in self._source_works.items()
                                 if value.active or value.grants or binding[1:3] != key}
-                    if len(retained) >= self._bounds.max_pending_events:
+                    if len(retained) + len(source_bindings) > self._bounds.max_pending_events:
                         raise DataflowError('BUDGET_EXCEEDED', 'Source work table exceeds the pending bound')
-                    self._check_source_bytes(retained, addition=(source_binding, _SourceWork()))
                     if any(binding[1:3] == key and value.active for binding, value in retained.items()):
                         raise _fenced('source assignment would replace active original work')
+                    retained.update((binding, _SourceWork()) for binding in source_bindings)
+                    self._check_source_bytes(retained)
             if not self.reserve_progress(action_id, cohort_ids):
                 raise DataflowError('CAPACITY_PENDING', 'Original execution progress capacity is in use',
                                     retryable=True)
             self._admitted[key] = action_id
-            if source_binding is not None:
+            if source_bindings:
                 self._source_works = retained
-                self._source_works[source_binding] = _SourceWork()
 
     @property
     def source_window_capacity(self):
@@ -342,27 +357,92 @@ class ExecutionShareState:
             self._source_window_recovery_pending = False
 
     def _source_key(self, binding):
-        if type(binding) is not tuple or len(binding) != 5:
-            raise _invalid('source binding needs action/allocation/boot/work/epoch')
+        if type(binding) is not tuple or len(binding) not in (5, 7):
+            raise _invalid('source binding needs action/allocation/boot/work/epoch and any original source/split')
         for part in binding[:4]:
             _ident(part)
         _positive(binding[4])
         if (len(binding[3]) != 64 or any(c not in '0123456789abcdef' for c in binding[3])
                 or binding[0] not in self._actions or self._source_window is None):
             raise _fenced('source binding is outside the original registered action')
+        independent = self._actions[binding[0]][1].operator_checkpoint is not None
+        if independent != (len(binding) == 7):
+            raise _fenced('source binding changed its sealed checkpoint protocol')
+        for part in binding[5:]:
+            _ident(part)
+            if len(part) != 64 or any(c not in '0123456789abcdef' for c in part):
+                raise _invalid('operator source binding needs original source and split digests')
         return binding
 
     def _check_source_bytes(self, works, *, addition=None):
         entries = []
         for binding, work in (*works.items(), *((addition,) if addition is not None else ())):
-            entries.append([list(binding), work.active, work.sequence, work.request, work.acknowledged,
+            entries.append([list(binding), work.active, work.reading_finished, work.sequence, work.request, work.acknowledged,
                             [[key, held.rows, held.bytes, held.usage] for key, held in work.grants.items()],
                             None if work.reply is None else
                             [work.reply.grant_id, work.reply.rows, work.reply.bytes], list(binding)])
         self._check_bytes(entries)
 
+    def source_window_state(self, source_binding):
+        """Observe the current original grant and stopped-use boundary.
+
+        This bounded observation grants nothing. 03 uses it to retry the same
+        send or request the next sequence after a source's capture; only lease
+        grants reading and only authenticated confirmation returns capacity.
+        """
+        with self._lock:
+            binding = self._source_key(source_binding)
+            work = self._source_works.get(binding)
+            if (work is None or not work.active or self._retiring
+                    or binding[0] in self._stopped_actions
+                    or self._admitted.get(binding[1:3]) != binding[0]):
+                raise _fenced('source observation is outside its current original work')
+            held = work.grants.get(work.sequence)
+            return MappingProxyType(dict(sequence=work.sequence, grant=work.reply,
+                stopped=work.reply is not None and (held is None or held.usage is not None),
+                acknowledged=work.acknowledged, reading_finished=work.reading_finished))
+
+    def complete_source_reading(self, source_binding):
+        """Stop new grants at one captured EOF without confirming its progress.
+
+        13 supplies the authenticated local final boundary. All outstanding
+        grants must already have stopped-use facts; they remain charged until
+        confirmation. This does not complete or release the containing work.
+        """
+        with self._lock:
+            binding = self._source_key(source_binding)
+            work = self._source_works.get(binding)
+            if work is None or any(held.usage is None for held in work.grants.values()):
+                raise _fenced('source EOF cannot abandon an unsealed original grant')
+            work.reading_finished = True
+            self._source_waiters.pop(binding, None)
+
+    def seal_source_unit(self, source_binding, uses, *, reading_finished=False):
+        """Atomically stop exact unit grants and optionally close source reading.
+
+        The same original lock prevents next-generation leasing between EOF
+        coverage and closing admission. Saving/confirmation remain separate;
+        this operation refunds no consumed or unused reservation.
+        """
+        from ..contracts.execution_shares import freeze_source_window_usage
+        uses = freeze_source_window_usage(uses)
+        if len(uses) > 2 or type(reading_finished) is not bool:
+            raise _invalid('source unit must have a bounded original grant window')
+        with self._lock:
+            binding = self._source_key(source_binding)
+            if len(binding) != 7:
+                raise _fenced('independent source closure requires its original unit binding')
+            work = self._source_works.get(binding)
+            if work is None or work.reading_finished and not reading_finished:
+                raise _fenced('source capture lost its original work or changed its final boundary')
+            for usage in uses:
+                self.seal_source_window(binding, grant_id=usage.grant.grant_id, grant=usage.grant,
+                    consumed_rows=usage.consumed_rows, consumed_bytes=usage.consumed_bytes)
+            if reading_finished:
+                self.complete_source_reading(binding)
+
     def lease_source_window(self, source_binding, *, operation_id, desired_rows, desired_bytes):
-        """Subdivide this run's unconfirmed source capacity for assigned work.
+        """Subdivide this run's capacity for assigned work or an original unit.
 
         The binding is registered by the original scheduler, not authenticated
         by its shape. Retrying an uncertain delivery returns the same immutable
@@ -384,6 +464,8 @@ class ExecutionShareState:
             if self._source_window_recovery_pending:
                 raise DataflowError('CAPACITY_PENDING',
                     'Original run source recovery has unresolved prior action obligations', retryable=True)
+            if work.reading_finished:
+                return ShareWait('capacity')
             if operation <= work.acknowledged:
                 raise _fenced('source operation was already confirmed')
             if operation == work.sequence:
@@ -399,7 +481,7 @@ class ExecutionShareState:
             used_bytes = sum(held.bytes for item in self._source_works.values() for held in item.grants.values())
             rows = min(desired[0], self._source_window['rows'] - used_rows)
             size = min(desired[1], self._source_window['bytes'])
-            # One original cut may be unACKed while its next generation
+            # One original boundary may be unACKed while its next generation
             # reads (or naturally finishes). A third must await the old ACK;
             # do not turn repeated captures into an unbounded usage history.
             available = (len(work.grants) < 2 and rows > 0
@@ -411,7 +493,8 @@ class ExecutionShareState:
                 if sum(len(item.grants) for item in self._source_works.values()) >= self._bounds.max_pending_events:
                     raise DataflowError('BUDGET_EXCEEDED', 'Source grants exceed the pending event bound')
                 grants[operation] = _SourceHeld(rows, size)
-            proposed = _SourceWork(work.active, operation, desired, reply, work.acknowledged, grants)
+            proposed = _SourceWork(work.active, operation, desired, reply, work.acknowledged, grants,
+                                   work.reading_finished)
             self._check_source_bytes({key: item for key, item in self._source_works.items() if key != binding},
                                      addition=(binding, proposed))
             self._source_works[binding] = proposed
@@ -421,7 +504,7 @@ class ExecutionShareState:
             self._source_waiters.pop(binding, None)
             return reply
 
-    def seal_source_window(self, source_binding, *, grant_id, consumed_rows, consumed_bytes):
+    def seal_source_window(self, source_binding, *, grant_id, consumed_rows, consumed_bytes, grant=None):
         """Freeze exact per-grant use after the worker has stopped using it.
 
         Natural completion does not need an invented cut identity. Capture and
@@ -429,6 +512,10 @@ class ExecutionShareState:
         Neither consumed capacity nor unused reservation is refunded here.
         """
         operation = self._source_sequence(grant_id)
+        if grant is not None:
+            from ..contracts.execution_shares import SourceWindowGrant
+            if type(grant) is not SourceWindowGrant or grant.grant_id != grant_id:
+                raise _invalid('source closure requires its exact original typed grant')
         for amount in (consumed_rows, consumed_bytes):
             if type(amount) is not int or not 0 <= amount < 2**63:
                 raise _invalid('source consumption must be a nonnegative finite integer')
@@ -442,6 +529,8 @@ class ExecutionShareState:
             held = work.grants.get(operation)
             if held is None:
                 raise _fenced('source closure has no original grant')
+            if grant is not None and (grant.rows, grant.bytes) != (held.rows, held.bytes):
+                raise _fenced('source closure changed its original grant limits')
             usage = (consumed_rows, consumed_bytes)
             if consumed_rows > held.rows or consumed_bytes > held.bytes:
                 raise _invalid('source usage exceeds its original grant')
@@ -450,16 +539,16 @@ class ExecutionShareState:
             grants = dict(work.grants)
             grants[operation] = _SourceHeld(held.rows, held.bytes, usage)
             proposed = _SourceWork(work.active, work.sequence, work.request, work.reply,
-                                   work.acknowledged, grants)
+                                   work.acknowledged, grants, work.reading_finished)
             self._check_source_bytes({key: item for key, item in self._source_works.items() if key != binding},
                                      addition=(binding, proposed))
             self._source_works[binding] = proposed
 
     def acknowledge_source_window(self, source_binding, *, grant_id, commit_id):
-        """Return a closed grant covered by 13's actual authenticated cut ACK.
+        """Return a closed grant covered by 13's authenticated confirmation.
 
         The driver must supply coverage verified from the original frontier or
-        completion material, including naturally completed work. The commit ID
+        completion material or confirmed source unit, including natural EOF. The commit ID
         is an identity, not proof by itself. Logical work release and physical
         exit never call this method. Repeated already retired coverage has no
         effect; there is no unbounded history of old cut receipts.

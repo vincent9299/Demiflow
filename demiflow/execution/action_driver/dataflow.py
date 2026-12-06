@@ -3543,6 +3543,14 @@ class DataflowExecution:
         self._release_completed_hold(item)
         binding = (self._action.action_id, event.allocation_id, event.boot_id,
                    event.work_id, event.assignment_epoch)
+        if self._physical.operator_checkpoint is not None:
+            # This table owns only grant delivery for live work. 07 retains
+            # any unconfirmed debt after release; deleting send metadata does
+            # not refund it or discard immutable source confirmation facts.
+            for key in tuple(self._source_windows):
+                if key[:5] == binding:
+                    del self._source_windows[key]
+            return
         window = self._source_windows.get(binding)
         if window is not None and window['acknowledged'] >= window['operation']:
             del self._source_windows[binding]
@@ -4097,6 +4105,9 @@ class DataflowExecution:
 
     def _source_window_credit(self, endpoint, *, source_count):
         """Lease or resend one original grant; an uncertain send never re-leases."""
+        if self._physical.operator_checkpoint is not None:
+            from .operator_sources import source_credits
+            return source_credits(self, endpoint, source_count=source_count, resend=True)
         from ..contracts.execution_shares import SourceWindowGrant, ShareWait, encode_source_window_grant
         authority = self._source_window_authority()
         binding = self._source_window_binding(endpoint)
@@ -4193,6 +4204,9 @@ class DataflowExecution:
             **self._restored_output_occupancy(endpoint.logical_worker_identity[1][0], self._restore_image),
             **({'durable_peers_live': True} if getattr(self, '_durable_peers_live', False) else {}),
             'source_credit': source_credit})
+        if self._physical.operator_checkpoint is not None:
+            from .operator_sources import acknowledge_credit_send
+            acknowledge_credit_send(self, endpoint, source_credit)
 
     def _retry_source_windows(self):
         """Another action's ACK can fund an original waiter on this control turn."""
@@ -4203,6 +4217,17 @@ class DataflowExecution:
         finished = self._completed_allocations(workers)
         sources = {key: endpoint for key, endpoint in workers.items()
                    if self._has_source_work(endpoint) and key not in finished and key not in self._source_done}
+        if self._physical.operator_checkpoint is not None:
+            from .operator_sources import source_credits
+            count = sum(len(self._works[endpoint.logical_worker_identity[1][0]].source_split_ids)
+                        for endpoint in sources.values())
+            for key, endpoint in sources.items():
+                credit = source_credits(self, endpoint, source_count=count, resend=False)
+                if credit['units']:
+                    self._idle.discard(key)
+                    self._resume_endpoint(endpoint, publishing=self._publication_future is not None,
+                                          source_credit=credit)
+            return
         for key, endpoint in sources.items():
             current = self._source_windows.get(self._source_window_binding(endpoint))
             if current is None or current['grant'] is not None and not current['sealed']:

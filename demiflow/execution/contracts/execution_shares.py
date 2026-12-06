@@ -230,6 +230,20 @@ def source_window_usage_bounds(grant_count, *, bounds):
     return MappingProxyType(dict(encoded_bytes=encoded_bytes, resident_bytes=resident_bytes))
 
 
+def source_unit_window_bound(*, bounds):
+    """Bound one source unit's two grants and at most two frozen boundaries.
+
+    Grant IDs are finite decimal sequences. The same original usage grammar
+    covers grants, stopped-use facts and their bounded local indexes. Six
+    copies include prospective install/freeze metadata; this grants no credit.
+    """
+    from .completion_bounds import control_value_format_bound
+    usage = source_window_usage_bounds(2, bounds=bounds)
+    if usage is None:
+        return None
+    return control_value_format_bound(encoded_bytes=4096 + usage['encoded_bytes'], nodes=64)
+
+
 @dataclass(frozen=True)
 class WorkerBinding:
     """Original authority's current-work identity projection, not a credential.

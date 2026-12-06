@@ -168,6 +168,31 @@ class SourceWindowUse:
         del self._cuts[cut_id]
 
 
+def install_operator_source_credits(runner, payload):
+    """Adopt exact per-source grants under each original local mutation lock.
+
+    Validation precedes mutation. An empty command creates no permission; a
+    duplicate send keeps the existing grant use instead of resetting counters.
+    The original business thread calls this before reading another source.
+    """
+    if payload is None:
+        return
+    from ..contracts.operator_source import decode_operator_source_credits
+    from ..contracts.execution_shares import decode_source_window_grant
+    values = decode_operator_source_credits(payload, bounds=runner.bounds)['units']
+    units = runner._operator_units
+    for item in values:
+        unit = units.get(item['occurrence_id'])
+        if (unit is None or unit.source_window is None or unit.slot.unit['scope_kind'] != 'source'
+                or unit.slot.unit['scope_id'] != item['split_id']):
+            raise DataflowError('FENCED', 'Source credit changed its original sealed unit')
+    for item in values:
+        unit = units[item['occurrence_id']]
+        grant = decode_source_window_grant(thaw_json(item['grant']), bounds=runner.bounds)
+        with unit.slot.lock:
+            unit.source_window.install(grant)
+
+
 def source_chunk_options(executor, source, split):
     """Project only the exact loaded policy for one independent source work."""
     policies = tuple(policy for policy in executor._physical.chunk_policies.values()

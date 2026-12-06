@@ -217,7 +217,7 @@ def test_real_source_cursor_and_output_are_capturable_before_slow_downstream_fin
     runner.e._source_run = None
     runner._work_binding = None
     runner._source_rows_since_cut = 0
-    runner._after_source_accept = lambda record: None
+    runner._after_source_accept = lambda record, *, source: None
     services = SimpleNamespace(store=Files(tmp_path), bounds=runner.bounds, assignment=None,
         check_stop=lambda: None, programs={source: SimpleNamespace(value=RangeSource(5))})
     snapshot = SourceSnapshot(source, 'RangeSource', {'count': 5}, True, 'seek', None)

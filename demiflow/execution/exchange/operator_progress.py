@@ -45,6 +45,7 @@ class OperatorInputProgress:
         self._streams = {}
         self._ranges = 0
         self.active = None
+        self._closed = False
         # Check member counts before copying a restored image into this
         # unit's smaller sealed subwindow. Outer 16 bounds are not enough.
         if not isinstance(initial, (tuple, list)) or len(initial) > max_streams:
@@ -73,10 +74,23 @@ class OperatorInputProgress:
     @property
     def safe(self):
         """Whether the original input continuation has actually reached its end."""
-        return self.active is None
+        return not self._closed and self.active is None
+
+    def close(self):
+        """Drop local progress after its caller has stopped the original work.
+
+        This confirms no input and returns no grant. 09 releases the original
+        fixed metadata hold only after all corresponding work owners close.
+        """
+        self._streams.clear()
+        self._ranges = 0
+        self.active = None
+        self._closed = True
 
     def begin(self, stream, input_port, ordinal):
         """Admit an exact input before kernel mutation, without marking it done."""
+        if self._closed:
+            raise DataflowError('FENCED', 'Closed operator progress cannot admit another input')
         key = operator_stream_id(stream)
         token, = decode_operator_input_tokens(((key, ordinal),), bounds=self.bounds)
         if self.active is not None:
@@ -124,6 +138,8 @@ class OperatorInputProgress:
 
     def capture(self, pending_tokens):
         """Partition absorbed positions using actual pending batch/call facts."""
+        if self._closed:
+            raise DataflowError('FENCED', 'Closed operator progress cannot capture a new version')
         if self.active is not None:
             raise DataflowError('CAPACITY_PENDING', 'Cannot capture a partially advanced input continuation', retryable=True)
         if not isinstance(pending_tokens, (tuple, list)) or len(pending_tokens) > self.max_pending:

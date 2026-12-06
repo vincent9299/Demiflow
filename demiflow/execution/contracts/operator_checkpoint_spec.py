@@ -11,7 +11,7 @@ UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
     'progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
     'image_bytes', 'image_workspace_bytes', 'capture_bytes', 'save_bytes',
-    'work_wire_bytes', 'control_bytes',
+    'work_wire_bytes', 'control_bytes', 'source_window_bytes',
 )
 
 
@@ -71,9 +71,17 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
                 or unit['state_adapter'] == 'source' and any(limits[name] for name in
                     ('input_streams', 'input_ranges', 'pending_inputs'))):
             raise DataflowError('INVALID_CONTRACT', 'Operator state and input limits differ from their original adapter')
+        from .execution_shares import source_unit_window_bound
+        if unit['state_adapter'] == 'source':
+            source = source_unit_window_bound(bounds=bounds)
+            if source is None or limits['source_window_bytes'] < 4096 + source.peak_bytes:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Source unit omits its original grant metadata')
+        elif limits['source_window_bytes']:
+            raise DataflowError('FENCED', 'A source-free unit cannot reserve source grant metadata')
         stage = expected.setdefault(unit['stage_id'], dict(resident_bytes=0, capture_bytes=0, save_bytes=0))
         stage['resident_bytes'] += (limits['progress_bytes'] + limits['output_bytes']
-            + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'] + limits['control_bytes'])
+            + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'] + limits['control_bytes']
+            + limits['source_window_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
         stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
     if type(value['stages']) is not dict or value['stages'] != expected:

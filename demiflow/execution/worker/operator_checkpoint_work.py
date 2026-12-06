@@ -1,0 +1,235 @@
+"""Install local checkpoint owners on the original assigned Worker work."""
+from functools import partial
+import time
+
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import UNIT_SCHEMA
+from ..exchange.operator_progress import OperatorInputProgress
+from .operator_checkpoint_channel import OperatorCheckpointChannel
+from .operator_checkpoints import OperatorCheckpointSlot, OperatorCheckpoints
+from .operator_output import OperatorOutputBuffer, OperatorOutputSpool
+from .operator_snapshot import OperatorSnapshot
+from .operator_terminal import capture_operator_terminal
+from .operator_unit import OperatorUnitBinding
+from .snapshot import CheckpointSaver
+
+
+def _not_bound(*args, **kwargs):
+    raise DataflowError('FENCED', 'Operator checkpoint has not bound its original runner')
+
+
+def _save_output(frozen, *, candidate, deadline, store, capture_bytes, assignment):
+    return frozen.persist_candidate(store=store, candidate=candidate, deadline=deadline,
+        capture_bytes=capture_bytes, assignment=assignment)
+
+
+def _source_metadata(size, *, limit):
+    # The original work already holds the complete sealed source window. This
+    # check may run under a local capture lock, so it cannot borrow the live
+    # runner's aggregate frame callback or inspect another unit's state.
+    if size > limit:
+        raise DataflowError('BUDGET_EXCEEDED', 'Source grant metadata exceeded its sealed original window')
+
+
+class OperatorCheckpointWork:
+    """Work-local assembly using the same mailbox, physical Saver and grant.
+
+    Construction is passive apart from explicit holds in the original frame
+    workspace. Bind each kernel before start, then bind the runner before any
+    input. The original control pump alone calls poll and next_wakeup. This
+    owner neither confirms versions nor schedules logical works.
+    """
+
+    def __init__(self, executor):
+        self.executor = executor
+        self.spec = executor._physical.operator_checkpoint
+        self.work, self.epoch = executor._work_binding
+        self.bounds = executor._services.bounds
+        self.workspace = executor._frame_workspace
+        self.store = executor._services.store
+        self.assignment = executor.assignment
+        self.runner = None
+        self.units, self.snapshots, self.spools = {}, {}, {}
+        self.ready = self.closed = False
+        self._held = 0
+        if self.spec is None or executor._checkpoint_saver is not None or executor._work_restore_ref is not None:
+            raise DataflowError('FENCED', 'Operator work requires its original fresh sealed protocol binding')
+        self.templates = {occ: self.spec['units'][occ] for occ in executor._node_specs}
+        # Reject a missing adapter before starting user code. These modes are
+        # admitted only after their own original token/recovery adapters exist.
+        if (self.work.chunk is not None or executor._input_specs or executor._output_specs
+                or any(template['scope_kind'] == 'chunk' for template in self.templates.values())):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its sealed remote or chunk adapters')
+        from ..contracts.dataflow import shared_binding
+        from ..contracts.relational_region import interpret_region
+        if (any(shared_binding(node.kernel.configuration, occ) is not None
+                for occ, node in executor._node_specs.items())
+                or any(interpret_region(executor._graph, stage) is not None
+                       for stage in self.assignment.stages if stage.stage_id == self.work.stage_id)):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires an independent state adapter for shared owners')
+        self.splits = {}
+        for split in executor.source_splits:
+            self.splits.setdefault(split.source_id, []).append(split)
+        if any(len(self.splits.get(occ, ())) != 1 for occ, node in executor._node_specs.items() if node.kind == 'source'):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its source split switching adapter')
+        self.deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+        try:
+            self._hold(sum(template['limits']['control_bytes'] for template in self.templates.values()))
+            self.channel = OperatorCheckpointChannel(mailbox=executor._mailbox, bounds=self.bounds,
+                work=self.work, deadline=self.deadline,
+                work_wire_bytes=min(template['limits']['work_wire_bytes'] for template in self.templates.values()),
+                make_event=lambda **kwargs: executor._event('operator_checkpoint',
+                    work_binding=(self.work, self.epoch), **kwargs))
+            saver = CheckpointSaver(executor._wake_checkpoint)
+            self.controller = OperatorCheckpoints(saver=saver, workspace=self.workspace, bounds=self.bounds,
+                deadline=self.deadline, register=self.channel.register, saved=self.channel.saved,
+                wake=executor._wake_checkpoint)
+            self.channel.bind(self.controller)
+            executor._checkpoint_saver = saver
+        except BaseException:
+            if self._held:
+                self.workspace.release_queue(self._held)
+            self._held = 0
+            raise
+
+    def _hold(self, size):
+        if not self.workspace.hold_queue(size):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Original operator work lacks its sealed resident window')
+        self._held += size
+
+    def _frame_call(self, function, *args, **kwargs):
+        if self.runner is None:
+            _not_bound()
+        return self.runner._frame_call(function, *args, **kwargs)
+
+    def bind_kernel(self, occurrence, kernel):
+        """Install exact input membership before the original kernel starts."""
+        if self.ready or occurrence in self.units or occurrence not in self.templates:
+            raise DataflowError('FENCED', 'Operator work cannot rebind a started unit')
+        template, assignment = self.templates[occurrence], self.assignment
+        limits = template['limits']
+        source = template['scope_kind'] == 'source'
+        scope = self.splits[occurrence][0].split_id if source else self.work.partition_id
+        key = dict(schema=UNIT_SCHEMA, run_id=assignment.run_id, action_id=assignment.action_id,
+            plan_revision=assignment.plan_revision, occurrence_id=occurrence,
+            partition_id=self.work.partition_id, scope_kind=template['scope_kind'], scope_id=scope)
+        origin = dict(attempt=assignment.attempt, fence=assignment.fence, work_id=self.work.work_id,
+            allocation_id=assignment.lease.allocation_id, boot_id=assignment.lease.boot_id,
+            assignment_epoch=self.epoch)
+        slot = OperatorCheckpointSlot(key, bounds=self.bounds, origin=origin, capture=_not_bound,
+            persist=_not_bound, close_capture=_not_bound, safe=lambda: True, capture_bytes=limits['capture_bytes'])
+        inputs = OperatorInputProgress(key, bounds=self.bounds, max_streams=limits['input_streams'],
+            max_ranges=limits['input_ranges'], max_pending=limits['pending_inputs'], admit=self._hold)
+        if inputs.reserved_bytes != limits['progress_bytes']:
+            raise DataflowError('FENCED', 'Operator input proof differs from its sealed original owner')
+        outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=self.bounds, memory_bytes=limits['output_bytes'],
+            max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace)
+        try:
+            source_window = None
+            if source:
+                from .source_chunks import SourceWindowUse
+                self._hold(limits['source_window_bytes'])
+                source_window = SourceWindowUse(bounds=self.bounds,
+                    admit=partial(_source_metadata, limit=limits['source_window_bytes']))
+            unit = OperatorUnitBinding(slot=slot, inputs=inputs, outputs=outputs, kernel=kernel,
+                                       source_window=source_window)
+        except BaseException:
+            outputs.close()
+            raise
+        self.units[occurrence] = unit
+        spool = OperatorOutputSpool(outputs, metadata_bytes=limits['spool_metadata_bytes'],
+            save=partial(_save_output, store=self.store, capture_bytes=limits['capture_bytes'], assignment=assignment))
+        self.spools[occurrence] = slot.output_saver = spool
+        return unit
+
+    def bind_runner(self, runner):
+        """Attach complete original source/kernel/terminal owners before input."""
+        if self.runner is not None or self.closed or runner._work_binding != (self.work, self.epoch):
+            raise DataflowError('FENCED', 'Operator work changed its original runner')
+        self.runner = runner
+        for occurrence, template in self.templates.items():
+            if occurrence not in self.units:
+                if template['state_adapter'] == 'kernel':
+                    raise DataflowError('FENCED', 'Operator kernel started without its original input binding')
+                self.bind_kernel(occurrence, None)
+        runner.bind_operator_units(self.units, rows_per_edge=min(
+            template['limits']['output_rows'] for template in self.templates.values()))
+        for occurrence, unit in self.units.items():
+            template, limits = self.templates[occurrence], self.templates[occurrence]['limits']
+            source = (self.executor._readers[self.splits[occurrence][0].split_id]
+                      if template['state_adapter'] == 'source' else None)
+            terminal = (partial(capture_operator_terminal, runner, occurrence)
+                        if template['state_adapter'] == 'terminal' else None)
+            self.snapshots[occurrence] = OperatorSnapshot(unit, store=self.store, workspace=self.workspace,
+                runtime=partial(runner.capture_operator_runtime, occurrence),
+                metadata_bytes=limits['snapshot_metadata_bytes'], image_bytes=limits['image_bytes'],
+                image_workspace=limits['image_workspace_bytes'], source=source, terminal=terminal,
+                source_window=unit.source_window,
+                captured=self.channel.captured,
+                completion=partial(self._completion, occurrence))
+            self.controller.add(unit.slot)
+        self.ready = True
+        self.executor._wake_checkpoint()
+
+    def _completion(self, occurrence):
+        unit = self.units[occurrence]
+        if not unit.slot.final:
+            return None
+        runtime = self.runner.capture_operator_runtime(occurrence)
+        if runtime['closed_inputs'] or runtime['closed_outputs']:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Early completion requires its original demand evidence adapter')
+        return dict(reason='input_exhausted', evidence_refs=[])
+
+    def poll(self):
+        """Advance original asynchronous control without acquiring business locks."""
+        if self.ready and not self.closed:
+            self.channel.poll()
+            self.controller.poll()
+            self.controller.schedule()
+
+    def next_wakeup(self):
+        """Expose only already pending control/capture deadlines to the pump."""
+        if not self.ready or self.closed:
+            return None
+        values = (self.channel.next_wakeup(), self.controller.next_wakeup())
+        return min((value for value in values if value is not None), default=None)
+
+    def close(self, *, deadline):
+        """Join actual saving and close original local owners before refunding."""
+        if self.closed:
+            return
+        self.ready = False
+        self.controller.stop(deadline=deadline)
+        for snapshot in self.snapshots.values():
+            snapshot.close()
+        for spool in self.spools.values():
+            spool.close()
+        for unit in self.units.values():
+            unit.close()
+        # Cancelled mailbox requests still carry unknown remote effects. Only
+        # drain real completed/cancelled waiters; never synthesize a receipt.
+        for request in self.channel.pending.values():
+            if request.sent and request.receipt is None:
+                try:
+                    reply = self.channel.mailbox.take_reply(request.event.operation_id)
+                except DataflowError as error:
+                    if error.code != 'UNKNOWN_EFFECT':
+                        raise
+                else:
+                    if reply is None:
+                        raise DataflowError('CAPACITY_PENDING', 'Original operator RPC still owns its pending waiter')
+        self.channel.pending.clear()
+        self.controller.saver.discard_stopped_completion()
+        self.controller.slots.clear()
+        self.controller._order.clear()
+        if self.runner is not None:
+            self.runner._operator_units.clear()
+        self.units.clear()
+        self.snapshots.clear()
+        self.spools.clear()
+        self.runner = None
+        self.channel.work_wire = ''
+        if self._held:
+            self.workspace.release_queue(self._held)
+        self._held = 0
+        self.closed = True

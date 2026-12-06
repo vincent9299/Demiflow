@@ -114,6 +114,7 @@ class DataflowWorkerExecutor:
         self._checkpoint_receipt_prefix = None
         self._checkpoint_released = None
         self._checkpoint_saver = None
+        self._operator_checkpoint_work = None
         self._checkpoint_retained_bytes = 0
         self._checkpoint_pump_lock = threading.Lock()
         self._checkpoint_cleanup = False
@@ -768,6 +769,9 @@ class DataflowWorkerExecutor:
         from .whole_inputs import prepare_whole_inputs
         prepare_whole_inputs(self)
         facts = self._services.journal.read_action(self.assignment.action_id)
+        if self._physical.operator_checkpoint is not None:
+            from .operator_checkpoint_work import OperatorCheckpointWork
+            self._operator_checkpoint_work = OperatorCheckpointWork(self)
         # Pure finite scans observe executor cancellation. Callable/native
         # persistence keeps its original service and admitted-effect drain.
         # This view shares the same authenticated ports/grant/assignment.
@@ -802,6 +806,8 @@ class DataflowWorkerExecutor:
                     kernel._shared_actor = shared[occ]
                 with self._control_lock:
                     self._kernels[(occ, partition)] = kernel
+                if self._operator_checkpoint_work is not None:
+                    self._operator_checkpoint_work.bind_kernel(occ, kernel)
                 state_ref = self._restored_states.get(occ)
                 if state_ref is not None:
                     kernel._bind_restore(state_ref, contribution=self._restore_contribution)
@@ -862,6 +868,8 @@ class DataflowWorkerExecutor:
             self._check_finite_stop()
             from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
             runner = WorkerGraphRunner(self)
+            if self._operator_checkpoint_work is not None:
+                self._operator_checkpoint_work.bind_runner(runner)
             with self._control_lock:
                 self._runner = runner
                 self._assembling_runner = None
@@ -1303,6 +1311,8 @@ class DataflowWorkerExecutor:
             self._work_condition.notify_all()
 
     def _request_checkpoint_capture(self, value):
+        if self._physical is not None and self._physical.operator_checkpoint is not None:
+            raise _dataflow_error('FENCED', 'Independent operator checkpoints cannot accept a global capture round')
         from demiflow.execution.contracts.checkpoint_control import (
             decode_checkpoint_capture_command, validate_checkpoint_capture_owner)
         command = decode_checkpoint_capture_command(value, bounds=self._instance_services.bounds)
@@ -1626,6 +1636,10 @@ class DataflowWorkerExecutor:
                 self._pump_checkpoint_locked()
 
     def _pump_checkpoint_locked(self):
+        operator = self._operator_checkpoint_work
+        if operator is not None:
+            operator.poll()
+            return
         with self._control_lock:
             accepted = self._checkpoint_command
             if accepted is not None and not self._checkpoint_saved and time.monotonic() >= accepted[1]:
@@ -1683,6 +1697,10 @@ class DataflowWorkerExecutor:
             while True:
                 slots = self._execution_slots
                 due = slots.next_wakeup() if slots is not None else None
+                operator = self._operator_checkpoint_work
+                operator_due = None if operator is None or self._checkpoint_cleanup else operator.next_wakeup()
+                if operator_due is not None:
+                    due = operator_due if due is None else min(due, operator_due)
                 accepted = self._checkpoint_command
                 if accepted is not None and not self._checkpoint_saved and not self._checkpoint_cleanup:
                     due = accepted[1] if due is None else min(due, accepted[1])
@@ -1868,6 +1886,14 @@ class DataflowWorkerExecutor:
             del self._kernels[key]
         self._business_owner.call('runner-close', lambda: runner.close(cancel=False, deadline=deadline),
                                   deadline=deadline)
+        if self._operator_checkpoint_work is not None:
+            if not self._checkpoint_pump_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise _dataflow_error('DEADLINE_EXCEEDED', 'Operator checkpoint still owns its original control pump')
+            try:
+                self._operator_checkpoint_work.close(deadline=deadline)
+                self._operator_checkpoint_work = self._checkpoint_saver = None
+            finally:
+                self._checkpoint_pump_lock.release()
         self._close_sources(deadline=deadline)
         self._business_owner.close(deadline=deadline)
         self._business_owner = None
@@ -2378,6 +2404,13 @@ class DataflowWorkerExecutor:
             # completion consumer before retiring capture roots, while leaving
             # transport ACK/release processing on the service thread alive.
             self._checkpoint_cleanup = True
+            if self._operator_checkpoint_work is not None:
+                try:
+                    self._operator_checkpoint_work.close(deadline=deadline)
+                except BaseException as exc:
+                    errors.append(exc)
+                else:
+                    self._operator_checkpoint_work = None
             try:
                 self._material_captures.close()
             except BaseException as exc:

@@ -20,7 +20,7 @@ def limits(bounds, *, image=4096, output_streams=1, source=False):
         input_ranges=0 if source else 8, pending_inputs=0 if source else 2,
         output_streams=output_streams, output_rows=4, output_ranges=8, output_segments=4,
         row_bytes=16384, row_codec_bytes=65536, image_bytes=image,
-        image_workspace_bytes=4 * image, work_wire_bytes=4096)
+        image_workspace_bytes=4 * image, work_wire_bytes=4096, source_window=source)
 
 
 def specification(execution):
@@ -48,7 +48,8 @@ def test_independent_units_keep_full_state_and_sum_all_live_owners():
     assert stage['capture_bytes'] == large['capture_bytes']
     assert stage['save_bytes'] >= large['image_workspace_bytes']
     assert stage['resident_bytes'] == sum(value[name] for value in (small, large)
-        for name in ('progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes', 'control_bytes'))
+        for name in ('progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
+                     'control_bytes', 'source_window_bytes'))
     with pytest.raises(DataflowError, match='original format limits'):
         limits(replace(bounds, max_resident_bytes=1 << 20), image=512 << 10)
 

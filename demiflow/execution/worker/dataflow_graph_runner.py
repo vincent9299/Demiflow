@@ -511,7 +511,7 @@ class _SourceContinuation(SuspendedRecords):
                 self.poll = self.reader.next_record()
         if self.poll.status == 'record':
             self.record = self.poll.record
-            runner._after_source_accept(self.record)
+            runner._after_source_accept(self.record, source=self.source)
             with growth_scope(self.reservation):
                 yield from runner._output_steps(self.source, self.record,
                     after_route=self._operator_routed if self.operator_unit is not None else None)
@@ -755,11 +755,12 @@ class WorkerGraphRunner:
         # The finite unconfirmed metadata window underlies both ordinary
         # checkpoints and optional P reservation. P only reserves disk space;
         # omitting it must not disable the window used by completion proofs.
-        windows = checkpoint_work_windows(executor._graph, physical.stages,
+        windows = None if physical.operator_checkpoint is not None else checkpoint_work_windows(executor._graph, physical.stages,
             exchanges=physical.exchanges, splits=physical.splits, sources=physical.sources,
             policy=physical.policy, bounds=physical.bounds, chunk_policies=physical.chunk_policies)
         self._natural_frontier_limit = None
-        if windows is None and any(node.kernel.kind in ('LimitOp', 'take') for node in executor._graph.nodes):
+        if (physical.operator_checkpoint is None and windows is None
+                and any(node.kernel.kind in ('LimitOp', 'take') for node in executor._graph.nodes)):
             from .completion_budget import natural_frontier_block_limit
             if boundary is not None:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Restored frontier requires its original capture proof')
@@ -1809,15 +1810,26 @@ class WorkerGraphRunner:
         self._frame_call(admit_workspace, size, self.bounds)
         self._frame_metadata_bytes = None
 
-    def _before_source_read(self):
+    def _before_source_read(self, *, source=None):
+        unit = (getattr(self, '_operator_units', None) or {}).get(source)
+        if unit is not None:
+            if unit.source_window is None:
+                raise DataflowError('FENCED', 'Source unit lacks its original window owner')
+            with unit.slot.lock:
+                return unit.source_window.can_read()
         if self._source_window.can_read():
             return True
         self._paused = True
         self._flush_metrics()
         return False
 
-    def _after_source_accept(self, record):
-        self._source_window.accept(record)
+    def _after_source_accept(self, record, *, source=None):
+        unit = (getattr(self, '_operator_units', None) or {}).get(source)
+        if unit is None:
+            self._source_window.accept(record)
+        else:
+            with unit.slot.lock:
+                unit.source_window.accept(record)
         self._frame_metadata_bytes = None
 
     def _resume_business(self, command):
@@ -1844,7 +1856,8 @@ class WorkerGraphRunner:
                 raise DataflowError('INVALID_CONTRACT', 'invalid publication overlap flag')
             from demiflow.execution.contracts.execution_shares import decode_source_window_grant
             payload = command.get('source_credit')
-            grant = None if payload is None else decode_source_window_grant(payload, bounds=self.bounds)
+            independent = getattr(self, '_operator_units', None) is not None
+            grant = None if payload is None or independent else decode_source_window_grant(payload, bounds=self.bounds)
             if grant is not None and not self._source_splits:
                 raise DataflowError('FENCED', 'A source-free work cannot receive a source grant')
             candidate = self._source_window._prepare_install(grant)
@@ -1852,7 +1865,11 @@ class WorkerGraphRunner:
             # own mutation. No source permission or runner state changes until
             # every resume field, original grant and output projection passed.
             self._restore_output_holds(command)
-            self._source_window._install_prepared(candidate)
+            if independent:
+                from .source_chunks import install_operator_source_credits
+                install_operator_source_credits(self, payload)
+            else:
+                self._source_window._install_prepared(candidate)
             self._source_checkpoint_paused = False
             self._source_quantum = quantum
             self._observation_rows = observation_rows
@@ -2649,13 +2666,16 @@ class WorkerGraphRunner:
                         max_records=max_records-processed,
                         deadline_ms=max(1, int((deadline-time.monotonic()) * 1000)))
                     break
-                if not self._before_source_read():
+                if not self._before_source_read(source=source):
+                    if getattr(self, '_operator_units', None) is not None:
+                        continue
                     break
                 source = next(s.source_id for s in self._source_splits if s.split_id == split_id)
                 if self._park_mode and not self._park_can_output(source):
                     self._paused = True
                     break
-                if self._join_probe is not None and split_id == self._join_probe[0]:
+                if (getattr(self, '_operator_units', None) is None
+                        and self._join_probe is not None and split_id == self._join_probe[0]):
                     if self._join_probe[1] not in self._finished_ports:
                         continue
                     probe = self._advance_join_probe(source, split_id,
@@ -2664,15 +2684,17 @@ class WorkerGraphRunner:
                         processed += probe
                         break
                 from .native_sources import advance_native_source
-                native = advance_native_source(self, source, split_id, reader,
-                    max_records=max_records-processed, deadline=deadline)
+                native = (None if getattr(self, '_operator_units', None) is not None else
+                    advance_native_source(self, source, split_id, reader,
+                        max_records=max_records-processed, deadline=deadline))
                 if native is not None:
                     processed += native
                     break
                 reservation = self._reserve_checkpoint_entry((source, None))
                 if self._checkpoint_window is not None and reservation is None:
                     break
-                self._start_source(source, split_id, reader, reservation)
+                if not self._start_source(source, split_id, reader, reservation):
+                    continue
                 processed += self._advance_source(max_records=max_records-processed, deadline=deadline)
                 if self._active_source is not None:
                     return WorkerStep(processed, not bool(processed), False, ())
@@ -3875,7 +3897,18 @@ class WorkerGraphRunner:
         from demiflow.execution.contracts.record_codec import admit_workspace
         try:
             self._frame_call(admit_workspace, 4096, self.bounds)
-            self._active_source = _SourceContinuation(self, source, split_id, reader, reservation)
+            unit = (getattr(self, '_operator_units', None) or {}).get(source)
+            if unit is None:
+                self._active_source = _SourceContinuation(self, source, split_id, reader, reservation)
+            else:
+                with unit.slot.lock:
+                    # A capture may have stopped the grant since the earlier
+                    # readiness observation. Admission and active ownership
+                    # must be atomic with that source's local capture.
+                    if unit.source_window is None or not unit.source_window.can_read():
+                        return False
+                    self._active_source = _SourceContinuation(self, source, split_id, reader, reservation)
+            return True
         except BaseException:
             if reservation is not None:
                 self._checkpoint_window.undo_empty(reservation)

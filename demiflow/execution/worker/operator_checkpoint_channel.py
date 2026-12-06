@@ -1,5 +1,5 @@
 """Nonblocking local checkpoint requests on the Worker's existing mailbox."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import math
 import time
 
@@ -24,6 +24,7 @@ class _Request:
     retry_at: float = 0
     delay: float = .05
     receipt: object = None
+    saved_reference: object = None
 
 
 class OperatorCheckpointChannel:
@@ -35,13 +36,17 @@ class OperatorCheckpointChannel:
     it never triggers capture or creates a time-based checkpoint round.
     """
 
-    def __init__(self, *, mailbox, bounds, work, make_event, deadline):
+    def __init__(self, *, mailbox, bounds, work, make_event, deadline, work_wire_bytes=None):
         if (type(deadline) not in (int, float) or not math.isfinite(deadline)
                 or deadline <= time.monotonic()):
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint channel requires its finite original deadline')
         self.mailbox, self.bounds, self.work = mailbox, bounds, work
         self.make_event, self.deadline = make_event, deadline
-        self.work_wire = encode_wire(work, type_name='PartitionWork', bounds=bounds).decode()
+        if work_wire_bytes is not None and (type(work_wire_bytes) is not int
+                or not 0 < work_wire_bytes <= bounds.max_control_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint work wire needs its sealed finite subwindow')
+        wire_bounds = bounds if work_wire_bytes is None else replace(bounds, max_control_bytes=work_wire_bytes)
+        self.work_wire = encode_wire(work, type_name='PartitionWork', bounds=wire_bounds).decode()
         self.controller = None
         self.pending = {}
 
@@ -65,7 +70,7 @@ class OperatorCheckpointChannel:
                 due = min(due, now + .01)
             elif request.phase == 'waiting':
                 due = min(due, request.retry_at)
-            elif request.phase in ('register', 'saved', 'confirm') and not request.sent:
+            elif request.phase in ('register', 'captured', 'saved', 'confirm') and not request.sent:
                 # Bounded fallback for an enqueue that met a full original
                 # mailbox. Real transport replies still wake the pump early.
                 due = min(due, now + .01)
@@ -117,12 +122,30 @@ class OperatorCheckpointChannel:
             raise DataflowError('FENCED', 'Registration changed its original channel phase')
         self._send(request)
 
+    def captured(self, candidate, usage, *, done=False):
+        """Queue stopped source grants after immutable local ownership transfers.
+
+        This permits a next grant while saving runs. It refunds no old grant,
+        confirms no progress and never waits for the mailbox or disk here.
+        """
+        key = operator_candidate_id(candidate, bounds=self.bounds)
+        request = self.pending.get(key)
+        if request is None or request.candidate != candidate or request.phase != 'registered':
+            raise DataflowError('FENCED', 'Stopped source grant lacks its original admission')
+        self._prepare(request, 'captured', source_window_usage=thaw_json(usage), source_done=done)
+        self.controller.wake()
+
     def saved(self, candidate, reference):
         """Enqueue the typed immutable manifest only after physical save exit."""
         key = operator_candidate_id(candidate, bounds=self.bounds)
         request = self.pending.get(key)
         if request is None or request.candidate != candidate or type(reference) is not ArtifactRef:
             raise DataflowError('FENCED', 'Saved notification lacks its original admitted candidate')
+        if request.phase == 'captured':
+            if request.saved_reference is not None and request.saved_reference != reference:
+                raise DataflowError('FENCED', 'Source save changed its original pending manifest')
+            request.saved_reference = reference
+            return
         if request.phase == 'registered':
             self._prepare(request, 'saved', manifest_ref=asdict(reference))
         elif request.phase != 'saved' or request.payload['manifest_ref'] != asdict(reference):
@@ -144,7 +167,7 @@ class OperatorCheckpointChannel:
             if not request.sent:
                 # Registration/saved callbacks retain responsibility until
                 # enqueue succeeds. Do not race their local accepted flag.
-                if request.phase != 'confirm':
+                if request.phase not in ('captured', 'confirm') and request.saved_reference is None:
                     continue
                 try:
                     self._send(request)
@@ -167,6 +190,8 @@ class OperatorCheckpointChannel:
                 if not self.controller.registered(request.candidate):
                     continue
                 request.phase = 'registered'
+            elif status == 'captured':
+                request.phase = 'registered'
             elif status == 'confirmed':
                 if not self.controller.confirm(request.candidate):
                     continue
@@ -178,5 +203,9 @@ class OperatorCheckpointChannel:
                     request.delay = min(1.0, request.delay * 2)
             request.event = request.payload = request.receipt = None
             request.sent = False
+            if status == 'captured' and request.saved_reference is not None:
+                self._prepare(request, 'saved', manifest_ref=asdict(request.saved_reference))
+            elif status == 'saved':
+                request.saved_reference = None
             changed = True
         return changed

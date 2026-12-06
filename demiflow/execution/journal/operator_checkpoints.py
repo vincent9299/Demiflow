@@ -231,6 +231,23 @@ class OperatorCheckpointJournal:
                     (candidate['version'], candidate_id, raw, added, unit_id))
         return candidate_id
 
+    def require_current_candidate(self, candidate):
+        """Authenticate stopped-use facts without saving or confirming a head.
+
+        Source grant rotation may precede disk I/O, but must name the original
+        registered candidate and live work. No bytes or reading credit return.
+        """
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            row = _row(db, unit_id)
+            if (row is None or row['candidate_id'] != operator_candidate_id(candidate, bounds=self.bounds)
+                    or row['candidate'] != document(thaw_json(candidate)).decode()
+                    or row['status'] not in ('capturing', 'saved')):
+                _fail('stopped source use has no current registered candidate')
+            self._origin(db, candidate, row['stage_id'])
+
     def _materials(self, db, candidate_id, manifest, reference, closures):
         from .artifact_closures import complete
         roots = {document(asdict(reference)).decode()}

@@ -17,7 +17,9 @@ from demiflow.execution.contracts.operator_checkpoint_control import (
 )
 from demiflow.execution.contracts.recovery_contract import document, identity
 
-from .operator_validation import validate_saved_operator_manifest, validate_saved_operator_runtime_transition
+from .operator_validation import (
+    saved_source_window_usage, validate_saved_operator_manifest, validate_saved_operator_runtime_transition,
+)
 
 
 class OperatorCheckpointControl:
@@ -28,7 +30,7 @@ class OperatorCheckpointControl:
     proof. The adapter creates no thread, queue, ledger or publication round.
     """
 
-    def __init__(self, action, *, ledger, store, workspace_bytes, deadline):
+    def __init__(self, action, *, ledger, store, workspace_bytes, deadline, source_windows=None):
         if (ledger.journal is not action.context.journal or ledger.action_id != action.action_id
                 or ledger.fence != action.context.fence
                 or type(workspace_bytes) is not int or not 0 < workspace_bytes <= ledger.bounds.max_resident_bytes
@@ -38,6 +40,11 @@ class OperatorCheckpointControl:
         self.action, self.ledger, self.store = action, ledger, store
         self.bounds = ledger.bounds
         self.workspace_bytes, self.deadline = workspace_bytes, deadline
+        self.source_windows = source_windows
+        specification = ledger.physical.operator_checkpoint
+        if (specification is not None and any(unit['state_adapter'] == 'source' for unit in specification['units'].values())
+                and source_windows is None):
+            raise DataflowError('FENCED', 'Operator control requires the original run source authority')
 
     def dispatch(self, request, *, workspace):
         """Handle one authenticated request; confirm only its direct inputs."""
@@ -53,12 +60,23 @@ class OperatorCheckpointControl:
                 work = decode_wire(request['work_wire'].encode(), type_name='PartitionWork', bounds=self.bounds)
                 self.ledger.register(candidate, work=work)
                 status = 'registered'
+            elif request['phase'] == 'captured':
+                from ..contracts.execution_shares import decode_source_window_usage
+                self.ledger.require_current_candidate(candidate)
+                uses = decode_source_window_usage(thaw_json(request['source_window_usage']), bounds=self.bounds)
+                self._seal_source_usage(candidate, uses, confirmed=False, source_done=request['source_done'])
+                status = 'captured'
             elif request['phase'] == 'saved':
                 self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']))
                 status = 'saved'
             else:
                 confirmed = self.ledger.confirm(candidate_id)
                 if confirmed:
+                    if candidate['unit']['scope_kind'] == 'source':
+                        head = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
+                        if head is None or head['candidate'] != candidate:
+                            raise DataflowError('FENCED', 'Operator confirmation changed its original source coverage')
+                        self._source_usage(head, confirmed=True)
                     self.ledger.finish(candidate_id)
                 status = 'confirmed' if confirmed else 'waiting'
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
@@ -86,4 +104,27 @@ class OperatorCheckpointControl:
             self.ledger.journal.retain_artifact_closure(self.ledger.fence, root, owner=candidate_id,
                 operation_id=operation, bounds=self.bounds)
             closures[raw] = operation
+        self._source_usage(value, confirmed=False)
         self.ledger.saved(value, reference=reference, closures=closures)
+
+    def _source_usage(self, manifest, *, confirmed):
+        uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds)
+        if uses is None:
+            return
+        self._seal_source_usage(manifest['candidate'], uses, confirmed=confirmed,
+                                source_done=manifest['completion'] is not None)
+
+    def _seal_source_usage(self, candidate, uses, *, confirmed, source_done):
+        authority = self.source_windows
+        unit, origin = candidate['unit'], candidate['origin']
+        if (authority is None or (authority.run_id, authority.quota_epoch, authority.fence)
+                != (unit['run_id'], origin['attempt'], origin['fence'])):
+            raise DataflowError('FENCED', 'Source coverage lost its original run authority')
+        binding = (unit['action_id'], origin['allocation_id'], origin['boot_id'], origin['work_id'],
+                   origin['assignment_epoch'], unit['occurrence_id'], unit['scope_id'])
+        candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+        if confirmed:
+            for usage in uses:
+                authority.acknowledge_source_window(binding, grant_id=usage.grant.grant_id, commit_id=candidate_id)
+        else:
+            authority.seal_source_unit(binding, uses, reading_finished=source_done)
