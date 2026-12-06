@@ -49,6 +49,11 @@ def operator_verification_memory(unit_limits, *, bounds):
     # aggregate beside the largest serial save/publication format workspace.
     peak = max(peak, sum(value['capture_bytes'] for value in unit_limits.values())
         + max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values()))
+    # Tracing a semantic kernel image also decodes its typed state tree. The
+    # original image owner supplies that peak; small pure images remain below
+    # the existing manifest/segment verification window.
+    peak = max(peak, max(value['capture_bytes'] + value['control_bytes']
+        + value['image_workspace_bytes'] for value in unit_limits.values()))
     if any('restore_metadata_bytes' in value for value in unit_limits.values()):
         # Selection keeps all chosen heads, one growing carrier/forest and one
         # serial page codec. The original O lane remains the sole workspace.

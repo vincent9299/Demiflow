@@ -466,8 +466,15 @@ class _KernelContinuation(SuspendedRecords):
             else:
                 self.reservation.release()
         if self.operator_unit is not None:
-            with self.operator_unit.slot.lock:
+            # Iterator exhaustion is the semantic safe point. Its final
+            # next() still held activity, so that earlier mutation could not
+            # wake a state capture. Publish this transition through the same
+            # local mutation owner after the original iterator really closes.
+            slot = self.operator_unit.slot
+            with slot.lock:
                 self.operator_unit.finish_activity(self, completed=self.done)
+            if self.done and not slot.failed and slot.dirty and slot._wake is not None:
+                slot._wake()
             self.operator_unit = None
         self.reservation = self.context = self.runner = self.kernel = self.inputs = self.record = None
         self.closed = True
@@ -554,8 +561,11 @@ class _SourceContinuation(SuspendedRecords):
                 self.reservation.release()
         if self.operator_unit is not None:
             if not self.operator_complete:
-                with self.operator_unit.slot.lock:
+                slot = self.operator_unit.slot
+                with slot.lock:
                     self.operator_unit.finish_activity(self, completed=self.done)
+                if self.done and not slot.failed and slot.dirty and slot._wake is not None:
+                    slot._wake()
             self.operator_unit = None
         self.reservation = self.context = self.runner = self.reader = self.poll = self.record = None
         self.closed = True
@@ -4024,7 +4034,10 @@ class WorkerGraphRunner:
             while not owner.done and processed < max_records and time.monotonic() < deadline:
                 self.services.check_stop()
                 try:
-                    processed += owner.context.run(next, owner.iterator)
+                    count = owner.context.run(next, owner.iterator)
+                    processed += count
+                    if not count:  # Original capacity yield: let control/Saver advance.
+                        break
                 except StopIteration as result:
                     processed += result.value or 0
                     owner.done = True
@@ -4053,7 +4066,10 @@ class WorkerGraphRunner:
             while not owner.done and processed < max_records and time.monotonic() < deadline:
                 self.services.check_stop()
                 try:
-                    processed += owner.context.run(next, owner.iterator)
+                    count = owner.context.run(next, owner.iterator)
+                    processed += count
+                    if not count:  # Original capacity yield: let control/Saver advance.
+                        break
                 except StopIteration as result:
                     processed += result.value or 0
                     owner.done = True
@@ -4095,7 +4111,10 @@ class WorkerGraphRunner:
             while not owner.done and processed < max_records and time.monotonic() < deadline:
                 self.services.check_stop()
                 try:
-                    processed += owner.context.run(next, owner.iterator)
+                    count = owner.context.run(next, owner.iterator)
+                    processed += count
+                    if not count:  # Original capacity yield: let control/Saver advance.
+                        break
                 except StopIteration:
                     owner.done = True
                     if owner.edge_id is not None:
@@ -4133,7 +4152,10 @@ class WorkerGraphRunner:
             while not owner.done and processed < max_records and time.monotonic() < deadline:
                 self.services.check_stop()
                 try:
-                    processed += owner.context.run(next, owner.iterator)
+                    count = owner.context.run(next, owner.iterator)
+                    processed += count
+                    if not count:  # Original capacity yield: let control/Saver advance.
+                        break
                 except StopIteration as result:
                     processed += result.value or 0
                     owner.done = True

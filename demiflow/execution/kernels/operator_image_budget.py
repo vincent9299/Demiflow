@@ -17,6 +17,28 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
+def plain_operator_state(spec):
+    """Recognize one drained plain-data owner from its sealed declaration.
+
+    Factories are still validated by the original state policy after creation.
+    This does not authorize hooks, native adapters, shared bindings or mutable
+    concurrent calls. No business constructor runs during this passive query.
+    """
+    facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
+    return (spec.state == 'auto_json' and spec.effect == 'pure'
+        and facts.get('state_ownership') == 'semantic_owner'
+        and facts.get('snapshot_mode') == 'quiescent'
+        and facts.get('batch_membership') == 'row'
+        and facts.get('lifecycle', {}).get('resolution') == 'static'
+        and not any(facts.get('lifecycle', {}).get('hooks', {}).values())
+        and config.get('callable_scope') == 'stage'
+        and config.get('concurrency') in (None, 1)
+        and not config.get('task_batch_rows')
+        and not config.get('shared_binding')
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and operator_scalar_layout(spec))
+
+
 def operator_scalar_layout(spec):
     """Prove preserved scalar block lineage from the original kernel adapter.
 
@@ -53,6 +75,11 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
             for value in (occurrence_id, partition_id))
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
+    if plain_operator_state(spec):
+        workspace = state_codec.plain_image_workspace_bound(bounds.max_state_bytes)
+        if workspace > bounds.max_resident_bytes:
+            return None
+        return OperatorImageMemory(bounds.max_state_bytes, workspace, 0)
     facts = spec.configuration.get('execution_contract', {})
     if (spec.state != 'none' or facts.get('state_ownership') not in ('none', None)
             or spec.configuration.get('callable_scope') == 'worker'):

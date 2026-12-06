@@ -1251,7 +1251,7 @@ def raw_workspace(raw, *, typed=True):
     return _raw_workspace(raw, typed=typed, max_depth=128)
 
 
-def _raw_workspace(raw, *, typed, max_depth):
+def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
     # Object/list headers dominate tiny numeric containers; strings dominate
     # wide rows. Scan bytes without a text copy and count structural tokens only
     # outside strings. Escapes may shrink, never expand beyond four-byte Unicode.
@@ -1329,7 +1329,7 @@ def _raw_workspace(raw, *, typed, max_depth):
             commas += 1
             if depth and flags[depth - 1] & 1:
                 flags[depth - 1] = (flags[depth - 1] & 9) | 16
-    if objects + arrays + strings + colons + commas > 262144:
+    if objects + arrays + strings + colons + commas > max_structure:
         _frame_budget_error('record frame structure exceeds codec workspace bound')
     text = len(raw) + 64 if raw.isascii() else 4 * len(raw) + 80
     # Dict/list tables and scalar slots are distinct. Counting every colon

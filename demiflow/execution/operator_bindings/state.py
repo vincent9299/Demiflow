@@ -74,13 +74,17 @@ def _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes):
 
 
 def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
-                 function_slots, mark_restriction, shared_adapter=None, shared_binding=None):
+                 function_slots, mark_restriction, shared_adapter=None, shared_binding=None, plain_only=False):
     """Return the original bounded semantic image, invoking a hook only once.
 
     ``resolve`` runs on the owner's existing loop. The worker keeps the safe
     boundary until the returned value and its own progress are encoded together;
     a hook's mutable return value is not a detached background checkpoint.
+    ``plain_only`` requires the sealed plain-data adapter before invoking any
+    hook, using this same classification pass rather than scanning state twice.
     """
+    if type(plain_only) is not bool or plain_only and (shared_adapter is not None or shared_binding is not None):
+        raise DataflowError('INVALID_CONTRACT', 'Plain state cannot borrow a shared semantic owner')
     shared_owner = _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes)
     if shared_owner is not None and occurrence != shared_owner:
         return {'mode': 'shared_owner', 'owner': shared_owner}
@@ -89,6 +93,10 @@ def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
     from demiflow.execution.compiler_support.operator_policy import classify_operator_state
     from demiflow.execution.kernels.operator_state import snapshot_auto_state
     policy = classify_operator_state(state_owner, phase='instance')
+    if plain_only:
+        from demiflow.execution.compiler_support.operator_policy import _passive_attribute
+        if policy.mode != 'auto_json' or _passive_attribute(state_owner, '__demiflow_snapshot__') is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent plain-state image requires the original plain-data owner')
     snapshot = getattr(state_owner, '__demiflow_snapshot__', None)
     if snapshot is not None:
         return {'mode': 'adapter', 'value': resolve(snapshot())}

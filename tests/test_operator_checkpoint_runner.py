@@ -1,6 +1,8 @@
 """Original fused runner tokens and per-unit capture with real user kernels."""
 from types import SimpleNamespace
 import threading
+import time
+from contextvars import copy_context
 
 import pytest
 
@@ -12,6 +14,36 @@ from demiflow.execution.worker.operator_unit import OperatorUnitBinding
 from test_operator_checkpoint_handoff import runner_for
 from test_operator_checkpoint_worker import controller, slot, receive
 from test_runtime_v3_k import rec
+
+
+@pytest.mark.parametrize('kind', ['kernel', 'source', 'delivery', 'input_handoff'])
+def test_original_capacity_yield_returns_to_control_without_reentering_iterator(kind):
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    released, visited = [], []
+    def blocked():
+        visited.append('waiting')
+        yield 0
+        assert released, 'A capacity yield was retried before control could release space'
+        visited.append('resumed')
+        yield 1
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner._work_binding = ('original-work', 1)
+    runner.e = SimpleNamespace(_work_binding=runner._work_binding, _graph=SimpleNamespace(edges=[]))
+    runner.services = SimpleNamespace(check_stop=lambda: None)
+    runner._enter_node = runner._leave_node = lambda occurrence: None
+    runner._busy_owner = 'operator'
+    owner = SimpleNamespace(binding=runner._work_binding, occurrence='operator', source='source',
+        command={'edge_id': 'edge'}, context=copy_context(), iterator=blocked(), done=False)
+    setattr(runner, '_active_' + kind, owner)
+    advance = getattr(runner, '_advance_' + kind)
+    try:
+        assert advance(max_records=8, deadline=time.monotonic()+5) == 0
+        assert visited == ['waiting'] and getattr(runner, '_active_' + kind) is owner
+        released.append(True)
+        assert advance(max_records=1, deadline=time.monotonic()+5) == 1
+        assert visited == ['waiting', 'resumed'] and not owner.done
+    finally:
+        owner.context.run(owner.iterator.close)
 
 
 def bind(runner, kernels, *, rows=2, sources=None):
@@ -206,7 +238,7 @@ def test_actual_final_batch_keeps_pending_membership_until_original_finish_itera
         services=runner.services, partition_id='p0')
     runner.e._kernels[(first, 'p0')] = kernel
     runner._work_binding = None
-    controls, workspace, _, _, units = bind(runner, kernels)
+    controls, workspace, wake, _, units = bind(runner, kernels)
     owner = None
     try:
         for ordinal in (0, 1):
@@ -218,8 +250,10 @@ def test_actual_final_batch_keeps_pending_membership_until_original_finish_itera
         assert not units[first].safe()
         list(owner.iterator)
         assert not units[first].safe()  # Exhaustion alone has not closed its original owner.
+        wake.clear()  # The control pump may have consumed every earlier wake.
         owner.done = True
         owner.close()
+        assert wake.is_set(), 'Closing the original iterator must wake its now-safe capture'
         completed, = units[first].capture_inputs()
         assert completed['completed'] == ((0, 2),) and completed['pending'] == ()
         assert units[first].outputs.rows[0][2].inline['members'] == (0, 1)

@@ -457,6 +457,28 @@ class _Trace:
         self._admit_decode(raw, retained=retained)
         return json.loads(raw)
 
+    def decode_kernel_image(self, raw):
+        """Admit the original typed-state tree before traversing its references.
+
+        Use 16's existing raw JSON shape proof: punctuation is not a separate
+        256-byte object. Half the same trace workspace holds this tree and raw
+        input; its per-leaf readers retain their original quarter-window and
+        closure metadata its original sixteenth. No decoded business value or
+        new reader/collector is created here.
+        """
+        from ..contracts.dataflow_codec import _scan_depth
+        from ..contracts.state_codec import image_decode_workspace
+        self.check()
+        try:
+            _scan_depth(raw, min(64, self.bounds.max_depth))
+            peak = image_decode_workspace(raw, unpack=False)
+        except DataflowError as error:
+            raise _TraceBudget('Kernel image exceeds original decode depth/workspace') from error
+        if peak > self.workspace_bytes // 2:
+            raise _TraceBudget('Kernel image exceeds collector decode workspace')
+        self.check()
+        return json.loads(raw)
+
     def _admit_decode(self, raw, *, retained=0):
         # Bound Python container/string amplification *before* json.loads.
         # This is collector metadata, not the business row/batch admission.
@@ -1178,7 +1200,7 @@ class _Trace:
                         _read=lambda reference, **options: self._read(store, reference, **options))
                     try:
                         for _, raw in images:
-                            self.value(self.decode(raw), carrier='application/x-demiflow-kernel-image-v3', store_id=ref.store_id)
+                            self.value(self.decode_kernel_image(raw), carrier='application/x-demiflow-kernel-image-v3', store_id=ref.store_id)
                             del raw
                     finally:
                         images.close()
@@ -1278,7 +1300,8 @@ class _Trace:
                         raise _TraceBudget('Structured carrier exceeds decode bound')
                     raw = b''.join(self._read(store, ref, max_bytes=max(1, maximum)))
                     self.check(len(raw))
-                    decoded = self.decode(raw)
+                    decoded = (self.decode_kernel_image(raw)
+                        if media == 'application/x-demiflow-kernel-image-v3' else self.decode(raw))
                     if media == 'application/json':
                         from demiflow.execution.contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',

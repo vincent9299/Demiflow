@@ -64,13 +64,28 @@ def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, de
     room = budget.available('control')
     if room <= metadata:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Original replay control window cannot retain its plan and loader')
-    hold = budget.acquire(('replay-program-loading', action.action_id), room)
+    independent = physical.operator_checkpoint is not None
+    hold = budget.acquire(('replay-program-loading', action.action_id), metadata if independent else room)
     if hold is None:
         raise DataflowError('CAPACITY_PENDING', 'Original replay control window is still occupied', retryable=True)
+    operation = None
     try:
+        if independent:
+            # Startup is serial and precedes independent recovery/dispatch.
+            # Keep the plans in C and borrow the already sealed O lane for
+            # authenticated program decoding, just like state verification.
+            # A semantic owner must not require a larger messaging envelope.
+            room = budget.available('operation')
+            if room <= 0:
+                raise DataflowError('CAPACITY_PENDING', 'Original replay operation window is still occupied', retryable=True)
+            operation = budget.acquire(('replay-program-operation', action.action_id), room, lane='operation')
+            if operation is None:
+                raise DataflowError('CAPACITY_PENDING', 'Original replay operation window is still occupied', retryable=True)
         return verify_action_programs(action, graph, physical, sealed, store=store, bounds=bounds,
-            loading_bytes=room - metadata, deadline=deadline)
+            loading_bytes=room if independent else room - metadata, deadline=deadline)
     finally:
+        if operation is not None:
+            operation.release()
         hold.release()
 
 

@@ -203,6 +203,34 @@ def embedded_records_workspace_bound(template, *, max_bytes, record_count,
     return fixed + record_count * (record_memory_bytes + 14 * record_bytes + 8 + 16 + 256 + 10 + 1024)
 
 
+def plain_image_workspace_bound(max_bytes):
+    """Peak for a drained v3 image containing only bounded plain-JSON state.
+
+    The original auto-state adapter checks visited Python bytes before its
+    detached copy (including repeated aliases). Each visited value costs at
+    least 16 bytes and the adapter permits at most 100000 visits. Reserve 512
+    bytes per visit for native/copy descriptors, packed tags and JSON parsing;
+    16 encoded-byte copies cover strings, encoder buffers and raw restore.
+    Fixed kernel identity/counter wrappers receive another 256 value slots.
+    Records, native arrays and arbitrary hooks are outside this proof.
+    """
+    if type(max_bytes) is not int or not 0 < max_bytes <= 2**63 - 1:
+        raise DataflowError('INVALID_CONTRACT', 'Plain image needs its original positive state limit')
+    return 65536 + 16 * max_bytes + 512 * (min(100000, max_bytes // 16) + 256)
+
+
+def image_decode_workspace(raw, *, unpack=True):
+    """Preflight the existing typed kernel image before allocating JSON trees.
+
+    Its tags can exceed the Record codec's token count for a valid bounded
+    semantic state. The original image byte limit, enforced by its reader,
+    bounds these tokens instead: every token consumes at least one raw byte.
+    Parsing and optional unpacking use the same original JSON memory scanner.
+    """
+    from .record_codec import _raw_workspace
+    return _raw_workspace(raw, typed=unpack, max_depth=128, max_structure=len(raw))
+
+
 def dumps(value, *, max_bytes, occurrence=None, admit=None):
     from .record_codec import _typed_shape, json_encoding_shape
     def document(array, literal):

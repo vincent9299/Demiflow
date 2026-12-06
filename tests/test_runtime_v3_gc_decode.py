@@ -58,6 +58,19 @@ def test_large_carrier_retains_original_periodic_scan_steps():
     assert calls == [True, True]
 
 
+@pytest.mark.parametrize('raw,memory,depth', [
+    (b'[' + b'0,' * 1000 + b'0]', 4096, 64),
+    (b'[' * 9 + b'0' + b']' * 9, 1024 * 1024, 8),
+])
+def test_typed_kernel_trace_admits_shape_before_json_allocation(monkeypatch, raw, memory, depth):
+    reader, _ = trace(memory=memory, depth=depth)
+    def forbidden(*args, **kwargs):
+        pytest.fail('kernel trace decoded before checking its original workspace')
+    monkeypatch.setattr(json, 'loads', forbidden)
+    with pytest.raises(UnprovenGC):
+        reader.decode_kernel_image(raw)
+
+
 def test_short_carrier_cannot_skip_original_scan_deadline():
     reader, _ = trace()
     def expired():

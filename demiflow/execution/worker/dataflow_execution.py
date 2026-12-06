@@ -826,7 +826,18 @@ class DataflowWorkerExecutor:
                 kernel.start()
                 self._check_finite_stop()
                 if state_ref is not None:
-                    kernel.restore(state_ref)
+                    from demiflow.execution.kernels.operator_image_budget import plain_operator_state
+                    if self._operator_checkpoint_work is not None and plain_operator_state(spec):
+                        # Startup precedes the ready checkpoint controller, so
+                        # its original serial codec/Saver window is idle. Keep
+                        # installed restore metadata and business owners beside
+                        # the complete semantic copy; acquire no second grant.
+                        limits = self._physical.operator_checkpoint['units'][occ]['limits']
+                        with self._frame_workspace.save_scope():
+                            self._frame_workspace.claim('save', limits['image_workspace_bytes'])
+                            kernel.restore(state_ref)
+                    else:
+                        kernel.restore(state_ref)
             # Only an explicitly versioned sealed stage may bind this finite
             # compute optimization. Old stages never infer a new region.
             from demiflow.execution.contracts.relational_region import interpret_region
