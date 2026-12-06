@@ -518,23 +518,24 @@ class OperatorCheckpointJournal:
                 "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
                 (removed, found[0]))
 
-    def confirmed_source_eof(self, unit, *, origin, work):
-        """Observe a durable source EOF for its current original dispatch.
+    def confirmed_source_finished(self, unit, *, origin, work):
+        """Observe confirmed EOF or demand withdrawal before new read grants.
 
         13 must already have verified and pinned the work restore carrier.
         This scalar observation reads no business material, refunds no old
-        grant and cannot convert unfinished or unconfirmed source use to EOF.
+        grant and cannot convert a directed demand stop into source EOF.
         """
         unit = decode_operator_unit(unit, bounds=self.bounds)
         origin = decode_operator_origin(origin, bounds=self.bounds)
         stage = self._unit_work(unit, work)
         if unit['scope_kind'] != 'source' or origin['work_id'] != work.work_id:
-            _fail('source EOF observation changed its original work')
+            _fail('source completion observation changed its original work')
         with self.journal._execution_read(self.fence) as db:
             self._check(db)
             self._origin(db, dict(unit=unit, origin=origin), stage)
             row = db.execute("SELECT json_type(head,'$.completion')='object' AND "
-                "json_extract(head,'$.source_cursor.end_of_input')=1 FROM runtime_operator_checkpoints "
+                "(json_extract(head,'$.source_cursor.end_of_input')=1 OR "
+                "json_extract(head,'$.completion.reason')='demand_satisfied') FROM runtime_operator_checkpoints "
                 'WHERE action_id=? AND unit_id=?',
                 (self.action_id, operator_unit_id(unit, bounds=self.bounds))).fetchone()
         return row is not None and row[0] == 1
@@ -585,14 +586,15 @@ class OperatorCheckpointJournal:
         return heads
 
     def require_parked_output(self, receipt, *, stream, coverage):
-        """Require saved original output that has not been retired as consumed.
+        """Require saved original output, including positively retired ranges.
 
         The caller already authenticated a quiet original work. This read
         checks its exact current head and the same output index used by cold
-        replay/GC. It neither marks consumption nor releases transport custody.
+        replay/GC. A retired range already has durable consumer completion or
+        withdrawal; its redundant transport copy needs no replay material.
+        This read neither marks consumption nor releases transport custody.
         """
         from ..contracts.operator_park import decode_operator_work_park
-        from ..contracts.operator_checkpoint import operator_ranges_difference
         checked = decode_operator_work_park(receipt.value, bounds=self.bounds)
         value = checked.value
         unit_id = stream['producer_unit_id']
@@ -611,8 +613,7 @@ class OperatorCheckpointJournal:
                 _fail('output custody lost its original settled producer head')
             output = json.loads(row[0])
             if (output['stream'] != thaw_json(stream)
-                    or not operator_ranges_contain(output['coverage'], coverage, bounds=self.bounds)
-                    or operator_ranges_difference(coverage, output['retired'], bounds=self.bounds) != coverage):
+                    or not operator_ranges_contain(output['coverage'], coverage, bounds=self.bounds)):
                 _fail('output custody lacks its exact retained original range')
 
     def final_heads(self, *, read_only=False, bounds=None, workspace=None):
@@ -803,7 +804,9 @@ class OperatorCheckpointJournal:
             head = decode_operator_manifest(consumed['head'].encode(), bounds=self.bounds)
             progress = next((item for item in head['inputs'] if operator_stream_id(item['stream']) == stream_id
                              and item['input_port'] == edge.input_port), None)
-            if progress is None or not operator_ranges_contain(progress['represented'], selected['coverage'], bounds=self.bounds):
+            withdrawn = head['completion'] is not None and head['completion']['reason'] == 'demand_satisfied'
+            if not withdrawn and (progress is None or not operator_ranges_contain(
+                    progress['represented'], selected['coverage'], bounds=self.bounds)):
                 return False
             output['retired'] = thaw_json(merge_operator_ranges(output['retired'] + selected['coverage'], bounds=self.bounds))
             raw = document(output).decode()

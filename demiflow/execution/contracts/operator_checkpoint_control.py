@@ -1,7 +1,7 @@
 """Independent save requests on the original authenticated journal channel.
 
-Admission, physical-save verification and local confirmation are separate
-requests. Waiting for a producer never occupies a journal thread or the
+Admission precedes physical save. The saved request also confirms a ready
+local version; only unmet dependencies need confirm retries. Waiting for a producer never occupies a journal thread or the
 Worker's Saver. A reply is a fact about this exact candidate, not a global cut.
 """
 from demiflow.resources.contracts import _plain_mapping
@@ -91,7 +91,7 @@ def operator_checkpoint_reply(request, status, *, bounds):
     """Return a small exact-candidate receipt, including explicit dependency wait."""
     request = decode_operator_checkpoint_control(request, bounds=bounds)
     allowed = {'register': {'registered'}, 'captured': {'captured'},
-               'saved': {'saved'}, 'confirm': {'waiting', 'confirmed'}}
+               'saved': {'saved', 'waiting', 'confirmed'}, 'confirm': {'waiting', 'confirmed'}}
     if type(status) is not str or status not in allowed[request['phase']]:
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
     return dict(schema=CONTROL_SCHEMA, operation_id=request['operation_id'],

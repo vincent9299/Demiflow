@@ -200,11 +200,11 @@ class DemandProof:
         return result
 
 
-def input_evidence(ex, work, port, values):
+def input_evidence(ex, work, port, values, *, original_owner=None):
     """Collect current local origins and only complete 11 output projections."""
     ex._control_residency.reserve_retained((work, values), copies=4)
     stage = next(s for s in ex._physical.stages if s.stage_id == work.stage_id)
-    owner = ex._phase_work_assignments[work.work_id]
+    owner = ex._phase_work_assignments[work.work_id] if original_owner is None else original_owner
     edges = tuple(ex._graph.edges)
     specs = {s.edge_id:s for s in ex._physical.exchanges}
     def key(state):
@@ -248,6 +248,18 @@ def publish_inputs(ex, work, value):
             if spec is None:
                 continue
             original = getattr(ex, '_restored_input_demands', {}).get((edge.edge_id, work.partition_id))
+            if original is None and getattr(ex._physical, 'operator_checkpoint', None) is not None:
+                # Phase rotation may obtain a new local report before its
+                # final head settles. The original 11 closure keeps the birth
+                # already used by its upstream; a retry cannot replace it.
+                for producer in exchange_stream_producers(spec, work.partition_id):
+                    saved = ex._exchange.output_demand_evidence(spec, producer)
+                    if saved is not None:
+                        typed = typed_evidence(ex, saved)
+                        original = next((row['consumer_work'] for row in typed['demand_edges']
+                            if row['stream']['edge_id'] == edge.edge_id
+                            and row['stream']['target_partition'] == work.partition_id), None)
+                        break
             if original is not None:
                 if original != work:
                     raise DataflowError('FENCED', 'Recovered demand changed its original consumer work')
@@ -391,4 +403,57 @@ def restore_demands(ex):
     restored = {(row['stream']['edge_id'], row['stream']['target_partition']): row['consumer_work']
                 for row in evidence['demand_edges']}
     ex._control_residency.reserve_retained(restored)
+    ex._restored_input_demands = restored
+
+
+def restore_operator_demands(ex, work, projections):
+    """Restore 11 closures from 13's pinned, validated independent heads.
+
+    These facts keep their historical work birth. They are never resent as
+    authority for a new Worker, and neither assert input consumption nor EOF.
+    """
+    restored = getattr(ex, '_restored_input_demands', {})
+    specs = {spec.edge_id: spec for spec in ex._physical.exchanges}
+    edges = {edge.edge_id: edge for edge in ex._graph.edges}
+
+    def record(edge_id, consumer, original_work, evidence):
+        key = edge_id, consumer
+        if key in restored:
+            if restored[key] != original_work:
+                raise DataflowError('FENCED', 'Selected demand changed its original consumer work')
+            return
+        ex._control_residency.reserve_retained((key, original_work, evidence), copies=4)
+        ex._exchange.record_input_satisfied(edge_id, consumer, evidence=evidence)
+        restored[key] = original_work
+
+    for item in projections:
+        proof = item['proof']
+        if proof['outputs'] is not None:
+            evidence = typed_evidence(ex, proof['outputs'])
+            DemandProof(ex, evidence)
+            for row in evidence['demand_edges']:
+                stream = row['stream']
+                record(stream['edge_id'], stream['target_partition'], row['consumer_work'], evidence)
+        origin = proof['candidate']['origin']
+        owner = origin['allocation_id'], origin['boot_id'], origin['assignment_epoch']
+        for edge_id in item['closed_inputs']:
+            spec = specs.get(edge_id)
+            if spec is None:
+                continue  # Fused logical inputs have no 11 transport owner.
+            if (edge_id, work.partition_id) in restored:
+                continue
+            edge = edges[edge_id]
+            port = dict(occurrence_id=edge.consumer, input_port=edge.input_port)
+            evidence = input_evidence(ex, work, port, proof['satisfactions'], original_owner=owner)
+            if evidence is not None:
+                rows = [dict(stream=dict(kind='edge', edge_id=edge_id, producer_partition=p,
+                    target_partition=work.partition_id, route_epoch=spec.route_epoch), consumer_work=work,
+                    consumer_assignment_epoch=owner[2],
+                    origin_ids=sorted(o['satisfaction']['satisfaction_id'] for o in evidence['origins']))
+                    for p in exchange_stream_producers(spec, work.partition_id)]
+                evidence = merge(evidence, dict(origins=[], demand_edges=rows))
+                DemandProof(ex, evidence)
+            elif not any(fact['kind'] == 'action_take' for fact in proof['satisfactions']):
+                raise DataflowError('FENCED', 'Selected closed input lost its original demand proof')
+            record(edge_id, work.partition_id, work, None if evidence is None else frozen(evidence))
     ex._restored_input_demands = restored

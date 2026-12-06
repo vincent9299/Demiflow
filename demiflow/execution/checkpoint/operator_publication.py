@@ -26,16 +26,21 @@ def validate_final_inputs(heads, *, graph, bounds):
     Independently final versions need not have matching numbers or times.
     Natural completion still requires exact edge conservation: neither a
     missing downstream suffix nor durable pending input is a finished result.
-    Demand-authorized unused suffixes require their separate original adapter.
+    An independently confirmed demand completion withdraws further input;
+    its unused suffix remains distinct from the actual consumed range.
     """
-    from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id
+    from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id, operator_ranges_contain
     edges = {edge.edge_id: edge for edge in graph.edges}
     units = {operator_unit_id(head['candidate']['unit'], bounds=bounds): head['candidate']['unit'] for head in heads}
-    produced, consumed = {}, {}
+    produced, consumed, withdrawn = {}, {}, set()
     for head in heads:
         unit = head['candidate']['unit']
-        if head['completion'] is None or head['completion']['reason'] != 'input_exhausted':
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent final publication requires its original completion adapter')
+        if head['completion'] is None:
+            raise DataflowError('FENCED', 'Independent final publication requires final unit receipts')
+        if head['completion']['reason'] == 'demand_satisfied':
+            if not head['completion']['evidence_refs']:
+                raise DataflowError('FENCED', 'Independent final demand has no retained original authority')
+            withdrawn.add((unit['occurrence_id'], unit['partition_id']))
         for direction, table in (('outputs', produced), ('inputs', consumed)):
             for item in head[direction]:
                 stream = item['stream']
@@ -49,11 +54,20 @@ def validate_final_inputs(heads, *, graph, bounds):
                 key = operator_stream_id(stream)
                 if key in table:
                     raise DataflowError('CORRUPT_ARTIFACT', 'Final original stream has repeated owners')
-                if direction == 'inputs' and (item['pending'] or item['represented'] != item['completed']):
+                if (direction == 'inputs' and (unit['occurrence_id'], unit['partition_id']) not in withdrawn
+                        and (item['pending'] or item['represented'] != item['completed'])):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Final publication still owns independently pending input')
-                table[key] = tuple(tuple(pair) for pair in item['coverage' if direction == 'outputs' else 'completed'])
-    if any(produced.get(key, ()) != consumed.get(key, ()) for key in produced.keys() | consumed.keys()):
-        raise DataflowError('CORRUPT_ARTIFACT', 'Final publication has an unconsumed original output range')
+                # Represented input must still be original produced material,
+                # even when demand closure leaves some calls unfinished.
+                table[key] = tuple(tuple(pair) for pair in item['coverage' if direction == 'outputs' else 'represented'])
+    streams = {operator_stream_id(item['stream']): item['stream']
+               for head in heads for item in (*head['inputs'], *head['outputs'])}
+    for key in produced.keys() | consumed.keys():
+        stream = streams[key]
+        closed = (edges[stream['edge_id']].consumer, stream['target_partition']) in withdrawn
+        if (not operator_ranges_contain(produced.get(key, ()), consumed.get(key, ()), bounds=bounds)
+                or not closed and produced.get(key, ()) != consumed.get(key, ())):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Final publication has an unconsumed original output range')
 
 
 def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bounds, deadline):

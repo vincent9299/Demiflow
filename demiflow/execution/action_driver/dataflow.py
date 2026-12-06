@@ -526,9 +526,10 @@ class DataflowExecution:
                                                 COOPERATIVE_RUN_STOP_REASON)
         reason = (COOPERATIVE_TERMINAL_STOP_REASON if completion == 'terminal_satisfied'
                   else COOPERATIVE_RUN_STOP_REASON)
-        admissions = [self._scheduler.cancel_ready,
-                      lambda: self._services.journal_service.stop_model_admission(reason)]
-        if self._services.execution_shares is not None:
+        admissions = [lambda: self._services.journal_service.stop_model_admission(reason)]
+        if not self._draining_operator_demand():
+            admissions.insert(0, self._scheduler.cancel_ready)
+        if self._services.execution_shares is not None and not self._draining_operator_demand():
             admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
             admissions.append(self._fit.cancel)
@@ -541,36 +542,48 @@ class DataflowExecution:
             if allocation_id in self._idle:
                 continue
             try:
-                lease = self._scheduler.leases[allocation_id]
-                work = self._current_work(endpoint)
-                # Record permission before the send: an ambiguous return can
-                # still be followed by this exact owner's real stopped prefix.
-                # This is neither an EOI receipt nor proof of physical release.
-                permission = (
-                    lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
-                    work.work_id, endpoint.logical_worker_identity[1][1],
-                    frozenset(work.source_split_ids))
-                if self._control_residency is not None:
-                    self._control_residency.reserve_retained((allocation_id, permission))
-                self._terminal_stop_sources[allocation_id] = permission
-                endpoint.send_business({"kind": "pause"})
-                # An iterator close only requests a prefix cut. Only a met
-                # declared take limit can authorize satisfying the demand.
-                if (completion == 'terminal_satisfied' and self._limit is not None
-                        and self._terminal_seen >= self._limit):
-                    satisfaction = getattr(self, '_terminal_satisfaction', None)
-                    if satisfaction is not None:
-                        from ..contracts.terminal_prefix import terminal_satisfied_command
-                        endpoint.send_business(terminal_satisfied_command(satisfaction,
-                            run_id=self._run_id(), allocation_id=lease.allocation_id, boot_id=lease.boot_id,
-                            work=work, assignment_epoch=permission[5], bounds=self._bounds))
-                    elif not self._chunk_domains:
-                        from .work_satisfaction import request_terminal_frontier
-                        request_terminal_frontier(self, endpoint, work, permission[5])
+                self._stop_work(endpoint)
             except BaseException as exc:
                 failure = _retain_cleanup_error(failure, exc)
         if failure is not None:
             raise failure
+
+    def _draining_operator_demand(self):
+        # A satisfied take still needs its original owners to save and exit.
+        # Existing callbacks may return demand/permits while cleaning up, and
+        # parked assignments start paused. Model admission is already stopped.
+        return (self._operator_checkpoint is not None
+            and self._stopping and self._terminal_completion == 'terminal_satisfied'
+            and self._limit is not None and self._terminal_seen == self._limit)
+
+    def _stop_work(self, endpoint):
+        allocation_id = endpoint.worker_identity[0]
+        lease = self._scheduler.leases[allocation_id]
+        work = self._current_work(endpoint)
+        # Record permission before the send: an ambiguous return can
+        # still be followed by this exact owner's real stopped prefix.
+        # This is neither an EOI receipt nor proof of physical release.
+        permission = (
+            lease.boot_id, self._attempt(), self._fence(), self._physical.plan_revision,
+            work.work_id, endpoint.logical_worker_identity[1][1],
+            frozenset(work.source_split_ids))
+        if self._control_residency is not None:
+            self._control_residency.reserve_retained((allocation_id, permission))
+        self._terminal_stop_sources[allocation_id] = permission
+        endpoint.send_business({"kind": "pause"})
+        # An iterator close only requests a prefix cut. Only a met
+        # declared take limit can authorize satisfying the demand.
+        if (self._terminal_completion == 'terminal_satisfied' and self._limit is not None
+                and self._terminal_seen >= self._limit):
+            satisfaction = getattr(self, '_terminal_satisfaction', None)
+            if satisfaction is not None:
+                from ..contracts.terminal_prefix import terminal_satisfied_command
+                endpoint.send_business(terminal_satisfied_command(satisfaction,
+                    run_id=self._run_id(), allocation_id=lease.allocation_id, boot_id=lease.boot_id,
+                    work=work, assignment_epoch=permission[5], bounds=self._bounds))
+            elif not self._chunk_domains:
+                from .work_satisfaction import request_terminal_frontier
+                request_terminal_frontier(self, endpoint, work, permission[5])
 
     # -- helpers ----------------------------------------------------------
     def _fence(self) -> str:
@@ -904,11 +917,8 @@ class DataflowExecution:
                 # retained material before launch. Completed works have no new
                 # physical peer: their receiver restores that material through
                 # its existing registered work reference instead of a live route.
-                from ..contracts.dataflow_codec import compute_whole_work_id
-                image = getattr(self, '_restore_image', None)
                 completed = {partition for stage in self._physical.stages for partition in stage.partitions
-                    if image is not None and compute_whole_work_id(self._action.action_id,
-                        self._physical.plan_revision, stage.stage_id, partition) in image.completed_work}
+                    if self._work_completed(stage, partition)}
                 if ((producers or set(spec.producer_partitions) <= completed)
                         and (receivers or set(spec.consumer_partitions) <= completed)):
                     continue
@@ -1919,7 +1929,7 @@ class DataflowExecution:
                 raise DataflowError('CORRUPT_ARTIFACT', 'completed residency lacks final publication')
 
     def _launch_phase(self):
-        if self._stopping or self._cancelled:
+        if (self._stopping and not self._draining_operator_demand()) or self._cancelled:
             return
         phase_index = (self._durable_residency.active_index if self._durable_residency is not None else self._phase_index)
         # A durable handoff starts only after the original cut was ACKed and
@@ -2138,7 +2148,8 @@ class DataflowExecution:
     def _dispatch_pending_whole(self, *, startup_deadline=None):
         """Reuse released physical slots; unscheduled partitions remain pending."""
         if (not self._whole_pending or self._cut is not None or self._checkpoint_requested
-                or self._stopping or self._cancelled or self._publication_future is not None):
+                or (self._stopping and not self._draining_operator_demand())
+                or self._cancelled or self._publication_future is not None):
             return
         pending = {work.work_id: work for work in self._whole_runnable_cohort()}
         if not pending:
@@ -2222,7 +2233,12 @@ class DataflowExecution:
             seal = self._exchange.finite_seals.get(spec.channel_id)
             if seal is not None:
                 self._deliver_finite(spec, seal)
-        self._resume_workers()
+        if self._draining_operator_demand():
+            for work_id in started:
+                allocation, _, _ = self._phase_work_assignments[work_id]
+                self._stop_work(self._endpoints[allocation])
+        else:
+            self._resume_workers()
 
     def _deliver_finite(self, spec, seal):
         # Whole fixed inputs travel once in the original pending registration.
@@ -2347,6 +2363,12 @@ class DataflowExecution:
                 deadline_ms=self._policy.control_timeout_ms,
                 parked_image=parked_images.get(allocation_id) if endpoint.logical_worker_identity[1] is not None else None)
             endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
+            # Actual exit may leave an interrupted completion writer. Settle
+            # its original inode/publication before retiring producer holds
+            # and forgetting the binding needed to prove that exit.
+            from ..storage.staging import recover_staging
+            recover_staging(self._action, bounds=self._bounds,
+                deadline=time.monotonic() + self._policy.control_timeout_ms / 1000)
             self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
             # A parked work never emitted a natural completion. Its future
             # completion reservation ends only after this physical owner and

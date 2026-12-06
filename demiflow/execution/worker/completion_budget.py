@@ -32,11 +32,12 @@ def work_completion_member_limits(graph, physical, *, stage, work):
     return _member_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
         partition=work.partition_id, source_split_ids=work.source_split_ids,
-        policy=physical.policy, chunk_policies=physical.chunk_policies)
+        policy=physical.policy, chunk_policies=physical.chunk_policies,
+        independent=getattr(physical, 'operator_checkpoint', None) is not None)
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
-                   partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None):
+                   partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None, independent=False):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -108,9 +109,14 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     # scalar fields; a singleton map/array adds one node. Source usage has
     # an array, two objects, one grant ID and four integer leaves (8 nodes).
     mapping_wire = ref_wire + 128 + 16
-    satisfaction = satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
+    demand_frontier = independent and any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+    frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, all_splits,
+        bounds=bounds, policy=policy) if demand_frontier else None)
+    if demand_frontier and frontiers is None:
+        return None
+    satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
-        chunk_policies=chunk_policies, snapshot=snapshot)
+        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers)
     if satisfaction is None:
         return None
     limits = dict(

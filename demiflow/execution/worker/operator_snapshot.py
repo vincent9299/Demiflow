@@ -51,6 +51,7 @@ class OperatorSnapshotHandle:
     terminal: object = None
     limits: object = None
     services: object = None
+    demand: object = None
     save_roots: list = field(default_factory=list)
     closed: bool = False
 
@@ -64,7 +65,7 @@ class OperatorSnapshotHandle:
             + (0 if self.source is None else self.source.unaccounted_bytes)
             + (0 if self.terminal is None else self.terminal.retained_bytes)
             + metadata_bytes((self.candidate, self.inputs, self.runtime, self.staged, self.base,
-                              self.coverage, self.completion)))
+                              self.coverage, self.completion, self.demand)))
 
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         """Admit codecs beside this exact already held immutable capture."""
@@ -97,6 +98,15 @@ class OperatorSnapshotHandle:
         raw = document(thaw_json(self.runtime), min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
         states['runtime'] = asdict(self.store.put(iter((raw,)), max_bytes=len(raw), media_type=RUNTIME_MEDIA))
         del raw
+        completion = thaw_json(self.completion)
+        if self.demand is not None:
+            from ..contracts.operator_demand import MEDIA as DEMAND_MEDIA
+            raw = document(thaw_json(self.demand), min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
+            reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=DEMAND_MEDIA)
+            states['demand'] = asdict(reference)
+            if completion is not None:
+                completion['evidence_refs'] = [asdict(reference)]
+            del raw
         cursor = None
         if self.source is not None:
             cursor, building, ready = persist_source_state(self.source, store=self.store, bounds=self.bounds)
@@ -118,7 +128,7 @@ class OperatorSnapshotHandle:
             raise DataflowError('FENCED', 'Saved output differs from its immutable captured positions')
         raw = encode_operator_manifest(dict(schema=MANIFEST_SCHEMA, candidate=thaw_json(self.candidate),
             inputs=thaw_json(self.inputs), outputs=thaw_json(outputs), state_refs=states,
-            source_cursor=cursor, completion=thaw_json(self.completion)), bounds=self.bounds)
+            source_cursor=cursor, completion=completion), bounds=self.bounds)
         _check_deadline(self.deadline)
         return self.store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
 
@@ -137,6 +147,7 @@ class OperatorSnapshotHandle:
         self.image = self.source = self.runtime = self.inputs = None
         self.terminal = self.services = None
         self.staged = self.base = self.coverage = self.completion = None
+        self.demand = None
         self.closed = True
 
 
@@ -151,7 +162,7 @@ class OperatorSnapshot:
 
     def __init__(self, unit, *, store, workspace, runtime, metadata_bytes,
                  image_bytes, image_workspace, source=None, terminal=None, source_window=None,
-                 previous=(), completion=lambda: None, captured=None):
+                 previous=(), completion=lambda: None, captured=None, demand=None):
         bounds = unit.slot.bounds
         from ..sources.chunk_reader import SourceChunkReader
         if isinstance(source, SourceChunkReader):
@@ -179,6 +190,7 @@ class OperatorSnapshot:
         self.captured = captured
         self.image_bytes, self.image_workspace = image_bytes, image_workspace
         self.completion = completion
+        self.demand = demand
         self.pending = None
         self.closed = False
         try:
@@ -206,6 +218,8 @@ class OperatorSnapshot:
             raise DataflowError('FENCED', 'Operator capture lacks its original safe unit')
         inputs = unit.capture_inputs()
         runtime = thaw_json(self.runtime())
+        if not unit.slot.final and runtime['finished']:
+            raise DataflowError('CAPACITY_PENDING', 'Closed operator is draining to its authorized final boundary')
         if self.source_window is not None:
             from ..contracts.execution_shares import encode_source_window_usage
             if 'source_window_usage' in runtime:
@@ -238,6 +252,16 @@ class OperatorSnapshot:
             completion = decode_operator_completion(self.completion(), bounds=bounds)
             if unit.slot.final != (completion is not None) or runtime['finished'] != unit.slot.final:
                 raise DataflowError('FENCED', 'Unit completion lacks its original runtime/evidence agreement')
+            demand = None
+            if runtime['closed_inputs'] or runtime['closed_outputs']:
+                from ..contracts.operator_demand import SCHEMA, decode_operator_demand
+                if self.demand is None:
+                    raise DataflowError('FENCED', 'Independent demand lost its original stop owner')
+                evidence = self.demand()
+                if not evidence['satisfactions'] and evidence['outputs'] is None:
+                    raise DataflowError('CAPACITY_PENDING', 'Closed output awaits original directed stop authority', retryable=True)
+                demand = decode_operator_demand(dict(schema=SCHEMA, candidate=thaw_json(candidate),
+                    **thaw_json(evidence)), bounds=bounds)
             store = self.store.scoped(None, bounds=bounds,
                 operator_candidate_id=operator_candidate_id(candidate, bounds=bounds))
             if self.source is not None:
@@ -251,7 +275,7 @@ class OperatorSnapshot:
                     raise DataflowError('FENCED', 'Terminal capture changed its original work')
             return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
                 self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0,
-                terminal=terminal, limits=unit.outputs.limits)
+                terminal=terminal, limits=unit.outputs.limits, demand=demand)
         except BaseException:
             if output is not None:
                 output.close()

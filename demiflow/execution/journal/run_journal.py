@@ -2174,15 +2174,17 @@ class RunJournal:
             db.execute("DELETE FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=? AND amount=0", (cut_key,))
             return True
 
-    def cleanup_exited_worker_closures(self, fence, action_id, *, bounds, deadline):
+    def cleanup_exited_worker_closures(self, fence, action_id, *, bounds, deadline, holder=None):
         """Retire this action's whole-worker holds after original physical exit.
 
         Requires bounded cleanup under the current run fence. Original 08 exit
         evidence and settled staging are mandatory; driver/ACK/receiver owners
-        and chunk scopes are preserved. This grants no source or save authority.
+        and chunk scopes are preserved. An optional original physical holder
+        limits retirement to that birth before its binding is forgotten.
+        This grants no source or save authority.
         """
         from .exited_worker_closures import cleanup
-        return cleanup(self, fence, action_id, bounds=bounds, deadline=deadline)
+        return cleanup(self, fence, action_id, bounds=bounds, deadline=deadline, holder=holder)
 
     def cleanup_checkpoint_storage(self, fence, action_id, *, physical_digest, closed_cut_ids=()):
         """Retire interrupted capture purposes only after original physical exit.

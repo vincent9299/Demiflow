@@ -19,6 +19,12 @@ def receive_terminal_stop(runner, command):
             raise DataflowError('FENCED', 'Failed work cannot accept success authority')
         if getattr(runner.e, '_cancel_event', None) is not None and runner.e._cancel_event.is_set():
             raise DataflowError('FENCED', 'Cancelled work cannot accept success authority')
+        generation = command.get('activity_generation')
+        if 'activity_generation' in command:
+            if (type(generation) is not int or not 0 < generation < 2**63
+                    or generation <= getattr(runner, '_activity_generation', 0)):
+                raise DataflowError('FENCED', 'Stop changed its original activity generation')
+            command = {key: value for key, value in command.items() if key != 'activity_generation'}
         work, epoch = runner._work_binding
         value = validate_terminal_stop_owner(command, assignment=runner.e.assignment,
             work=work, assignment_epoch=epoch, bounds=runner.bounds)
@@ -50,6 +56,11 @@ def receive_terminal_stop(runner, command):
         if previous is not None:
             if previous != value:
                 raise DataflowError('FENCED', 'Terminal stop changed its original authorization')
+            if generation is not None:
+                runner._activity_generation = generation
+                runner._idle_sent = False
+                runner._wake_generation += 1
+                runner._condition.notify_all()
             return
         if downstream:
             ports = {(p['occurrence_id'], p['input_port']) for p in facts['affected_inputs']}
@@ -83,8 +94,15 @@ def receive_terminal_stop(runner, command):
             pending = runner._authorized_closes = set()
         if downstream or multi and not local:
             pending.add(tuple((port['occurrence_id'], port['input_port']) for port in facts['affected_inputs']))
+            if not downstream and occurrence in runner.e._node_specs:
+                # A take can finish logically before its authorization arrives.
+                # Close its original logical inputs too, so fused intermediate
+                # operators receive the same directed stop as physical inputs.
+                pending.add(occurrence)
         else:
             pending.add(occurrence)
+        if generation is not None:
+            runner._activity_generation = generation
         runner._idle_sent = False
         runner._wake_generation += 1
         runner._condition.notify_all()

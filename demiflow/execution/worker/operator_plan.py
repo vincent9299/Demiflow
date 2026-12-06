@@ -82,6 +82,32 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         columns_bytes=bounds.max_row_bytes + 2, columns_nodes=bounds.max_row_bytes // 3 + 2)
     if terminal is None:
         return None
+    from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
+    from ..contracts.completion_bounds import control_value_format_bound
+    demands = {}
+    has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+    frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
+        bounds=bounds, policy=policy) if has_demand else None)
+    if has_demand and frontiers is None:
+        return None
+    for stage in stages:
+        # The original stop report captures a drained business frontier. It
+        # carries no global-cut replay or pending kernel image; use that
+        # original format proof, independently of retired cut trigger limits.
+        member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers)
+        if member is None:
+            return None
+        # One flat original output-demand table can coexist with this work's
+        # own complete stop set. It is bounded by the same full v3 grammar.
+        copies = 2 if (any(node.kernel.kind == 'LimitOp' for node in graph.nodes)
+            and any(edge.producer in stage.occurrences and edge.consumer not in stage.occurrences
+                    for edge in graph.edges)) else 1
+        proof = (control_value_format_bound(encoded_bytes=8192 + copies * member.count * (member.encoded_bytes + 1),
+            nodes=128 + copies * member.count * member.nodes) if member.count else None)
+        if member.count and (proof is None or proof.encoded_bytes > min(bounds.max_state_bytes, bounds.max_control_bytes)):
+            return None
+        demands[stage.stage_id] = proof
     result = {}
     for node in graph.nodes:
         occurrence = node.occurrence_id
@@ -109,6 +135,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs
         try:
+            demand = demands[stage.stage_id]
+            if demand is not None:
+                state_capture += demand.peak_bytes
+                state_save += demand.peak_bytes
             result[occurrence] = operator_unit_memory(bounds=bounds,
                 input_streams=incoming, input_ranges=0 if not incoming else 2 * (incoming + pending + output_rows),
                 pending_inputs=pending, output_streams=outgoing, output_rows=output_rows,
@@ -121,6 +151,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
                 state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]))
+            if demand is not None:
+                result[occurrence]['control_bytes'] += demand.decoded_resident_bytes
+                if restore_proof:
+                    result[occurrence]['restore_metadata_bytes'] += demand.decoded_resident_bytes
+                    result[occurrence]['restore_workspace_bytes'] = max(result[occurrence]['restore_workspace_bytes'],
+                        demand.peak_bytes + 26 * demand.encoded_bytes + 4096)
         except DataflowError as error:
             if error.code != 'RESOURCE_INFEASIBLE':
                 raise

@@ -13,6 +13,7 @@ def install(executor, reference, *, work):
         raise DataflowError('FENCED', 'Independent restore cannot replace installed original work')
     bounds, workspace, store = executor._services.bounds, executor._frame_workspace, executor._services.store
     heads, runtimes, cursors, states, upstream = {}, {}, {}, {}, {}
+    demands = {}
     carrier = None
     from ..contracts.operator_checkpoint_spec import SCHEMA as PROOF_SCHEMA
     spec = executor._physical.operator_checkpoint
@@ -30,7 +31,7 @@ def install(executor, reference, *, work):
 
     def read(ref, decoder):
         with workspace.business_scope():
-            retained = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream))
+            retained = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream, demands))
             # The store iterator, joined byte string and caller may coexist.
             # Admit these raw copies before the first physical read; the
             # following typed-codec claim separately covers decoded copies.
@@ -59,6 +60,13 @@ def install(executor, reference, *, work):
             lambda raw: decode_operator_runtime(raw, bounds=bounds))
         validate_operator_runtime_head(runtime, head, bounds=bounds)
         runtimes[occurrence] = runtime
+        if 'demand' in head['state_refs']:
+            from ..contracts.operator_demand import decode_operator_demand
+            demand = read(ArtifactRef(**head['state_refs']['demand']),
+                lambda raw: decode_operator_demand(raw, bounds=bounds))
+            if demand['candidate'] != head['candidate']:
+                raise DataflowError('FENCED', 'Restored demand changed its original selected head')
+            demands[occurrence] = demand
         if 'kernel' in head['state_refs']:
             states[occurrence] = ArtifactRef(**head['state_refs']['kernel'])
         if head['source_cursor'] is not None:
@@ -96,12 +104,12 @@ def install(executor, reference, *, work):
             upstream[edge.edge_id] = dict(stream=stream, producer_partition=unit['partition_id'],
                 through=through, finished=finished)
         del head, runtime
-    held = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream)) + 4096
+    held = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream, demands)) + 4096
     if metadata_limit is not None and held > metadata_limit:
         raise DataflowError('BUDGET_EXCEEDED', 'Selected metadata exceeds its sealed original restore window')
     if not workspace.hold_queue(held):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Selected operator state exceeds its original Worker workspace')
-    executor._operator_restore = dict(carrier=carrier, heads=heads, runtimes=runtimes, upstream=upstream)
+    executor._operator_restore = dict(carrier=carrier, heads=heads, runtimes=runtimes, upstream=upstream, demands=demands)
     executor._operator_restore_bytes = held
     executor._restored_cursors, executor._restored_states = cursors, states
 
@@ -120,8 +128,26 @@ def restore_runtime(owner, runner):
         return
     prefix = dict(inputs=[], outputs=[], output_positions=[])
     for occurrence, runtime in owner.restore['runtimes'].items():
+        demand = owner.restore.get('demands', {}).get(occurrence)
+        if demand is not None and demand['outputs'] is not None:
+            for edge in runner._outgoing.get(occurrence, ()):
+                if edge.consumer not in owner.units and edge.edge_id in runtime['closed_outputs']:
+                    owner.retain_output_demand(edge.edge_id, demand['outputs'])
         if runtime['closed_inputs'] or runtime['closed_outputs']:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent demand recovery requires its original evidence adapter')
+            head = owner.restore['heads'][occurrence]
+            if ('demand' not in head['state_refs'] and (head['completion'] is None
+                    or head['completion']['reason'] != 'demand_satisfied')):
+                raise DataflowError('FENCED', 'Restored closed ports lack confirmed original demand')
+            runner._closed_inputs.update(runtime['closed_inputs'])
+            runner._closed_outputs.update(runtime['closed_outputs'])
+            node = owner.executor._node_specs[occurrence]
+            if node.kernel.kind == 'LimitOp' and runtime['metrics']['rows_output'] == node.kernel.configuration['limit']:
+                # The original report/authorization path binds the new work
+                # epoch. Historical saved authority is never resent as a
+                # command or rewritten to pretend it came from this attempt.
+                if not hasattr(runner, '_local_satisfaction_pending'):
+                    runner._local_satisfaction_pending = set()
+                runner._local_satisfaction_pending.add(occurrence)
         if runtime['finished']:
             runner._finished.add(occurrence)
             runner._finished_splits.update(split.split_id for split in runner._source_splits
@@ -137,6 +163,8 @@ def restore_runtime(owner, runner):
             if edge.consumer in owner.units:
                 continue
             spec = runner._exchange[edge.edge_id]
+            if edge.edge_id in runtime['closed_outputs'] and edge.edge_id not in runtime['emitted_eoi']:
+                runner.e._channels.mark_output_stopped(spec.channel_id, runner.partition)
             from ..contracts.operator_routes import input_stream, confirmed_forward_prefix
             stream = input_stream(owner.executor._physical, edge, spec, run_id=owner.assignment.run_id,
                 action_id=owner.assignment.action_id, partition=spec.consumer_partitions[0], bounds=owner.bounds)
@@ -171,7 +199,8 @@ def completion_prefix(runner):
     for occurrence, unit in owner.units.items():
         with unit.slot.lock:
             facts[occurrence] = dict(unit=unit.slot.unit, inputs=unit.capture_inputs(),
-                outputs=owner.snapshots[occurrence].previous)
+                outputs=owner.snapshots[occurrence].previous, runtime=runner.capture_operator_runtime(occurrence),
+                completion=owner._completion(occurrence))
     prefix = forward_work_prefix(facts, physical=owner.executor._physical, graph=owner.executor._graph,
         work=owner.work, bounds=owner.bounds)
     runner.install_checkpoint_prefix(prefix)
@@ -201,6 +230,8 @@ class OperatorWorkReplay:
         # the reverse DAG traversal. Its pending calls may now produce their
         # remaining results before a replayed input or EOI enters that kernel.
         unit = self.owner.units[occurrence]
+        if unit.slot.final:
+            return  # Final demand cannot reactivate a withdrawn paid call.
         calls = getattr(unit.kernel, '_calls', None)
         if calls is not None and calls._deferred_restore is not None:
             # step() already owns the original business workspace. Activation
@@ -237,7 +268,14 @@ class OperatorWorkReplay:
             represented = () if head is None else next((entry['represented'] for entry in head['inputs']
                 if entry['stream'] == item['stream']), ())
             if edge.consumer in self.runner._finished:
-                raise DataflowError('CORRUPT_ARTIFACT', 'Completed consumer still requires original replay')
+                if head is None or head['completion'] is None:
+                    # Replaying an unfinished Limit can satisfy its demand
+                    # before this producer's saved suffix ends. Leave that
+                    # suffix unrepresented and use the original stop path.
+                    continue
+                raise DataflowError('CORRUPT_ARTIFACT',
+                    f'Completed consumer {edge.consumer} still requires original replay on {edge.edge_id}; '
+                    f'missing={item["missing"]}, completion={None if head is None else head["completion"]}')
             self._activate(edge.consumer)
             self.reader = OperatorReplay(item['descriptor'], stream=item['stream'], represented=represented,
                 selected=item['missing'], store=self.runner.services.store, bounds=self.runner.bounds,
@@ -248,6 +286,8 @@ class OperatorWorkReplay:
                                                        input_position=(item['stream'], ordinal))
                     del record
                     yield 1
+                    if edge.consumer in self.runner._finished:
+                        break  # Do not read the now-unused saved suffix.
             finally:
                 self.reader.close()
                 self.reader = None

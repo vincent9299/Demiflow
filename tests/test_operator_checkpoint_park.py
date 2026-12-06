@@ -129,6 +129,20 @@ def test_custody_requires_saved_original_range_and_never_confirms_consumption(tm
         assert exchange.snapshot_acks() == before
         assert ledger.head(next(iter(heads)))['outputs'][0]['coverage'] == ((0, 2),)
         assert b''.join(execution._store.read(leaf, max_bytes=leaf.size_bytes))
+        # The original output can subsequently retire after the consumer
+        # confirms it. A redundant transport copy still has valid custody;
+        # requiring its already-retired replay body would deadlock parking.
+        from demiflow.execution.contracts.operator_checkpoint import operator_stream_id
+        consumer, consumer_work = members['transform']
+        ledger.register(consumer, work=consumer_work)
+        input_port = next(edge.input_port for edge in ledger.graph.edges if edge.edge_id == spec.edge_id)
+        consumed = dict(stream=emitted['stream'], input_port=input_port,
+            represented=[[0, 2]], completed=[[0, 2]], pending=[])
+        accepted, _, _ = persist(execution, ledger, saved_value(consumer, inputs=[consumed]))
+        assert ledger.confirm(accepted)
+        ledger.finish(accepted)
+        assert ledger.retire_output(operator_stream_id(emitted['stream']), emitted['segments'][0]['segment_id'])
+        assert verify() == custody
         with ledger.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (0,)
 

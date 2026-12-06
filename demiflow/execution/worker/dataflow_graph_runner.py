@@ -4836,15 +4836,26 @@ class WorkerGraphRunner:
                 if edge.producer in self.e._node_specs:
                     self._close_output(edge.edge_id)
                 continue
-            self._closed_inputs.add(edge.edge_id)
+            unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+            if unit is None:
+                self._closed_inputs.add(edge.edge_id)
+            elif unit.slot.final:
+                continue  # Its saved natural end already closes this input.
+            else:
+                with unit.slot.mutation():
+                    self._closed_inputs.add(edge.edge_id)
             if edge.producer in self.e._node_specs:
                 self._close_output(edge.edge_id)
             self._send('eoi', {'scope': 'input_satisfied', 'edge_id': edge.edge_id,
                                'consumer_partition': self.partition})
+        self._finalize_operator(occurrence)
 
     def _apply_output_stop(self, command):
         """Apply an already authenticated original stop on the business thread."""
         if command['kind'] == 'close_output':
+            owner = getattr(self.e, '_operator_checkpoint_work', None)
+            if owner is not None and command.get('demand') is not None:
+                owner.retain_output_demand(command['edge_id'], command['demand'])
             self._close_output(command['edge_id'])
         else:
             for occ, node in self.e._node_specs.items():
@@ -4856,8 +4867,16 @@ class WorkerGraphRunner:
         edge = next(e for e in self.e._graph.edges if e.edge_id == edge_id)
         if edge.producer not in self.e._node_specs:
             raise DataflowError('FENCED', 'closed output is not assigned to this worker')
+        unit = (getattr(self, '_operator_units', None) or {}).get(edge.producer)
+        if unit is not None and unit.slot.final and edge_id not in self._closed_outputs:
+            return  # Already confirmed output EOF is not a new state mutation.
         self._flush_delivery_blocks(reason='close', edge_id=edge_id)
-        self._closed_outputs.add(edge_id)
+        if edge_id not in self._closed_outputs:
+            if unit is None:
+                self._closed_outputs.add(edge_id)
+            else:
+                with unit.slot.mutation():
+                    self._closed_outputs.add(edge_id)
         producer = edge.producer
         if (edge_id in self._exchange and edge.consumer not in self.e._node_specs
                 and edge_id not in self._emitted_eoi and edge_id not in self._reported_output_stops):
@@ -5148,8 +5167,15 @@ class WorkerGraphRunner:
                 break
             kernel = self.e._kernels.get((occurrence, self.partition))
             calls = getattr(kernel, '_calls', None)
-            if calls is not None and not calls.stop_output():
-                continue
+            unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+            if calls is not None:
+                if unit is None:
+                    if not calls.stop_output():
+                        continue
+                else:
+                    with unit.slot.mutation():
+                        if not unit.stop_inputs() or not calls.stop_output():
+                            continue
             self._close_inputs(occurrence)
             self._finish_node(occurrence)
             self._stopping_nodes.remove(occurrence)
@@ -5174,6 +5200,7 @@ class WorkerGraphRunner:
             continuation.finish_requested = True
             return
         if occurrence in self._finished:
+            self._finalize_operator(occurrence)
             return
         kernel = getattr(self.e, '_kernels', {}).get((occurrence, self.partition))
         if kernel is not None and kernel.pending_calls:
@@ -5218,12 +5245,31 @@ class WorkerGraphRunner:
             # No neighboring kernel is entered while holding this lock. The
             # same local boundary publishes runtime EOF and final dirty state.
             with unit.slot.lock:
-                unit.slot.complete()
                 self._finished.add(occurrence)
+            self._finalize_operator(occurrence)
         if self.e._node_specs[occurrence].kernel.configuration.get('graph_observe'):
             payload = self._metrics_payload(occurrence)
             payload['node_finished'] = True
             self._send('progress', payload)
+
+    def _finalize_operator(self, occurrence):
+        """Confirmable end follows actual EOI or authorized input closure.
+
+        A Limit/take can finish producing before its stop authority arrives.
+        Keep that semantic end local until its original inputs have really
+        closed; a final checkpoint cannot later be widened to add authority.
+        """
+        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+        if unit is None or unit.slot.final or occurrence not in self._finished:
+            return
+        for edge in self._incoming.get(occurrence, ()):
+            if edge.edge_id in self._closed_inputs:
+                continue
+            spec = self._exchange.get(edge.edge_id)
+            producers = (self.partition,) if spec is None else spec.producer_partitions
+            if any((edge.edge_id, producer) not in self._finished_inputs for producer in producers):
+                return
+        unit.slot.complete()
 
     def _finite_buffer(self, spec):
         from demiflow.execution.contracts.dataflow import ExchangeSpec, PartitionWork

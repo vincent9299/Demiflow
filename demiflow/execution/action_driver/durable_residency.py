@@ -114,6 +114,13 @@ class DurableResidency:
                 work_id, epoch = endpoint.logical_worker_identity[1]
                 if active_work_assignments[work_id][0].stage_id not in source_stages:
                     endpoint.send_business({'kind': 'park', 'work_id': work_id, 'assignment_epoch': epoch})
+            # Saved rows use their independent replay adapter. Original
+            # directed stop/tail controls still belong to 11 across rotations.
+            for spec in self._physical.exchanges:
+                for target, command in self._exchange.close_satisfied_outputs(spec, by_partition):
+                    target.send_business(command)
+            for target, command in self._exchange.replay_stopped_outputs(by_partition, self._physical.exchanges):
+                target.send_business(command)
             return
         yield from self._exchange.launch_parked(assignments, by_partition, self._physical.exchanges)
         active_sources = any(set(s.occurrences) & self._sources

@@ -2,6 +2,34 @@
 from ..contracts.dataflow_errors import DataflowError
 
 
+def require_original_operator_demand(ex, candidate, facts, outputs=None):
+    """Authenticate saved local evidence against the existing stop authority.
+
+    This serial control read issues no command, frontier request or approval.
+    Capturing a subset is valid when another independent branch is authorized
+    later; changing any captured fact or its physical birth is not.
+    """
+    origin = candidate['origin']
+    work_id = origin['work_id']
+    if ex._phase_work_assignments.get(work_id) != (
+            origin['allocation_id'], origin['boot_id'], origin['assignment_epoch']):
+        raise DataflowError('FENCED', 'Saved demand lost its original dispatched work')
+    original = ex._work_satisfactions.get(work_id, {})
+    if (not facts and outputs is None) or any(original.get(fact['satisfaction_id']) != fact for fact in facts):
+        raise DataflowError('FENCED', 'Saved demand was not authorized by the original driver')
+    if outputs is not None:
+        from ..exchange.demand_evidence import freeze_evidence, merge_evidence
+        supplied = freeze_evidence(outputs, bounds=ex._bounds)
+        stage = next(stage for stage in ex._physical.stages
+                     if candidate['unit']['occurrence_id'] in stage.occurrences)
+        edges = {edge.edge_id for edge in ex._graph.edges if edge.producer in stage.occurrences}
+        values = [ex._exchange.output_demand_evidence(spec, candidate['unit']['partition_id'])
+                  for spec in ex._physical.exchanges if spec.edge_id in edges]
+        expected = merge_evidence([value for value in values if value is not None], bounds=ex._bounds)
+        if expected is None or any(item not in expected[key] for key in supplied for item in supplied[key]):
+            raise DataflowError('FENCED', 'Saved output closure was not authorized by the original exchange')
+
+
 def accept_limit(ex, event, endpoint, work):
     if event.payload.get("schema") == "demiflow.work_satisfaction_report.v2":
         return _accept_limits(ex, event, endpoint, work)

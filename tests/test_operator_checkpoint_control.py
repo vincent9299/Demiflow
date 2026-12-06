@@ -81,14 +81,14 @@ def test_original_verification_workspace_refuses_oversize_before_recording_saved
         ledger.require_current_candidate(candidate)
         adequate = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
             workspace_bytes=1 << 20, deadline=None)
-        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'saved'
+        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'confirmed'
         assert adequate.dispatch(request(candidate, sequence=2).payload, workspace=workspace)['status'] == 'confirmed'
         assert not held and thaw_json(ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds))) == value
         from demiflow.execution.checkpoint import operator_control
         def forbidden(*args, **kwargs):
             raise AssertionError('Repeated save attempted to read or pin retired material')
         monkeypatch.setattr(operator_control, 'validate_saved_operator_manifest', forbidden)
-        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'saved'
+        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'confirmed'
         changed = request(candidate, phase='saved', manifest_ref=asdict(replace(reference, digest='f' * 64)))
         with pytest.raises(DataflowError, match='retired or unknown'):
             adequate.dispatch(changed.payload, workspace=workspace)

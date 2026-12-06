@@ -22,12 +22,14 @@ class OperatorUnitBinding:
         self.slot, self.inputs, self.outputs, self.kernel = slot, inputs, outputs, kernel
         self.source_window = source_window
         self.active = None
+        self.stopped_inputs = None
         self._original_safe = slot.safe
         slot.safe = self.safe
 
     def safe(self):
         """Require this unit's semantic boundary, never a neighbor's lock."""
         return (self.active is None and self.inputs.safe
+                and (self.stopped_inputs is None or self.slot.final)
                 and (self.kernel is None or self.kernel.checkpoint_ready)
                 and self._original_safe())
 
@@ -73,7 +75,25 @@ class OperatorUnitBinding:
         """Read exact pending kernel membership under the caller's unit lock."""
         if not self.safe():
             raise DataflowError('CAPACITY_PENDING', 'Original unit still has an active continuation', retryable=True)
-        return self.inputs.capture(() if self.kernel is None else self.kernel.pending_input_tokens())
+        pending = (self.stopped_inputs if self.stopped_inputs is not None else
+                   () if self.kernel is None else self.kernel.pending_input_tokens())
+        return self.inputs.capture(pending)
+
+    def stop_inputs(self):
+        """Keep unfinished membership before the original calls release it.
+
+        Called under this unit's mutation lock. No nonfinal image may be
+        captured during cancellation: only a final, authenticated demand head
+        can retain pending input without an executable pending invocation.
+        Tokens use the original progress window; no business payload is copied.
+        """
+        if self.active is not None or not self.inputs.safe:
+            return False
+        if self.stopped_inputs is None:
+            tokens = () if self.kernel is None else self.kernel.pending_input_tokens()
+            self.inputs.capture(tokens)  # Validate the original bounded membership.
+            self.stopped_inputs = tokens
+        return True
 
     def close(self):
         """Drop local holders after original business and physical saving exit.
@@ -84,6 +104,7 @@ class OperatorUnitBinding:
         self.outputs.close()
         self.inputs.close()
         self.active = None
+        self.stopped_inputs = None
         self.slot.failed = True
         self.slot.current = self.slot.last_confirmed = None
         self.slot.capture = self.slot.persist = self.slot.close_capture = None

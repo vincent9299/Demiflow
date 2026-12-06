@@ -1264,6 +1264,7 @@ class OperatorKernel:
         self._restored = False
         self._restore_binding = None
         self._operator_restore_inputs = None
+        self._operator_restore_withdrawn = False
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
         self._ports: dict[str, _SpoolPort] = {
@@ -2776,7 +2777,8 @@ class OperatorKernel:
 
         This is the executor-to-kernel handoff after 13/15 selected and pinned
         the head. Neither this method nor the image body confirms a version.
-        Pending positions in the image must exactly match the selected head.
+        Pending positions match the selected head. A final withdrawn-demand
+        head may retain inert batch members, but no executable invocation.
         """
         from demiflow.execution.contracts.dataflow import PartitionWork, thaw_json
         from demiflow.execution.contracts.operator_checkpoint import (
@@ -2801,6 +2803,8 @@ class OperatorKernel:
         self._restore_binding = binding
         self._operator_restore_inputs = {operator_stream_id(item['stream']): item['pending']
                                          for item in manifest['inputs'] if item['pending']}
+        self._operator_restore_withdrawn = (manifest['completion'] is not None
+            and manifest['completion']['reason'] == 'demand_satisfied')
 
     def restore(self, ref: ArtifactRef | None) -> None:
         if self._closed:
@@ -2923,6 +2927,8 @@ class OperatorKernel:
         pending = image.get('inflight_calls', [])
         if type(pending) is not list or any(type(item) is not dict for item in pending):
             raise _err('CORRUPT_ARTIFACT', 'Invalid original pending invocation container')
+        if self._operator_restore_withdrawn and pending:
+            raise _err('INCOMPATIBLE_HISTORY', 'Final withdrawn demand cannot restore an executable invocation')
         if self._operator_inputs:
             from demiflow.execution.contracts.operator_checkpoint import decode_operator_input_tokens
             tracked = image.get('operator_inputs')
@@ -2940,13 +2946,21 @@ class OperatorKernel:
                 tokens += addition
             decode_operator_input_tokens(tokens, bounds=self._services.bounds)
             if self._operator_restore_inputs is not None:
-                from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges
+                from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges, operator_ranges_contain
                 positions = {}
                 for stream, ordinal in tokens:
                     positions.setdefault(stream, []).append((ordinal, ordinal + 1))
                 positions = {stream: merge_operator_ranges(ranges, bounds=self._services.bounds)
                              for stream, ranges in positions.items()}
-                if positions != self._operator_restore_inputs:
+                if self._operator_restore_withdrawn:
+                    # Canceled calls have really exited; only their unfinished
+                    # positions remain in the head. Inert half-batch records
+                    # may still be present, strictly inside those same ranges.
+                    matches = all(operator_ranges_contain(self._operator_restore_inputs.get(stream, []),
+                        ranges, bounds=self._services.bounds) for stream, ranges in positions.items())
+                else:
+                    matches = positions == self._operator_restore_inputs
+                if not matches:
                     raise _err('INCOMPATIBLE_HISTORY', 'Kernel pending inputs differ from its confirmed local head')
         elif 'operator_inputs' in image or any('input_tokens' in item for item in pending):
             raise _err('INCOMPATIBLE_HISTORY', 'Operator input image cannot resume under a global-cut kernel')

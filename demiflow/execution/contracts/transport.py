@@ -487,7 +487,16 @@ def validate_transport_business_command(command, *, bounds):
         from .chunk_control import decode_source_chunk_command
         decode_source_chunk_command(command, bounds=bounds)
         return
-    if kind == 'bind_transport':
+    if kind == 'close_output' and 'demand' in command:
+        from .work_satisfaction import freeze_demand_evidence
+        freeze_demand_evidence(command['demand'], bounds=bounds)
+    elif kind == 'terminal_satisfied':
+        from .terminal_prefix import decode_terminal_satisfied_command
+        if 'activity_generation' in command:
+            _integer(command['activity_generation'], 'stop activity generation', minimum=1)
+        decode_terminal_satisfied_command({key: value for key, value in command.items()
+            if key != 'activity_generation'}, bounds=bounds)
+    elif kind == 'bind_transport':
         decode_transport_binding(command)
     elif kind in {'prepare_transport_probe', 'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer'}:
         decode_transport_instance_command(command)

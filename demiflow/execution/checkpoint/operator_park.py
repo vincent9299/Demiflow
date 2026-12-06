@@ -70,7 +70,9 @@ def operator_phase_inputs(*, ledger, workspace):
                 output = next((item['coverage'] for item in producer['outputs'] if item['stream'] == stream), ())
                 represented = () if consumer is None else next((item['represented']
                     for item in consumer['inputs'] if item['stream'] == stream), ())
-                if operator_ranges_difference(output, represented, bounds=ledger.bounds):
+                withdrawn = (consumer is not None and consumer['completion'] is not None
+                    and consumer['completion']['reason'] == 'demand_satisfied')
+                if not withdrawn and operator_ranges_difference(output, represented, bounds=ledger.bounds):
                     ready.add(spec.consumer_partitions[0])
                 if producer['completion'] is not None:
                     eof.add((spec.edge_id, spec.producer_partitions[0]))

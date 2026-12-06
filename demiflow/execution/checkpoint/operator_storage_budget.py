@@ -28,6 +28,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     document = min(bounds.max_control_bytes, bounds.max_state_bytes)
     extent = staging_growth_step(bounds.max_spill_bytes)
     total = 0
+    has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     try:
         for node in graph.nodes:
             limits = unit_limits[node.occurrence_id]
@@ -42,6 +43,8 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # one local manifest. Store.put can retain its next staging extent.
             total += material + limits['output_segments'] * position_carrier
             total += 2 * document + limits['image_bytes'] + extent
+            if has_demand:
+                total += document + extent  # Original stop facts retained by an early final version.
             if node.kind == 'source':
                 # The closed scalar source can keep one undelivered original
                 # Record beside its cursor; immutable external refs aren't copied.

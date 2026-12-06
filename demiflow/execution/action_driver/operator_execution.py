@@ -15,6 +15,8 @@ def activate(execution):
     """Bind the original journal service before any original worker dispatch."""
     from ..journal.operator_checkpoints import OperatorCheckpointJournal
     from ..checkpoint.operator_control import OperatorCheckpointControl
+    from functools import partial
+    from .work_satisfaction import require_original_operator_demand
     ledger = OperatorCheckpointJournal(execution._action.context.journal, execution._fence(),
                                        execution._action.action_id)
     ledger.activate()
@@ -22,7 +24,8 @@ def activate(execution):
     execution._services.journal_service.bind_operator_checkpoints(OperatorCheckpointControl(
         execution._action, ledger=ledger, store=execution._store,
         workspace_bytes=specification['driver_workspace_bytes'], deadline=None,
-        source_windows=execution._source_window_authority()))
+        source_windows=execution._source_window_authority(),
+        authorize_demand=partial(require_original_operator_demand, execution)))
     execution._operator_checkpoint = ledger
 
 
@@ -42,7 +45,7 @@ def declare_work(execution, lease, stage, work, epoch):
                 partition_id=work.partition_id, scope_kind=template['scope_kind'], scope_id=scope)
             execution._operator_checkpoint.declare(unit, origin=origin, work=work)
             if (source and execution._work_restore_refs.get(work.work_id) is not None
-                    and execution._operator_checkpoint.confirmed_source_eof(unit, origin=origin, work=work)):
+                    and execution._operator_checkpoint.confirmed_source_finished(unit, origin=origin, work=work)):
                 # 13 selected and protected this final source before dispatch.
                 # Close new read admission before leasing an unused new grant;
                 # old attempt debts remain with their original recovery gate.
@@ -161,7 +164,7 @@ def validate_completion(execution, work, frontiers):
                 deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
             with memory.holding(frontiers):
                 validate_operator_completion(ledger=execution._operator_checkpoint, physical=execution._physical,
-                    graph=execution._graph, work=work, frontiers=frontiers, workspace=memory)
+                    graph=execution._graph, work=work, frontiers=frontiers, workspace=memory, store=execution._store)
     finally:
         hold.release()
 
@@ -211,10 +214,13 @@ def _accept_publication(execution, fact, *, replay=False):
     if replay:
         execution._terminal.restore(publication, store=execution._store)
         execution._terminal_seen = publication['manifest']['total_rows']
+    rows = publication['manifest']['total_rows']
+    completion = ('terminal_satisfied' if execution._request.kind == 'take'
+        and execution._limit is not None and rows >= execution._limit else 'source_exhausted')
     execution._terminal_result = published_result(execution._request.kind, publication,
-        result_ref=reference, write_receipts={}, completion='source_exhausted')
-    execution._confirmed_rows = publication['manifest']['total_rows']
-    execution._source_exhausted = True
+        result_ref=reference, write_receipts={}, completion=completion)
+    execution._confirmed_rows = rows
+    execution._source_exhausted = completion == 'source_exhausted'
     for item in execution._pending_completions.values():
         item['committed'] = True
         execution._release_completed_hold(item)
@@ -265,6 +271,11 @@ def prepare_recovery(execution):
     run, ledger = execution._action.context, execution._operator_checkpoint
     run.assert_execution_control_ready()
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
+    # A hard Driver exit can precede its normal per-worker retirement. The
+    # recovered original scopes are now physically isolated; reconcile their
+    # producer holds before the source gate inspects entry-time obligations.
+    run.journal.cleanup_exited_worker_closures(run.fence, execution._action.action_id,
+        bounds=execution._bounds, deadline=deadline)
     ledger.retire_exited_candidates(deadline=deadline)
     ledger.retire_exited_transports(deadline=deadline)
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
@@ -303,13 +314,22 @@ def prepare_recovery(execution):
                         execution._control_residency.reserve_retained((work.work_id, reference))
                         execution._work_restore_refs[work.work_id] = reference
                     try:
-                        reference, prefixes, routes = prepare_operator_work_restore(execution._action,
+                        reference, prefixes, routes, demands = prepare_operator_work_restore(execution._action,
                             physical=execution._physical, graph=execution._graph, work=work, ledger=ledger,
                             store=execution._store, owner=owner, deadline=deadline, workspace=memory,
-                            selection=selection, register_carrier=register)
+                            selection=selection, register_carrier=register, recover_demand=True)
                     finally:
                         if not selection.active:
                             execution._operator_restore_selection = None
+                    from .downstream_satisfaction import restore_operator_demands
+                    restore_operator_demands(execution, work, demands)
+                    from ..checkpoint.operator_completion import operator_work_finished
+                    if operator_work_finished(ledger=ledger, work=work, workspace=memory):
+                        # Cold recovery already isolated the old physical owner
+                        # and validated these selected immutable final heads.
+                        execution._control_residency.reserve_retained(work)
+                        execution._works[work.work_id] = work
+                        execution._operator_completed_work.add(work.work_id)
                     for fact in routes:
                         execution._exchange.restore_operator_prefix(fact)
                     for sink_id, prefix in prefixes:
@@ -363,7 +383,7 @@ def prepare_phase_work(execution, work, *, lease):
                 execution._control_residency.reserve_retained((work.work_id, reference))
                 execution._work_restore_refs[work.work_id] = reference
             try:
-                reference, prefixes, routes = prepare_operator_work_restore(execution._action,
+                reference, prefixes, routes, demands = prepare_operator_work_restore(execution._action,
                     physical=execution._physical, graph=execution._graph, work=work,
                     ledger=execution._operator_checkpoint, store=execution._store, owner=owner,
                     deadline=deadline, workspace=memory, selection=selection, register_carrier=register,

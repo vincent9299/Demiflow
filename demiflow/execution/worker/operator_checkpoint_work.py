@@ -50,6 +50,8 @@ class OperatorCheckpointWork:
         self.runner = None
         self.restore = getattr(executor, '_operator_restore', None)
         self.units, self.snapshots, self.spools = {}, {}, {}
+        self.output_demand = None
+        self._output_demand_bytes = 0
         self.ready = self.closed = False
         self._held = 0
         if (self.spec is None or executor._checkpoint_saver is not None
@@ -147,6 +149,10 @@ class OperatorCheckpointWork:
             if head is not None:
                 slot.last_confirmed = head['candidate']
                 slot.final = head['completion'] is not None
+                if slot.final and head['completion']['reason'] == 'demand_satisfied':
+                    from ..contracts.operator_checkpoint import operator_stream_id
+                    unit.stopped_inputs = tuple((operator_stream_id(item['stream']), ordinal)
+                        for item in head['inputs'] for start, end in item['pending'] for ordinal in range(start, end))
         except BaseException:
             outputs.close()
             raise
@@ -183,7 +189,7 @@ class OperatorCheckpointWork:
                 previous=() if self.restore is None or occurrence not in self.restore['heads']
                     else self.restore['heads'][occurrence]['outputs'],
                 captured=self.channel.captured,
-                completion=partial(self._completion, occurrence))
+                completion=partial(self._completion, occurrence), demand=self._demand)
             self.controller.add(unit.slot)
         self.ready = True
         self.executor._wake_checkpoint()
@@ -269,8 +275,43 @@ class OperatorCheckpointWork:
             return None
         runtime = self.runner.capture_operator_runtime(occurrence)
         if runtime['closed_inputs'] or runtime['closed_outputs']:
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Early completion requires its original demand evidence adapter')
+            return dict(reason='demand_satisfied', evidence_refs=[])
         return dict(reason='input_exhausted', evidence_refs=[])
+
+    def _demand(self):
+        from .terminal_stop import completion_satisfactions
+        return dict(satisfactions=completion_satisfactions(self.runner), outputs=self.output_demand)
+
+    def retain_output_demand(self, edge_id, evidence):
+        """Keep original closure proof from the existing ordered output stop.
+
+        Merge the flat original facts once per work. This neither authorizes
+        another edge nor waits for a downstream checkpoint to be saved.
+        """
+        from ..exchange.demand_evidence import freeze_evidence, merge_evidence, public_evidence
+        from ..exchange.demand_graph import SealedDemand
+        from ..contracts.work_satisfaction import freeze_demand_evidence
+        value = freeze_demand_evidence(evidence, bounds=self.bounds)
+        proof = SealedDemand(value, physical=self.executor._physical, graph=self.executor._graph,
+            bounds=self.bounds, run_id=self.assignment.run_id)
+        edge = next((edge for edge in self.executor._graph.edges if edge.edge_id == edge_id), None)
+        if edge is None or edge.producer not in self.units or not proof.output(edge_id, self.work.partition_id):
+            raise DataflowError('FENCED', 'Closed output lacks its original complete consumer demand')
+        values = [freeze_evidence(value, bounds=self.bounds)]
+        if self.output_demand is not None:
+            values.insert(0, freeze_evidence(self.output_demand, bounds=self.bounds))
+        value = public_evidence(merge_evidence(values, bounds=self.bounds), bounds=self.bounds)
+        if value == self.output_demand:
+            return
+        from ..contracts.control_memory import owned_control_memory
+        size = owned_control_memory(value, maximum=self.bounds.max_control_bytes, unique=True, retained_only=True)
+        # The old tree remains charged during validation/merge; replacement
+        # only releases its holding after the new immutable proof is admitted.
+        self._hold(size)
+        if self._output_demand_bytes:
+            self.workspace.release_queue(self._output_demand_bytes)
+            self._held -= self._output_demand_bytes
+        self.output_demand, self._output_demand_bytes = value, size
 
     def poll(self):
         """Advance original asynchronous control without acquiring business locks."""
@@ -320,6 +361,8 @@ class OperatorCheckpointWork:
         self.units.clear()
         self.snapshots.clear()
         self.spools.clear()
+        self.output_demand = None
+        self._output_demand_bytes = 0
         self.runner = None
         self.channel.work_wire = ''
         if self._held:

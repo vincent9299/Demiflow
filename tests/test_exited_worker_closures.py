@@ -50,21 +50,23 @@ def test_original_exit_retires_whole_producer_without_refund_or_receiver_release
                 assert root.retain_closure(ref, owner='receiver').present
             body = b''.join(root.read(ref, max_bytes=ref.size_bytes))
             before = run.journal.storage_usage()
-            def cleanup(action=service._action.action_id, deadline=None):
+            def cleanup(action=service._action.action_id, deadline=None, holder=None):
                 return run.journal.cleanup_exited_worker_closures(run.fence, action,
-                    bounds=root._bounds, deadline=time.monotonic()+10 if deadline is None else deadline)
+                    bounds=root._bounds, deadline=time.monotonic()+10 if deadline is None else deadline,
+                    holder=holder)
             with pytest.raises(DataflowError, match='physical exit'):
                 cleanup()
             with pytest.raises(DataflowError, match='deadline'):
                 cleanup(deadline=time.monotonic()-1)
             cleanup(action='different-action')
+            cleanup(holder=(lease.allocation_id, 'another-boot'))
             with run.journal._connection() as db:
                 assert db.execute('SELECT status FROM runtime_artifact_closures WHERE owner=?', (owner,)).fetchone() == (
                     'registering' if incomplete else 'complete',)
             manager.close(context(run,'stop',1), {'mode':'DRAINED','engine_receipt_ref':'original-closed',
                 'terminate_deadline_ms':3000,'reason':'producer exited'})
             reconcile(manager, run)
-            cleanup()
+            cleanup(holder=(lease.allocation_id, lease.boot_id))
             cleanup()  # Original retirement is idempotent.
             with run.journal._connection() as db:
                 assert db.execute('SELECT status,closure_state FROM runtime_artifact_closures WHERE owner=?', (owner,)).fetchone() == (

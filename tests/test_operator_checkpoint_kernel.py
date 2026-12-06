@@ -86,7 +86,7 @@ def stream():
                 target_partition='p0', route_epoch=0)
 
 
-def kernel_head(kernel, raw, *, pending=((0, 2),)):
+def kernel_head(kernel, raw, *, pending=((0, 2),), withdrawn=False):
     svc = kernel._services
     ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
     unit = dict(schema=UNIT_SCHEMA, run_id='run', action_id='action', plan_revision=1,
@@ -96,7 +96,8 @@ def kernel_head(kernel, raw, *, pending=((0, 2),)):
                     allocation_id='worker', boot_id='boot', assignment_epoch=1))
     manifest = dict(schema=MANIFEST_SCHEMA, candidate=candidate,
         inputs=[dict(stream=stream(), input_port='input', represented=list(pending), completed=[], pending=list(pending))],
-        outputs=[], state_refs={'kernel': asdict(ref)}, source_cursor=None, completion=None)
+        outputs=[], state_refs={'kernel': asdict(ref)}, source_cursor=None,
+        completion=dict(reason='demand_satisfied', evidence_refs=[asdict(ref)]) if withdrawn else None)
     kernel._bind_operator_restore(ref, unit=unit, manifest=manifest)
     return ref
 
@@ -151,6 +152,54 @@ def test_changed_pending_position_rejects_before_adopting_or_running_restored_ba
         with pytest.raises(DataflowError, match='pending inputs differ'):
             target.restore(kernel_head(target, raw))
         assert not target._restored and target._batch == [] and not target._started
+    finally:
+        source.close()
+        target.close()
+
+
+@pytest.mark.parametrize('changed', [False, True])
+def test_withdrawn_final_batch_keeps_only_original_unfinished_members(changed):
+    source = batch_kernel()
+    source.start()
+    target = batch_kernel(source._services)
+    key = operator_stream_id(stream())
+    try:
+        for position in (0, 1):
+            list(source.push('input', rec({'v': position}), input_token=(key, position)))
+        image = state_codec.loads(source.snapshot(), max_bytes=source._services.bounds.max_state_bytes)
+        if changed:
+            image['operator_inputs']['batch'][1] = (key, 9)
+        raw = state_codec.dumps(image, max_bytes=source._services.bounds.max_state_bytes)
+        # The third input's withdrawn call has already exited; its original
+        # unfinished position remains in the head beside this inert half-batch.
+        ref = kernel_head(target, raw, pending=((0, 3),), withdrawn=True)
+        if changed:
+            with pytest.raises(DataflowError, match='pending inputs differ'):
+                target.restore(ref)
+            assert not target._restored and not target._batch
+        else:
+            target.restore(ref)
+            assert not target._started
+            target.start()
+            assert target.pending_input_tokens() == ((key, 0), (key, 1))
+            assert target._emitted == 0
+    finally:
+        source.close()
+        target.close()
+
+
+def test_withdrawn_final_image_cannot_restore_an_executable_call():
+    source = batch_kernel()
+    source.start()
+    target = batch_kernel(source._services)
+    key = operator_stream_id(stream())
+    try:
+        image = state_codec.loads(source.snapshot(), max_bytes=source._services.bounds.max_state_bytes)
+        image['inflight_calls'] = [dict(input=rec({'v': 1}), input_tokens=((key, 0),))]
+        raw = state_codec.dumps(image, max_bytes=source._services.bounds.max_state_bytes)
+        with pytest.raises(DataflowError, match='withdrawn.*invocation'):
+            target.restore(kernel_head(target, raw, pending=((0, 1),), withdrawn=True))
+        assert not target._restored and not target._started
     finally:
         source.close()
         target.close()

@@ -1176,6 +1176,10 @@ class _Trace:
                     # This closed runner grammar contains only scalar
                     # counters/edge identities, never hidden material roots.
                     decode_operator_runtime(self.read_control_material(store, ref), bounds=self.bounds)
+                elif media == 'application/vnd.demiflow.operator_demand.v1':
+                    from ..contracts.operator_demand import operator_demand_roots
+                    for dependency in operator_demand_roots(self.read_control_material(store, ref), bounds=self.bounds):
+                        self.add(dependency)
                 elif media == SEGMENTS_MEDIA:
                     from .segments import _validate_index, _ref
                     node = _validate_index(self.decode(self.read_control_material(store, ref)), self.bounds)

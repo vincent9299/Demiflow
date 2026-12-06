@@ -65,7 +65,8 @@ def operator_verification_memory(unit_limits, *, bounds):
     return peak
 
 
-def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None, workspace=None):
+def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None, workspace=None,
+                                    graph=None, physical=None, authorize_demand=None):
     """Read an immutable head and prove each new segment's exact selection.
 
     The caller retains the typed material closures before using this result in
@@ -76,7 +77,7 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
     value = _read_value(reference, store=store, bounds=bounds, decoder=decode_operator_manifest, workspace=workspace)
     with _hold(workspace, value):
         _validate_saved_operator_material(value, store=store, bounds=bounds, unit_spec=unit_spec,
-            node=node, workspace=workspace)
+            node=node, workspace=workspace, graph=graph, physical=physical, authorize_demand=authorize_demand)
     return value
 
 
@@ -111,17 +112,19 @@ def validate_selected_operator_manifest(reference, *, selection, unit_spec=None,
             retired[stream_id] = stream['retired']
         with _hold(workspace, retired):
             _validate_saved_operator_material(value, store=selection.store, bounds=bounds,
-                unit_spec=unit_spec, node=node, workspace=workspace, retired=retired)
+                unit_spec=unit_spec, node=node, workspace=workspace, retired=retired,
+                graph=ledger.graph, physical=ledger.physical)
     return value
 
 
-def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace, retired=None):
+def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace, retired=None,
+                                      graph=None, physical=None, authorize_demand=None):
     if unit_spec is not None:
         from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
         validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])
         adapter = unit_spec['state_adapter']
         required = {'runtime'} | ({adapter} if adapter in ('kernel', 'terminal') else set())
-        if set(value['state_refs']) != required:
+        if not required <= set(value['state_refs']) or set(value['state_refs']) - required - {'demand'}:
             raise DataflowError('FENCED', 'Operator snapshot differs from its sealed state adapter')
         if adapter == 'kernel':
             from ..kernels.operator import IMAGE_MEDIA_TYPE
@@ -136,6 +139,10 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
         from ..contracts.operator_runtime import validate_operator_runtime_head
         validate_operator_runtime_head(runtime, value, bounds=bounds)
     with _hold(workspace, runtime):
+        if runtime is not None:
+            from .operator_demand import validate_demand
+            validate_demand(value, runtime, graph=graph, physical=physical, store=store, bounds=bounds,
+                workspace=workspace, authorize=authorize_demand)
         terminal = _terminal(value, store=store, bounds=bounds, workspace=workspace)
     if terminal is not None:
         if (runtime is None or terminal['rows'] != runtime['metrics']['rows_output']

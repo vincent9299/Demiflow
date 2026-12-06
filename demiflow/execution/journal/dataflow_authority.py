@@ -1041,6 +1041,13 @@ class DriverJournalService:
             scope = self._worker_request_scopes.get(owner)
             if scope is not None:
                 self._require_confirmed_worker_cleanup(lease.allocation_id, scope=scope)
+            # An interrupted natural completion may still own a producer
+            # closure. Its original binding is needed to authenticate actual
+            # exit; retire that hold before deleting the binding. Other live
+            # workers and driver/receiver roots remain independently owned.
+            self._journal.cleanup_exited_worker_closures(self._fence, self._action.action_id,
+                bounds=self._bounds, deadline=time.monotonic() + self._bounds.timeout_ms / 1000,
+                holder=owner)
             with self._journal.execution_guard(self._fence) as db:
                 db.execute('DELETE FROM runtime_worker_bindings WHERE allocation_id=?', (lease.allocation_id,))
             # A failed original transaction must remain retryable. Retiring the

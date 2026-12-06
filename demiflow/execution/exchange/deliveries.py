@@ -1481,7 +1481,12 @@ class DeliveryExchange:
             for producer in spec.producer_partitions:
                 target = by_partition.get(producer)
                 if target is not None and not self._output_ended(spec, producer):
-                    yield target, {'kind': 'close_output', 'edge_id': spec.edge_id}
+                    command = {'kind': 'close_output', 'edge_id': spec.edge_id}
+                    if getattr(self._physical, 'operator_checkpoint', None) is not None:
+                        evidence = self.output_demand_evidence(spec, producer)
+                        if evidence is not None:
+                            command['demand'] = evidence
+                    yield target, command
 
     def _output_ended(self, spec, producer):
         member = (spec.edge_id, producer)

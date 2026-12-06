@@ -49,6 +49,10 @@ def operator_scalar_layout(spec):
     """
     from ..contracts.dataflow_kinds import kinds_with
     from ..operator_bindings.checkpoint import pending_image_capability
+    # Streaming union yields each input record separately and drops only its
+    # incoming block identity. Scalar inputs therefore remain scalar outputs.
+    if spec.kind == 'union':
+        return True
     if spec.kind in kinds_with('keeps_layout') and spec.kind != 'RandomShuffleOp':
         return True
     pending = pending_image_capability(spec)

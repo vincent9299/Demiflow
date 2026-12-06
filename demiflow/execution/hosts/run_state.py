@@ -639,8 +639,16 @@ class RunResourceState:
             raise ResourceError('ARTIFACT_MISMATCH', 'Original allocation request differs from its recorded identity')
         return original
 
-    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot, _db=None):
-        """Read the closed original scope and real exit receipt for this work allocation."""
+    def confirmed_work_exit(self, *, run_id, fence, allocation_id, boot_id, registered_boot,
+                            _db=None, require_closed_scope=True):
+        """Read the original allocation's real, irrevocable exit receipt.
+
+        Bulk recovery also requires its scope to be closed. Retirement of one
+        parked physical birth may keep that scope open for other allocations;
+        it still requires CONFIRMED cleanup and the exact original fence/boot.
+        """
+        if type(require_closed_scope) is not bool:
+            raise ResourceError('INVALID_SPEC', 'Physical exit scope requirement must be boolean')
         scope_doc = self._document_column('s.document', bounded=True)
         observation_doc = self._document_column('a.document', bounded=True)
         from contextlib import nullcontext
@@ -651,7 +659,7 @@ class RunResourceState:
                 'SELECT s.state,a.cleanup,' + scope_doc + ',' + observation_doc +
                 ' FROM resource_allocations a JOIN resource_scopes s ON s.scope_id=a.scope_id '
                 'WHERE a.allocation_id=? AND s.run_id=?', (allocation_id, run_id)).fetchone()
-        if row is None or row[:2] != ('CLOSED', 'CONFIRMED'):
+        if row is None or row[1] != 'CONFIRMED' or require_closed_scope and row[0] != 'CLOSED':
             return False
         try:
             original = self._read_document(row[2], bounded=True)

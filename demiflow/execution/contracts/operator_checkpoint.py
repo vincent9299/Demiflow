@@ -281,8 +281,10 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds):
             or streams + 2 * ranges + 2 * pending > bounds.max_pending_events):
         _fail('input progress maxima exceed the original range envelope', 'RESOURCE_INFEASIBLE')
     pairs = 2 * ranges + 2 * pending + 1
-    proof = control_value_format_bound(encoded_bytes=4096 * (streams + 1) + 64 * pairs,
-                                      nodes=32 * (streams + 1) + 3 * pairs)
+    # A directed stop retains the original pending tokens after callbacks
+    # exit, beside range conversion. It neither completes nor replays them.
+    proof = control_value_format_bound(encoded_bytes=4096 * (streams + 1) + 64 * pairs + 128 * pending,
+                                      nodes=32 * (streams + 1) + 3 * pairs + 3 * pending)
     if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
             or proof.peak_bytes > bounds.max_resident_bytes):
         _fail('input progress has no complete original metadata workspace', 'RESOURCE_INFEASIBLE')
@@ -362,7 +364,7 @@ def decode_operator_manifest(value, *, bounds):
     elif value['source_cursor'] is not None:
         _fail('only a source unit may supply a source cursor')
     completion = _completion(value['completion'], budget)
-    if completion is not None:
+    if completion is not None and completion['reason'] == 'input_exhausted':
         if any(item['pending'] for item in value['inputs']):
             _fail('completed unit cannot retain an unfinished input')
     budget.raw(value)

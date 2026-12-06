@@ -30,7 +30,7 @@ class OperatorCheckpointControl:
     proof. The adapter creates no thread, queue, ledger or publication round.
     """
 
-    def __init__(self, action, *, ledger, store, workspace_bytes, deadline, source_windows=None):
+    def __init__(self, action, *, ledger, store, workspace_bytes, deadline, source_windows=None, authorize_demand=None):
         if (ledger.journal is not action.context.journal or ledger.action_id != action.action_id
                 or ledger.fence != action.context.fence
                 or type(workspace_bytes) is not int or not 0 < workspace_bytes <= ledger.bounds.max_resident_bytes
@@ -41,6 +41,7 @@ class OperatorCheckpointControl:
         self.bounds = ledger.bounds
         self.workspace_bytes, self.deadline = workspace_bytes, deadline
         self.source_windows = source_windows
+        self.authorize_demand = authorize_demand
         self._gc_cursor = ('', '')
         self.last_gc_result = None
         specification = ledger.physical.operator_checkpoint
@@ -73,10 +74,12 @@ class OperatorCheckpointControl:
                 uses = decode_source_window_usage(thaw_json(request['source_window_usage']), bounds=self.bounds)
                 self._seal_source_usage(candidate, uses, confirmed=False, source_done=request['source_done'])
                 status = 'captured'
-            elif request['phase'] == 'saved':
-                self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']), workspace=verification)
-                status = 'saved'
             else:
+                if request['phase'] == 'saved':
+                    self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']), workspace=verification)
+                # Verifying already saved bytes and confirming ready direct
+                # dependencies share this original operation lane. Only an
+                # actual dependency gap needs another asynchronous request.
                 confirmed = self.ledger.confirm(candidate_id)
                 if confirmed:
                     if candidate['unit']['scope_kind'] == 'source':
@@ -105,9 +108,13 @@ class OperatorCheckpointControl:
         occurrence = candidate['unit']['occurrence_id']
         value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,
             unit_spec=None if specification is None else specification['units'][occurrence],
-            node=self.ledger.nodes[occurrence], workspace=workspace)
+            node=self.ledger.nodes[occurrence], workspace=workspace,
+            graph=self.ledger.graph, physical=self.ledger.physical, authorize_demand=self.authorize_demand)
         if value['candidate'] != candidate:
             raise DataflowError('FENCED', 'Saved operator material changed its original candidate')
+        if ('demand' in value['state_refs'] or value['completion'] is not None
+                and value['completion']['reason'] == 'demand_satisfied') and self.authorize_demand is None:
+            raise DataflowError('FENCED', 'Live demand confirmation lacks its original driver authority')
         with workspace.holding(value):
             previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
             with workspace.holding(previous):

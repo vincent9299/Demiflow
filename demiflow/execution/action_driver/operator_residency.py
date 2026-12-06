@@ -12,7 +12,8 @@ def advance_phase(execution):
     chooses the next memory cohort, and the original physical retirement path
     drains and joins every old owner before admitting that cohort.
     """
-    if execution._stopping or execution._cancelled or execution._state != 'running':
+    draining = execution._draining_operator_demand()
+    if (execution._stopping and not draining) or execution._cancelled or execution._state != 'running':
         return
     phase = execution._durable_residency
     active = execution._current_work_endpoints()
@@ -27,7 +28,7 @@ def advance_phase(execution):
     from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
     from ..checkpoint.operator_park import operator_phase_inputs, verify_operator_delivery_custody
     from ..scheduler.residency import choose_durable_phase
-    parks, next_index = {}, None
+    parks, finishing, next_index = {}, set(), None
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
                 deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
@@ -41,16 +42,25 @@ def advance_phase(execution):
                     producer.send_business(command)
             if not execution._exchange.independent_phase_drained():
                 return  # Only real producer_handed_off/consumer release retires the bodies.
-            if any(key in execution._done for key in active):
-                return  # After physical handoff, wait for its real natural release.
-            completed = {execution._works[key].partition_id for key in execution._operator_completed_work}
-            if phase.all_partitions <= completed:
+            from ..checkpoint.operator_completion import operator_work_finished
+            for key, endpoint in active.items():
+                if key not in execution._done:
+                    continue
+                work = execution._current_work(endpoint)
+                if not operator_work_finished(ledger=execution._operator_checkpoint, work=work, workspace=memory):
+                    return
+                finishing.add(work.work_id)
+            completed = {execution._works[key].partition_id
+                for key in execution._operator_completed_work | finishing}
+            if phase.all_partitions <= completed and not finishing:
                 return  # The original final publication path owns this boundary.
-            ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
-            next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
-                completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
-                finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
-                waiting_for=lambda parts: bool(ready.intersection(parts)))
+            if not phase.all_partitions <= completed:
+                ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
+                next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
+                    completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
+                    finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
+                    waiting_for=lambda parts: bool(ready.intersection(parts)) or
+                        execution._exchange.parked_work_ready(parts, execution._physical.exchanges))
             if next_index == phase.active_index and active:
                 execution._resume_workers()
                 return
@@ -59,6 +69,11 @@ def advance_phase(execution):
     # No new business commands enter the old cohort after its quiet receipt.
     execution._retire_phase_workers(set(), parked_images=parks)
     execution._exchange.retire_independent_phase_receivers()
+    # The original quiet custody proved every final head, and 07 has now
+    # proved actual physical exit. Original queued EOI/stop notices remain
+    # with 11 for absent neighbors; they cannot require this owner to restart.
+    execution._control_residency.reserve_retained(finishing)
+    execution._operator_completed_work.update(finishing)
     from .operator_execution import _restore_owner
     for work_id in tuple(execution._phase_work_assignments):
         reference = execution._work_restore_refs.get(work_id)
@@ -68,6 +83,15 @@ def advance_phase(execution):
                 raise DataflowError('UNKNOWN_EFFECT', 'Exited phase dispatch carrier remains held')
             del execution._work_restore_refs[work_id]
         execution._operator_restore_owners.pop(work_id, None)
+        # Old authority remains in the saved head and 11's demand evidence.
+        # A new physical assignment must obtain its own original close reply.
+        execution._work_satisfactions.pop(work_id, None)
+        execution._terminal_frontier_requests.pop(work_id, None)
+        for key in tuple(execution._demand_frontier_requests):
+            if key[0] == work_id:
+                del execution._demand_frontier_requests[key]
+    for allocation in execution._phase_work_assignments.values():
+        execution._terminal_stop_sources.pop(allocation[0], None)
     execution._phase_work_assignments.clear()
     execution._operator_parks.clear()
     execution._restored_window_frontiers.clear()
@@ -81,12 +105,14 @@ def advance_phase(execution):
     execution._source_done.clear()
     execution._source_windows.clear()  # Original 07 debts survive this live-send metadata.
     phase.completed.update(completed)
-    phase.active_index = next_index
+    if next_index is not None:
+        phase.active_index = next_index
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
     execution._operator_checkpoint.retire_exited_transports(deadline=deadline)
     execution._control_residency.finish_control_step()
-    execution._launch_phase()
+    if next_index is not None:
+        execution._launch_phase()
 
 
 def select_initial_phase(execution):
@@ -104,7 +130,7 @@ def select_initial_phase(execution):
                 deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
             ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
             phase.active_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
-                completed=set(), value_inputs=phase._value_inputs, sources=phase._sources,
+                completed={execution._works[key].partition_id for key in execution._operator_completed_work}, value_inputs=phase._value_inputs, sources=phase._sources,
                 finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
                 waiting_for=lambda parts: bool(ready.intersection(parts)))
     finally:

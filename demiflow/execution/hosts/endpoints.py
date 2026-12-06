@@ -966,7 +966,7 @@ class _EndpointBase:
             raise DataflowError('CAPACITY_PENDING', 'Input waits for its original capture installation', retryable=True)
         if getattr(self, '_stopping', False) and kind in (
                 'assign_work', 'data', 'finite_input', 'edge_eoi', 'input_drained',
-                'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
+                'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy', 'terminal_satisfied'):
             raise DataflowError('FENCED', 'Worker has stopped accepting business input')
         binding = getattr(self, '_work_binding', None)
         if kind == 'assign_work':
@@ -996,7 +996,7 @@ class _EndpointBase:
                     raise DataflowError('FENCED', 'Receipt differs from the original worker cut')
             return command
         if kind not in ('data', 'finite_input', 'edge_eoi', 'input_drained',
-                'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy'):
+                'close_output', 'satisfy', 'pause', 'park', 'resume', 'park_policy', 'terminal_satisfied'):
             return command
         if binding is None and getattr(self, '_assignment', None) is not None:
             raise DataflowError('FENCED', 'Business input requires a started work')

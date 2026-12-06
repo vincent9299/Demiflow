@@ -86,7 +86,7 @@ def complete(journal, db, *, scope_id, context, origin, owner, ref, operation_id
                        (scope_id, owner, reference, operation_id))
 
 
-def _cleanup(journal, db, origin):
+def _cleanup(journal, db, origin, *, require_closed_scope=True):
     # Borrow the same read-only 08 predicate inside this original 15 writer
     # transaction. No copied cleanup policy or caller-provided boolean.
     from demiflow.execution.hosts.run_state import RunResourceState
@@ -98,10 +98,11 @@ def _cleanup(journal, db, origin):
     original = json.loads(binding[0])
     run_id = json.loads(db.execute('SELECT document FROM runtime_identity').fetchone()[0])['run_id']
     return RunResourceState(journal).confirmed_work_exit(run_id=run_id, fence=original['fence'],
-        allocation_id=allocation, boot_id=boot, registered_boot=original['boot_id'], _db=db)
+        allocation_id=allocation, boot_id=boot, registered_boot=original['boot_id'], _db=db,
+        require_closed_scope=require_closed_scope)
 
 
-def _release_exited_closures(journal, fence, scope_id, origin, *, deadline=None):
+def _release_exited_closures(journal, fence, scope_id, origin, *, deadline=None, require_closed_scope=True):
     """Release only this dead producer's complete/incomplete member roles.
 
     Complete receiver/recovery owners are untouched. The same original release
@@ -114,7 +115,7 @@ def _release_exited_closures(journal, fence, scope_id, origin, *, deadline=None)
             if time.monotonic() >= deadline:
                 raise DataflowError('DEADLINE_EXCEEDED', 'Original producer retirement exceeded its deadline')
         with journal.execution_guard(fence) as db:
-            if not _cleanup(journal, db, origin):
+            if not _cleanup(journal, db, origin, require_closed_scope=require_closed_scope):
                 raise DataflowError('FENCED', 'Incomplete closure requires actual original producer exit')
             row = db.execute("SELECT operation_id,root_document,owner,status,release_operation_id FROM runtime_artifact_closures "
                 "WHERE allocation_scope_id IS ? AND worker_origin=? AND status!='released' "

@@ -25,7 +25,7 @@ def retire_previous_operator_restore(action, *, ledger, store, deadline, workspa
 
 
 def prepare_operator_work_restore(action, *, physical, graph, work, ledger, store, owner, deadline, workspace,
-                                  selection, register_carrier, dispatch_birth=None):
+                                  selection, register_carrier, dispatch_birth=None, recover_demand=False):
     """Pin selected original material and transfer it to one dispatch carrier.
 
     Old execution must already have physically exited. Each unit contributes
@@ -41,7 +41,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     foreign = incoming_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     all_units = {**units, **foreign}
-    selected, heads, replay, routes = {}, {}, [], []
+    selected, heads, replay, routes, demands = {}, {}, [], [], []
     with selection:
         # Original Driver writer, fixed to this selection. The borrowed view
         # opens no FD; ending selection retires settled staging, while the typed
@@ -55,7 +55,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
             if member['unit'] != unit:
                 raise DataflowError('FENCED', 'Selected head changed its original work unit')
             selected[unit_id] = member
-            with workspace.holding((selected, heads)):
+            with workspace.holding((selected, heads, demands)):
                 head = selection.head(unit_id)
                 if head is not None:
                     reference = ArtifactRef(**member['reference'])
@@ -67,10 +67,22 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         raise DataflowError('CORRUPT_ARTIFACT', 'Selected operator material changed during verification')
                     heads[unit_id] = head
                     del checked
+                    if recover_demand and unit_id in units and 'demand' in head['state_refs']:
+                        from .operator_validation import _read_value
+                        from ..contracts.operator_demand import decode_operator_demand
+                        from ..contracts.operator_runtime import decode_operator_runtime
+                        with workspace.holding(demands):
+                            runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
+                                bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
+                            with workspace.holding(runtime):
+                                proof = _read_value(ArtifactRef(**head['state_refs']['demand']), store=store,
+                                    bounds=ledger.bounds, decoder=decode_operator_demand, workspace=workspace)
+                            demands.append(dict(closed_inputs=runtime['closed_inputs'], proof=proof))
+                            del runtime, proof
         by_occurrence = {unit['occurrence_id']: key for key, unit in all_units.items()}
         own_occurrences = {unit['occurrence_id'] for unit in units.values()}
         exchanges = {spec.edge_id: spec for spec in physical.exchanges}
-        with workspace.holding((selected, heads)):
+        with workspace.holding((selected, heads, demands)):
             for edge in graph.edges:
                 producer = by_occurrence.get(edge.producer)
                 consumer = by_occurrence.get(edge.consumer)
@@ -97,6 +109,9 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                     else input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
                         action_id=action.action_id, partition=work.partition_id, bounds=ledger.bounds))
                 consumer_head = heads.get(consumer)
+                if (consumer_head is not None and consumer_head['completion'] is not None
+                        and consumer_head['completion']['reason'] == 'demand_satisfied'):
+                    continue  # Confirmed withdrawal is not fabricated input absorption.
                 represented = () if consumer_head is None else next((item['represented']
                     for item in consumer_head['inputs'] if item['stream'] == stream), ())
                 with workspace.holding(replay):
@@ -128,4 +143,4 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
         prefixes = tuple((ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.configuration.get(
             'sink_id', ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.kind),
             ArtifactRef(**head['state_refs']['terminal'])) for key, head in heads.items() if key in units and 'terminal' in head['state_refs'])
-    return reference, prefixes, routes
+    return reference, prefixes, routes, demands

@@ -142,7 +142,7 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
         command = ArtifactCommand(identity(['queued-cleanup']), 'inspect', ref, 'original-pin', 0)
         event = client._event('artifact', command.operation_id,
             {name: value for name, value in asdict(command).items()
-             if name not in ('kernel_scope', 'operator_candidate_id')})
+             if name not in ('kernel_scope', 'operator_candidate_id', 'operator_delivery_id')})
         original = service.dispatch
         running = Event()
         complete = Event()
@@ -304,7 +304,7 @@ def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, m
         command = ArtifactCommand(identity(['late-racing-inspect']), 'inspect', ref, 'first-pin', 0)
         event = client._event('artifact', command.operation_id,
             {name: value for name, value in asdict(command).items()
-             if name not in ('kernel_scope', 'operator_candidate_id')})
+             if name not in ('kernel_scope', 'operator_candidate_id', 'operator_delivery_id')})
         releasing, allow_release, submit_at_lock, authorized = (Event() for _ in range(4))
         original_release = service._journal.release_work_binding
         original_auth = service._authorize_worker_rpc

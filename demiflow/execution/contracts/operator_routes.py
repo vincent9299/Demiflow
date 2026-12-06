@@ -76,17 +76,22 @@ def confirmed_forward_prefix(head, runtime, stream, *, bounds):
     through = runtime['output_positions'].get(stream['output_port'], 0)
     output = next((item for item in head['outputs'] if item['stream'] == stream), None)
     coverage = () if output is None else output['coverage']
+    closed = stream['edge_id'] in runtime['closed_outputs']
+    if closed:
+        through = coverage[-1][1] if coverage else 0
     if coverage != (() if through == 0 else ((0, through),)):
         raise DataflowError('CORRUPT_ARTIFACT', 'Independent forward prefix lacks its exact original output coverage')
-    return through, runtime['finished']
+    return through, runtime['finished'] or closed
 
 
 def forward_work_prefix(facts, *, physical, graph, work, bounds):
     """Project confirmed whole-work facts into the original completion codec.
 
     A forward stream has exactly one ordinal per Record. Only a contiguous
-    completed input or produced output can supply this count; received and
-    pending inputs cannot. No per-delivery history is required by this proof.
+    completed input or produced output supplies the natural completion count.
+    Final demand also accounts for represented inputs withdrawn by original
+    authority, while preserving their unfinished ranges in the local head.
+    No per-delivery history is required by this proof.
     """
     from .local_boundary import checkpoint_stream_id, decode_checkpoint_prefix
     from .dataflow import thaw_json
@@ -111,20 +116,33 @@ def forward_work_prefix(facts, *, physical, graph, work, bounds):
             stream = input_stream(physical, edge, spec, run_id=unit['run_id'], action_id=unit['action_id'],
                 partition=spec.consumer_partitions[0], bounds=bounds)
             item = next((value for value in fact[direction] if value['stream'] == stream), None)
-            if item is not None and direction == 'inputs' and (item['pending'] or item['represented'] != item['completed']):
+            completion = fact.get('completion')
+            withdrawn = completion is not None and completion['reason'] == 'demand_satisfied'
+            if (item is not None and direction == 'inputs' and not withdrawn
+                    and (item['pending'] or item['represented'] != item['completed'])):
                 raise DataflowError('CAPACITY_PENDING', 'Whole completion still owns original pending input')
-            count = through(() if item is None else item['completed' if direction == 'inputs' else 'coverage'])
+            # This prefix describes transport admission, not successful
+            # computation. A final demand head preserves its exact pending
+            # holes while accounting for every received original Record.
+            field = 'represented' if withdrawn else 'completed'
+            count = through(() if item is None else item[field if direction == 'inputs' else 'coverage'])
             if count:
                 result[direction].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
                     producer_partition=spec.producer_partitions[0], target_partition=spec.consumer_partitions[0],
                     route_epoch=spec.route_epoch), through_route=count, rows=count))
     for occurrence, fact in facts.items():
-        positions = {}
+        runtime = fact.get('runtime')
+        if runtime is not None:
+            from .operator_runtime import decode_operator_runtime
+            runtime = decode_operator_runtime(runtime, bounds=bounds)
+        positions = {} if runtime is None else dict(runtime['output_positions'])
         for item in fact['outputs']:
             port, count = item['stream']['output_port'], through(item['coverage'])
-            if port in positions and positions[port] != count:
+            expected = positions.get(port, count)
+            closed = runtime is not None and item['stream']['edge_id'] in runtime['closed_outputs']
+            if count > expected or not closed and count != expected:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Forward fan-out changed its original output count')
-            positions[port] = count
+            positions[port] = expected
         remote_ports = {edges[spec.edge_id].output_port for spec in physical.exchanges
                         if edges[spec.edge_id].producer == occurrence and edges[spec.edge_id].consumer not in facts}
         result['output_positions'].extend(dict(occurrence_id=occurrence, partition_id=work.partition_id,
