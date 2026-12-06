@@ -36,7 +36,9 @@ def participants(execution):
         stage = ledger.stages[node.occurrence_id]
         if stage.stage_id not in bindings:
             partition = stage.partitions[0]
-            split_ids = tuple(s.split_id for s in physical.splits)
+            split_ids = tuple(split.split_id for source in stage.occurrences
+                for index, split in enumerate(s for s in physical.splits if s.source_id == source)
+                if stage.partitions[index % len(stage.partitions)] == partition)
             work = PartitionWork('demiflow.partition_work.v1',
                 compute_whole_work_id(ledger.action_id, physical.plan_revision, stage.stage_id, partition),
                 stage.stage_id, partition, split_ids, ())

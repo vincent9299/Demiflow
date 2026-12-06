@@ -3,7 +3,7 @@ from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
     decode_operator_segment, operator_ranges_difference, operator_ranges_contain,
-    operator_segment_id, validate_operator_segment_selection,
+    operator_segment_id, validate_operator_segment_selection, decode_operator_ranges,
 )
 from ..storage.operator_records import OperatorRecords
 from ..storage.streams import read_document
@@ -19,13 +19,18 @@ class OperatorReplay:
     ``close`` or exhaustion.
     """
 
-    def __init__(self, descriptor, *, stream, represented, store, bounds, frame_call=None):
+    def __init__(self, descriptor, *, stream, represented, store, bounds, frame_call=None, selected=None):
         from ..contracts.record_codec import metadata_bytes, admit_workspace
         # Use the common closed manifest grammar for the descriptor's fields.
         from ..contracts.operator_checkpoint import decode_operator_output
         output = decode_operator_output(dict(stream=stream, coverage=descriptor['coverage'], segments=[descriptor]), bounds=bounds)
         self.descriptor = output['segments'][0]
         self.needed = operator_ranges_difference(self.descriptor['coverage'], represented, bounds=bounds)
+        if selected is not None:
+            selected = decode_operator_ranges(selected, bounds=bounds)
+            if not operator_ranges_contain(self.needed, selected, bounds=bounds):
+                raise DataflowError('FENCED', 'Replay selection includes represented or foreign output')
+            self.needed = selected
         self.stream, self.store, self.bounds, self.frame_call = output['stream'], store, bounds, frame_call
         self._reader = None
         self._metadata = metadata_bytes((output, self.needed))

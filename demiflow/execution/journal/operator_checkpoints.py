@@ -26,7 +26,7 @@ def migrate(db):
     statements = (
         'CREATE TABLE IF NOT EXISTS runtime_operator_checkpoint_plans ('
         'action_id TEXT PRIMARY KEY, document TEXT NOT NULL, metadata_bytes INTEGER NOT NULL DEFAULT 0, '
-        'recovery_owner TEXT, '
+        'recovery_owner TEXT, recovery_fence TEXT, '
         'unit_count INTEGER NOT NULL DEFAULT 0, segment_count INTEGER NOT NULL DEFAULT 0)',
         'CREATE TABLE IF NOT EXISTS runtime_operator_checkpoints ('
         'unit_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, unit TEXT NOT NULL, stage_id TEXT NOT NULL, '
@@ -143,6 +143,17 @@ class OperatorCheckpointJournal:
         if (type(work) is not PartitionWork or stage is None or work.stage_id != stage.stage_id
                 or work.partition_id != unit['partition_id'] or work.partition_id not in stage.partitions):
             _fail('unit is outside its original work and stage')
+        if work.chunk is not None:
+            from demiflow.execution.contracts.chunk_work import validate_chunk_work
+            validate_chunk_work(work, action_id=self.action_id, plan_revision=self.physical.plan_revision,
+                stages=self.physical.stages, splits=self.physical.splits,
+                policies=self.physical.chunk_policies, bounds=self.bounds)
+        else:
+            expected_splits = tuple(split.split_id for source in stage.occurrences
+                for index, split in enumerate(s for s in self.physical.splits if s.source_id == source)
+                if stage.partitions[index % len(stage.partitions)] == work.partition_id)
+            if work.source_split_ids != expected_splits:
+                _fail('unit work changed its original source split assignment')
         node = self.nodes[unit['occurrence_id']]
         if unit['scope_kind'] == 'source':
             if (node.kind != 'source' or unit['scope_id'] not in work.source_split_ids
@@ -152,16 +163,11 @@ class OperatorCheckpointJournal:
         elif node.kind == 'source':
             _fail('source checkpoint lost its original split identity')
         elif unit['scope_kind'] == 'chunk':
-            from demiflow.execution.contracts.dataflow_codec import compute_chunk_work_id
             chunk = work.chunk
             if (chunk is None or unit['scope_id'] != work.work_id
                     or chunk.domain_id not in self.physical.chunk_policies
                     or unit['occurrence_id'] not in self.physical.chunk_policies[chunk.domain_id].occurrences):
                 _fail('chunk unit lost its original sealed domain')
-            expected = compute_chunk_work_id(self.action_id, self.physical.plan_revision,
-                work.stage_id, work.partition_id, chunk.domain_id, chunk.split_ordinal, chunk.chunk_ordinal)
-            if work.work_id != expected:
-                _fail('chunk work identity changed')
         elif work.chunk is not None or unit['scope_id'] != work.partition_id:
             _fail('partition state cannot borrow a chunk or another partition')
         if work.chunk is None and work.work_id != compute_whole_work_id(self.action_id,
@@ -407,6 +413,8 @@ class OperatorCheckpointJournal:
             row = _row(db, unit_id)
             if row is None or row['head'] is None:
                 return None
+            if json.loads(row['unit'])['action_id'] != self.action_id:
+                _fail('head belongs to another original action')
             return decode_operator_manifest(row['head'].encode(), bounds=self.bounds)
 
     def retire_output(self, stream_id, segment_id):
@@ -494,23 +502,76 @@ class OperatorCheckpointJournal:
         identifier(owner)
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            current = db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
-                                 (self.action_id,)).fetchone()[0]
-            if current not in (None, owner):
+            current, fence = db.execute('SELECT recovery_owner,recovery_fence FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                       (self.action_id,)).fetchone()
+            if fence == self.fence and current not in (None, owner):
                 _fail('another restore selection still holds the heads', 'CAPACITY_PENDING')
-            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=? WHERE action_id=?',
-                       (owner, self.action_id))
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=?,recovery_fence=? WHERE action_id=?',
+                       (owner, self.fence, self.action_id))
 
     def end_recovery_selection(self, owner):
         """Release only the selecting owner's hold after its roots are pinned."""
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            current = db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
-                                 (self.action_id,)).fetchone()[0]
-            if current != owner:
+            current = db.execute('SELECT recovery_owner,recovery_fence FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                 (self.action_id,)).fetchone()
+            if current == (None, None):
+                return
+            if current != (owner, self.fence):
                 _fail('restore selection belongs to another owner')
-            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL WHERE action_id=?',
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL,recovery_fence=NULL WHERE action_id=?',
                        (self.action_id,))
+
+    def _selection(self, db, owner):
+        self._check(db)
+        current = db.execute('SELECT recovery_owner,recovery_fence FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                             (self.action_id,)).fetchone()
+        if current != (owner, self.fence):
+            _fail('read lost its original protected recovery selection')
+
+    def selected_head(self, unit_id, *, owner):
+        """Read a still-protected head reference and its original unit identity."""
+        with self.journal._execution_read(self.fence) as db:
+            self._selection(db, owner)
+            row = _row(db, unit_id)
+            if row is None:
+                return None
+            if json.loads(row['unit'])['action_id'] != self.action_id:
+                _fail('selected head belongs to another original action')
+            return dict(unit=json.loads(row['unit']), version=row['head_version'],
+                reference=None if row['head_ref'] is None else json.loads(row['head_ref']))
+
+    def selected_stream(self, stream_id, *, owner):
+        """Read confirmed and positively retired ranges under the same hold."""
+        with self.journal._execution_read(self.fence) as db:
+            self._selection(db, owner)
+            row = db.execute('SELECT document FROM runtime_operator_outputs WHERE stream_id=? AND action_id=?',
+                             (stream_id, self.action_id)).fetchone()
+            return None if row is None else json.loads(row[0])
+
+    def selected_segment(self, stream_id, *, after='', owner):
+        """Page one original active segment without materializing all history."""
+        with self.journal._execution_read(self.fence) as db:
+            self._selection(db, owner)
+            row = db.execute('SELECT segment_id,document FROM runtime_operator_segments WHERE stream_id=? '
+                'AND action_id=? AND segment_id>? ORDER BY segment_id LIMIT 1',
+                (stream_id, self.action_id, after)).fetchone()
+            return None if row is None else (row[0], json.loads(row[1]))
+
+    def release_selection_pin(self, reference, *, owner, operation_id):
+        """Settle only this selection's exact complete or previously released pin."""
+        expected = identity(['operator-recovery-pin-v1', self.fence, owner, document(asdict(reference)).decode()])
+        if operation_id != expected:
+            _fail('recovery pin operation changed its original owner or root')
+        with self.journal._execution_read(self.fence) as db:
+            self._selection(db, owner)
+            row = db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
+        if row is None:
+            return
+        if row not in (('complete',), ('released',)):
+            _fail('recovery material registration still requires settlement', 'UNKNOWN_EFFECT')
+        self.journal.release_artifact_closure(self.fence, reference, owner=owner,
+            operation_id=identity(['operator-recovery-release-v1', operation_id]))
 
 
 def roots(journal, *, max_document_bytes):
