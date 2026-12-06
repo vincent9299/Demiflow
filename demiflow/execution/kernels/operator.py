@@ -701,8 +701,14 @@ class _SpoolPort:
             scoped._borrowed = sorted(self._borrowed, key=lambda item:
                 (item['position'], ordinals[item['input']['producer']]))
 
+        # Capture only the immutable service view. Capturing scoped itself
+        # creates port -> callback -> port, keeping all borrowed input bodies
+        # alive after the iterator closes until Python happens to collect it.
+        ordering_services = scoped._services
         def call(function, *args, _frame_retained=0, **kwargs):
-            return function(*args, resident_bytes=stage_work_buffer_bytes(scoped._services.assignment, work=scoped._services.work), retained=held + _frame_retained, **kwargs)
+            return function(*args, resident_bytes=stage_work_buffer_bytes(
+                ordering_services.assignment, work=ordering_services.work),
+                retained=held + _frame_retained, **kwargs)
 
         scoped._order_frame_call = call
         return scoped.records(), held

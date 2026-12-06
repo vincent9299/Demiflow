@@ -294,3 +294,27 @@ def test_plain_complete_input_projection_covers_all_actual_segment_descriptors()
         port.push(value)
     port.finish()
     assert port.retained_resident_bytes <= maximum
+
+
+def test_closed_ordering_view_drops_original_input_without_waiting_for_cycle_gc():
+    import gc
+    import weakref
+    from test_runtime_v3_k import rec
+    was_enabled = gc.isenabled()
+    gc.disable()
+    port = memory_port()
+    try:
+        row = rec({'id': 3})
+        reference = weakref.ref(row)
+        port.push(row)
+        port.finish()
+        records, _ = port.bounded_order_records(port._services, 4096, 1024)
+        assert next(records) is row
+        records.close()
+        del records, row
+        port.release()
+        assert reference() is None, 'Closed ordering view still pins its original transport row'
+    finally:
+        port.release()
+        if was_enabled:
+            gc.enable()

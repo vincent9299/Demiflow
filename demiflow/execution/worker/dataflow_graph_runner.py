@@ -5024,12 +5024,45 @@ class WorkerGraphRunner:
         # output-budget/collision validation, before this original EOI appears.
         self._finish_node(occurrence)
 
+    def _next_finite_output(self, occurrence, edge_id, iterator):
+        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+        if unit is None:
+            return next(iterator)
+        # The original finish cursor is legal only after this exact output
+        # has crossed every original edge. It is not safe during next().
+        ended = False
+        with unit.slot.mutation():
+            unit.begin_activity(iterator)
+            try:
+                record = next(iterator)
+            except StopIteration:
+                # Clearing the kernel cursor and ending this port are one
+                # local boundary; capture must never see only the former.
+                self._finished_ports.add(edge_id)
+                unit.finish_activity(iterator, completed=True)
+                ended = True
+            except BaseException:
+                unit.finish_activity(iterator, completed=False)
+                raise
+        if ended:
+            raise StopIteration
+        return record
+
     def _finish_output_handoff(self, owner, occurrence, record, kernel):
-        owner.retain(record)
-        yield from self._output_steps(occurrence, record)
-        if self._park_requested and kernel.finish_replayable:
-            self._park_finish_pending = self._park_can_output(occurrence)
-        return 1
+        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+        activity = None if unit is None else unit.active
+        complete = False
+        try:
+            owner.retain(record)
+            yield from self._output_steps(occurrence, record)
+            if self._park_requested and kernel.finish_replayable:
+                self._park_finish_pending = self._park_can_output(occurrence)
+            complete = True
+            return 1
+        finally:
+            if unit is not None:
+                with unit.slot.mutation():
+                    unit.finish_activity(activity, completed=complete)
 
     def _advance_regions(self, *, max_records, deadline_ms, drain_only=False, _deadline=None):
         processed = 0
@@ -5159,6 +5192,11 @@ class WorkerGraphRunner:
                                         if incoming.edge_id in self._exchange else (self.partition,)))):
                             continue
                     if kernel is not None and kernel.cooperative_finish:
+                        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+                        if unit is not None:
+                            with unit.slot.lock:
+                                if not unit.ready_for_input():
+                                    continue
                         if kernel.finish_replayable:
                             if self._paused and (not self._park_requested or self._cut is not None):
                                 continue
@@ -5174,7 +5212,7 @@ class WorkerGraphRunner:
                             self._active_finishes[edge.edge_id] = iterator
                         previous = self._enter_node(occurrence)
                         try:
-                            out = next(iterator)
+                            out = self._next_finite_output(occurrence, edge.edge_id, iterator)
                         except StopIteration:
                             self._leave_node(previous)
                             iterator.close()

@@ -52,7 +52,7 @@ def operator_scalar_layout(spec):
     from ..outputs.write_batches import write_batch_checkpoint_capability
     # Streaming union yields each input record separately and drops only its
     # incoming block identity. Scalar inputs therefore remain scalar outputs.
-    if spec.kind == 'union':
+    if spec.kind == 'union' or structural_finite_state(spec):
         return True
     if write_batch_checkpoint_capability(spec) is not None:
         return True
@@ -62,6 +62,57 @@ def operator_scalar_layout(spec):
     return (pending is not None and (
         spec.kind == 'prompt' and pending['input_rows'] == pending['output_rows'] == 1
         or spec.kind == 'embedding' and pending['input_rows'] == pending['output_rows']))
+
+
+def structural_finite_state(spec):
+    """Recognize original deterministic scalar finite owners without callbacks.
+
+    Their image contains original spool Records/references and the original
+    finish cursor. Algorithm temporaries are reconstructed from those inputs.
+    A user reducer, block repartition or native hook needs its own proof.
+    """
+    return (spec.kind == 'SortOp' and spec.implementation_ref is None and spec.state == 'none'
+        and spec.effect == 'pure' and bool(spec.inputs)
+        and all(port.requirement == 'finite_complete' for port in spec.inputs)
+        and not spec.configuration.get('shared_binding'))
+
+
+def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
+                                 record_bytes, record_memory_bytes, input_rows):
+    """Bound the original finite spool image using a proved complete row count.
+
+    Every row may coexist with its own spill descriptor; accounting both is
+    conservative for the original inline/spilled mixture. This proof admits
+    incremental input ports only, not borrowed finite seals or hidden state.
+    """
+    from ..contracts.dataflow import ArtifactRef
+    from .operator import _fixed_batch_image_template, IMAGE_MEDIA_TYPE
+    if (not structural_finite_state(spec) or type(input_rows) is not int
+            or not 0 <= input_rows <= bounds.max_pending_events):
+        return None
+    maximum = 2**63 - 1
+    image = _fixed_batch_image_template()
+    image.update(kind=spec.kind, occurrence_id=occurrence_id, partition_id=partition_id,
+        config_digest='f' * 64, native_work_id='f' * 64,
+        finish_cursor=dict(port=max((port.name for port in spec.inputs), key=len), emitted=maximum),
+        operator_inputs=dict(version=1, batch=[]))
+    reference = ArtifactRef(digest='f' * 64, size_bytes=maximum, store_id='s' * 128,
+        key='\U0010ffff' * 1024, media_type=IMAGE_MEDIA_TYPE)
+    image['ports'] = {port.name: dict(refs=[reference] * input_rows, pending=[],
+        eoi=False, count=maximum, bytes=maximum) for port in spec.inputs}
+    try:
+        encoded = len(state_codec.dumps(image, max_bytes=bounds.max_state_bytes))
+        encoded += input_rows * (record_bytes + 16)
+        workspace = state_codec.embedded_records_workspace_bound(image, max_bytes=bounds.max_state_bytes,
+            record_count=input_rows, record_bytes=record_bytes + 16, record_memory_bytes=record_memory_bytes)
+        workspace = max(workspace, 1024 * (2 * input_rows + len(spec.inputs) + 1))
+    except DataflowError as error:
+        if error.code != 'BUDGET_EXCEEDED':
+            raise
+        return None
+    if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:
+        return None
+    return OperatorImageMemory(encoded, workspace, 0)
 
 
 def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,

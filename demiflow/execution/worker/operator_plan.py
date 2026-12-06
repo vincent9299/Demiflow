@@ -82,7 +82,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                       if offset % len(stage.partitions) == index), ())
             sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
         wire_sizes[stage.stage_id] = max(sizes)
-    from ..kernels.operator_image_budget import operator_scalar_layout
+    from ..kernels.operator_image_budget import (operator_scalar_layout, structural_finite_state,
+                                                finite_operator_image_memory)
+    from .checkpoint_budget import _finite_entry_counts
+    finite_counts, _ = _finite_entry_counts(graph, bounds=bounds, stages=stages)
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
@@ -154,9 +157,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         elif node.kind == 'terminal':
             state_capture, state_save = terminal.capture_bytes, terminal.save_bytes
         else:
-            memory = operator_image_memory(node.kernel, occurrence_id=occurrence,
+            arguments = dict(occurrence_id=occurrence,
                 partition_id=max(stage.partitions, key=len), bounds=bounds,
                 record_bytes=frame, record_memory_bytes=body + codec)
+            memory = (finite_operator_image_memory(node.kernel, **arguments,
+                input_rows=finite_counts[occurrence]) if structural_finite_state(node.kernel)
+                else operator_image_memory(node.kernel, **arguments))
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs

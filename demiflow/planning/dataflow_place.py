@@ -2377,10 +2377,17 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         _measured_relational=_measured_relational, _source_width=_source_width,
         _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains,
         execution=execution, _operator_checkpoints=_operator_checkpoints)
-    whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
-    if (not graph.jobs and policy.durability != 'durable'
-            and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
-                    for port in node.kernel.inputs) for node in graph.nodes)):
+    finite_candidate = (not graph.jobs and policy.durability != 'durable'
+        and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
+            for port in node.kernel.inputs) for node in graph.nodes))
+    whole, refusal = None, None
+    try:
+        whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
+    except DataflowError as error:
+        if not (_operator_checkpoints and finite_candidate and error.code == 'UNSUPPORTED_CAPABILITY'):
+            raise
+        refusal = error
+    if finite_candidate:
         try:
             memory = _compile_whole_physical(graph, snapshots, splits, **arguments, _finite_memory=True)
         except DataflowError as error:
@@ -2389,10 +2396,14 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         else:
             # Compare complete layouts, including their actual checkpoint P.
             # Removing an existing asynchronous proof is not a memory win.
-            if (whole.checkpoint_storage_bytes is None or memory.checkpoint_storage_bytes is not None):
+            if whole is None:
+                whole = memory
+            elif (whole.checkpoint_storage_bytes is None or memory.checkpoint_storage_bytes is not None):
                 before = sum(edge.mode in _DURABLE_MODES for edge in whole.exchanges)
                 after = sum(edge.mode in _DURABLE_MODES for edge in memory.exchanges)
                 whole = _prefer_completion_feasible(graph, whole, memory, preferred=after < before, execution=execution, hosts=hosts, source_domains=source_domains)
+    if whole is None:
+        raise refusal
     if source_domains is None or _operator_checkpoints:
         # The optional chunk transform changes logical ownership and requires
         # its own independent checkpoint proof. Keep this complete whole-work
@@ -2493,7 +2504,9 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     stages = colocate_shared_actors(graph, stages, bounds=bounds, hosts=hosts, source_domains=source_domains)
     # Whole-row-region shortcuts assume a single action sink. A v4 job or
     # materialization boundary may not be swallowed by one such region.
-    if not graph.jobs:
+    independent_finite = _operator_checkpoints and any(
+        any(port.requirement == 'finite_complete' for port in node.kernel.inputs) for node in graph.nodes)
+    if not graph.jobs and not independent_finite:
         if not _preserve_chunk_sources:
             from .dataflow_single_worker import fuse_single_worker_dag
             stages = fuse_single_worker_dag(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
@@ -2510,11 +2523,16 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         # fused layout instead of fusing away the only proved alternative.
         stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
                                    source_domains=source_domains, preserve_occurrences=finite_memory)
+    if not graph.jobs and independent_finite:
+        # Incremental suffix fusion preserves every original kernel owner;
+        # only finite-region substitution lacks the independent adapter.
+        from .dataflow_thread_fusion import fuse_thread_suffix
+        stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = select_fusion_groups(graph, stages, policy=policy, source_domains=source_domains, hosts=hosts)
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges
     stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = tuple(stage for stage in stages if not refs.intersection(stage.occurrences))
-    if _allow_specialized_relations:
+    if _allow_specialized_relations and not independent_finite:
         from .dataflow_relational_regions import place_key_exclusion, place_join_probe, place_typed_join
         stages = place_join_probe(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
         stages = place_key_exclusion(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
