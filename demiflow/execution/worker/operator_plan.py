@@ -17,8 +17,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     Output rows/segments are bounded buffering capacity, never a coordinated
     capture trigger or a change to business batch membership. All input and
     output logical edges remain present even when the physical stage is fused.
-    This first assembly accepts the same local scalar adapters as the Worker;
-    remote/chunk/native/shared owners require their corresponding proof.
+    Source cursors, native backing, rows and kernel images require complete
+    original owner proofs; a missing chunk/shared adapter grants nothing.
     """
     from ..contracts.dataflow import shared_binding
     from ..contracts.relational_region import interpret_region
@@ -58,11 +58,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     split_map = {}
     for split in splits:
         split_map.setdefault(split.source_id, []).append(split)
-    if any(source.kind not in ('range', 'items', 'materialized') for source in sources):
-        return None  # No native schema/backing or split-switching proof yet.
     if any(len(split_map.get(node.occurrence_id, ())) != len(by_occurrence[node.occurrence_id].partitions)
            for node in graph.nodes if node.kind == 'source'):
         return None
+    # The original source owner proves complete cursor, native-parent and
+    # Record formats below. Do not replace that proof with a scalar-kind list.
     row = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
         splits=splits, policy=policy, bounds=bounds)
     if row is None:

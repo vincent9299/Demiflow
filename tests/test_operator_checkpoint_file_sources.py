@@ -1,0 +1,180 @@
+"""Original native file rows retain their cursor and backing through local saves."""
+import json
+from collections import Counter
+from pathlib import Path
+
+import pytest
+import pyarrow as pa
+import pyarrow.csv as pacsv
+import pyarrow.parquet as pq
+
+from demiflow import data
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
+from test_operator_checkpoint_execution import operator_store_capability
+from test_operator_checkpoint_remote import independent_unfused
+
+
+def file_source(tmp_path, kind, rows):
+    path = tmp_path / ('input.' + kind)
+    table = pa.Table.from_pylist(rows)
+    if kind == 'lance':
+        import lance
+        lance.write_dataset(table, str(path))
+        return lambda: data.read_lance(str(path))
+    if kind == 'csv':
+        pacsv.write_csv(table, path)
+        return lambda: data.read_csv(str(path), read_options=pacsv.ReadOptions(block_size=4096))
+    pq.write_table(table, path, row_group_size=4)
+    return lambda: data.read_parquet(str(path))
+
+
+def limits():
+    return dict(memory_bytes=4 << 30, max_scratch_bytes=2 << 30,
+        max_state_bytes=1 << 20, max_control_bytes=64 << 20,
+        max_row_bytes=4096, max_batch_bytes=65536, timeout_s=90,
+        checkpoint_unconfirmed_rows=2, checkpoint_unconfirmed_bytes=8192)
+
+
+@pytest.mark.parametrize(('kind', 'mode'), [('csv', 'thread'), ('parquet', 'process'), ('lance', 'thread')])
+def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
+        tmp_path, monkeypatch, operator_store_capability, kind, mode):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Native file checkpoint requested a common cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    expected = [dict(id=i // 2, text='原值-' + str(i // 2)) for i in range(9)]
+    source = file_source(tmp_path, kind, expected)
+    with RunContext.start(tmp_path / 'run', limits=limits(),
+            execution=ExecutionConfig(workers=3, partitions=1, worker_mode=mode)) as run:
+        rows = source().select_columns(['id', 'text']).take_all(max_rows=12, max_bytes=1048576)
+        assert Counter((row['id'], row['text']) for row in rows) == Counter(
+            (row['id'], row['text']) for row in expected)
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert physical.operator_checkpoint and physical.sources[0].kind == ('lance' if kind == 'lance' else 'file')
+        if kind != 'lance':
+            assert physical.sources[0].immutable_identity['format'] == kind
+        with run.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+            head, = [head for head in heads if head['source_cursor'] is not None]
+            assert head['source_cursor']['next_sequence'] == len(expected)
+            assert head['source_cursor']['end_of_input']
+            assert all(head['completion'] is not None for head in heads)
+            assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
+
+
+@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance'])
+def test_native_file_cold_resume_reuses_confirmed_paid_rows(
+        tmp_path, monkeypatch, operator_store_capability, kind):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    expected = [dict(id=i, text='原值-' + str(i)) for i in range(9)]
+    source = file_source(tmp_path, kind, expected)
+    audit = str(tmp_path / 'paid.jsonl')
+    def paid(row):
+        import json, time, uuid
+        time.sleep(0.2)
+        result = dict(row, answer=uuid.uuid4().hex)
+        with open(audit, 'a') as target:
+            target.write(json.dumps(result) + '\n')
+        return result
+    def pipeline():
+        return source().map(paid, concurrency=1, node_concurrency=1)
+    execution = ExecutionConfig(workers=3, partitions=1, worker_mode='process')
+    original, confirmed = dataflow.DataflowExecution._pump_once, set()
+    def interrupt(owner, **kwargs):
+        result = original(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        head = next((head for head in heads if 'kernel' in head['state_refs']
+            and head['completion'] is None and any(item['completed'] for item in head['inputs'])), None)
+        if head is not None:
+            for item in head['inputs']:
+                confirmed.update(ordinal for start, end in item['completed'] for ordinal in range(start, end))
+            raise RuntimeError('interrupt confirmed original file results')
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='confirmed original file results') as interrupted:
+        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+            reference = run.ref
+            pipeline().take_all(max_rows=12, max_bytes=1048576)
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert run._lease is None, getattr(interrupted.value, '__notes__', ())
+    before = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+    assert confirmed
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Native file recovery requested a common cut or recompilation')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    with RunContext.resume(reference, execution=execution):
+        rows = pipeline().take_all(max_rows=12, max_bytes=1048576)
+    assert sorted((row['id'], row['text']) for row in rows) == [(row['id'], row['text']) for row in expected]
+    after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+    for index in confirmed:
+        saved, = [row for row in before if row['id'] == index]
+        assert [row for row in rows if row['id'] == index] == [saved]
+        assert [row for row in after if row['id'] == index] == [saved]
+
+
+@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance'])
+def test_native_file_reopens_its_unfinished_original_cursor(
+        tmp_path, monkeypatch, operator_store_capability, kind):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.sources import snapshots
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    expected = [dict(id=i, text='原值-' + str(i)) for i in range(17)]
+    source = file_source(tmp_path, kind, expected)
+    execution = ExecutionConfig(workers=3, partitions=1, worker_mode='thread')
+    original, selected = dataflow.DataflowExecution._pump_once, []
+    def interrupt(owner, **kwargs):
+        result = original(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        cursor = next((head['source_cursor'] for head in heads if head['source_cursor'] is not None
+            and not head['source_cursor']['end_of_input'] and head['source_cursor']['next_sequence'] > 0), None)
+        if cursor is not None:
+            selected.append(cursor)
+            raise RuntimeError('interrupt unfinished original file cursor')
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='unfinished original file cursor') as interrupted:
+        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+            reference = run.ref
+            source().select_columns(['id', 'text']).take_all(max_rows=20, max_bytes=1048576)
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert run._lease is None, getattr(interrupted.value, '__notes__', ())
+    assert selected and 0 < selected[0]['next_sequence'] < len(expected)
+    # Stop cleanup may finish another already captured local source version.
+    # The true cold reader must receive an unfinished retained cursor at least
+    # as new as the observed one, never an invented zero replay position.
+    opened, opening = [], snapshots.open_source_reader
+    def observe(snapshot, split, *, cursor, **kwargs):
+        if snapshot.kind in ('file', 'lance'):
+            opened.append(cursor)
+        return opening(snapshot, split, cursor=cursor, **kwargs)
+    monkeypatch.setattr(snapshots, 'open_source_reader', observe)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('File cursor recovery requested a common cut or recompilation')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    with RunContext.resume(reference, execution=execution):
+        rows = source().select_columns(['id', 'text']).take_all(max_rows=20, max_bytes=1048576)
+    assert rows == expected
+    assert opened and all(cursor is not None and not cursor.end_of_input
+        and selected[0]['next_sequence'] <= cursor.next_sequence < len(expected) for cursor in opened)
