@@ -291,7 +291,12 @@ class OperatorCheckpoints:
         for slot in self.slots.values():
             task = slot.current
             if task is not None and task.state == 'saved' and not task.notified:
-                self.saved(task.candidate, task.result)
+                try:
+                    self.saved(task.candidate, task.result)
+                except DataflowError as error:
+                    if error.code == 'CAPACITY_PENDING':
+                        continue
+                    raise
                 task.notified = True
                 return True
         return completion is not None

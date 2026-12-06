@@ -107,6 +107,7 @@ class DriverJournalService:
         self._admitted = False
         self._recovery_policy = None
         self._graph_write = None
+        self._operator_checkpoints = None
         self._resource_budget = None
         self._request_budget_scope = None
         self._request_budget_declarations = {}
@@ -403,6 +404,15 @@ class DriverJournalService:
         if writer.action is not self._action or self._graph_write is not None:
             raise DataflowError('FENCED', 'Graph writer differs from the original action binding')
         self._graph_write = writer
+
+    def bind_operator_checkpoints(self, controller):
+        """Bind 13's original action verifier before admitting physical workers."""
+        with self._lock:
+            if (controller.action is not self._action or controller.bounds != self._bounds
+                    or self._operator_checkpoints is not None
+                    or self._leases or self._closed):
+                raise DataflowError('FENCED', 'Operator checkpoint verifier must precede original worker admission')
+            self._operator_checkpoints = controller
 
     def bind_resource_budget_declarations(self, declarations, *, scope_id, plan_revision):
         """Install sealed, driver-owned capabilities before issuing any worker grant."""
@@ -1395,6 +1405,15 @@ class DriverJournalService:
         if event.kind == 'check_grant' and ('purpose' in payload or 'restore_index' in payload):
             raise DataflowError('FENCED', 'Business work cannot reuse a physical restore loading purpose')
         source = (event.work_id, event.assignment_epoch)
+        operator_control = event.kind == 'operator_checkpoint'
+        if operator_control:
+            from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_control
+            command = decode_operator_checkpoint_control(payload, bounds=self._bounds, identity=vars(event))
+            if (self._operator_checkpoints is None
+                    or command['candidate']['unit']['action_id'] != self._action.action_id
+                    or command['candidate']['unit']['occurrence_id'] not in
+                        self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
+                raise DataflowError('FENCED', 'Operator checkpoint has no original action/occurrence binding')
         operator_capture = event.kind == 'artifact' and payload.get('operator_candidate_id') is not None
         capture = event.kind == 'artifact' and (payload.get('checkpoint_id') is not None or operator_capture)
         if capture:
@@ -1415,6 +1434,8 @@ class DriverJournalService:
         if not binding['business_enabled'] or source != current:
             if capture:
                 pass  # Only this original capture's five staging operations.
+            elif operator_control and payload['phase'] in {'saved', 'confirm'} and source == current:
+                pass  # Same work may finish its already registered asynchronous save.
             elif event.kind == 'request_share_return':
                 if payload.get('child_intent_id') is None:
                     self._worker_request_scope(event)
@@ -1533,6 +1554,8 @@ class DriverJournalService:
                 command = _artifact_command(payload, work_wire=event.work_id is not None)
                 reply = self.artifact(command, lease=lease, binding=binding)
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
+            elif event.kind == 'operator_checkpoint':
+                value = self._operator_checkpoints.dispatch(payload, workspace=self.driver_operation_workspace)
             elif event.kind == "native_request":
                 command = _native_command(payload)
                 if command.operation_id != inner_id:

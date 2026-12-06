@@ -82,6 +82,7 @@ _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 _EVENT_KINDS = frozenset({
+    "operator_checkpoint",
     "ready", "progress", "cut", "effect", "artifact", "reserve", "read_action",
     "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
@@ -1127,6 +1128,9 @@ def _source_window_completions(type_name, payload, _state=None):
 
 
 def _check_runtime_value_budget(payload, type_name, bounds):
+    if type_name == 'WorkerEvent' and payload.get('kind') == 'operator_checkpoint':
+        from .operator_checkpoint_control import decode_operator_checkpoint_control
+        decode_operator_checkpoint_control(payload['payload'], bounds=bounds, identity=payload)
     drained = (payload,) if type_name == 'DrainedDomainOutput' else payload.get('drained_outputs', ()) if type_name == 'RecoveryImage' else ()
     for output in drained:
         if output.get('terminal_prefix') is not None:
@@ -1165,6 +1169,8 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'WorkerEvent' and payload.get('kind') == 'operator_checkpoint':
+        return 'demiflow.runtime_wire.v15'
     if (type_name == 'ArtifactCommand' and payload.get('operator_candidate_id') is not None
             or type_name == 'WorkerEvent' and payload.get('kind') == 'artifact'
             and (payload.get('payload') or {}).get('operator_candidate_id') is not None):
@@ -1479,6 +1485,9 @@ def _cross_sourcepoll(p):
 def _cross_workerevent(p):
     from .dataflow import _validate_worker_event_binding
     _validate_worker_event_binding(p['schema'], p['kind'], p['payload'])
+    if p['kind'] == 'operator_checkpoint':
+        from .operator_checkpoint_control import validate_operator_checkpoint_control
+        validate_operator_checkpoint_control(p['payload'], identity=p)
     if p['kind']=='work_frontier':
         from .work_satisfaction import validate_work_frontier_payload
         validate_work_frontier_payload(p['payload'],work_id=p.get('work_id'))

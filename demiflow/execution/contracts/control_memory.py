@@ -160,6 +160,12 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
                 or payload['kind'] not in _ARTIFACT_KINDS):
             return None
         completion = control_completion(event.kind, payload)
+    elif event.kind == 'operator_checkpoint':
+        from .operator_checkpoint_control import validate_operator_checkpoint_control
+        validate_operator_checkpoint_control(payload, identity=vars(event))
+        # Verification can wait for serial operation memory or real disk I/O.
+        # Keep the reserved return worker free for actual staging/share cleanup.
+        completion = False
     elif event.kind == 'effect':
         from .dataflow import _EFFECT_KINDS
         required = {'operation_id', 'kind', 'effect_id', 'actor_id', 'request_digest'}

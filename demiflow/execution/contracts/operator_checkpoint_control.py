@@ -1,0 +1,89 @@
+"""Independent save requests on the original authenticated journal channel.
+
+Admission, physical-save verification and local confirmation are separate
+requests. Waiting for a producer never occupies a journal thread or the
+Worker's Saver. A reply is a fact about this exact candidate, not a global cut.
+"""
+from demiflow.resources.contracts import _plain_mapping
+
+from .dataflow import ArtifactRef
+from .dataflow_errors import DataflowError
+from .local_boundary import _Budget, _digest, _freeze, _uint
+from .operator_checkpoint import MANIFEST_MEDIA, decode_operator_candidate, operator_candidate_id
+
+
+CONTROL_SCHEMA = 'demiflow.operator_checkpoint_control.v1'
+CONTROL_KIND = 'operator_checkpoint'
+
+
+def validate_operator_checkpoint_control(value, *, identity=None):
+    """Check the closed envelope and its original work before dispatch.
+
+    Full candidate and nested work validation additionally uses runtime Bounds
+    in ``decode_operator_checkpoint_control``. This check is also used by the
+    WorkerEvent constructor, before the original wire codec runs.
+    """
+    if _plain_mapping(value) is None:
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control requires an inline mapping')
+    phase = value.get('phase')
+    extra = {'work_wire'} if phase == 'register' else {'manifest_ref'} if phase == 'saved' else set()
+    if (phase not in ('register', 'saved', 'confirm') or value.get('schema') != CONTROL_SCHEMA
+            or set(value) != {'schema', 'phase', 'operation_id', 'sequence', 'candidate'} | extra):
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control has unexpected fields')
+    _digest(value['operation_id']); _uint(value['sequence'], positive=True)
+    candidate = value['candidate']
+    if (_plain_mapping(candidate) is None or _plain_mapping(candidate.get('unit')) is None
+            or _plain_mapping(candidate.get('origin')) is None):
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control requires its original candidate')
+    if identity is not None:
+        if identity.get('schema') != 'demiflow.dataflow_event.v4' or identity.get('payload_ref') is not None:
+            raise DataflowError('FENCED', 'Operator checkpoint control requires its original inline work event')
+        original = {**candidate['origin'], **{key: candidate['unit'].get(key)
+                    for key in ('run_id', 'plan_revision')}}
+        if any(identity.get(key) != original.get(key) for key in (
+                'run_id', 'plan_revision', 'attempt', 'fence', 'work_id',
+                'assignment_epoch', 'allocation_id', 'boot_id')):
+            raise DataflowError('FENCED', 'Operator checkpoint control changed its original candidate owner')
+    if phase == 'register' and type(value['work_wire']) is not str:
+        raise DataflowError('INVALID_CONTRACT', 'Operator registration requires the original work wire')
+    if phase == 'saved':
+        ref = value['manifest_ref']
+        if (_plain_mapping(ref) is None
+                or set(ref) != {'digest', 'key', 'store_id', 'size_bytes', 'media_type'}
+                or ArtifactRef(**dict(ref)).media_type != MANIFEST_MEDIA):
+            raise DataflowError('INVALID_CONTRACT', 'Saved operator control requires its typed original manifest')
+
+
+def decode_operator_checkpoint_control(value, *, bounds, identity=None):
+    """Detach a bounded request; do not grant work, memory, storage or commit."""
+    value = _Budget(bounds, durable=False).copy(value)
+    validate_operator_checkpoint_control(value, identity=identity)
+    candidate = decode_operator_candidate(value['candidate'], bounds=bounds)
+    if value['phase'] == 'register':
+        from .dataflow_codec import decode_wire
+        work = decode_wire(value['work_wire'].encode(), type_name='PartitionWork', bounds=bounds)
+        if (work.work_id != candidate['origin']['work_id']
+                or work.partition_id != candidate['unit']['partition_id']):
+            raise DataflowError('FENCED', 'Operator registration changed its original work')
+    return _freeze(value)
+
+
+def operator_checkpoint_reply(request, status, *, bounds):
+    """Return a small exact-candidate receipt, including explicit dependency wait."""
+    request = decode_operator_checkpoint_control(request, bounds=bounds)
+    allowed = {'register': {'registered'}, 'saved': {'saved'}, 'confirm': {'waiting', 'confirmed'}}
+    if type(status) is not str or status not in allowed[request['phase']]:
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
+    return dict(schema=CONTROL_SCHEMA, operation_id=request['operation_id'],
+                candidate_id=operator_candidate_id(request['candidate'], bounds=bounds), status=status)
+
+
+def decode_operator_checkpoint_reply(value, request, *, bounds):
+    """Authenticate the response to one original asynchronous request."""
+    value = _Budget(bounds, durable=False).copy(value)
+    if type(value) is not dict or set(value) != {'schema', 'operation_id', 'candidate_id', 'status'}:
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has unexpected fields')
+    expected = operator_checkpoint_reply(request, value['status'], bounds=bounds)
+    if value != expected:
+        raise DataflowError('FENCED', 'Operator checkpoint reply differs from its original request')
+    return _freeze(value)

@@ -1,0 +1,157 @@
+"""Nonblocking local checkpoint requests on the Worker's existing mailbox."""
+from dataclasses import asdict, dataclass
+import math
+import time
+
+from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
+from demiflow.execution.contracts.dataflow_codec import encode_wire, worker_rpc_id
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.operator_checkpoint import decode_operator_candidate, operator_candidate_id
+from demiflow.execution.contracts.operator_checkpoint_control import (
+    CONTROL_SCHEMA, decode_operator_checkpoint_control, decode_operator_checkpoint_reply,
+)
+from demiflow.execution.contracts.recovery_contract import identity
+
+
+@dataclass
+class _Request:
+    candidate: object
+    sequence: int = 0
+    phase: str = 'register'
+    payload: object = None
+    event: object = None
+    sent: bool = False
+    retry_at: float = 0
+    delay: float = .05
+
+
+class OperatorCheckpointChannel:
+    """Keep one small original request per local candidate, never a save thread.
+
+    The original control pump calls ``poll``. ``make_event`` must use the
+    immutable original work binding and accept ``payload``/``operation_id``.
+    Confirm polling retries only a saved dependency wait, with bounded backoff;
+    it never triggers capture or creates a time-based checkpoint round.
+    """
+
+    def __init__(self, *, mailbox, bounds, work, make_event, deadline):
+        if (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                or deadline <= time.monotonic()):
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint channel requires its finite original deadline')
+        self.mailbox, self.bounds, self.work = mailbox, bounds, work
+        self.make_event, self.deadline = make_event, deadline
+        self.work_wire = encode_wire(work, type_name='PartitionWork', bounds=bounds).decode()
+        self.controller = None
+        self.pending = {}
+
+    def bind(self, controller):
+        """Bind the same Worker's single Saver controller before scheduling."""
+        if self.controller is not None or controller.bounds != self.bounds or controller.deadline != self.deadline:
+            raise DataflowError('FENCED', 'Checkpoint channel differs from its original controller')
+        self.controller = controller
+
+    def _prepare(self, request, phase, **extra):
+        if request.sequence >= 2**63 - 1:
+            raise DataflowError('BUDGET_EXCEEDED', 'Local checkpoint request sequence exhausted')
+        sequence = request.sequence + 1
+        candidate = request.candidate
+        payload = dict(schema=CONTROL_SCHEMA, phase=phase, sequence=sequence,
+            candidate=thaw_json(candidate), **extra)
+        payload['operation_id'] = identity(['operator-checkpoint-request-v1', payload])
+        payload = decode_operator_checkpoint_control(payload, bounds=self.bounds)
+        origin, unit = candidate['origin'], candidate['unit']
+        operation = worker_rpc_id(run_id=unit['run_id'], action_id=unit['action_id'],
+            attempt=origin['attempt'], fence=origin['fence'], allocation_id=origin['allocation_id'],
+            boot_id=origin['boot_id'], work_id=origin['work_id'], assignment_epoch=origin['assignment_epoch'],
+            kind='operator_checkpoint', payload=thaw_json(payload))
+        event = self.make_event(payload=thaw_json(payload), operation_id=operation)
+        decode_operator_checkpoint_control(payload, bounds=self.bounds, identity=vars(event))
+        request.sequence, request.phase = sequence, phase
+        request.payload, request.event, request.sent = payload, event, False
+
+    def _send(self, request):
+        if time.monotonic() >= self.deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Local checkpoint control reached its original deadline')
+        if not request.sent:
+            if not self.mailbox.begin_request(request.event):
+                raise DataflowError('CAPACITY_PENDING', 'Original checkpoint mailbox is full', retryable=True)
+            request.sent = True
+
+    def register(self, candidate):
+        """Enqueue one admission request; a full mailbox retains the same candidate."""
+        if self.controller is None:
+            raise DataflowError('FENCED', 'Checkpoint channel has no original controller')
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        key = operator_candidate_id(candidate, bounds=self.bounds)
+        request = self.pending.get(key)
+        if request is None:
+            if len(self.pending) >= min(self.bounds.max_nodes, self.bounds.max_pending_events):
+                raise DataflowError('CAPACITY_PENDING', 'Original checkpoint channel is full', retryable=True)
+            if candidate['origin']['work_id'] != self.work.work_id:
+                raise DataflowError('FENCED', 'Checkpoint channel changed its original work')
+            request = _Request(candidate)
+            self._prepare(request, 'register', work_wire=self.work_wire)
+            self.pending[key] = request
+        elif request.candidate != candidate or request.phase != 'register':
+            raise DataflowError('FENCED', 'Registration changed its original channel phase')
+        self._send(request)
+
+    def saved(self, candidate, reference):
+        """Enqueue the typed immutable manifest only after physical save exit."""
+        key = operator_candidate_id(candidate, bounds=self.bounds)
+        request = self.pending.get(key)
+        if request is None or request.candidate != candidate or type(reference) is not ArtifactRef:
+            raise DataflowError('FENCED', 'Saved notification lacks its original admitted candidate')
+        if request.phase == 'registered':
+            self._prepare(request, 'saved', manifest_ref=asdict(reference))
+        elif request.phase != 'saved' or request.payload['manifest_ref'] != asdict(reference):
+            raise DataflowError('FENCED', 'Saved notification changed its original manifest')
+        self._send(request)
+
+    def poll(self):
+        """Consume real replies and retry saved dependencies without blocking."""
+        changed = False
+        for key, request in tuple(self.pending.items()):
+            if request.phase in ('registered', 'failed'):
+                continue
+            if time.monotonic() >= self.deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Local checkpoint reply reached its original deadline')
+            if request.phase == 'waiting' and time.monotonic() >= request.retry_at:
+                self._prepare(request, 'confirm')
+            if request.phase == 'waiting':
+                continue
+            if not request.sent:
+                # Registration/saved callbacks retain responsibility until
+                # enqueue succeeds. Do not race their local accepted flag.
+                if request.phase != 'confirm':
+                    continue
+                try:
+                    self._send(request)
+                except DataflowError as error:
+                    if error.code == 'CAPACITY_PENDING':
+                        continue
+                    raise
+            reply = self.mailbox.take_reply(request.event.operation_id)
+            if reply is None:
+                continue
+            if reply.status != 'ok' or reply.payload_ref is not None:
+                request.phase = 'failed'
+                raise DataflowError(reply.error_code or 'UNKNOWN_EFFECT',
+                                    'Original operator checkpoint request was not acknowledged')
+            receipt = decode_operator_checkpoint_reply(reply.payload, request.payload, bounds=self.bounds)
+            status = receipt['status']
+            request.event = request.payload = None
+            request.sent = False
+            if status == 'registered':
+                self.controller.registered(request.candidate)
+                request.phase = 'registered'
+            elif status == 'confirmed':
+                self.controller.confirm(request.candidate)
+                del self.pending[key]
+            else:
+                request.phase = 'waiting'
+                request.retry_at = time.monotonic() + (request.delay if status == 'waiting' else 0)
+                if status == 'waiting':
+                    request.delay = min(1.0, request.delay * 2)
+            changed = True
+        return changed

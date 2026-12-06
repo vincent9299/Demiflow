@@ -96,7 +96,7 @@ _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
 JOURNAL_EVENT_KINDS = frozenset({
     "effect", "artifact", "reserve", "read_action", "check_grant",
-    "restrict_recovery", "native_request",
+    "restrict_recovery", "native_request", "operator_checkpoint",
 }) | REQUEST_SHARE_EVENTS | EXECUTION_SHARE_EVENTS | CHILD_PROCESS_EVENTS
 _EVENT_KINDS = JOURNAL_EVENT_KINDS | frozenset({
     "ready", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier", "progress", "cut", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure",
@@ -2305,7 +2305,7 @@ def _validate_worker_event_binding(schema, kind, payload):
 @dataclass(frozen=True)
 class WorkerEvent:
     schema: Literal["demiflow.dataflow_event.v3", "demiflow.dataflow_event.v4", "demiflow.dataflow_event.v5", "demiflow.dataflow_event.v6", "demiflow.dataflow_event.v7", "demiflow.dataflow_event.v8"]
-    kind: Literal["ready", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
+    kind: Literal["operator_checkpoint", "ready", "work_started", "work_finished", "work_released", "work_satisfaction", "work_frontier", "chunk_ready", "progress", "cut", "effect", "artifact", "reserve", "read_action", "restrict_recovery", "check_grant", "native_request", "failure", "eoi", "closed", "data", "ack", "idle", "terminal", "checkpoint_wait", "checkpoint_pressure", "checkpoint_captured", "checkpoint_saved", "checkpoint_gap_saved", "checkpoint_released", "checkpoint_completed", "checkpoint_storage_quiesced", "checkpoint_storage_resumed"]
     operation_id: str
     run_id: str
     attempt: int
@@ -2358,6 +2358,9 @@ class WorkerEvent:
             validate_event_transport(self.kind, self.payload, work_id=self.work_id,
                                      assignment_epoch=self.assignment_epoch)
         _validate_worker_event_binding(self.schema, self.kind, self.payload)
+        if self.kind == 'operator_checkpoint':
+            from .operator_checkpoint_control import validate_operator_checkpoint_control
+            validate_operator_checkpoint_control(self.payload, identity=vars(self))
         if self.kind == 'work_frontier':
             from .work_satisfaction import validate_work_frontier_payload
             validate_work_frontier_payload(self.payload,work_id=self.work_id)

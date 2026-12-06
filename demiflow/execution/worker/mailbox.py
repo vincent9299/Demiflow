@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class _Waiter:
-    __slots__ = ("operation_id", "digest", "reply", "done", "error")
+    __slots__ = ("operation_id", "digest", "reply", "done", "error", "asynchronous")
 
     def __init__(self, operation_id: str, digest: str):
         self.operation_id = operation_id
@@ -21,6 +21,7 @@ class _Waiter:
         self.reply = None
         self.done = False
         self.error = None
+        self.asynchronous = False
 
 class ControlMailbox:
     def __init__(self, *, bounds: "Bounds", check_stop: Callable[[], None],
@@ -55,6 +56,8 @@ class ControlMailbox:
                 raise DataflowError("CANCELLED", "control mailbox is closed")
             waiter = self._pending.get(event.operation_id)
             if waiter is not None:
+                if waiter.asynchronous:
+                    raise DataflowError('FENCED', 'Synchronous RPC cannot take an original asynchronous owner')
                 if waiter.digest != digest:
                     raise DataflowError("INVALID_CONTRACT", "operation id reused with a different payload")
             else:
@@ -90,6 +93,51 @@ class ControlMailbox:
                 if owned and self._pending.get(event.operation_id) is waiter:
                     del self._pending[event.operation_id]
                     self._condition.notify_all()
+
+    def begin_request(self, event):
+        """Try one asynchronous RPC in the original outbox and pending window.
+
+        False leaves the request with its original caller. True retains exactly
+        one waiter until ``take_reply`` consumes its result or physical mailbox
+        cleanup closes it. Reusing an operation ID requires identical bytes.
+        """
+        self._check_stop()
+        digest = _wire_digest(event, 'WorkerEvent', self._bounds)
+        with self._condition:
+            if self._closed:
+                raise DataflowError('CANCELLED', 'control mailbox is closed')
+            prior = self._pending.get(event.operation_id)
+            if prior is not None:
+                if not prior.asynchronous or prior.digest != digest:
+                    raise DataflowError('FENCED', 'Asynchronous RPC changed its original request owner')
+                return True
+            if not self._room(event, pending=True):
+                return False
+            waiter = _Waiter(event.operation_id, digest)
+            waiter.asynchronous = True
+            self._pending[event.operation_id] = waiter
+            was_empty = not self._outbox
+            self._outbox.append(event)
+            if was_empty and self._on_outbox is not None:
+                self._on_outbox()
+            self._condition.notify_all()
+            return True
+
+    def take_reply(self, operation_id):
+        """Consume one actual asynchronous reply; None means still outstanding."""
+        with self._condition:
+            waiter = self._pending.get(operation_id)
+            if waiter is None or not waiter.asynchronous:
+                raise DataflowError('FENCED', 'Reply has no original asynchronous request')
+            if not waiter.done:
+                return None
+            del self._pending[operation_id]
+            self._condition.notify_all()
+            if waiter.error is not None:
+                raise waiter.error
+            if waiter.reply is None:
+                raise DataflowError('UNKNOWN_EFFECT', 'Asynchronous request ended without its original reply')
+            return waiter.reply
 
     def send(self, event):
         # Notifications share the bounded outbox but never wait for a journal RPC.
