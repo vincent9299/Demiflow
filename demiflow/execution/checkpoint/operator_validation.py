@@ -142,6 +142,16 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
     if runtime is not None:
         from ..contracts.operator_runtime import validate_operator_runtime_head
         validate_operator_runtime_head(runtime, value, bounds=bounds)
+        if physical is not None and graph is not None:
+            from ..contracts.operator_routes import validate_operator_output_counts
+            occurrence = value['candidate']['unit']['occurrence_id']
+            for edge in graph.edges:
+                if edge.producer != occurrence:
+                    continue
+                spec = next((spec for spec in physical.exchanges if spec.edge_id == edge.edge_id), None)
+                if spec is not None:
+                    validate_operator_output_counts(value['outputs'], runtime, edge=edge, spec=spec,
+                        partition=value['candidate']['unit']['partition_id'], bounds=bounds)
     with _hold(workspace, runtime):
         if runtime is not None:
             from .operator_demand import validate_demand

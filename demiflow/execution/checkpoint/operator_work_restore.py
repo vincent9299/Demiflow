@@ -38,7 +38,7 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     units = work_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     from ..contracts.operator_routes import (incoming_units, input_stream, confirmed_output_prefix,
-        operator_route_target, operator_route_producers)
+        operator_route_targets, operator_route_producers)
     foreign = incoming_units(physical, work, run_id=action.context.ref.run_id,
         action_id=action.action_id, bounds=ledger.bounds)
     all_units = {**units, **foreign}
@@ -97,12 +97,13 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         from ..contracts.operator_runtime import decode_operator_runtime
                         runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
                             bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
-                        stream = input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
-                            action_id=action.action_id, partition=operator_route_target(spec, work.partition_id),
-                            producer_partition=work.partition_id, bounds=ledger.bounds)
-                        through, finished = confirmed_output_prefix(head, runtime, stream, bounds=ledger.bounds)
-                        routes.append(dict(stream=stream, producer_partition=work.partition_id,
-                            through=through, finished=finished))
+                        for target in operator_route_targets(spec, work.partition_id):
+                            stream = input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
+                                action_id=action.action_id, partition=target,
+                                producer_partition=work.partition_id, bounds=ledger.bounds)
+                            through, finished = confirmed_output_prefix(head, runtime, stream, bounds=ledger.bounds)
+                            routes.append(dict(stream=stream, producer_partition=work.partition_id,
+                                through=through, finished=finished))
                         del runtime
                 if edge.consumer not in own_occurrences:
                     continue

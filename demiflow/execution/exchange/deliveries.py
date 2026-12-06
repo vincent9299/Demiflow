@@ -1732,15 +1732,15 @@ class DeliveryExchange:
         only the original transport tail, so a later real EOF is checked
         against both that prefix and subsequent live deliveries.
         """
-        from ..contracts.operator_routes import require_operator_single_target, operator_route_target
+        from ..contracts.operator_routes import require_operator_incremental, operator_route_targets
         stream = fact['stream']
         spec = self._edges.get(stream['edge_id'])
         if spec is None:
             raise DataflowError('FENCED', 'Independent prefix has no original channel')
-        require_operator_single_target(spec)
+        require_operator_incremental(spec)
         producer, target, through = fact['producer_partition'], stream['target_partition'], fact['through']
         if (producer not in spec.producer_partitions or target not in spec.consumer_partitions
-                or operator_route_target(spec, producer) != target
+                or target not in operator_route_targets(spec, producer)
                 or stream['route_epoch'] != spec.route_epoch or type(through) is not int or through < 0
                 or type(fact['finished']) is not bool or self._inflight):
             raise DataflowError('FENCED', 'Independent prefix differs from its original inactive channel')

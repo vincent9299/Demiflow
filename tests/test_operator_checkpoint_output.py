@@ -70,12 +70,59 @@ def test_rejected_capture_keeps_live_delta_and_full_buffer_backpressures():
     live.close()
 
 
+def test_sparse_routes_keep_dense_progress_and_exact_originals_across_save_and_restore(tmp_path):
+    from demiflow.execution.contracts.operator_checkpoint import decode_operator_output, operator_stream_id
+    from demiflow.execution.worker.operator_output import merge_operator_output_deltas
+    from demiflow.execution.contracts.dataflow import thaw_json
+    with prepared(tmp_path, data.range(23)) as (execution, _):
+        bounds, outputs, expected = execution._bounds, (), {'p0': [], 'p1': []}
+        live = buffer(bounds, max_rows=3)
+        try:
+            for start, end in ((0, 11), (11, 23)):
+                for index in range(start, end):
+                    target = 'p0' if index % 3 == 0 else 'p1'
+                    route = stream(target)
+                    record = make_record(41, {'original': index}, bounds)
+                    assert live.append(record, streams=[route]) == index
+                    assert live.last_stream_position(route) == len(expected[target])
+                    expected[target].append(record)
+                    if len(live.rows) == 3 or index == end - 1:
+                        frozen = live.capture(); live.accept(frozen)
+                        try:
+                            delta = frozen.persist(store=execution._store, partition_id='p', check_stop=lambda: None,
+                                frame_call=lambda fn, *a, **k: fn(*a, resident_bytes=bounds.max_resident_bytes, **k))
+                            outputs = merge_operator_output_deltas(outputs, delta, unit_id='a' * 64, bounds=bounds)
+                        finally:
+                            frozen.close()
+                if end == 11:
+                    live.close()
+                    live = OperatorOutputBuffer(unit_id='a' * 64, bounds=bounds,
+                        memory_bytes=bounds.max_resident_bytes, max_rows=3,
+                        frame_call=lambda fn, *a, **k: fn(*a, **k),
+                        next_positions={'out': end}, previous=outputs)
+            for output in outputs:
+                target = output['stream']['target_partition']
+                assert output['coverage'] == ((0, len(expected[target])),)
+                assert live.next_stream_positions[operator_stream_id(output['stream'])] == len(expected[target])
+                actual = []
+                for descriptor in output['segments']:
+                    actual.extend(OperatorReplay(descriptor, stream=output['stream'], represented=[[0, 2]],
+                        store=execution._store, bounds=bounds))
+                assert sorted(actual, key=lambda pair: pair[1]) == list(zip(expected[target][2:], range(2, len(expected[target]))))
+                bad = thaw_json(output)
+                bad['segments'][0]['route_start'] += 1
+                with pytest.raises(DataflowError, match='dense route'):
+                    decode_operator_output(bad, bounds=bounds)
+        finally:
+            live.close()
+
+
 def test_byte_bounded_window_packs_small_rows_and_backpressures_wide_rows_before_retaining():
     from dataclasses import replace
     bounds = replace(make_bounds(), max_row_bytes=32768, max_batch_bytes=65536)
     route = [stream('p0')]
     def window():
-        return OperatorOutputBuffer(unit_id='a' * 64, bounds=bounds, memory_bytes=32768,
+        return OperatorOutputBuffer(unit_id='a' * 64, bounds=bounds, memory_bytes=40960,
             max_rows=16, frame_call=lambda fn, *args, **kwargs: fn(*args, **kwargs))
     small = window()
     try:

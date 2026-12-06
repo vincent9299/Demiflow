@@ -168,18 +168,21 @@ def restore_runtime(owner, runner):
             spec = runner._exchange[edge.edge_id]
             if edge.edge_id in runtime['closed_outputs'] and edge.edge_id not in runtime['emitted_eoi']:
                 runner.e._channels.mark_output_stopped(spec.channel_id, runner.partition)
-            from ..contracts.operator_routes import input_stream, confirmed_output_prefix, operator_route_target
-            target = operator_route_target(spec, runner.partition)
-            stream = input_stream(owner.executor._physical, edge, spec, run_id=owner.assignment.run_id,
-                action_id=owner.assignment.action_id, partition=target, bounds=owner.bounds,
-                producer_partition=runner.partition)
-            through, _ = confirmed_output_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
-            runner.e._channels.routing.restore_operator_prefix(spec.channel_id, through)
-            if through:
-                runner._transport_tails[(edge.edge_id, target)] = through - 1
-                prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
-                    producer_partition=runner.partition, target_partition=target,
-                    route_epoch=spec.route_epoch), through_route=through, rows=through))
+            from ..contracts.operator_routes import (input_stream, confirmed_output_prefix, operator_route_targets,
+                                                     validate_operator_output_counts)
+            issued = validate_operator_output_counts(owner.restore['heads'][occurrence]['outputs'], runtime,
+                edge=edge, spec=spec, partition=runner.partition, bounds=owner.bounds)
+            runner.e._channels.routing.restore_operator_prefix(spec.channel_id, issued)
+            for target in operator_route_targets(spec, runner.partition):
+                stream = input_stream(owner.executor._physical, edge, spec, run_id=owner.assignment.run_id,
+                    action_id=owner.assignment.action_id, partition=target, bounds=owner.bounds,
+                    producer_partition=runner.partition)
+                through, _ = confirmed_output_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
+                if through:
+                    runner._transport_tails[(edge.edge_id, target)] = through - 1
+                    prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
+                        producer_partition=runner.partition, target_partition=target,
+                        route_epoch=spec.route_epoch), through_route=through, rows=through))
         remote_ports = {edge.output_port for edge in runner._outgoing.get(occurrence, ())
                         if edge.consumer not in owner.units}
         prefix['output_positions'].extend(dict(occurrence_id=occurrence, partition_id=runner.partition,

@@ -10,7 +10,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_restore import (
     ROUTED_SCHEMA, ROUTED_MEDIA, validate_operator_restore, operator_restore_roots, work_units,
 )
-from demiflow.execution.contracts.operator_routes import incoming_units, input_stream, require_operator_single_target
+from demiflow.execution.contracts.operator_routes import incoming_units, input_stream, require_operator_incremental
 from test_runtime_v3_x import make_bounds
 
 
@@ -85,18 +85,42 @@ def test_phase_dispatch_carrier_cannot_be_reused_by_another_physical_birth(chang
         validate_operator_restore(carrier, **kwargs)
 
 
-def test_forward_proof_never_compresses_sparse_or_multiple_target_routing():
+def test_incremental_route_rejects_incompatible_forward_members_and_finite_mode():
     _, kwargs = fixture()
     original = kwargs['physical'].exchanges[0]
-    for change in (dict(routing='hash', consumer_partitions=('pB','pC')), dict(consumer_partitions=('pB','pC')),
+    for change in (dict(consumer_partitions=('pB','pC')),
                    dict(producer_partitions=('pA','pD')), dict(mode='finite_sealed')):
-        with pytest.raises(DataflowError, match='single-target whole-work adapter'):
-            require_operator_single_target(NS(**{**vars(original), **change}))
+        with pytest.raises(DataflowError, match='incremental whole-work adapter'):
+            require_operator_incremental(NS(**{**vars(original), **change}))
+
+
+@pytest.mark.parametrize('routing', ['hash', 'rebalance', 'broadcast', 'target'])
+def test_dense_target_counts_cannot_hide_missing_or_repeated_output(routing):
+    from demiflow.execution.contracts.operator_routes import validate_operator_output_counts
+    _, kwargs = fixture()
+    edge, = kwargs['graph'].edges
+    spec, = kwargs['physical'].exchanges
+    spec.routing, spec.consumer_partitions = routing, ('pB', 'pC')
+    runtime = dict(output_positions={'out': 7}, closed_outputs=[])
+    sizes = (7, 7) if routing == 'broadcast' else (2, 5)
+    outputs = tuple(dict(stream=dict(edge_id=edge.edge_id, output_port='out', target_partition=target),
+        coverage=((0, count),)) for target, count in zip(spec.consumer_partitions, sizes))
+    validate = lambda values: validate_operator_output_counts(values, runtime, edge=edge, spec=spec,
+        partition='pA', bounds=kwargs['bounds'])
+    assert validate(outputs) == 7
+    for changed in (sizes[1] - 1, sizes[1] + 1):
+        wrong = (*outputs[:1], dict(outputs[1], coverage=((0, changed),)))
+        with pytest.raises(DataflowError, match='original producer output count'):
+            validate(wrong)
+    with pytest.raises(DataflowError, match='exact dense original prefix'):
+        validate((dict(outputs[0], coverage=((0, 1), (2, 3))), outputs[1]))
+    runtime.update(output_positions={'out': 9}, closed_outputs=[edge.edge_id])
+    assert validate(outputs) == 7  # A closed edge does not borrow its live sibling's later counter.
 
 
 @pytest.mark.parametrize('gather', [False, True])
 def test_partition_pairing_never_substitutes_another_producers_saved_head(gather):
-    from demiflow.execution.contracts.operator_routes import operator_route_target
+    from demiflow.execution.contracts.operator_routes import operator_route_targets
     carrier, kwargs = fixture()
     physical, work, bounds = kwargs['physical'], kwargs['work'], kwargs['bounds']
     edge, = kwargs['graph'].edges
@@ -108,7 +132,7 @@ def test_partition_pairing_never_substitutes_another_producers_saved_head(gather
     else:
         physical.stages[1].partitions = spec.consumer_partitions = ('pB', 'pC')
     query = dict(run_id='run', action_id='action', bounds=bounds)
-    assert operator_route_target(spec, 'pD') == ('pB' if gather else 'pC')
+    assert operator_route_targets(spec, 'pD') == (('pB',) if gather else ('pC',))
     producers = incoming_units(physical, work, **query)
     assert {unit['partition_id'] for unit in producers.values()} == ({'pA', 'pD'} if gather else {'pA'})
     carrier['upstream'] = {key: dict(unit=thaw_json(unit), version=0, issued_version=0, reference=None)

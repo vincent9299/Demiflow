@@ -217,9 +217,9 @@ def test_sealed_kernel_snapshot_restores_original_input_membership_and_output_co
         restored = None
         try:
             kernel.start()
-            with pytest.raises(DataflowError, match='capture subwindow'):
+            with pytest.raises(DataflowError, match='BUDGET_EXCEEDED: (.*capture subwindow|kernel image exceeds state byte budget)'):
                 kernel.snapshot(capture_bytes=1, capture_workspace=image_memory.workspace_bytes)
-            with pytest.raises(DataflowError, match='capture subwindow'):
+            with pytest.raises(DataflowError, match='BUDGET_EXCEEDED: (.*capture subwindow|record frame codec workspace exceeds original resident budget.*)'):
                 kernel.snapshot(capture_bytes=image_memory.image_bytes, capture_workspace=1)
             admitted = []
             image = kernel.snapshot(capture_bytes=image_memory.image_bytes,

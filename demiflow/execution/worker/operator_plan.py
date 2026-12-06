@@ -37,12 +37,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             or any(shared_binding(node.kernel.configuration, node.occurrence_id) is not None
                    for node in graph.nodes)):
         return None
-    from ..contracts.operator_routes import require_operator_single_target, operator_route_producers
+    from ..contracts.operator_routes import require_operator_incremental, operator_route_producers, operator_route_targets
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
     remote_inputs = {occ: [] for occ in nodes}
     for exchange in exchanges:
         try:
-            require_operator_single_target(exchange)
+            require_operator_incremental(exchange)
         except DataflowError as error:
             if error.code != 'UNSUPPORTED_CAPABILITY':
                 raise
@@ -129,7 +129,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         incoming += sum(len(exchange.producer_partitions) for exchange in exchanges
             if any(edge.edge_id == exchange.edge_id and edge.consumer == occurrence
                    and edge.producer not in stage.occurrences for edge in graph.edges))
-        outgoing = sum(edge.producer == occurrence for edge in graph.edges)
+        outgoing = sum(edge.producer == occurrence and edge.consumer in stage.occurrences for edge in graph.edges)
+        outgoing += sum(max(len(operator_route_targets(exchange, partition)) for partition in stage.partitions)
+            for exchange in exchanges if any(edge.edge_id == exchange.edge_id and edge.producer == occurrence
+                and edge.consumer not in stage.occurrences for edge in graph.edges))
+        segments = output_segments * outgoing
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         if node.kind == 'source':
             snapshot = source_map[occurrence]
@@ -163,8 +167,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 # Saved output-only windows coexist until this unit reaches
                 # its next state boundary. Every segment's route selections
                 # consume ranges, even when cumulative coverage is contiguous.
-                output_ranges=2 * (outgoing + output_rows * output_segments) if outgoing else 0,
-                output_segments=output_segments if outgoing else 0,
+                output_ranges=2 * (outgoing + output_rows * segments) if outgoing else 0,
+                output_segments=segments,
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,

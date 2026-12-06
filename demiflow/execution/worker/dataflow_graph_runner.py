@@ -3050,9 +3050,9 @@ class WorkerGraphRunner:
             raise DataflowError('FENCED', 'Operator graph requires its complete original inactive binding')
         if getattr(self, '_region_members', ()):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator graph requires its native token adapter')
-        from ..contracts.operator_routes import require_operator_single_target
+        from ..contracts.operator_routes import require_operator_incremental
         for spec in (*getattr(self.e, '_input_specs', ()), *getattr(self.e, '_output_specs', ())):
-            require_operator_single_target(spec)
+            require_operator_incremental(spec)
         for occurrence, unit in units.items():
             if (type(unit) is not OperatorUnitBinding or unit.slot.unit['occurrence_id'] != occurrence
                     or unit.slot.unit['partition_id'] != self.partition or unit.slot.bounds != self.bounds
@@ -3061,34 +3061,64 @@ class WorkerGraphRunner:
         self._operator_units = dict(units)
         self._operator_handoff_rows = rows_per_edge
 
-    def _retain_operator_output(self, occurrence, record, edges):
+    def _retain_operator_output(self, occurrence, record, edges, routes):
         """Retain one original output and its tokens before any local delivery.
 
         Capacity yields preserve the suspended original callback and Record.
         The existing control pump can drain this unit's output-only window;
         neither a callback re-invocation nor a completed input is synthesized.
         """
-        from ..contracts.operator_routes import operator_route_target
         unit = self._operator_units[occurrence]
         streams = {}
         for edge in edges:
             spec = self._exchange[edge.edge_id] if edge.consumer not in self.e._node_specs else None
-            streams[edge.edge_id] = dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
-                output_port=edge.output_port, target_partition=self.partition if spec is None else operator_route_target(spec, self.partition),
-                route_epoch=0 if spec is None else spec.route_epoch)
+            for target in ((self.partition,) if spec is None else (target for target, _ in routes[edge.edge_id])):
+                streams[(edge.edge_id, target)] = dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
+                    output_port=edge.output_port, target_partition=target, route_epoch=0 if spec is None else spec.route_epoch)
         if not streams:
             return {}
         while True:
             try:
                 with unit.slot.mutation():
-                    ordinal = unit.outputs.append(record, streams=list(streams.values()))
+                    unit.outputs.append(record, streams=list(streams.values()))
             except DataflowError as error:
                 if error.code != 'CAPACITY_PENDING':
                     raise
                 self._checkpoint_wait_notification()
                 yield 0
             else:
-                return {edge_id: (stream, ordinal) for edge_id, stream in streams.items()}
+                return {key: (stream, unit.outputs.last_stream_position(stream)) for key, stream in streams.items()}
+
+    def _operator_output_routes(self, occurrence, record, edges, routes):
+        """Choose original remote routes once, before retaining or sending output.
+
+        Only small target/delivery identities survive a full output window.
+        Routing may temporarily materialize a key; the original Record remains
+        the saved and published value, without a second retained payload copy.
+        """
+        for edge in edges:
+            if edge.consumer in self.e._node_specs:
+                continue
+            spec = self._exchange[edge.edge_id]
+            from ..contracts.record_codec import admit_workspace
+            self._frame_call(admit_workspace, 4096 * len(spec.consumer_partitions), self.bounds)
+            routed_input = record
+            if spec.routing in ('hash', 'target') and record.inline is None:
+                from ..contracts.dataflow import clone_record
+                from ..storage.streams import materialize_row
+                from ..contracts.record_codec import row_bytes
+                row = materialize_row(record, store=self.services.store, bounds=self.bounds,
+                    assignment=getattr(self.services, 'assignment', None))
+                routed_input = clone_record(record, inline=row, payload_ref=None,
+                    encoded_bytes=row_bytes(row, max_bytes=self.bounds.max_row_bytes))
+            ordinal = self._operator_units[occurrence].outputs.next_positions.get(edge.output_port, 0)
+            if self.e._channels.routing.current_ordinal(spec.channel_id) != ordinal:
+                raise DataflowError('FENCED', 'Original routing counter differs from retained producer output')
+            selected, _ = self._frame_call(_route_record_document, routed_input, spec=spec,
+                state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition, encode=False)
+            routes[edge.edge_id] = tuple((value.reader_id, value.delivery_id) for value in selected)
+            self._frame_metadata_bytes = None
+            selected = routed_input = row = None
 
     def capture_operator_runtime(self, occurrence):
         """Capture one unit's runner facts under its original mutation lock."""
@@ -3139,7 +3169,7 @@ class WorkerGraphRunner:
         # Local demand may recursively finish this producer while its record
         # is still crossing another edge. Keep only bounded control flags;
         # the original business stack retains the actual record.
-        pending = active[occurrence] = [False, False]
+        pending = active[occurrence] = [False, False, {}]
         self._frame_metadata_bytes = None
         try:
             positions = None
@@ -3147,17 +3177,25 @@ class WorkerGraphRunner:
                 if not isinstance(owner, _OperatorGraphContinuation):
                     raise DataflowError('FENCED', 'Operator outputs require their original bounded handoff')
                 edges = [edge for edge in outgoing if edge.edge_id not in self._closed_outputs]
-                positions = yield from self._retain_operator_output(occurrence, record, edges)
+                self._operator_output_routes(occurrence, record, edges, pending[2])
+                positions = yield from self._retain_operator_output(occurrence, record, edges, pending[2])
             for edge in self._outgoing.get(occurrence, ()):
                 if edge.edge_id in self._closed_outputs:
                     continue
                 if edge.consumer in self.e._node_specs:
                     if isinstance(owner, _OperatorGraphContinuation):
-                        owner.enqueue(edge, record, input_position=None if positions is None else positions[edge.edge_id])
+                        owner.enqueue(edge, record, input_position=None if positions is None else positions[(edge.edge_id, self.partition)])
                     else:
                         yield from self._push_node_steps(edge.consumer, edge.input_port, record, owner)
                     continue
                 spec = self._exchange[edge.edge_id]
+                if positions is not None:
+                    from ..contracts.recovery_contract import identity
+                    for target, delivery_id in pending[2][edge.edge_id]:
+                        self._publish(record, edge=edge, spec=spec, target=target,
+                            delivery=identity(['producer-delivery-v3', self.partition, delivery_id]),
+                            route_sequence=positions[(edge.edge_id, target)][1])
+                    continue
                 if self._work_binding is not None and self._work_binding[0].chunk is not None:
                     if self._chunk_output is None or spec != self._chunk_output.spec:
                         raise DataflowError('FENCED', 'Chunk output differs from its original sealed edge')
@@ -3172,8 +3210,6 @@ class WorkerGraphRunner:
                     routed_input = clone_record(record, inline=row, payload_ref=None,
                         encoded_bytes=_row_bytes(row, max_bytes=self.bounds.max_row_bytes))
                 route_sequence = self.e._channels.routing.values().get(spec.channel_id, 0)
-                if positions is not None and route_sequence != positions[edge.edge_id][1]:
-                    raise DataflowError('FENCED', 'Forward routing lost its independently retained output ordinal')
                 routes, raw = self._frame_call(_route_record_document, routed_input, spec=spec,
                     state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
                     encode=False)

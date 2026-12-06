@@ -238,8 +238,8 @@ class OperatorSnapshot:
             unit.outputs.check_segment_window(staged)
             output = unit.outputs.capture()
             live = {}
-            for _, ordinal, _, routes in output.rows:
-                for stream_id in routes:
+            for _, _, _, routes in output.rows:
+                for stream_id, ordinal in routes:
                     live.setdefault(stream_id, []).append([ordinal, ordinal + 1])
             live = [dict(stream=output.streams[key], coverage=merge_operator_ranges(value, bounds=bounds), segments=[])
                     for key, value in sorted(live.items())]

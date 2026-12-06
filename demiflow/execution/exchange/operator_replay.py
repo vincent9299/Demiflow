@@ -13,7 +13,7 @@ class OperatorReplay:
     """Replay one retained segment excluding all represented downstream input.
 
     ``represented`` includes saved pending calls. Each yielded pair is an
-    original Record and its producer output ordinal. 09 routes it through the
+    original Record and its saved stream ordinal. 09 routes it through the
     existing logical input; no new delivery identity or business call is made
     here. The caller retains material and accounts ``retained_bytes`` until
     ``close`` or exhaustion.
@@ -71,18 +71,25 @@ class OperatorReplay:
         self._reader = OperatorRecords(self.store, ArtifactRef(**value['records_ref']),
             bounds=self.bounds, frame_call=self._call)
         index = selected = needed = 0
+        dense_position = self.descriptor.get('route_start')
         try:
             for record in self._reader:
                 if index >= len(positions):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Replay body exceeds its original position map')
-                position = positions[index]
                 ranges = self.descriptor['selection']
                 while selected < len(ranges) and ranges[selected][1] <= index:
                     selected += 1
+                in_route = selected < len(ranges) and ranges[selected][0] <= index < ranges[selected][1]
+                if not in_route:
+                    index += 1
+                    del record
+                    continue
+                position = positions[index] if dense_position is None else dense_position
+                if dense_position is not None:
+                    dense_position += 1
                 while needed < len(self.needed) and self.needed[needed][1] <= position:
                     needed += 1
-                if (selected < len(ranges) and ranges[selected][0] <= index < ranges[selected][1]
-                        and needed < len(self.needed) and self.needed[needed][0] <= position < self.needed[needed][1]):
+                if needed < len(self.needed) and self.needed[needed][0] <= position < self.needed[needed][1]:
                     yield record, position
                 index += 1
                 del record

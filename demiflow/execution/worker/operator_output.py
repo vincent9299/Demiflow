@@ -24,7 +24,7 @@ class OperatorOutputBuffer:
     """
 
     def __init__(self, *, unit_id, bounds, memory_bytes, max_rows, frame_call,
-                 workspace=None, next_positions=None, limits=None):
+                 workspace=None, next_positions=None, limits=None, previous=()):
         from ..contracts.local_boundary import _digest, _id, _uint
         _digest(unit_id)
         if (type(memory_bytes) is not int or not 1024 <= memory_bytes <= bounds.max_resident_bytes
@@ -39,6 +39,16 @@ class OperatorOutputBuffer:
         self.frame_call, self.workspace = frame_call, workspace
         self.limits = limits
         self.next_positions = positions
+        self.next_stream_positions = {}
+        for output in decode_operator_outputs(previous, unit_id=unit_id, bounds=bounds):
+            coverage = output['coverage']
+            if coverage and (len(coverage) != 1 or coverage[0][0] != 0):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Output restore requires dense original stream progress')
+            self.next_stream_positions[operator_stream_id(output['stream'])] = coverage[0][1] if coverage else 0
+        maximum = bounds.max_pending_events if limits is None else limits['output_streams']
+        if len(self.next_stream_positions) > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Restored output streams exceed their original window')
+        self.position_bytes = 256 + 320 * len(self.next_stream_positions)
         self.rows, self.streams = [], {}
         self.holding = _SpoolHolding(bounds, workspace)
         self.metadata = 256
@@ -49,7 +59,7 @@ class OperatorOutputBuffer:
     @property
     def retained_bytes(self):
         """Live descriptors; native parents remain in the original shared meter."""
-        return 0 if self.closed else self.holding.physical_size + self.metadata
+        return 0 if self.closed else self.holding.physical_size + self.metadata + self.position_bytes
 
     def append(self, record, *, streams):
         """Retain a full routed output before any consumer can receive it."""
@@ -58,7 +68,7 @@ class OperatorOutputBuffer:
         if len(self.rows) >= self.max_rows:
             self.needs_save = True
             raise DataflowError('CAPACITY_PENDING', 'Operator output awaits its independent save', retryable=True)
-        if not isinstance(streams, (tuple, list)) or not 1 <= len(streams) <= self.bounds.max_edges:
+        if not isinstance(streams, (tuple, list)) or not 1 <= len(streams) <= self.bounds.max_pending_events:
             raise DataflowError('INVALID_CONTRACT', 'Output requires its bounded complete route selection')
         detached, ports = {}, set()
         for stream in streams:
@@ -77,23 +87,36 @@ class OperatorOutputBuffer:
         maximum = self.bounds.max_pending_events if self.limits is None else self.limits['output_streams']
         if len(self.streams) + len(new_streams) > maximum:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator route table exceeds its original bound')
-        metadata = self.metadata + 256 + 96 * len(detached) + metadata_bytes(new_streams)
+        new_positions = detached.keys() - self.next_stream_positions.keys()
+        if len(self.next_stream_positions) + len(new_positions) > maximum:
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator stream counters exceed their original bound')
+        routes = tuple((key, self.next_stream_positions.get(key, 0)) for key in detached)
+        if any(ordinal >= 2**63 - 1 for _, ordinal in routes):
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator stream ordinal exhausted')
+        position_bytes = self.position_bytes + 320 * len(new_positions)
+        metadata = self.metadata + 256 + 256 * len(detached) + metadata_bytes(new_streams)
         size, update = self.holding.prepare(record)
-        if size + metadata > self.memory_bytes:
+        if size + metadata + position_bytes > self.memory_bytes:
             self.needs_save = bool(self.rows)
             code = 'CAPACITY_PENDING' if self.rows else 'BUDGET_EXCEEDED'
             raise DataflowError(code, 'Original output exceeds its remaining independent save window',
                                 retryable=bool(self.rows))
         self.frame_call(admit_workspace, max(0, self.holding.physical_growth(size, update))
-                        + metadata - self.metadata, self.bounds)
+                        + metadata - self.metadata + position_bytes - self.position_bytes, self.bounds)
         self.holding.commit(update)
-        self.rows.append((port, position, record, tuple(detached)))
+        self.rows.append((port, position, record, routes))
         self.streams.update(new_streams)
         self.metadata = metadata
         self.next_positions[port] = position + 1
+        self.next_stream_positions.update((key, ordinal + 1) for key, ordinal in routes)
+        self.position_bytes = position_bytes
         self.generation += 1
         self.needs_save = len(self.rows) >= self.max_rows
         return position
+
+    def last_stream_position(self, stream):
+        """Return the position just retained for this exact original route."""
+        return self.next_stream_positions[operator_stream_id(stream)] - 1
 
     def capture(self):
         """Create immutable delta references without changing the live owner."""
@@ -130,6 +153,7 @@ class OperatorOutputBuffer:
             self.holding.clear()
             self.holding = None
             self.streams.clear()
+            self.next_stream_positions.clear()
             self.metadata = 0
             self.closed = True
 
@@ -288,9 +312,9 @@ class FrozenOperatorOutputs:
                         continue
                     check_stop()
                     self.writer.append(ordinal, record)
-                    for stream_id in routes:
+                    for stream_id, route_ordinal in routes:
                         selected, coverage = selections.setdefault(stream_id, ([], []))
-                        for ranges, position in ((selected, physical_row), (coverage, ordinal)):
+                        for ranges, position in ((selected, physical_row), (coverage, route_ordinal)):
                             if ranges and ranges[-1][1] == position:
                                 ranges[-1][1] += 1
                             else:
@@ -300,7 +324,8 @@ class FrozenOperatorOutputs:
                 segment_id = operator_segment_id(self.writer.segment, bounds=self.bounds)
                 for stream_id, (selection, coverage) in selections.items():
                     output.append(dict(stream=self.streams[stream_id], coverage=coverage, segments=[dict(
-                        segment_id=segment_id, material=asdict(reference), selection=selection, coverage=coverage)]))
+                        segment_id=segment_id, material=asdict(reference), selection=selection, coverage=coverage,
+                        route_start=coverage[0][0])]))
             except BaseException as error:
                 primary = error
                 raise

@@ -180,8 +180,10 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
     rows = {value['output_rows'] for value in actual.values()}
-    segments = {value['output_segments'] for value in actual.values() if value['output_streams']}
-    if len(rows) != 1 or len(segments) > 1:
+    segments = {value['output_segments'] // value['output_streams']
+                for value in actual.values() if value['output_streams']}
+    if (len(rows) != 1 or len(segments) > 1 or any(value['output_segments'] % value['output_streams']
+            for value in actual.values() if value['output_streams'])):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent local buffering requires its original complete owner proof')
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,

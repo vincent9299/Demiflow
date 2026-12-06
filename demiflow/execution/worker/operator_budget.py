@@ -83,7 +83,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     # small-row window. The count is a ceiling, not a promise that all maximum
     # size rows fit together. This permits asynchronous coalescing without
     # reserving output_rows copies of the worst-case payload.
-    output = 4096 + (row_bytes + output_rows * (256 + 96 * output_streams)
+    output = 4096 + (row_bytes + output_rows * (256 + 256 * output_streams)
         + 4096 * output_streams if output_streams else 0)
     # Fused delivery holders can outlive this producer's output capture. The
     # original graph continuation admits their actual business occupancy;

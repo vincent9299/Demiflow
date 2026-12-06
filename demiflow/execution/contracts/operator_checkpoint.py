@@ -240,13 +240,19 @@ def _input(value, budget, unit):
 
 
 def _segment(value, budget):
-    _fields(value, ('segment_id', 'coverage', 'selection', 'material'))
+    dense = ('route_start',) if 'route_start' in value else ()
+    _fields(value, ('segment_id', 'coverage', 'selection', 'material', *dense))
     _digest(value['segment_id'])
     coverage = _ranges(value['coverage'], budget)
     selection = _ranges(value['selection'], budget)
     if (not coverage or sum(end-start for start, end in coverage)
             != sum(end-start for start, end in selection)):
         _fail('segment selection must represent its exact output row count')
+    if dense:
+        start = _uint(value['route_start'])
+        count = sum(end-start for start, end in selection)
+        if coverage != [[start, start + count]] or start + count >= 2**63:
+            _fail('dense route must retain its exact consecutive selected rows')
     value['material'] = _ref(value['material'])
     if value['material']['media_type'] != SEGMENT_MEDIA:
         _fail('output requires an original typed segment')
@@ -452,7 +458,13 @@ def operator_segment_roots(value, *, bounds):
 
 
 def validate_operator_segment_selection(segment, descriptor, *, bounds):
-    """Prove that body positions selected by a route equal its output coverage."""
+    """Bind exact original body rows to their authenticated stream ordinals.
+
+    A dense descriptor numbers only the selected rows, starting at its saved
+    ``route_start``. The body's independent producer positions remain intact;
+    sparse hash routes never claim that their unselected rows were consumed.
+    Descriptors without that tag retain their original producer coordinates.
+    """
     segment = decode_operator_segment(segment, bounds=bounds)
     budget = _Budget(bounds)
     descriptor = _segment(budget.copy(descriptor), budget)
@@ -461,6 +473,8 @@ def validate_operator_segment_selection(segment, descriptor, *, bounds):
         _fail('segment identity differs from its original positions', 'CORRUPT_ARTIFACT')
     if any(end > len(positions) for _, end in descriptor['selection']):
         _fail('output selection exceeds its saved position map', 'CORRUPT_ARTIFACT')
+    if 'route_start' in descriptor:
+        return segment  # _segment already proves the exact dense row mapping.
     pairs = []
     for start, end in descriptor['selection']:
         for index in range(start, end):

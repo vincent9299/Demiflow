@@ -63,9 +63,9 @@ class OperatorCheckpointWork:
         if (self.work.chunk is not None
                 or any(template['scope_kind'] == 'chunk' for template in self.templates.values())):
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires its sealed remote or chunk adapters')
-        from ..contracts.operator_routes import require_operator_single_target
+        from ..contracts.operator_routes import require_operator_incremental
         for spec in (*executor._input_specs, *executor._output_specs):
-            require_operator_single_target(spec)
+            require_operator_incremental(spec)
         from ..contracts.dataflow import shared_binding
         from ..contracts.relational_region import interpret_region
         if (any(shared_binding(node.kernel.configuration, occ) is not None
@@ -136,7 +136,8 @@ class OperatorCheckpointWork:
             raise DataflowError('FENCED', 'Operator input proof differs from its sealed original owner')
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=self.bounds, memory_bytes=limits['output_bytes'],
             max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace, limits=limits,
-            next_positions=None if runtime is None else runtime['output_positions'])
+            next_positions=None if runtime is None else runtime['output_positions'],
+            previous=() if head is None else head['outputs'])
         try:
             source_window = None
             if source:
