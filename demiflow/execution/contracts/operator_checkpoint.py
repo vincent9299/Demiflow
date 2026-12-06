@@ -247,6 +247,42 @@ def _segment(value, budget):
     return value
 
 
+def decode_operator_inputs(value, *, unit, bounds):
+    """Validate one unit's exact completed/pending partition without state I/O."""
+    unit = decode_operator_unit(unit, bounds=bounds)
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    if unit['scope_kind'] == 'source' and value:
+        _fail('source unit has no operator input positions')
+    return _freeze(_ordered([_input(item, budget, unit) for item in budget.items(value)],
+        lambda item: (operator_stream_id(item['stream']), item['input_port'])))
+
+
+def operator_input_progress_bound(*, streams, ranges, pending, bounds):
+    """Prove the complete live/captured input-position metadata grammar.
+
+    Counts are sealed maxima, not observations. One stream has five bounded
+    identifiers/integers, one input port and three range arrays. Completed
+    ranges can split each represented range once per pending position. Six
+    copies cover live/proposed ranges, grouping, subtraction, JSON and frozen
+    capture; one extra range covers the pre-admitted input continuation.
+    Business Records and kernel images have separate original owners.
+    """
+    from .completion_bounds import control_value_format_bound
+    if (any(type(v) is not int or v < 0 for v in (streams, ranges, pending))
+            or streams > bounds.max_pending_events or ranges > bounds.max_pending_events
+            or pending > bounds.max_pending_events or streams == 0 and (ranges or pending)
+            or streams + 2 * ranges + 2 * pending > bounds.max_pending_events):
+        _fail('input progress maxima exceed the original range envelope', 'RESOURCE_INFEASIBLE')
+    pairs = 2 * ranges + 2 * pending + 1
+    proof = control_value_format_bound(encoded_bytes=4096 * (streams + 1) + 64 * pairs,
+                                      nodes=32 * (streams + 1) + 3 * pairs)
+    if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
+            or proof.peak_bytes > bounds.max_resident_bytes):
+        _fail('input progress has no complete original metadata workspace', 'RESOURCE_INFEASIBLE')
+    return proof
+
+
 def _output(value, budget, unit_id):
     _fields(value, ('stream', 'coverage', 'segments'))
     stream = _stream(value['stream'])
