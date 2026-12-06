@@ -203,9 +203,32 @@ def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver
                 assert time.monotonic() < deadline
                 pump()
                 wake.wait(.005); wake.clear()
+        @contextmanager
+        def busy_unit():
+            entered, leave = threading.Event(), threading.Event()
+            def hold():
+                with local.lock:
+                    entered.set()
+                    assert leave.wait(5)
+            owner = threading.Thread(target=hold)
+            owner.start()
+            assert entered.wait(1)
+            began = time.monotonic()
+            try:
+                yield
+                assert time.monotonic() - began < 2  # No wait on a slow business owner.
+            finally:
+                leave.set()
+                owner.join(2)
+                assert not owner.is_alive()
         try:
             with local.mutation():
                 pass
+            assert not units.schedule()  # Enqueue admission before the callback owns its lock.
+            with busy_unit():
+                until(lambda: any(r.receipt is not None for r in channel.pending.values()))
+                assert local.current.state == 'registering'
+                assert channel.next_wakeup() < deadline
             until(verification_started.is_set)
             assert not units.saver.busy and workspace.query() == workspace.limit
             # 13 may perform real disk verification while this same unit keeps
@@ -223,6 +246,10 @@ def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver
             ledger.finish(aid)
             # Do not start the dirty successor during this specific assertion.
             monkeypatch.setattr(units, 'schedule', lambda: False)
+            with busy_unit():
+                until(lambda: any(r.receipt is not None and r.receipt['status'] == 'confirmed'
+                                  for r in channel.pending.values()))
+                assert local.version == 0 and local.current is not None
             until(lambda: local.version == 1)
             assert local.dirty and local.current is None and not channel.pending
             assert channel.next_wakeup() is None

@@ -296,23 +296,28 @@ class OperatorCheckpoints:
         return False
 
     def registered(self, candidate):
-        """Accept the exact original 15 admission before capturing or saving."""
+        """Accept original admission, or return False while this unit is busy."""
         candidate = decode_operator_candidate(candidate, bounds=self.bounds)
         slot = self.slots.get(operator_unit_id(candidate['unit'], bounds=self.bounds))
         if slot is None:
             raise DataflowError('FENCED', 'Registration names another original unit')
-        with slot.lock:
+        if not slot.lock.acquire(blocking=False):
+            return False
+        try:
             task = slot.current
             if task is None:
                 if candidate == slot.last_confirmed:
-                    return
+                    return True
                 raise DataflowError('FENCED', 'Registration has no original local candidate')
             if task.candidate != candidate or task.state not in (
                     'registering', 'admitted', 'saving', 'saved', 'output_saving', 'output_saved'):
                 raise DataflowError('FENCED', 'Registration differs from its original candidate')
             if task.state == 'registering':
                 task.state = 'admitted'
+        finally:
+            slot.lock.release()
         self.wake()
+        return True
 
     def _persist(self, task):
         from .snapshot import _clear_error_stacks
@@ -374,17 +379,19 @@ class OperatorCheckpoints:
         return completion is not None
 
     def confirm(self, candidate):
-        """Install only 13/15's matching receipt; dirty tail remains scheduled."""
+        """Install 13/15's receipt, or return False while this unit is busy."""
         candidate = decode_operator_candidate(candidate, bounds=self.bounds)
         unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
         slot = self.slots.get(unit_id)
         if slot is None:
             raise DataflowError('FENCED', 'Confirmation names another original unit')
-        with slot.lock:
+        if not slot.lock.acquire(blocking=False):
+            return False
+        try:
             task = slot.current
             if task is None:
                 if candidate == slot.last_confirmed:
-                    return
+                    return True
                 raise DataflowError('FENCED', 'Confirmation has no original local candidate')
             if (task.candidate != candidate or task.state != 'saved' or task.handle is not None):
                 raise DataflowError('FENCED', 'Confirmation precedes original save exit or changed its binding')
@@ -397,7 +404,10 @@ class OperatorCheckpoints:
             slot.version = candidate['version']
             slot.last_confirmed = candidate
             slot.current = None
+        finally:
+            slot.lock.release()
         self.wake()
+        return True
 
     def stop(self, *, deadline):
         """Close admission and join real I/O before releasing failed captures."""

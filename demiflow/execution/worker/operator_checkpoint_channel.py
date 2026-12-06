@@ -23,6 +23,7 @@ class _Request:
     sent: bool = False
     retry_at: float = 0
     delay: float = .05
+    receipt: object = None
 
 
 class OperatorCheckpointChannel:
@@ -60,7 +61,9 @@ class OperatorCheckpointChannel:
             return None
         due, now = self.deadline, time.monotonic()
         for request in self.pending.values():
-            if request.phase == 'waiting':
+            if request.receipt is not None:
+                due = min(due, now + .01)
+            elif request.phase == 'waiting':
                 due = min(due, request.retry_at)
             elif request.phase in ('register', 'saved', 'confirm') and not request.sent:
                 # Bounded fallback for an enqueue that met a full original
@@ -149,27 +152,31 @@ class OperatorCheckpointChannel:
                     if error.code == 'CAPACITY_PENDING':
                         continue
                     raise
-            reply = self.mailbox.take_reply(request.event.operation_id)
-            if reply is None:
-                continue
-            if reply.status != 'ok' or reply.payload_ref is not None:
-                request.phase = 'failed'
-                raise DataflowError(reply.error_code or 'UNKNOWN_EFFECT',
-                                    'Original operator checkpoint request was not acknowledged')
-            receipt = decode_operator_checkpoint_reply(reply.payload, request.payload, bounds=self.bounds)
+            receipt = request.receipt
+            if receipt is None:
+                reply = self.mailbox.take_reply(request.event.operation_id)
+                if reply is None:
+                    continue
+                if reply.status != 'ok' or reply.payload_ref is not None:
+                    request.phase = 'failed'
+                    raise DataflowError(reply.error_code or 'UNKNOWN_EFFECT',
+                                        'Original operator checkpoint request was not acknowledged')
+                receipt = request.receipt = decode_operator_checkpoint_reply(reply.payload, request.payload, bounds=self.bounds)
             status = receipt['status']
-            request.event = request.payload = None
-            request.sent = False
             if status == 'registered':
-                self.controller.registered(request.candidate)
+                if not self.controller.registered(request.candidate):
+                    continue
                 request.phase = 'registered'
             elif status == 'confirmed':
-                self.controller.confirm(request.candidate)
+                if not self.controller.confirm(request.candidate):
+                    continue
                 del self.pending[key]
             else:
                 request.phase = 'waiting'
                 request.retry_at = time.monotonic() + (request.delay if status == 'waiting' else 0)
                 if status == 'waiting':
                     request.delay = min(1.0, request.delay * 2)
+            request.event = request.payload = request.receipt = None
+            request.sent = False
             changed = True
         return changed
