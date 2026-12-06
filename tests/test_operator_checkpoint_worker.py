@@ -93,6 +93,62 @@ def receive(units, wake):
     pytest.fail('Original physical saver did not exit')
 
 
+def test_dirty_tail_safe_point_and_completion_wake_without_new_business_input():
+    ready = [False]
+    units, workspace, wake, saved = controller()
+    local = slot('a', safe=lambda: ready[0])
+    units.add(local)
+    try:
+        with local.mutation():
+            pass
+        assert wake.is_set() and not units.schedule()
+        wake.clear()
+        with local.mutation():
+            ready[0] = True
+        assert wake.is_set()  # It was already dirty while its iterator ran.
+        assert units.schedule()
+        receive(units, wake)
+        units.confirm(saved[-1][0])
+        wake.clear()
+        local.complete()
+        assert wake.is_set() and local.final and local.dirty
+    finally:
+        units.stop(deadline=units.deadline)
+    assert workspace.query() == workspace.limit
+
+
+def test_capture_pressure_does_not_spin_on_its_own_workspace_release():
+    calls = []
+    units = None
+    def register(candidate):
+        units.registered(candidate)
+    def capture(candidate):
+        calls.append(candidate)
+        if len(calls) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'Temporary original capture pressure')
+        return SimpleNamespace(value='tail')
+    units, workspace, wake, saved = controller(register=register)
+    local = slot('tail', capture=capture)
+    units.add(local)
+    try:
+        with local.mutation():
+            pass
+        assert not units.schedule()
+        assert not units.schedule() and len(calls) == 1
+        assert units.next_wakeup() > time.monotonic()
+        assert not units.schedule() and len(calls) == 1
+        with local.mutation():
+            pass
+        assert units.schedule()  # Actual progress can retry before the timer.
+        receive(units, wake)
+        assert calls[0] == calls[1]
+        units.confirm(saved[-1][0])
+        assert units.next_wakeup() is None
+    finally:
+        units.stop(deadline=units.deadline)
+    assert workspace.query() == workspace.limit
+
+
 def test_idle_operator_captures_while_neighbor_runs_and_dirty_tail_coalesces(tmp_path):
     units, workspace, wake, received = controller()
     slow_entered, slow_release = threading.Event(), threading.Event()

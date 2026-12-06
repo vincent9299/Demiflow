@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 
 
 class _Waiter:
-    __slots__ = ("operation_id", "digest", "reply", "done", "error", "asynchronous")
+    __slots__ = ("operation_id", "digest", "reply", "done", "error", "asynchronous", "wake")
 
     def __init__(self, operation_id: str, digest: str):
         self.operation_id = operation_id
@@ -22,6 +22,7 @@ class _Waiter:
         self.done = False
         self.error = None
         self.asynchronous = False
+        self.wake = None
 
 class ControlMailbox:
     def __init__(self, *, bounds: "Bounds", check_stop: Callable[[], None],
@@ -94,13 +95,15 @@ class ControlMailbox:
                     del self._pending[event.operation_id]
                     self._condition.notify_all()
 
-    def begin_request(self, event):
+    def begin_request(self, event, *, wake=None):
         """Try one asynchronous RPC in the original outbox and pending window.
 
         False leaves the request with its original caller. True retains exactly
         one waiter until ``take_reply`` consumes its result or physical mailbox
         cleanup closes it. Reusing an operation ID requires identical bytes.
         """
+        if wake is not None and not callable(wake):
+            raise DataflowError('INVALID_CONTRACT', 'Asynchronous reply wake must be a local callback')
         self._check_stop()
         digest = _wire_digest(event, 'WorkerEvent', self._bounds)
         with self._condition:
@@ -108,13 +111,14 @@ class ControlMailbox:
                 raise DataflowError('CANCELLED', 'control mailbox is closed')
             prior = self._pending.get(event.operation_id)
             if prior is not None:
-                if not prior.asynchronous or prior.digest != digest:
+                if not prior.asynchronous or prior.digest != digest or prior.wake is not wake:
                     raise DataflowError('FENCED', 'Asynchronous RPC changed its original request owner')
                 return True
             if not self._room(event, pending=True):
                 return False
             waiter = _Waiter(event.operation_id, digest)
             waiter.asynchronous = True
+            waiter.wake = wake
             self._pending[event.operation_id] = waiter
             was_empty = not self._outbox
             self._outbox.append(event)
@@ -278,6 +282,7 @@ class ControlMailbox:
 
     def deliver(self, reply: "ControlReply") -> None:
         digest = _wire_digest(reply, "ControlReply", self._bounds)
+        wake = None
         with self._condition:
             waiter = self._pending.get(reply.operation_id)
             if waiter is None:
@@ -288,7 +293,10 @@ class ControlMailbox:
                 return
             waiter.reply = reply
             waiter.done = True
+            wake = waiter.wake
             self._condition.notify_all()
+        if wake is not None:
+            wake()
 
     def cancel_pending(self) -> None:
         """Wake business RPC waits before joining their owner on cancellation.
@@ -296,14 +304,20 @@ class ControlMailbox:
         A lost reply remains unknown. The port stays open for lifecycle cleanup;
         neither cancellation nor a late reply manufactures an effect receipt.
         """
+        wakes = []
         with self._condition:
             for waiter in self._pending.values():
                 if not waiter.done:
                     waiter.error = DataflowError('UNKNOWN_EFFECT', 'RPC cancelled; remote effect remains unknown')
                     waiter.done = True
+                    if waiter.wake is not None:
+                        wakes.append(waiter.wake)
             self._condition.notify_all()
+        for wake in wakes:
+            wake()
 
     def close(self) -> None:
+        wakes = []
         with self._condition:
             self._closed = True
             for operation_id in list(self._pending):
@@ -314,5 +328,9 @@ class ControlMailbox:
                 if not waiter.done:
                     waiter.error = DataflowError("UNKNOWN_EFFECT", "driver lost; control effect unknown")
                     waiter.done = True
+                    if waiter.wake is not None:
+                        wakes.append(waiter.wake)
             self._outbox.clear()
             self._condition.notify_all()
+        for wake in wakes:
+            wake()

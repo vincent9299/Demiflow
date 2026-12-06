@@ -102,6 +102,31 @@ def test_async_request_has_one_bounded_owner_until_actual_reply():
     mailbox.close()
 
 
+def test_async_reply_and_cancellation_wake_original_pump_without_an_outbox_event():
+    bounds, woke = make_bounds(), threading.Event()
+    wake = woke.set
+    mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    first, second = request(sample_candidate()), request(sample_candidate(), sequence=2)
+    try:
+        assert mailbox.begin_request(first, wake=wake)
+        mailbox.drain(max_events=1)
+        assert not woke.is_set()
+        reply = ControlReply(operation_id=first.operation_id, status='ok', payload={'receipt': 'original'},
+                             payload_ref=None, error_code=None)
+        mailbox.deliver(reply)
+        assert woke.wait(.1) and mailbox.take_reply(first.operation_id) == reply
+        woke.clear()
+        mailbox.deliver(reply)
+        assert not woke.is_set()  # No new work or fabricated duplicate receipt.
+        assert mailbox.begin_request(second, wake=wake)
+        mailbox.cancel_pending()
+        assert woke.wait(.1)
+        with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+            mailbox.take_reply(second.operation_id)
+    finally:
+        mailbox.close()
+
+
 def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver(tmp_path, monkeypatch):
     with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, services):
         ledger = OperatorCheckpointJournal(execution._action.context.journal,
@@ -189,6 +214,8 @@ def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver
                 pass
             release_verification.set()
             until(lambda: any(r.phase == 'waiting' and r.delay > .05 for r in channel.pending.values()))
+            waiting = [r.retry_at for r in channel.pending.values() if r.phase == 'waiting']
+            assert channel.next_wakeup() == min(deadline, *waiting)
             assert ledger.head(local.unit_id) is None and not units.saver.busy
             assert len(saved) == 1  # A pending dependency never resaves bytes.
             aid, _, _ = persist(execution, ledger, saved_value(a, outputs=[emitted], cursor=cursor(a, 2)))
@@ -198,6 +225,7 @@ def test_real_service_verifies_after_save_exit_and_waits_without_occupying_saver
             monkeypatch.setattr(units, 'schedule', lambda: False)
             until(lambda: local.version == 1)
             assert local.dirty and local.current is None and not channel.pending
+            assert channel.next_wakeup() is None
             assert ledger.head(local.unit_id)['inputs'][0]['pending'] == ((1, 2),)
             assert not ledger.journal.execution_commits(ledger.action_id)
             assert len(saved) == 1 and not mailbox._pending

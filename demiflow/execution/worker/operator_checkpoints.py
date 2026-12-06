@@ -32,6 +32,8 @@ class _Save:
     admission_sent: bool = False
     saving_owner: object = None
     output_only: bool = False
+    retry_at: float = 0
+    retry_workspace_generation: int = -1
 
 
 class OperatorCheckpointSlot:
@@ -70,32 +72,46 @@ class OperatorCheckpointSlot:
         self.last_confirmed = None
         self.lock = threading.RLock()
         self.mutating = 0
+        self._wake = None
 
     @contextmanager
     def mutation(self):
         """Protect one existing business mutation; successful changes coalesce."""
-        with self.lock:
-            if self.final or self.failed:
-                raise DataflowError('FENCED', 'Finished or failed operator cannot mutate its state')
-            self.mutating += 1
-            try:
-                yield
-            except BaseException as error:
-                if isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
-                    self.dirty = True
+        notify = False
+        try:
+            with self.lock:
+                if self.final or self.failed:
+                    raise DataflowError('FENCED', 'Finished or failed operator cannot mutate its state')
+                was_dirty = self.dirty
+                self.mutating += 1
+                try:
+                    yield
+                except BaseException as error:
+                    if isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
+                        self.dirty = True
+                    else:
+                        self.failed = True
+                    raise
                 else:
-                    self.failed = True
-                raise
-            else:
-                if self.generation >= 2**63 - 1:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
-                self.generation += 1
-                self.dirty = True
-            finally:
-                self.mutating -= 1
+                    if self.generation >= 2**63 - 1:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
+                    self.generation += 1
+                    self.dirty = True
+                finally:
+                    self.mutating -= 1
+                    # Dirty can precede a long callback/iterator. Its eventual
+                    # safe point and a full output window need their own wake,
+                    # even when no later business input will ever arrive.
+                    notify = (not self.mutating and self.dirty and not self.failed
+                        and (not was_dirty or self.safe()
+                             or self.output_saver is not None and self.output_saver.ready()))
+        finally:
+            if notify and self._wake is not None:
+                self._wake()
 
     def complete(self):
         """Mark a legal final local boundary; it still requires a durable save."""
+        changed = False
         with self.lock:
             if self.failed or self.mutating:
                 raise DataflowError('FENCED', 'Operator completion is not at its original safe point')
@@ -104,6 +120,9 @@ class OperatorCheckpointSlot:
                     raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
                 self.generation += 1
                 self.final = self.dirty = True
+                changed = True
+        if changed and self._wake is not None:
+            self._wake()
 
 
 class OperatorCheckpoints:
@@ -126,12 +145,13 @@ class OperatorCheckpoints:
 
     def add(self, slot):
         """Attach a unit already bound to this Worker's current original work."""
-        if self._closed or slot.unit_id in self.slots:
+        if self._closed or slot.unit_id in self.slots or slot._wake is not None:
             raise DataflowError('FENCED', 'Unit checkpoint lifecycle cannot be rebound')
         if slot.bounds != self.bounds or len(self.slots) >= min(self.bounds.max_nodes, self.bounds.max_pending_events):
             raise DataflowError('BUDGET_EXCEEDED', 'Unit checkpoint table exceeds the original Worker bound')
         self.slots[slot.unit_id] = slot
         self._order.append(slot.unit_id)
+        slot._wake = self.wake
 
     def schedule(self):
         """Capture at most one ready unit without waiting for another unit lock."""
@@ -157,6 +177,9 @@ class OperatorCheckpoints:
                 task = slot.current
                 if task is None:
                     task = self._new_candidate(slot)
+                if (task.retry_at > time.monotonic() and task.generation == slot.generation
+                        and task.retry_workspace_generation == self.workspace.queue_capacity()[0]):
+                    continue
                 candidate, candidate_id = task.candidate, task.candidate_id
                 task.generation = slot.generation
                 owner = task.saving_owner = slot.output_saver if output_only else slot
@@ -207,16 +230,34 @@ class OperatorCheckpoints:
                     if self.register is None:
                         slot.current = None
                     if transient:
+                        # Ignore this failed attempt's own release wake. A
+                        # real business/workspace change can retry immediately;
+                        # otherwise the same candidate waits a bounded delay.
+                        task.retry_at = time.monotonic() + .05
+                        task.retry_workspace_generation = self.workspace.queue_capacity()[0]
                         continue
                     raise
                 slot.issued = candidate['version']
                 if not output_only:
                     slot.dirty = False
                 task.state = 'output_saving' if output_only else 'saving'
+                task.retry_at = 0
                 return True
             finally:
                 slot.lock.release()
         return False
+
+    def next_wakeup(self):
+        """Expose capture retry deadlines to the existing Worker control pump."""
+        if self._closed:
+            return None
+        due = None
+        for slot in self.slots.values():
+            task = slot.current
+            if not slot.failed and task is not None and task.state == 'admitted' and task.retry_at:
+                value = min(self.deadline, task.retry_at)
+                due = value if due is None else min(due, value)
+        return due
 
     def _new_candidate(self, slot):
         candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),

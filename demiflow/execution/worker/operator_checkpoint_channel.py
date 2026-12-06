@@ -50,6 +50,24 @@ class OperatorCheckpointChannel:
             raise DataflowError('FENCED', 'Checkpoint channel differs from its original controller')
         self.controller = controller
 
+    def next_wakeup(self):
+        """Return the original control pump's next retry or absolute deadline.
+
+        This schedules only existing requests. It never triggers a capture,
+        manufactures business progress, or waits inside the physical Saver.
+        """
+        if not self.pending:
+            return None
+        due, now = self.deadline, time.monotonic()
+        for request in self.pending.values():
+            if request.phase == 'waiting':
+                due = min(due, request.retry_at)
+            elif request.phase in ('register', 'saved', 'confirm') and not request.sent:
+                # Bounded fallback for an enqueue that met a full original
+                # mailbox. Real transport replies still wake the pump early.
+                due = min(due, now + .01)
+        return due
+
     def _prepare(self, request, phase, **extra):
         if request.sequence >= 2**63 - 1:
             raise DataflowError('BUDGET_EXCEEDED', 'Local checkpoint request sequence exhausted')
@@ -73,7 +91,7 @@ class OperatorCheckpointChannel:
         if time.monotonic() >= self.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Local checkpoint control reached its original deadline')
         if not request.sent:
-            if not self.mailbox.begin_request(request.event):
+            if not self.mailbox.begin_request(request.event, wake=self.controller.wake):
                 raise DataflowError('CAPACITY_PENDING', 'Original checkpoint mailbox is full', retryable=True)
             request.sent = True
 
