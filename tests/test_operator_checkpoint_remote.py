@@ -96,11 +96,21 @@ def test_forward_cold_resume_replays_original_results_and_restores_target_tail(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    replay_eoi, delayed = DeliveryExchange.replay_edge_eoi, []
+    def delay_old_eoi(exchange, *args, **kwargs):
+        delayed.extend(replay_eoi(exchange, *args, **kwargs))
+        return iter(())
+    # Selected durable facts, not arrival of a previous-attempt control
+    # message, must make a restored finished consumer complete legally.
+    monkeypatch.setattr(DeliveryExchange, 'replay_edge_eoi', delay_old_eoi)
     with RunContext.resume(reference, execution=execution) as run:
         rows = pipeline().take_all(max_rows=10, max_bytes=1048576)
         with run.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
     assert sorted(row['id'] for row in rows) == list(range(9))
+    if source_finished:
+        assert delayed
     after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
     for head in selected:
         if 'kernel' not in head['state_refs']:

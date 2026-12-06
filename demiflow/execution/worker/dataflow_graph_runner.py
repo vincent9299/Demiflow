@@ -3553,7 +3553,11 @@ class WorkerGraphRunner:
                     raise DataflowError('RESOURCE_INFEASIBLE', 'Transfer descriptor exceeds its bound driver control receiver')
             else:
                 frame = self._encode_transfer_frames(records, validated_raw)
-                ref = self.services.store.put(iter([frame]), max_bytes=len(frame),
+                from contextlib import closing, nullcontext
+                purpose = (closing(self.services.store.scoped(None, bounds=self.bounds, operator_delivery_id=delivery))
+                    if getattr(self, '_operator_units', None) is not None else nullcontext(self.services.store))
+                with purpose as transport_store:
+                    ref = transport_store.put(iter([frame]), max_bytes=len(frame),
                                               media_type=RECORD_FRAMES_MEDIA_TYPE)
                 block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
                                       encoded_bytes, ref, None)

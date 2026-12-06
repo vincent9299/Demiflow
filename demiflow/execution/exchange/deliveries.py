@@ -797,6 +797,12 @@ class DeliveryExchange:
                 entry.release_notified = True
 
     def confirm_release(self, key, producer, *, work_id=None, assignment_epoch=None, producer_partition=None):
+        """Accept actual producer exit and return its original physical payload.
+
+        Only a first, authenticated release returns material for retirement.
+        This proves no durable consumption or checkpoint progress; consumers
+        and producer must already have released their original physical body.
+        """
         entry = self._inflight.get(key)
         if entry is None:
             previous = self._released_peers.get(key)
@@ -814,6 +820,7 @@ class DeliveryExchange:
         if entry.chunk_position is not None:
             self._target_last.pop(('chunk', key), None)
         self._trim_recent()
+        return entry.payload if entry.physical_output else None
 
     def chunk_borrows_released(self, *, domain_id, position):
         """Observe consumer borrow exits for one original memory chunk.

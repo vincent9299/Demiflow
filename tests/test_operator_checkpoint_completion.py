@@ -44,6 +44,7 @@ def test_changed_natural_prefix_cannot_override_durable_unit_receipts(
 @pytest.mark.parametrize('durability', ['ephemeral', 'durable'])
 def test_long_forward_run_keeps_no_legacy_per_delivery_checkpoint_history(
         tmp_path, monkeypatch, operator_store_capability, durability):
+    import time
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     from test_checkpoint_window_sdk import separated
@@ -56,6 +57,20 @@ def test_long_forward_run_keeps_no_legacy_per_delivery_checkpoint_history(
             (runner._checkpoint_input_blocks, runner._checkpoint_output_blocks) for values in table.values()))
         return result
     monkeypatch.setattr(WorkerGraphRunner, '_remember_checkpoint_block', observe)
+    pump, material, sampled = dataflow.DataflowExecution._pump_once, [], [0.0]
+    def observe_material(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        if durability == 'durable' and time.monotonic() - sampled[0] >= .25:
+            sampled[0] = time.monotonic()
+            with owner._action.context.journal._connection() as db:
+                frames, = db.execute('SELECT count(*) FROM runtime_dataflow_objects o '
+                    'JOIN runtime_dataflow_staging s ON s.reservation_id=o.charge_id '
+                    "WHERE json_extract(s.publication,'$.media_type')='application/x-demiflow-record-frames-v1'").fetchone()
+                receipts, = db.execute('SELECT count(*) FROM runtime_dataflow_staging '
+                    'WHERE operator_delivery_id IS NOT NULL').fetchone()
+            material.append((frames, receipts))
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', observe_material)
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
             'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
@@ -65,6 +80,11 @@ def test_long_forward_run_keeps_no_legacy_per_delivery_checkpoint_history(
         assert data.range(41).select_columns(['id']).take_all(max_rows=50, max_bytes=1048576) == [
             {'id': index} for index in range(41)]
     assert len(observations) >= 41 and max(observations) == 0
+    if durability == 'durable':
+        # These bounds allow several collector/compaction pages to lag the
+        # two-row source window. End-of-run cleanup cannot satisfy this check.
+        assert len(material) > 10 and 0 < max(row[0] for row in material) <= 16
+        assert 0 < max(row[1] for row in material) <= 32
 
 
 @pytest.mark.parametrize('consumed', [80, 100, 101])

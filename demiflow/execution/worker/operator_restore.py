@@ -262,6 +262,18 @@ class OperatorWorkReplay:
         # consumed (or restored pending membership for) the selected prefix.
         for edge_id, fact in restore.get('upstream', {}).items():
             self.runner._memory_frontiers.setdefault(edge_id, {})[fact['producer_partition']] = fact['through'] - 1
+            if fact['finished']:
+                self.runner._edge_eoi(edge_id, fact['producer_partition'])
+        # A selected consumer may already be finished before the driver's
+        # replayed EOI reaches its new mailbox. Restore its authenticated
+        # channel fact after the selected input replay has actually ended.
+        # Merely restoring _finished_inputs leaves ChannelSetState empty and
+        # can make natural completion race that redundant control message.
+        incoming = {spec.edge_id for spec in self.owner.executor._input_specs}
+        for runtime in restore['runtimes'].values():
+            for edge_id, producer in runtime['input_eoi']:
+                if edge_id in incoming:
+                    self.runner._edge_eoi(edge_id, producer)
 
     def _entries(self, entries, *, paged):
         if not paged:

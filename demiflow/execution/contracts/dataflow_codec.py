@@ -59,7 +59,7 @@ from .request_shares import (QuotaGrant, ShareWait, RequestIdentity, RequestShar
 WIRE_SCHEMA = "demiflow.runtime_wire.v3"
 from .dataflow import WORK_COMPLETION_SCHEMA_V4, WORK_COMPLETION_SCHEMA_V5
 
-_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 17)})
+_WIRE_VERSIONS = MappingProxyType({f"demiflow.runtime_wire.v{version}": version for version in range(3, 18)})
 RUNTIME_WIRE_SCHEMAS = frozenset(_WIRE_VERSIONS)
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
@@ -915,6 +915,9 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
     if type_name == 'DataflowGraph' and payload.get('schema') == 'demiflow.dataflow_graph.v5':
         return (('schema', ('lit', payload['schema'])), *original[1:],
                 *_V4_FIELDS['DataflowGraph'][1], ('program_loads', ('dtomap', 'ProgramLoadFacts')))
+    if type_name == 'ArtifactCommand' and payload.get('operator_delivery_id') is not None:
+        base = {key: value for key, value in payload.items() if key != 'operator_delivery_id'}
+        return (*_wire_fields(type_name, base, wire_schema=wire_schema), ('operator_delivery_id', _S))
     if type_name == 'ArtifactCommand' and payload.get('operator_candidate_id') is not None:
         base = {key: value for key, value in payload.items() if key != 'operator_candidate_id'}
         return (*_wire_fields(type_name, base, wire_schema=wire_schema), ('operator_candidate_id', _S))
@@ -1175,6 +1178,10 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if (type_name == 'ArtifactCommand' and payload.get('operator_delivery_id') is not None
+            or type_name == 'WorkerEvent' and payload.get('kind') == 'artifact'
+            and (payload.get('payload') or {}).get('operator_delivery_id') is not None):
+        return 'demiflow.runtime_wire.v17'
     if type_name == 'WorkerEvent' and payload.get('kind') == 'artifact_read':
         return 'demiflow.runtime_wire.v16'
     if type_name == 'PhysicalDataflow' and payload.get('operator_checkpoint') is not None:
@@ -1603,6 +1610,13 @@ def _cross_controlreply(p):
 
 def _cross_artifactcommand(p):
     kind = p['kind']
+    if p.get('operator_delivery_id') is not None:
+        _check_sha(p['operator_delivery_id'], 'Artifact operator delivery')
+        if (any(p.get(key) is not None for key in ('operator_candidate_id', 'checkpoint_id',
+                'allocation_scope_id', 'scope_proposal', 'kernel_scope'))
+                or kind not in {'begin_staging', 'prepare_staging', 'grow_staging',
+                                'settle_staging', 'release_staging'}):
+            raise _err('Operator transport requires its original independent staging purpose')
     if p.get('operator_candidate_id') is not None:
         _check_sha(p['operator_candidate_id'], 'Artifact operator candidate')
         if (p.get('checkpoint_id') is not None or p.get('allocation_scope_id') is not None
@@ -3379,7 +3393,7 @@ def _identity_project(value):
                      and field.name in {'physical_compositions','physical_binding','work_satisfaction','work_satisfactions','control_layout','operator_checkpoint'}
                      and getattr(value,field.name) is None)
             and not (isinstance(value, ArtifactCommand) and field.name=='kernel_scope' and value.kernel_scope is None)
-            and not (isinstance(value, ArtifactCommand) and field.name=='operator_candidate_id' and value.operator_candidate_id is None)
+            and not (isinstance(value, ArtifactCommand) and field.name in ('operator_candidate_id', 'operator_delivery_id') and getattr(value, field.name) is None)
             and not (isinstance(value, HostDescriptor) and field.name=='browser_network' and value.browser_network is None)
             and not (isinstance(value, WorkerAssignment) and field.name == "native_limits"
                      and value.native_limits is None)
@@ -3698,7 +3712,7 @@ def _artifact_command_fields(payload, *, work_wire):
     allowed = required | {"ref", "size_bytes"}
     if work_wire:
         required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
-        allowed = allowed | {'kernel_scope', 'operator_candidate_id'}
+        allowed = allowed | {'kernel_scope', 'operator_candidate_id', 'operator_delivery_id'}
     if type(payload) is not dict or not required <= payload.keys() <= allowed:
         raise _err("Artifact command fields are not closed for this work wire")
     fields = dict(operation_id=payload['operation_id'], kind=payload['kind'],
@@ -3706,6 +3720,7 @@ def _artifact_command_fields(payload, *, work_wire):
                   **{name: payload.get(name) for name in _ARTIFACT_SCOPE_FIELDS})
     if payload.get('kernel_scope') is not None:fields['kernel_scope']=payload['kernel_scope']
     if payload.get('operator_candidate_id') is not None:fields['operator_candidate_id']=payload['operator_candidate_id']
+    if payload.get('operator_delivery_id') is not None:fields['operator_delivery_id']=payload['operator_delivery_id']
     _validate_payload(fields, 'ArtifactCommand')
     return fields
 

@@ -748,6 +748,26 @@ class OperatorCheckpointArtifactPort:
         return self._original.artifact(replace(command, operator_candidate_id=self._candidate))
 
 
+class OperatorTransportArtifactPort:
+    """Attribute original staging to one live independent physical delivery.
+
+    The purpose protects even deduplicated bytes until actual transport release
+    or proved original Worker exit. It grants no checkpoint or replay progress.
+    """
+
+    def __init__(self, original, *, delivery_id):
+        self._original, self._delivery = original, delivery_id
+
+    def artifact(self, command):
+        """Preserve one immutable delivery purpose through physical settlement."""
+        from dataclasses import replace
+        if (command.operator_delivery_id not in (None, self._delivery)
+                or command.kind not in {'begin_staging', 'prepare_staging', 'grow_staging',
+                                        'settle_staging', 'release_staging'}):
+            raise DataflowError('FENCED', 'Transport storage changed its original delivery purpose')
+        return self._original.artifact(replace(command, operator_delivery_id=self._delivery))
+
+
 class CheckpointArtifactPort:
     """Attach one immutable cut purpose to existing staging commands only."""
 
@@ -797,6 +817,9 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                   if command.checkpoint_id is not None else None)
     if command.operator_candidate_id is not None:
         checkpoint = dict(action_id=action.action_id, operator_candidate_id=command.operator_candidate_id,
+                          bounds=bounds)
+    if command.operator_delivery_id is not None:
+        checkpoint = dict(action_id=action.action_id, operator_delivery_id=command.operator_delivery_id,
                           bounds=bounds)
     if checkpoint_cut_key is not None:
         if binding is not None or checkpoint is not None:
@@ -890,7 +913,8 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
             store = RunArtifactStore(root=action.context.directory / '.dataflow-store',
                 store_id=ref.store_id, journal=None, bounds=bounds, readonly=True)
             try:
-                if not store.inspect(ref):
+                import time
+                if not store.inspect(ref, deadline=time.monotonic() + bounds.timeout_ms / 1000):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Settlement object is not durable')
             finally:
                 store.close()

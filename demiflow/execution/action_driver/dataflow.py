@@ -2965,7 +2965,13 @@ class DataflowExecution:
             owner = {'work_id': event.work_id, 'assignment_epoch': event.assignment_epoch,
                      'producer_partition': payload['producer_partition']}
             if payload['phase'] == 'producer_released':
-                self._exchange.confirm_release(payload['delivery_id'], endpoint, **owner)
+                released = self._exchange.confirm_release(payload['delivery_id'], endpoint, **owner)
+                if self._operator_checkpoint is not None and released is not None:
+                    from ..contracts.transport import validate_transfer_payload
+                    block = validate_transfer_payload(released)
+                    self._operator_checkpoint.retire_transport_material(block.artifact,
+                        delivery_id=payload['delivery_id'],
+                        origin=(event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch))
             else:
                 self._exchange.acknowledge(payload['delivery_id'], endpoint, **owner,
                     consumed_rows=payload['consumed_rows'], admitted=payload['admitted'], released=payload['released'])

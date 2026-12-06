@@ -187,6 +187,7 @@ def close(execution):
     run.journal.cleanup_exited_worker_closures(run.fence, execution._action.action_id,
         bounds=execution._bounds, deadline=deadline)
     result = execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
+    execution._operator_checkpoint.retire_exited_transports(deadline=deadline)
     while not execution._operator_checkpoint.retire_consumed_outputs(deadline=deadline, limit=16):
         pass  # A finite index page; original deadline bounds the whole drain.
     for work_id, reference in tuple(execution._work_restore_refs.items()):
@@ -213,6 +214,7 @@ def prepare_recovery(execution):
     run.assert_execution_control_ready()
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     ledger.retire_exited_candidates(deadline=deadline)
+    ledger.retire_exited_transports(deadline=deadline)
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
     hold = execution._control_residency.acquire(size, lane='operation')
     if hold is None:

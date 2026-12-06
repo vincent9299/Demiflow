@@ -688,6 +688,21 @@ class OperatorCheckpointJournal:
                     "saved_ref=NULL,closures=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
                     (removed, found[0]))
 
+    def retire_transport_material(self, reference, *, delivery_id, origin):
+        """Retire exact original staging after 11 authenticates both body exits.
+
+        ``origin`` is the original allocation, boot, work and assignment epoch;
+        neither a candidate receipt nor consumption progress authorizes this.
+        Physical GC still checks every root, active writer and actual reader.
+        """
+        from .operator_transport import retire
+        return retire(self, reference, delivery_id=delivery_id, origin=origin)
+
+    def retire_exited_transports(self, *, deadline):
+        """Retire failed delivery writers only after original 07 physical exit."""
+        from .operator_transport import retire_exited
+        return retire_exited(self, deadline=deadline)
+
     def retire_output(self, stream_id, segment_id):
         """Retire a partition stream's segment after its consumer saved all input.
 

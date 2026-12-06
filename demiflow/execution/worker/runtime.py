@@ -947,6 +947,8 @@ class WorkerJournalClient:
                            checkpoint_capture_id=command.checkpoint_capture_id)
             if command.operator_candidate_id is not None:
                 payload['operator_candidate_id'] = command.operator_candidate_id
+            if command.operator_delivery_id is not None:
+                payload['operator_delivery_id'] = command.operator_delivery_id
             if command.kernel_scope is not None:
                 payload['kernel_scope'] = thaw_json(command.kernel_scope)
         value = self._request("artifact", command.operation_id, payload)

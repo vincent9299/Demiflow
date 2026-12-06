@@ -387,7 +387,7 @@ class RunArtifactStore:
             return facts
 
     def scoped(self, allocation_scope_id, *, bounds, scope_proposal=None,
-               checkpoint_id=None, checkpoint_capture_id=None, operator_candidate_id=None):
+               checkpoint_id=None, checkpoint_capture_id=None, operator_candidate_id=None, operator_delivery_id=None):
         """Borrow the original writer for one fixed chunk or registered capture.
 
         This view survives release of its earlier logical-work view, while the
@@ -397,7 +397,8 @@ class RunArtifactStore:
         from copy import copy
         from dataclasses import fields
         from demiflow.execution.contracts.dataflow import Bounds
-        from demiflow.execution.storage.staging import CheckpointArtifactPort, ChunkArtifactPort, OperatorCheckpointArtifactPort
+        from demiflow.execution.storage.staging import (CheckpointArtifactPort, ChunkArtifactPort,
+            OperatorCheckpointArtifactPort, OperatorTransportArtifactPort)
         self._check_writer_open()
         if (type(bounds) is not Bounds or any(getattr(bounds, field.name) > getattr(self._bounds, field.name)
                                               for field in fields(Bounds))):
@@ -407,12 +408,14 @@ class RunArtifactStore:
         ArtifactCommand(identity(['artifact-scope', allocation_scope_id, checkpoint_id, checkpoint_capture_id]),
             'begin_staging', None, self.store_id, 1, allocation_scope_id=allocation_scope_id,
             scope_proposal=scope_proposal, checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id,
-            operator_candidate_id=operator_candidate_id)
-        if operator_candidate_id is not None:
+            operator_candidate_id=operator_candidate_id, operator_delivery_id=operator_delivery_id)
+        if operator_candidate_id is not None or operator_delivery_id is not None:
             if self._allocation_scope_id is not None or isinstance(self._journal, (
-                    CheckpointArtifactPort, OperatorCheckpointArtifactPort)):
+                    CheckpointArtifactPort, OperatorCheckpointArtifactPort, OperatorTransportArtifactPort)):
                 raise DataflowError('FENCED', 'Operator save must borrow its original unscoped work writer')
-            port = OperatorCheckpointArtifactPort(self._journal, candidate_id=operator_candidate_id)
+            port = (OperatorCheckpointArtifactPort(self._journal, candidate_id=operator_candidate_id)
+                    if operator_candidate_id is not None else
+                    OperatorTransportArtifactPort(self._journal, delivery_id=operator_delivery_id))
         elif checkpoint_id is None:
             port = ChunkArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
                                      scope_proposal=scope_proposal)
@@ -603,7 +606,7 @@ class RunArtifactStore:
         return self._reclamation_binding
 
     @contextmanager
-    def _object_access(self, ref, *, object_lease=None, root_lease=None):
+    def _object_access(self, ref, *, object_lease=None, root_lease=None, deadline=None):
         """Borrow a verified content descriptor within the caller's FD window."""
         from .lease import ObjectFileLease, protocol_identity
         path = self._object_path(ref)
@@ -619,8 +622,25 @@ class RunArtifactStore:
         if len(physical or ()) != 5:
             yield None  # v1 retains its original quiescent root protocol.
             return
-        lease = ObjectFileLease(path=path, expected_size=ref.size_bytes,
-                                content_digest=ref.digest, root_lease=root_lease)
+        import math
+        import time
+        if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)):
+            raise DataflowError('INVALID_CONTRACT', 'Object lease needs a finite monotonic deadline')
+        delay = .001
+        while True:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
+            try:
+                lease = ObjectFileLease(path=path, expected_size=ref.size_bytes,
+                                        content_digest=ref.digest, root_lease=root_lease)
+                break
+            except DataflowError as error:
+                if deadline is None or error.code != 'CAPACITY_PENDING' or not error.retryable:
+                    raise
+                # No read/publication has occurred and the failed probe closed
+                # its FD. Only the original finite inspection may wait for GC.
+                time.sleep(min(delay, max(0, deadline - time.monotonic())))
+                delay = min(.01, delay * 2)
         try:
             yield lease
         finally:
@@ -884,7 +904,7 @@ class RunArtifactStore:
     def _inspect(self, ref, *, object_lease=None, root_lease=None, deadline=None):
         path = self._object_path(ref)
         try:
-            with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
+            with self._object_access(ref, object_lease=object_lease, root_lease=root_lease, deadline=deadline) as lease:
                 if path.stat().st_size != ref.size_bytes:
                     raise DataflowError('CORRUPT_ARTIFACT', 'artifact size differs from its reference')
                 if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease, deadline=deadline) != ref.digest:

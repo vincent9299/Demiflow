@@ -3099,6 +3099,7 @@ class ArtifactCommand:
     checkpoint_capture_id: str | None = None
     kernel_scope: Mapping[str, Json] | None = None
     operator_candidate_id: str | None = None
+    operator_delivery_id: str | None = None
 
     def __post_init__(self):
         _sha256(self.operation_id, "ArtifactCommand.operation_id")
@@ -3125,6 +3126,13 @@ class ArtifactCommand:
                     or self.scope_proposal is not None or self.kind not in {
                         'begin_staging', 'prepare_staging', 'grow_staging', 'settle_staging', 'release_staging'}):
                 raise _err('Operator save purpose requires only its original registered candidate')
+        if self.operator_delivery_id is not None:
+            _sha256(self.operator_delivery_id, 'ArtifactCommand.operator_delivery_id')
+            if (any(value is not None for value in (self.operator_candidate_id, self.checkpoint_id,
+                    self.allocation_scope_id, self.scope_proposal, self.kernel_scope))
+                    or self.kind not in {'begin_staging', 'prepare_staging', 'grow_staging',
+                                         'settle_staging', 'release_staging'}):
+                raise _err('Operator transport requires its original independent staging purpose')
         if self.kernel_scope is not None:
             from .kernel_spill import freeze_kernel_spill_scope
             from .bounded_values import limits
