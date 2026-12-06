@@ -46,7 +46,8 @@ def _limited_candidate(graph, physical, *, workers, hosts, source_domains, repli
             checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes,
             publication_reservation=PublicationReservation(graph, stages, physical.bounds,
                 declared=physical.residency.control_reserved_bytes,
-                checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes))
+                checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes,
+                operator_workspace_bytes=(physical.operator_checkpoint or {}).get('driver_workspace_bytes', 0)))
         if storage is not None:
             residency = replace(residency, required_spill_bytes=residency.required_spill_bytes + storage)
         from .dataflow_place import _seal_whole_replica_targets

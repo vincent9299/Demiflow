@@ -4,6 +4,12 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+def operator_checkpoint_stage_memory(units):
+    """Read 09's sum of live unit owners and its one physical Saver peak."""
+    from demiflow.execution.worker.operator_budget import operator_stage_memory
+    return operator_stage_memory(units)
+
+
 def closed_range_record_bounds(snapshot, *, bounds, policy):
     """Compose the original source payload and Worker Record/codec proofs."""
     from dataclasses import replace

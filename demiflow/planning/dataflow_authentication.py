@@ -22,6 +22,8 @@ def validate_physical_identity(graph, physical):
             'Physical graph identity differs from the original declaration')
     require(compute_physical_digest(physical) == physical.plan_id,
             'plan_id does not match the canonical physical projection')
+    from .operator_checkpoints import validate_operator_checkpoint_topology
+    validate_operator_checkpoint_topology(graph, physical)
     nodes = {node.occurrence_id: node for node in graph.nodes}
     require(len(nodes) == len(graph.nodes), 'Duplicate original graph occurrence')
     require(len(graph.nodes) + len(graph.jobs) <= physical.bounds.max_nodes

@@ -1424,9 +1424,7 @@ class DataflowExecution:
         self._services.journal_service.bind_bounds(self._bounds)
         self._check_stop()
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-        publication_reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-            declared=physical.residency.control_reserved_bytes,
-            checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+        publication_reservation = PublicationReservation.from_physical(graph, physical)
         if any(node.kernel.configuration.get('target_kind') == 'datasink'
                and 'completion_barrier' in node.kernel.configuration for node in graph.nodes):
             # The original target instance spans start, publication and ACK.

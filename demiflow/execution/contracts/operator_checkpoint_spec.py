@@ -1,0 +1,77 @@
+"""Closed compiler proof for independently saved logical operator units.
+
+The proof describes finite workspace inside existing grants. It does not
+activate the protocol, construct an owner or authorize a candidate.
+"""
+from .dataflow_errors import DataflowError
+from .local_boundary import _Budget, _fields, _freeze, _id, _uint
+
+SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
+UNIT_LIMITS = (
+    'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
+    'progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
+    'image_bytes', 'image_workspace_bytes', 'capture_bytes', 'save_bytes',
+)
+
+
+def freeze_operator_checkpoint_spec(value, *, stages, bounds):
+    """Detach a complete unit inventory and check its workspace arithmetic.
+
+    One physical Saver shares the largest capture/save peak. Live progress,
+    output windows and candidate metadata coexist across every admitted unit;
+    these are summed rather than divided among operators. Stage residency is
+    checked by 04 against the original business and physical-instance costs.
+    """
+    budget = _Budget(bounds)
+    value = budget.copy(value)
+    _fields(value, ('schema', 'units', 'stages', 'driver_workspace_bytes'))
+    if value['schema'] != SCHEMA:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown operator checkpoint specification')
+    _uint(value['driver_workspace_bytes'], positive=True)
+    if value['driver_workspace_bytes'] > bounds.max_resident_bytes:
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification exceeds original resident capacity')
+    owners = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
+    if type(value['units']) is not dict or set(value['units']) != set(owners):
+        raise DataflowError('FENCED', 'Operator checkpoint inventory differs from the physical occurrences')
+    expected = {}
+    for occurrence, unit in value['units'].items():
+        _id(occurrence)
+        _fields(unit, ('stage_id', 'scope_kind', 'state_adapter', 'inputs', 'outputs', 'limits'))
+        if unit['stage_id'] != owners[occurrence]:
+            raise DataflowError('FENCED', 'Operator checkpoint unit changed its original stage')
+        if (unit['scope_kind'] not in ('source', 'partition', 'chunk')
+                or unit['state_adapter'] not in ('source', 'kernel', 'terminal')):
+            raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint unit has no supported state owner')
+        for name in ('inputs', 'outputs'):
+            edges = budget.items(unit[name])
+            for edge in edges:
+                _id(edge)
+            if edges != sorted(set(edges)):
+                raise DataflowError('INVALID_CONTRACT', 'Operator logical edges must be sorted and unique')
+        limits = unit['limits']
+        _fields(limits, UNIT_LIMITS)
+        for name, count in limits.items():
+            _uint(count)
+            maximum = bounds.max_resident_bytes if name.endswith('_bytes') else bounds.max_pending_events
+            if count > maximum:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit exceeds its original finite envelope')
+        if (limits['image_bytes'] > bounds.max_state_bytes or not limits['output_rows']
+                or limits['capture_bytes'] < limits['image_bytes'] + limits['output_bytes']
+                or limits['snapshot_metadata_bytes'] < 4096 or limits['spool_metadata_bytes'] < 4096):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits simultaneous capture or metadata')
+        if ((unit['state_adapter'] == 'kernel') != bool(limits['image_bytes'])
+                or bool(limits['image_bytes']) != bool(limits['image_workspace_bytes'])
+                or unit['state_adapter'] == 'source' and any(limits[name] for name in
+                    ('input_streams', 'input_ranges', 'pending_inputs'))):
+            raise DataflowError('INVALID_CONTRACT', 'Operator state and input limits differ from their original adapter')
+        stage = expected.setdefault(unit['stage_id'], dict(resident_bytes=0, capture_bytes=0, save_bytes=0))
+        stage['resident_bytes'] += (limits['progress_bytes'] + limits['output_bytes']
+            + limits['snapshot_metadata_bytes'] + limits['spool_metadata_bytes'])
+        stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
+        stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
+    if type(value['stages']) is not dict or value['stages'] != expected:
+        raise DataflowError('FENCED', 'Operator checkpoint stage peaks differ from their original unit owners')
+    for peak in expected.values():
+        if sum(peak.values()) > bounds.max_resident_bytes:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Simultaneous operator owners exceed original resident capacity')
+    return _freeze(value)

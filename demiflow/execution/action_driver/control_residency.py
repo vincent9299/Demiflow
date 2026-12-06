@@ -57,9 +57,7 @@ def verify_replay_programs(action, graph, physical, sealed, *, store, bounds, de
     """
     from ..scheduler.dataflow_publication_budget import PublicationReservation
     from ..seal.plan import verify_action_programs
-    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    reservation = PublicationReservation.from_physical(graph, physical)
     budget = bind_control_budget(action.context, physical=physical,
         actual_execution=action.context.execution, reservation=reservation, hosts=hosts)
     metadata = owned_control_memory((graph, physical, sealed), maximum=bounds.max_resident_bytes)

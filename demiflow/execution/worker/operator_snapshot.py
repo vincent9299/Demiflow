@@ -130,8 +130,11 @@ class OperatorSnapshot:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Chunk source requires its original state adapter')
         if (unit.slot.current is not None or unit.slot.on_confirm is not None
                 or unit.outputs.workspace is not workspace
-                or any(type(size) is not int or not 0 < size <= bounds.max_resident_bytes
-                       for size in (metadata_bytes, image_bytes, image_workspace))
+                or type(metadata_bytes) is not int or not 4096 <= metadata_bytes <= bounds.max_resident_bytes
+                or any(type(size) is not int or not 0 <= size <= bounds.max_resident_bytes
+                       for size in (image_bytes, image_workspace))
+                or (unit.kernel is not None and (not image_bytes or not image_workspace))
+                or (source is not None and (image_bytes or image_workspace))
                 or metadata_bytes < 4096
                 or (unit.slot.unit['scope_kind'] == 'source') != (source is not None)
                 or (unit.kernel is None) != (source is not None)):

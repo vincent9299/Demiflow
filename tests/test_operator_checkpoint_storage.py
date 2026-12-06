@@ -36,8 +36,9 @@ class WireLoopback:
 
 
 @contextmanager
-def worker_store(tmp_path, *, kind='transform'):
-    with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+def worker_store(tmp_path, *, kind='transform', dataset=None):
+    dataset = data.range(3).map(pure, concurrency=1, node_concurrency=1) if dataset is None else dataset
+    with prepared(tmp_path, dataset) as (execution, _):
         ledger, members = participants(execution)
         candidate, work = members[kind]
         service = execution._services.journal_service

@@ -538,6 +538,4 @@ def validate_chunk_candidate(graph, physical):
     if physical.residency.checkpoint_workspace_bytes != overhead.memory.additional_bytes:
         raise DataflowError('INVALID_CONTRACT', 'Sealed chunk lacks its domain capture workspace')
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
-    PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    PublicationReservation.from_physical(graph, physical)

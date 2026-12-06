@@ -1,0 +1,104 @@
+"""Original unit inventories, finite coexistence and explicit sealed wire identity."""
+from copy import deepcopy
+from dataclasses import replace
+import json
+
+import pytest
+
+from demiflow import data
+from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, decode_wire, encode_wire
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
+from demiflow.execution.worker.operator_budget import operator_unit_memory, operator_stage_memory
+from demiflow.planning.operator_checkpoints import bind_operator_checkpoint_spec, validate_operator_checkpoint_topology
+from test_checkpoint_plan_storage import prepared, pure
+from test_runtime_v3_x import make_bounds
+
+
+def limits(bounds, *, image=4096, output_streams=1, source=False):
+    return operator_unit_memory(bounds=bounds, input_streams=0 if source else 1,
+        input_ranges=0 if source else 8, pending_inputs=0 if source else 2,
+        output_streams=output_streams, output_rows=4, output_ranges=8, output_segments=4,
+        row_bytes=16384, row_codec_bytes=65536, image_bytes=image,
+        image_workspace_bytes=4 * image)
+
+
+def specification(execution):
+    physical, graph = execution._physical, execution._graph
+    units, stages = {}, {}
+    for stage in physical.stages:
+        for occurrence in stage.occurrences:
+            node = next(node for node in graph.nodes if node.occurrence_id == occurrence)
+            units[occurrence] = dict(stage_id=stage.stage_id,
+                scope_kind='source' if node.kind == 'source' else 'partition',
+                state_adapter=node.kind if node.kind in ('source', 'terminal') else 'kernel',
+                inputs=sorted(edge.edge_id for edge in graph.edges if edge.consumer == occurrence),
+                outputs=sorted(edge.edge_id for edge in graph.edges if edge.producer == occurrence),
+                limits=limits(physical.bounds, image=0 if node.kind in ('source', 'terminal') else 4096,
+                              source=node.kind == 'source'))
+        stages[stage.stage_id] = operator_stage_memory([units[occ]['limits'] for occ in stage.occurrences])
+    return dict(schema=SCHEMA, units=units, stages=stages, driver_workspace_bytes=1 << 20)
+
+
+def test_independent_units_keep_full_state_and_sum_all_live_owners():
+    bounds = replace(make_bounds(), max_resident_bytes=128 << 20, max_state_bytes=16 << 20)
+    small, large = limits(bounds), limits(bounds, image=8 << 20)
+    stage = operator_stage_memory([small, large])
+    assert large['image_bytes'] == 8 << 20
+    assert stage['capture_bytes'] == large['capture_bytes']
+    assert stage['save_bytes'] >= large['image_workspace_bytes']
+    assert stage['resident_bytes'] == sum(value[name] for value in (small, large)
+        for name in ('progress_bytes', 'output_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes'))
+    with pytest.raises(DataflowError, match='original format limits'):
+        limits(replace(bounds, max_resident_bytes=1 << 20), image=512 << 10)
+
+
+def test_specification_is_versioned_and_topology_cannot_drop_internal_edges(tmp_path):
+    with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        original = execution._physical
+        assert original.operator_checkpoint is None
+        assert decode_wire(encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds),
+            type_name='PhysicalDataflow', bounds=original.bounds) == original
+        spec = specification(execution)
+        candidate = replace(original, operator_checkpoint=spec)
+        candidate = replace(candidate, plan_id=compute_physical_digest(candidate))
+        assert candidate.plan_id != original.plan_id
+        validate_operator_checkpoint_topology(execution._graph, candidate)
+        raw = encode_wire(candidate, type_name='PhysicalDataflow', bounds=original.bounds)
+        assert json.loads(raw)['schema'] == 'demiflow.runtime_wire.v15'
+        assert decode_wire(raw, type_name='PhysicalDataflow', bounds=original.bounds) == candidate
+        changed = json.loads(raw)
+        changed['schema'] = 'demiflow.runtime_wire.v14'
+        with pytest.raises(DataflowError, match='unsupported wire schema'):
+            decode_wire(json.dumps(changed).encode(), type_name='PhysicalDataflow', bounds=original.bounds)
+        changed = deepcopy(spec)
+        source = next(node.occurrence_id for node in execution._graph.nodes if node.kind == 'source')
+        changed['units'][source]['outputs'] = []
+        with pytest.raises(DataflowError, match='logical edge'):
+            validate_operator_checkpoint_topology(execution._graph, replace(candidate, operator_checkpoint=changed))
+        changed = deepcopy(spec)
+        changed['stages'][original.stages[0].stage_id]['resident_bytes'] -= 1
+        with pytest.raises(DataflowError, match='stage peaks'):
+            replace(candidate, operator_checkpoint=changed)
+        # Binding cannot create a verification grant or spend the same business
+        # bytes twice. Original default preparation has not admitted this mode.
+        with pytest.raises(DataflowError, match='business windows|driver workspace'):
+            bind_operator_checkpoint_spec(execution._graph, original,
+                unit_limits={occ: value['limits'] for occ, value in spec['units'].items()},
+                driver_workspace_bytes=original.control_layout['operation_bytes'] + 1)
+
+
+def test_verification_shares_serial_operation_peak_without_borrowing_control_or_workers():
+    from types import SimpleNamespace
+    from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
+    from demiflow.execution.scheduler.driver_control import control_base_capacity
+    bounds = make_bounds()
+    graph = SimpleNamespace(nodes=(SimpleNamespace(kernel=SimpleNamespace(
+        configuration={'driver_workspace_bytes': 128 << 10})),))
+    old = PublicationReservation(graph, (), bounds)
+    new = PublicationReservation(graph, (), bounds, operator_workspace_bytes=512 << 10)
+    assert old.operation_bytes == 128 << 10 and new.operation_bytes == 512 << 10
+    assert new.base == control_base_capacity(bounds) + (512 << 10)
+    assert new.maximum == old.maximum + (384 << 10)
+    with pytest.raises(DataflowError, match='composition'):
+        PublicationReservation(graph, (), bounds, declared=old.maximum, operator_workspace_bytes=512 << 10)

@@ -1205,8 +1205,15 @@ class PhysicalDataflow:
     native_call_schema: str | None = None
     physical_compositions: Mapping[str, Json] | None = None
     control_layout: Mapping[str, Json] | None = None
+    operator_checkpoint: Mapping[str, Json] | None = None
 
     def __post_init__(self):
+        if self.operator_checkpoint is not None:
+            if self.schema != 'demiflow.physical_dataflow.v9':
+                raise _err('Operator checkpoints require the current physical proof format')
+            from .operator_checkpoint_spec import freeze_operator_checkpoint_spec
+            object.__setattr__(self, 'operator_checkpoint', freeze_operator_checkpoint_spec(
+                self.operator_checkpoint, stages=self.stages, bounds=self.bounds))
         if self.schema=='demiflow.physical_dataflow.v9':
             from .control_layout import freeze_control_layout
             object.__setattr__(self,'control_layout',freeze_control_layout(self.control_layout,bounds=self.bounds))

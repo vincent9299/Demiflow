@@ -66,7 +66,7 @@ def saved_value(candidate, *, inputs=(), outputs=(), cursor=None, states=None):
         state_refs={} if states is None else states, source_cursor=cursor, completion=None)
 
 
-def output(execution, candidate, positions):
+def output(execution, candidate, positions, *, payload=lambda position: {'original': position}):
     ledger_unit = candidate['unit']
     edge = next(edge for edge in execution._graph.edges if edge.producer == ledger_unit['occurrence_id'])
     target = next(s for s in execution._physical.stages if edge.consumer in s.occurrences).partitions[0]
@@ -74,7 +74,7 @@ def output(execution, candidate, positions):
     bounds, store = execution._bounds, execution._store
     unit_id = operator_unit_id(ledger_unit, bounds=bounds)
     forest = SegmentForest(store, bounds)
-    raw = b''.join(encode_frame(make_record(position, {'original': position}, bounds), bounds) for position in positions)
+    raw = b''.join(encode_frame(make_record(position, payload(position), bounds), bounds) for position in positions)
     leaf = store.put(iter((raw,)), max_bytes=len(raw), media_type=RECORD_FRAMES_MEDIA_TYPE)
     forest.append(leaf, rows=len(positions))
     record_ref = forest.seal()

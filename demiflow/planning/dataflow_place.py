@@ -1091,9 +1091,7 @@ def completion_control_layout(graph, physical, *, execution=None, hosts=()):
     from demiflow.execution.compiler_support.capabilities import driver_control_retained_bound
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
     sealed = getattr(physical, 'control_layout', None)
-    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    reservation = PublicationReservation.from_physical(graph, physical)
     if execution is None:
         if sealed is None:
             raise _error('INVALID_CONTRACT', 'Completion planning requires the original ExecutionConfig')
@@ -1234,6 +1232,9 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         validate_physical_identity(graph, physical)
         return
     _validate_execution_terminals(graph)
+    from .operator_checkpoints import validate_operator_checkpoint_topology, validate_operator_checkpoint_resources
+    validate_operator_checkpoint_topology(graph, physical)
+    validate_operator_checkpoint_resources(graph, physical)
     if physical.schema not in ("demiflow.physical_dataflow.v9", "demiflow.physical_dataflow.v8", "demiflow.physical_dataflow.v7", "demiflow.physical_dataflow.v6", "demiflow.physical_dataflow.v5",
                               "demiflow.physical_dataflow.v4" if graph.jobs else "demiflow.physical_dataflow.v3"):
         raise _error("INVALID_CONTRACT", "unexpected physical schema")
@@ -1477,7 +1478,8 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
         reservation = PublicationReservation(graph, physical.stages, physical.bounds,
             declared=physical.residency.control_reserved_bytes,
-            checkpoint_workspace_bytes=checkpoint_workspace)
+            checkpoint_workspace_bytes=checkpoint_workspace,
+            operator_workspace_bytes=(physical.operator_checkpoint or {}).get('driver_workspace_bytes', 0))
     source_widths = _source_widths(physical.stages, physical.sources)
     chunk_occurrences = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
     chunk_stages = {stage.stage_id for stage in physical.stages

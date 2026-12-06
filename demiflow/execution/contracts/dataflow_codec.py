@@ -920,6 +920,9 @@ def _wire_fields(type_name, payload, *, wire_schema=None, _history=False):
         return (*_wire_fields(type_name, base, wire_schema=wire_schema), ('operator_candidate_id', _S))
     if type_name=='ArtifactCommand' and payload.get('kernel_scope') is not None:
         return (*original,('kernel_scope',_JM))
+    if type_name == 'PhysicalDataflow' and payload.get('operator_checkpoint') is not None:
+        base = {key: value for key, value in payload.items() if key != 'operator_checkpoint'}
+        return (*_wire_fields(type_name, base, wire_schema=wire_schema), ('operator_checkpoint', _JM))
     if type_name=='PhysicalDataflow' and payload.get('schema')=='demiflow.physical_dataflow.v9':
         base={k:v for k,v in payload.items() if k!='control_layout'}
         base['schema']='demiflow.physical_dataflow.v8'
@@ -1169,6 +1172,8 @@ def _check_runtime_value_budget(payload, type_name, bounds):
 
 
 def _frame_schema(type_name, payload):
+    if type_name == 'PhysicalDataflow' and payload.get('operator_checkpoint') is not None:
+        return 'demiflow.runtime_wire.v15'
     if type_name == 'WorkerEvent' and payload.get('kind') == 'operator_checkpoint':
         return 'demiflow.runtime_wire.v15'
     if (type_name == 'ArtifactCommand' and payload.get('operator_candidate_id') is not None
@@ -1746,6 +1751,14 @@ def _cross_graph(p):
 
 
 def _cross_physical(p):
+    if p.get('operator_checkpoint') is not None:
+        if p.get('schema') != 'demiflow.physical_dataflow.v9':
+            raise _err('Operator checkpoints require the current physical proof format')
+        from types import SimpleNamespace
+        from .operator_checkpoint_spec import freeze_operator_checkpoint_spec
+        freeze_operator_checkpoint_spec(p['operator_checkpoint'],
+            stages=tuple(SimpleNamespace(**stage) for stage in p['stages']),
+            bounds=_construct_payload(p['bounds'], 'Bounds'))
     if p.get('schema')=='demiflow.physical_dataflow.v9':
         from .control_layout import freeze_control_layout
         freeze_control_layout(p['control_layout'],bounds=_construct_payload(p['bounds'],'Bounds'))
@@ -2743,7 +2756,8 @@ class _Projection:
                 raise _err('native row views require an explicit buffer layout or record document')
         # Only field-selection facts are read. Never copy an unbounded __dict__.
         shape = vars(value)
-        if ((type_name == 'PhysicalDataflow' and (value.physical_compositions is not None or value.control_layout is not None))
+        if ((type_name == 'PhysicalDataflow' and (value.physical_compositions is not None or value.control_layout is not None
+                                               or value.operator_checkpoint is not None))
                 or (type_name == 'WorkerAssignment' and value.physical_binding is not None)
                 or (type_name == 'WorkCompletion' and (value.work_satisfaction is not None or value.work_satisfactions is not None))
                 or (type_name == 'ArtifactCommand' and value.kernel_scope is not None)
@@ -3354,7 +3368,7 @@ def _identity_project(value):
             and not (isinstance(value, (PhysicalDataflow, WorkerAssignment)) and field.name == 'native_call_schema'
                      and value.native_call_schema is None)
             and not (isinstance(value, (PhysicalDataflow, WorkerAssignment, WorkCompletion))
-                     and field.name in {'physical_compositions','physical_binding','work_satisfaction','work_satisfactions','control_layout'}
+                     and field.name in {'physical_compositions','physical_binding','work_satisfaction','work_satisfactions','control_layout','operator_checkpoint'}
                      and getattr(value,field.name) is None)
             and not (isinstance(value, ArtifactCommand) and field.name=='kernel_scope' and value.kernel_scope is None)
             and not (isinstance(value, ArtifactCommand) and field.name=='operator_candidate_id' and value.operator_candidate_id is None)
@@ -3441,7 +3455,7 @@ def compute_physical_digest(physical: PhysicalDataflow) -> str:
         for field in dataclasses.fields(physical)
         if field.name != "plan_id" and (physical.jobs or field.name not in {"jobs", "value_edges"})
         and not (field.name == 'checkpoint_storage_bytes' and physical.checkpoint_storage_bytes is None)
-        and not (field.name in {'native_call_schema','physical_compositions','control_layout'} and getattr(physical,field.name) is None)
+        and not (field.name in {'native_call_schema','physical_compositions','control_layout','operator_checkpoint'} and getattr(physical,field.name) is None)
     }
     return _canonical_sha(["dataflow-physical-v4" if physical.jobs else "dataflow-physical-v3", projection])
 

@@ -57,7 +57,7 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
                 finished=False, closed_inputs=[], closed_outputs=[], emitted_eoi=[], finished_ports=[],
                 input_eoi=[], input_drained=[])
         saver = OperatorSnapshot(unit, store=original, workspace=workspace, runtime=runtime,
-            metadata_bytes=256 << 10, image_bytes=1 << 16, image_workspace=1 << 20, source=reader)
+            metadata_bytes=256 << 10, image_bytes=0, image_workspace=0, source=reader)
         controls.add(slot)
         try:
             previous = None
@@ -143,3 +143,92 @@ def test_completion_capture_detaches_evidence_before_background_persistence():
     value['evidence_refs'].clear()
     assert captured['reason'] == 'input_exhausted'
     assert captured['evidence_refs'][0]['digest'] == digest
+
+
+def test_sealed_kernel_snapshot_restores_original_input_membership_and_output_counter(tmp_path):
+    from demiflow import data
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from test_module_09_kernel_work_binding import bound_services
+    from test_operator_checkpoint_journal import participants, output, cursor, saved_value
+    with worker_store(tmp_path, dataset=data.range(3).select_columns(['id'])) as (
+            execution, ledger, candidate, work, client, _, wire):
+        bounds = execution._bounds
+        original = execution._store.with_journal(client)
+        _, members = participants(execution)
+        source, _ = members['source']
+        upstream, port, _, _ = output(execution, source, [0], payload=lambda position: {'id': position})
+        key, _, _ = persist(execution, ledger, saved_value(source, outputs=[upstream], cursor=cursor(source, 1)))
+        assert ledger.confirm(key)
+        ledger.finish(key)
+        record, ordinal = next(iter(OperatorReplay(upstream['segments'][0], stream=upstream['stream'],
+            represented=[], store=original, bounds=bounds)))
+        node = next(node for node in execution._graph.nodes if node.occurrence_id == candidate['unit']['occurrence_id'])
+        svc = bound_services(store=original, bounds=bounds)
+        svc.work, svc.assignment_epoch = work, 1
+        svc.assignment = client._root._grant_assignment
+        controls = None
+        def register(value):
+            ledger.register(value, work=work)
+            controls.registered(value)
+        controls, workspace, wake, received = controller(size=16 << 20, bounds=bounds, register=register)
+        kernel = OperatorKernel(node.kernel, services=svc, partition_id=work.partition_id)
+        slot = OperatorCheckpointSlot(candidate['unit'], bounds=bounds, origin=candidate['origin'],
+            capture=lambda _: None, persist=lambda *a, **kw: None, close_capture=lambda _: None,
+            safe=lambda: True, capture_bytes=2 << 20)
+        progress = OperatorInputProgress(slot.unit, bounds=bounds, max_streams=1, max_ranges=8,
+            max_pending=1, admit=lambda size: workspace.hold_queue(size) or (_ for _ in ()).throw(AssertionError('budget')))
+        outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=bounds, memory_bytes=1 << 20,
+            max_rows=4, frame_call=lambda function, *a, **kw: function(*a, **kw), workspace=workspace)
+        unit = OperatorUnitBinding(slot=slot, inputs=progress, outputs=outputs, kernel=kernel)
+        edge = next(edge for edge in execution._graph.edges if edge.producer == node.occurrence_id)
+        stream = dict(producer_unit_id=slot.unit_id, edge_id=edge.edge_id, output_port=edge.output_port,
+            target_partition=ledger.stages[edge.consumer].partitions[0], route_epoch=0)
+        def runtime():
+            return dict(schema=SCHEMA, output_positions=outputs.next_positions,
+                metrics=dict(rows_input=1, rows_output=1), finished=False, closed_inputs=[],
+                closed_outputs=[], emitted_eoi=[], finished_ports=[], input_eoi=[], input_drained=[])
+        saver = OperatorSnapshot(unit, store=original, workspace=workspace, runtime=runtime,
+            metadata_bytes=256 << 10, image_bytes=1 << 20, image_workspace=4 << 20)
+        controls.add(slot)
+        restored = None
+        try:
+            kernel.start()
+            with slot.mutation():
+                admission = progress.begin(upstream['stream'], port, ordinal)
+                emitted = list(kernel.push(port, record, input_token=admission.token))
+                assert len(emitted) == 1
+                outputs.append(emitted[0], streams=[stream])
+                progress.absorbed(admission)
+            assert not controls.schedule()
+            assert controls.schedule()
+            receive(controls, wake)
+            saved_candidate, reference = received[-1]
+            value = validate_saved_operator_manifest(reference, store=original, bounds=bounds)
+            assert value['inputs'][0]['completed'] == ((0, 1),)
+            key, _, _ = persist(execution, ledger, value)
+            assert ledger.confirm(key)
+            ledger.finish(key)
+            controls.confirm(saved_candidate)
+            kernel.close()
+            restored = OperatorKernel(node.kernel, services=svc, partition_id=work.partition_id)
+            restored.bind_operator_inputs()
+            image = ArtifactRef(**value['state_refs']['kernel'])
+            restored._bind_operator_restore(image, unit=slot.unit, manifest=value)
+            restored.restore(image)
+            restored.start()
+            from demiflow.execution.contracts import state_codec
+            image = state_codec.loads(restored.snapshot(), max_bytes=bounds.max_state_bytes)
+            assert image['output_cursor'] == 1
+            assert restored.pending_input_tokens() == ()
+            assert list(OperatorReplay(value['outputs'][0]['segments'][0], stream=stream,
+                represented=[], store=original, bounds=bounds)) == [(emitted[0], 0)]
+        finally:
+            controls.stop(deadline=controls.deadline)
+            if restored is not None:
+                restored.close()
+            kernel.close()
+            saver.close()
+            outputs.close()
+            workspace.release_queue(progress.reserved_bytes)
+            original.close()
+            assert workspace.query() == workspace.limit

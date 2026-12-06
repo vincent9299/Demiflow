@@ -75,7 +75,8 @@ class PublicationReservation:
     stages may use that space only while no publication stage is resident.
     The scheduler retains those stages until its original physical-exit proof.
     """
-    def __init__(self, graph, stages, bounds, *, declared=None, checkpoint_workspace_bytes=None):
+    def __init__(self, graph, stages, bounds, *, declared=None, checkpoint_workspace_bytes=None,
+                 operator_workspace_bytes=0):
         # None denotes the legacy format, never evidence of a new zero grant.
         # The physical-plan owner rejects ambiguous old chunk plans before
         # invoking this graph-only projection. Pure compilation has no H yet.
@@ -99,7 +100,11 @@ class PublicationReservation:
         self.scoped = bool(self.bytes) and all(phased(n.kernel.configuration) for n in terminals)
         occurrences = {n.occurrence_id for n in terminals}
         self.stages = frozenset(s.stage_id for s in stages if occurrences.intersection(s.occurrences))
-        self.operation_bytes = driver_workspace_bytes(graph)
+        if type(operator_workspace_bytes) is not int or not 0 <= operator_workspace_bytes < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Operator verification requires finite serial workspace bytes')
+        # Both borrowers use the original exclusive operation lane. Business,
+        # retained heads and publication S still coexist with this one peak.
+        self.operation_bytes = max(driver_workspace_bytes(graph), operator_workspace_bytes)
         base = control_base_capacity(bounds, operation_bytes=self.operation_bytes)
         if declared is not None and self.bytes:
             # The selected layout seals its driver grant inside control_reserved_bytes.
@@ -113,6 +118,14 @@ class PublicationReservation:
         if self.maximum != base + self.bytes + checkpoint:
             raise DataflowError('INVALID_CONTRACT', 'Control reservation differs from its sealed C/O/S/H composition')
         self.base = base
+
+    @classmethod
+    def from_physical(cls, graph, physical):
+        """Interpret every operation owner from the same original sealed plan."""
+        return cls(graph, physical.stages, physical.bounds,
+            declared=physical.residency.control_reserved_bytes,
+            checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes,
+            operator_workspace_bytes=(getattr(physical, 'operator_checkpoint', None) or {}).get('driver_workspace_bytes', 0))
 
     def reserved(self, active, *, publishing=False):
         return self.base + (self.checkpoint_workspace_bytes or 0) + (self.bytes if publishing or not self.scoped

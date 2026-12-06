@@ -160,9 +160,7 @@ def seal_physical_compositions(graph, physical, *, hosts, source_domains):
         max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'), source_domains=source_domains,
         chunk_policies=physical.chunk_policies, source_snapshots=physical.sources,
         checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes,
-        publication_reservation=PublicationReservation(graph, physical.stages, physical.bounds,
-            declared=physical.residency.control_reserved_bytes,
-            checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes))
+        publication_reservation=PublicationReservation.from_physical(graph, physical))
     if checked.simultaneous_groups != physical.residency.simultaneous_groups:
         raise DataflowError('INVALID_CONTRACT', 'Composition changed original progress cohorts')
     compositions = {value['composition_id']: value for value in singles}
@@ -177,9 +175,7 @@ def seal_physical_compositions(graph, physical, *, hosts, source_domains):
         try:
             value = composition_for_stages(graph, selected, bounds=physical.bounds, constants_ref=physical.constants_ref)
             profile = ResourceProfile(**thaw_json(value['required_profile']))
-            reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-                declared=physical.residency.control_reserved_bytes,
-                checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+            reservation = PublicationReservation.from_physical(graph, physical)
             reserved = max(reservation.reserved(left), reservation.reserved(right))
             if (profile.requests['memory_bytes'] + reserved
                     + physical.residency.checkpoint_workspace_bytes > physical.bounds.max_resident_bytes):
@@ -235,9 +231,7 @@ def validate_physical_compositions(graph, physical):
     members = {occ for chunk in physical.chunk_policies.values() for occ in chunk.occurrences}
     chunk_stages = {stage.stage_id for stage in physical.stages if members.intersection(stage.occurrences)}
     source_widths = _source_widths(physical.stages, physical.sources)
-    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    reservation = PublicationReservation.from_physical(graph, physical)
     for ids in physical.residency.simultaneous_groups:
         group = tuple(stages[key] for key in ids)
         memory = sum(singles[stage.stage_id]['required_profile']['requests']['memory_bytes']

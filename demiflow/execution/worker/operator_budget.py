@@ -1,0 +1,84 @@
+"""Passive finite windows for one logical unit and the original shared Saver.
+
+All inputs are declarations from the format/source/kernel owners. This module
+does not inspect a live operator, divide its state grant among neighbors, or
+create memory accounts. Unknown image/cursor formats remain unsupported.
+"""
+from ..contracts.completion_bounds import control_value_format_bound
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import operator_input_progress_bound
+
+
+def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
+                         output_streams, output_rows, output_ranges, output_segments,
+                         row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
+                         cursor_bytes=0, cursor_nodes=0):
+    """Compose complete declared limits, preserving each image's full size.
+
+    Input progress uses 16's existing six-copy proof. A stream descriptor has
+    at most eight identifiers/integers and bounded range arrays; a segment has
+    its original five-field ArtifactRef, ID, coverage and selection. The output
+    range/segment ceilings apply to all streams combined, including fan-out.
+    Native parents are charged by ``row_bytes`` without alias discounts.
+
+    The result is an additional Worker window beside its business owners.
+    The caller supplies state and cursor proofs, not observed sample sizes.
+    """
+    counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
+              output_ranges, output_segments, cursor_nodes)
+    sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes)
+    if (any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
+            or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
+            or not output_rows or not row_bytes or not row_codec_bytes
+            or image_bytes > bounds.max_state_bytes
+            or bool(cursor_bytes) != bool(cursor_nodes)
+            or bool(image_bytes) != bool(image_workspace_bytes)):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator window requires complete original format limits')
+    if (input_streams + 2 * input_ranges + 2 * pending_inputs + output_streams
+            + 5 * output_ranges + output_segments + 1 > bounds.max_pending_events):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator manifest ranges exceed the original combined envelope')
+    progress = operator_input_progress_bound(streams=input_streams, ranges=input_ranges,
+        pending=pending_inputs, bounds=bounds)
+
+    def control(encoded, nodes):
+        proof = control_value_format_bound(encoded_bytes=encoded, nodes=nodes)
+        if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
+                or proof.peak_bytes > bounds.max_resident_bytes):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Operator metadata has no complete original workspace')
+        return proof
+
+    # Each range is two int63 endpoints (<=43 encoded bytes). At most two
+    # range arrays per retained output/segment are live while merging. The
+    # extra incoming delta and its proposed merged copy coexist with old data.
+    coverage = control(4096 + 4096 * output_streams + 128 * output_ranges,
+                       32 + 32 * output_streams + 6 * output_ranges)
+    spool = control(coverage.encoded_bytes + 4096 * output_segments,
+                    32 + 32 * output_streams + 6 * output_ranges + 32 * output_segments)
+    metadata = control(8192 + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes,
+        128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
+        + 32 * output_segments + cursor_nodes)
+    snapshot = 4096 + 2 * coverage.peak_bytes
+    spool_bytes = 4096 + 2 * spool.peak_bytes
+    # Fixed output route dictionaries coexist with per-row route selections.
+    output = 4096 + output_rows * (row_bytes + 256 + 96 * output_streams) + 4096 * output_streams
+    capture = 4096 + output + image_bytes + metadata.peak_bytes
+    save = 4096 + row_codec_bytes + metadata.peak_bytes
+    result = dict(input_streams=input_streams, input_ranges=input_ranges, pending_inputs=pending_inputs,
+        output_streams=output_streams, output_rows=output_rows, output_ranges=output_ranges,
+        output_segments=output_segments, progress_bytes=progress.peak_bytes,
+        output_bytes=output, snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
+        image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
+        capture_bytes=capture, save_bytes=save)
+    if any(value > bounds.max_resident_bytes for key, value in result.items() if key.endswith('_bytes')):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Operator capture and save exceed the original resident ceiling')
+    return result
+
+
+def operator_stage_memory(units):
+    """Sum simultaneous local owners and share only the one physical Saver."""
+    if type(units) not in (tuple, list) or len(units) > 65536:
+        raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
+    return dict(resident_bytes=sum(value['progress_bytes'] + value['output_bytes']
+        + value['snapshot_metadata_bytes'] + value['spool_metadata_bytes'] for value in units),
+        capture_bytes=max((value['capture_bytes'] for value in units), default=0),
+        save_bytes=max((max(value['save_bytes'], value['image_workspace_bytes']) for value in units), default=0))
