@@ -58,14 +58,19 @@ class RequestBudgetDeclaration:
     ``declaration_digest`` binds the original passive declaration. Components
     are immutable names and nonnegative cumulative ceilings, including the run
     request ceiling. Retry statuses/count bound trusted adapter requests; this
-    value neither judges responses nor grants an HTTP send.
+    value neither judges responses nor grants an HTTP send. A forbidden replay
+    retains its original request identity in the same quota reservation; a new
+    invocation cannot infer a known result from that spent reservation.
     """
     declaration_digest: str
     components: Mapping[str, int]
     retry_statuses: tuple[int, ...] = ()
     max_attempts: int = 1
+    replay_forbidden: bool = False
 
     def __post_init__(self):
+        if type(self.replay_forbidden) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Request replay policy must be a sealed boolean')
         if (type(self.declaration_digest) is not str or len(self.declaration_digest) != 64
                 or any(c not in '0123456789abcdef' for c in self.declaration_digest)):
             raise DataflowError('INVALID_CONTRACT', 'Request declaration needs a SHA-256 identity')
@@ -87,4 +92,5 @@ class RequestBudgetDeclaration:
     def fingerprint(self):
         """Return the canonical identity of all admitted fields and ceilings."""
         return identity({'declaration': self.declaration_digest, 'components': dict(self.components),
-                         'retry_statuses': list(self.retry_statuses), 'max_attempts': self.max_attempts})
+                         'retry_statuses': list(self.retry_statuses), 'max_attempts': self.max_attempts,
+                         **({'replay_forbidden': True} if self.replay_forbidden else {})})

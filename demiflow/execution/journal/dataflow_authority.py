@@ -502,7 +502,8 @@ class DriverJournalService:
                     raise DataflowError('BUDGET_EXCEEDED', 'Request conversion exceeded its admitted workspace')
             try:
                 document({node: [dict(declaration=item.declaration_digest, components=dict(item.components),
-                    retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts) for item in variants]
+                    retry_statuses=list(item.retry_statuses), max_attempts=item.max_attempts,
+                    replay_forbidden=item.replay_forbidden) for item in variants]
                     for node, variants in bound.items()}, self._bounds.max_control_bytes)
             except BaseException:
                 if hold is not None:

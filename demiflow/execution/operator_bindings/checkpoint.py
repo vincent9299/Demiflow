@@ -29,7 +29,7 @@ def pending_image_declaration(declaration, spec):
 
     A proved shape does not make mutable state safe while a call is active.
     That additional property is recorded separately and checked on the live
-    semantic owner at the actual common capture boundary.
+    semantic owner at its actual capture boundary.
     """
     from demiflow.data.plan import CallableSpec
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
@@ -38,13 +38,20 @@ def pending_image_declaration(declaration, spec):
         return None
     if declaration.target is PromptFactory:
         operation, settings = declaration.constructor_args
-        if settings.get('environment') is not None:
-            return None
+        environment = settings.get('environment')
+        if environment is not None:
+            from demiflow.environment import OperatorEnvironment
+            if (spec.kind != 'agent' or type(environment) is not OperatorEnvironment
+                    or environment.runtime != 'demiflow' or spec.state != 'none'):
+                return None
         if any(key in (operation.options or {}) for key in
                ('sqlite_journal', 'offline_store', 'offline_dir', 'codex_exec', 'codex_agent', 'cli')):
             return None
         members = 1
-        snapshot_pending = spec.state == 'none' and settings.get('when') is None
+        # Agent tool/session owners drain before capture. A bounded row image
+        # does not make their live external calls safe to snapshot or replay.
+        snapshot_pending = (environment is None and spec.state == 'none'
+                            and settings.get('when') is None)
     elif declaration.target is EmbeddingFactory:
         members = spec.configuration.get('max_batch')
         snapshot_pending = spec.state == 'none'

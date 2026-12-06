@@ -40,6 +40,7 @@ from demiflow.execution.outputs import dataflow_handles as _materialized_declara
 from demiflow.lance import model as _write_declarations
 from demiflow.operators.request_client import RequestClient as _RequestClient
 from demiflow.operators import admission as _admission_declarations
+from demiflow import environment as _environment_declarations
 
 PROFILE = 'demiflow.program.recipe.cpython311.64.arrow25.v2'
 LIVE_PROFILE = 'demiflow.program.live.cpython311.64.arrow25.v2'

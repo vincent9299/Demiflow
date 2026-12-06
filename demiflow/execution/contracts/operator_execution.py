@@ -59,6 +59,14 @@ def validate_execution_contract(spec):
             raise _invalid('business wait lacks its finite input or external invocation boundary')
     pending = contract.get('pending_image')
     if pending is not None:
+        # Agent's existing unknown-effect policy still governs original tool
+        # and model retries. This declaration only bounds a drained row image;
+        # it never authorizes capture of live calls or unknown-effect replay.
+        drained_agent = (isinstance(pending, Mapping) and spec.kind == 'agent'
+            and spec.state == 'none' and spec.effect == 'unknown_replay_forbidden'
+            and contract['state_ownership'] == 'none' and contract['instance_scope'] != 'shared_owner'
+            and pending.get('snapshot_pending') is False
+            and pending.get('input_rows') == pending.get('output_rows') == 1)
         if (not isinstance(pending, Mapping)
                 or set(pending) != {'input_rows', 'output_rows', 'concurrent_calls', 'material_refs', 'snapshot_pending'}
                 or any(type(pending[name]) is not int or not 1 <= pending[name] <= 65536
@@ -69,7 +77,8 @@ def validate_execution_contract(spec):
                 or contract['batch_membership'] == 'fixed' and pending['input_rows'] != spec.configuration.get('max_batch')
                 or pending['output_rows'] != pending['input_rows']
                 or type(pending['snapshot_pending']) is not bool
-                or spec.state == 'nonrecoverable' or spec.effect not in {'pure', 'replayable_external'}
+                or spec.state == 'nonrecoverable'
+                or spec.effect not in {'pure', 'replayable_external'} and not drained_agent
                 or pending['snapshot_pending'] and (spec.state != 'none'
                     or contract['state_ownership'] != 'none' or contract['instance_scope'] == 'shared_owner')
                 or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'):

@@ -60,7 +60,7 @@ def operator_scalar_layout(spec):
         return True
     pending = pending_image_capability(spec)
     return (pending is not None and (
-        spec.kind == 'prompt' and pending['input_rows'] == pending['output_rows'] == 1
+        spec.kind in ('prompt', 'agent') and pending['input_rows'] == pending['output_rows'] == 1
         or spec.kind == 'embedding' and pending['input_rows'] == pending['output_rows']))
 
 
@@ -210,4 +210,9 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         return None
     if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:
         return None
-    return OperatorImageMemory(encoded, workspace, members)
+    # Live input membership is bounded independently of the captured body.
+    # Non-snapshotable calls still need exact tokens until they really exit
+    # or are retained in an authenticated final demand-stop head.
+    fact = pending_image_capability(spec)
+    pending_inputs = members if fact is None else fact['input_rows'] * (fact['concurrent_calls'] + 1)
+    return OperatorImageMemory(encoded, workspace, pending_inputs)

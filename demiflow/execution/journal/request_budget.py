@@ -78,6 +78,20 @@ def reserve(service, command, *, event, lease):
             current = service._worker_binding(event.allocation_id, db=db)
             if current != binding:
                 raise DataflowError('FENCED', 'Request work changed before its budget transaction')
+            if declaration.replay_forbidden:
+                # The original request key includes the logical row occurrence.
+                # Keep this intent in the existing quota rows, with no result
+                # log or additional RPC. The same authenticated RPC can retry;
+                # a new invocation/owner cannot reuse an uncertain permission.
+                reservation = identity(['nonreplayable-request-budget-v1', event.run_id,
+                    command.action_id, command.node_id, command.request_key,
+                    0 if command.operation == 'reserve' else command.options['expected_attempt']])
+                previous = db.execute('SELECT request_binding FROM runtime_reservations '
+                    'WHERE reservation_id=? LIMIT 1', (reservation,)).fetchone()
+                expected = identity({'request_binding': identity(owner), 'charges': dict(charges)})
+                if previous is not None and previous[0] != expected:
+                    raise DataflowError('UNKNOWN_EFFECT',
+                        'Original nonreplayable request was admitted without a confirmed operator result')
             service._journal.reserve_budgets_in_transaction(db, reservation, dict(charges),
                                                           request_binding=identity(owner))
     return NativeJournalReply(command.operation_id, True, None)

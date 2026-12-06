@@ -38,8 +38,9 @@ def declaration_budgets(declaration):
 def request_workspace_bound(nodes):
     """Prove conversion residency from existing sealed values before copying.
 
-    The target DTO has four fields: a 64-hex digest, at most four component
-    names (78 chars) with int63 ceilings, HTTP status tuple, and small count.
+    The target DTO has five fields: a 64-hex digest, at most four component
+    names (78 chars) with int63 ceilings, HTTP status tuple, small count and
+    replay boolean.
     Constants use the original control_memory object/container bounds. Source
     thaw, canonical encoding and the target/validation/index copies coexist.
     """
@@ -56,7 +57,8 @@ def request_workspace_bound(nodes):
             components = 2 + (value['route'] is not None) + bool(value['image'])
             retry = value['http_error_retry']
             statuses = len(retry['statuses']) if retry else 0
-            target_bytes += 2056 + components * (128 + 256 + 4 * 78 + 272) + statuses * (128 + 260)
+            target_bytes += (2056 + 128 + 256 + 4 * len('replay_forbidden') + 260
+                + components * (128 + 256 + 4 * 78 + 272) + statuses * (128 + 260))
     # Scope identifier <=256 chars; revision int63; original outer tuple.
     return 3 * source_bytes + 3 * (640 + 1280 + 272 + target_bytes) if count else 0
 
@@ -64,6 +66,7 @@ def request_workspace_bound(nodes):
 def bind_request_budgets(nodes, *, action_id, limits, bind):
     from demiflow.execution.contracts.dataflow import thaw_record_value
     from demiflow.execution.contracts.dataflow_codec import image_request_budget
+    from .checkpoint import pending_image_capability
 
     ceiling = limits['max_requests']
     declarations = {}
@@ -72,6 +75,12 @@ def bind_request_budgets(nodes, *, action_id, limits, bind):
         if variants is None:
             continue
         variants = thaw_record_value(variants)
+        pending = pending_image_capability(node.kernel)
+        # This sealed drained-image declaration first introduced the stable
+        # Agent quota intent. Historical plans without it retain their original
+        # request protocol; opaque old quota rows cannot prove this new intent.
+        replay_forbidden = (node.kernel.effect == 'unknown_replay_forbidden'
+            and pending is not None and not pending['snapshot_pending'])
         values = []
         for spec in variants:
             semantic = (node.occurrence_id if spec['route'] is None else
@@ -86,7 +95,8 @@ def bind_request_budgets(nodes, *, action_id, limits, bind):
             retry = spec['http_error_retry']
             values.append(RequestBudgetDeclaration(identity(['native-request-declaration-v1',
                 node.occurrence_id, spec]), components,
-                tuple(retry['statuses']) if retry else (), retry['max_retries'] + 1 if retry else 1))
+                tuple(retry['statuses']) if retry else (), retry['max_retries'] + 1 if retry else 1,
+                replay_forbidden=replay_forbidden))
         declarations[node.occurrence_id] = tuple(values)
     if declarations:
         bind(declarations)

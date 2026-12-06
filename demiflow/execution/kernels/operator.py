@@ -106,10 +106,13 @@ def _pending_image_template(spec):
     image = _fixed_batch_image_template()
     count = fact['concurrent_calls']
     image['call_slots'] = list(range(count))
+    captured_calls = count if fact['snapshot_pending'] or spec.state != 'none' else 0
     image['inflight_calls'] = [dict(slot=slot, scope='f' * 64, ordinal=2**63 - 1, emitted=2**63 - 1,
-                                  input=()) for slot in range(count)]
+                                  input=()) for slot in range(captured_calls)]
     image['batch_remaining_ms'] = 2**63 - 1
-    return image, fact['input_rows'] * (count + 1)
+    # A drained state-free owner still records all free slots and a partial
+    # batch. Its active calls are never part of a legal captured image.
+    return image, fact['input_rows'] * (captured_calls + 1)
 
 
 def kernel_image_bound(spec: KernelSpec, *, bounds, buffered_record_bytes=None) -> int:

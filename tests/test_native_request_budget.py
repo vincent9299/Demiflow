@@ -18,21 +18,21 @@ from demiflow.execution.pipeline.run_context import RunContext
 from test_release_work_authority import _bound_worker
 
 
-def _declarations(service):
+def _declarations(service, *, replay_forbidden=False):
     ceiling = service._action.context.limits['max_requests']
     primary = RequestBudgetDeclaration(identity('sealed request capability'),
-        {'requests': ceiling, 'requests-node': 8}, (500, 503), 3)
+        {'requests': ceiling, 'requests-node': 8}, (500, 503), 3, replay_forbidden=replay_forbidden)
     other = RequestBudgetDeclaration(identity('other sealed alternative'), {'requests': ceiling})
-    service.bind_request_budget_declarations({'occurrence': (primary, other)}, scope_id='scope-1', plan_revision=0)
+    service.bind_request_budget_declarations({identity('occurrence'): (primary, other)}, scope_id='scope-1', plan_revision=0)
     service._bounds = replace(service._bounds, max_pending_events=1)
 
 
 def _command(service, reservation='actual-call-1', *, key=None, operation='reserve', options=None, components=None):
     action = service._action.action_id
     key = key or identity('original request')
-    ceilings = components or service._request_budget_declarations['occurrence'][0].components
-    return NativeJournalCommand(budget_operation_id(action, 'occurrence', key, operation, reservation),
-        operation, action, 'occurrence', key, None, None,
+    ceilings = components or service._request_budget_declarations[identity('occurrence')][0].components
+    return NativeJournalCommand(budget_operation_id(action, identity('occurrence'), key, operation, reservation),
+        operation, action, identity('occurrence'), key, None, None,
         (reservation, {name: (1, value) for name, value in ceilings.items()}), options or {})
 
 
@@ -78,14 +78,15 @@ def test_same_actual_reservation_cannot_change_its_identity_or_complete_componen
         elif change == 'ceiling':
             command = _command(service, components={'requests': service._action.context.limits['max_requests'], 'requests-node': 9})
         elif change == 'declaration':
-            old = service._request_budget_declarations['occurrence']
-            service._request_budget_declarations['occurrence'] = (replace(old[0], declaration_digest=identity('changed seal')), old[1])
+            old = service._request_budget_declarations[identity('occurrence')]
+            service._request_budget_declarations[identity('occurrence')] = (replace(old[0], declaration_digest=identity('changed seal')), old[1])
         else:
             from demiflow.execution.worker.runtime import WorkerJournalClient
             other = replace(lease, allocation_id='other-allocation', boot_id='other-boot')
-            service.register_worker(other, ('occurrence',), work=work, assignment_epoch=4)
+            service.register_worker(other, (identity('occurrence'),), work=work, assignment_epoch=4)
             root = WorkerJournalClient(transport=client._root._transport, lease=other,
-                bounds=service._bounds, action_id=service._action.action_id)
+                bounds=client._root._bounds, action_id=service._action.action_id,
+                assignment=replace(client._root._grant_assignment, lease=other))
             root._grant_doc = dict(client._root._grant_doc)
             client = root.bind_work(work, assignment_epoch=4)
         with pytest.raises((DataflowError, RecoveryContractError)):
@@ -144,7 +145,7 @@ def test_explicit_zero_component_refuses_before_charging_any_other_component(tmp
     def configure(service):
         declaration = RequestBudgetDeclaration(identity('zero node budget'),
             {'requests': service._action.context.limits['max_requests'], 'requests-node': 0})
-        service.bind_request_budget_declarations({'occurrence': (declaration,)}, scope_id='scope-1', plan_revision=0)
+        service.bind_request_budget_declarations({identity('occurrence'): (declaration,)}, scope_id='scope-1', plan_revision=0)
     with _bound_worker(tmp_path, configure=configure) as (_, service, _, _, client, _):
         with pytest.raises((DataflowError, ExecutionBudgetExceeded), match='requests-node'):
             client.native_request(_command(service))
@@ -335,3 +336,23 @@ def test_failed_declaration_conversion_returns_only_its_actual_workspace(tmp_pat
         assert not service._request_budget_declarations
     with _bound_worker(tmp_path, configure=configure):
         pass
+
+
+def test_nonreplayable_request_reuses_only_the_original_rpc_without_new_charge(tmp_path):
+    from functools import partial
+    with _bound_worker(tmp_path, configure=partial(_declarations, replay_forbidden=True)) as (_, service, _, _, client, _):
+        original = _command(service)
+        assert client.native_request(original).value is True
+        before = _rows(service._journal)
+        service._native_reserve_replies.clear()
+        service._native_reserve_owners.clear()
+        assert client.native_request(original).value is True
+        assert _rows(service._journal) == before
+        with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+            client.native_request(_command(service, reservation='another-call'))
+        assert _rows(service._journal) == before
+        # A distinct original row occurrence remains distinct despite any
+        # equal business value. Its already scoped request key is different.
+        assert client.native_request(_command(service, reservation='next-row',
+            key=identity('another original occurrence'))).value is True
+        assert service._journal.budget_consumed('requests') == 2

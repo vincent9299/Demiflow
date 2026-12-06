@@ -48,6 +48,16 @@ class OperatorUnitBinding:
         that candidate exhausts its segment descriptors.
         """
         if not self.safe():
+            spool = self.slot.output_saver
+            task = self.slot.current
+            if (self.kernel is not None and self.kernel.pending_calls
+                    and not self.kernel.can_snapshot_pending
+                    and (self.outputs.rows or spool is not None and spool.outputs
+                         or task is not None and task.state in ('output_saving', 'output_saved'))):
+                # Drain this owner's existing calls before adding another.
+                # Include already spooled results: their memory buffer may
+                # already be empty. Poll/cleanup and other units still run.
+                return False
             return True
         if self.outputs.needs_save:
             return False

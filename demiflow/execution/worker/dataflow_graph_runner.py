@@ -4690,6 +4690,39 @@ class WorkerGraphRunner:
         for _ in self._push_steps(occ, port, record):
             pass
 
+    def _drain_operator_calls(self, occ, kernel, unit, owner, frame):
+        # This input has not been admitted. Its original graph frame can also
+        # own the ordinary poll iterator while earlier invocations retire.
+        # Starting a second graph/queue here would lose the existing handoff.
+        with unit.slot.lock:
+            unit.begin_activity(frame)
+        frame.results = kernel.poll(allow_batch=False)
+        ended = False
+        try:
+            while not ended:
+                previous = self._enter_node(occ)
+                try:
+                    with unit.slot.lock:
+                        before = kernel.checkpoint_poll_progress
+                        with unit.slot.mutation(changed=lambda: kernel.checkpoint_poll_progress != before):
+                            try:
+                                frame.output = next(frame.results)
+                            except StopIteration:
+                                ended = True
+                finally:
+                    self._leave_node(previous)
+                if not ended:
+                    yield from self._route_output_steps(occ, frame.output, owner)
+                    frame.output = None
+                    yield 1
+        finally:
+            frame.results.close()
+            frame.results = frame.output = None
+            with unit.slot.lock:
+                unit.finish_activity(frame, completed=ended)
+            if ended and not unit.slot.failed and unit.slot.dirty and unit.slot._wake is not None:
+                unit.slot._wake()
+
     def _push_node_steps(self, occ, port, record, owner, *, frame=None, input_position=None):
         if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
             if frame is not None:
@@ -4704,11 +4737,17 @@ class WorkerGraphRunner:
             if not isinstance(input_position, tuple) or len(input_position) != 2:
                 raise DataflowError('FENCED', 'Operator input requires its original stream and position')
             while admission is None:
+                if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
+                    frame.close()
+                    owner.frames.remove(frame)
+                    return
                 with unit.slot.lock:
                     if unit.ready_for_input():
                         with unit.slot.mutation():
                             admission = unit.inputs.begin(input_position[0], port, input_position[1])
                 if admission is None:
+                    if kernel is not None and kernel.pending_calls and not kernel.can_snapshot_pending:
+                        yield from self._drain_operator_calls(occ, kernel, unit, owner, frame)
                     self._checkpoint_wait_notification()
                     yield 0
         self._note_input(occ, 1)

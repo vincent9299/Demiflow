@@ -146,7 +146,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         outgoing += sum(max(len(operator_route_targets(exchange, partition)) for partition in stage.partitions)
             for exchange in exchanges if any(edge.edge_id == exchange.edge_id and edge.producer == occurrence
                 and edge.consumer not in stage.occurrences for edge in graph.edges))
-        segments = output_segments * outgoing
+        from ..operator_bindings.checkpoint import pending_image_capability
+        invocation = pending_image_capability(node.kernel)
+        windows = output_segments
+        if invocation is not None and not invocation['snapshot_pending']:
+            # These calls must physically drain before this unit can capture.
+            # Every already admitted result can require its own byte-limited
+            # segment. Reserve that original concurrency before execution;
+            # fresh inputs stop once any completed output awaits capture.
+            windows = max(windows, invocation['concurrent_calls'] * invocation['output_rows'] + 1)
+        segments = windows * outgoing
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         finite_outputs = sum(exchange.mode == 'finite_sealed' and exchange.edge_id in
             {edge.edge_id for edge in graph.edges if edge.producer == occurrence} for exchange in exchanges)
