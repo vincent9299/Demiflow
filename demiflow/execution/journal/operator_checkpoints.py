@@ -759,15 +759,96 @@ class OperatorCheckpointJournal:
         expected = identity(['operator-recovery-pin-v1', self.fence, owner, document(asdict(reference)).decode()])
         if operation_id != expected:
             _fail('recovery pin operation changed its original owner or root')
-        with self.journal._execution_read(self.fence) as db:
+        release = identity(['operator-recovery-release-v1', operation_id])
+        with self.journal.execution_guard(self.fence) as db:
             self._selection(db, owner)
             row = db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
+            if row == ('registering',):
+                # 13's synchronous retain returned and its selection is still
+                # exclusively held. Retire partial membership through the same
+                # paged owner ledger; this cannot create a complete pin.
+                db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
+                           'WHERE operation_id=?', (release, operation_id))
+                row = ('releasing',)
         if row is None:
             return
-        if row not in (('complete',), ('released',)):
+        if row not in (('complete',), ('released',), ('releasing',)):
             _fail('recovery material registration still requires settlement', 'UNKNOWN_EFFECT')
         self.journal.release_artifact_closure(self.fence, reference, owner=owner,
-            operation_id=identity(['operator-recovery-release-v1', operation_id]))
+            operation_id=release)
+
+    def retire_previous_selection(self, *, deadline):
+        """Retire a fenced-out Driver's selection after original run isolation."""
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            owner, old_fence = db.execute('SELECT recovery_owner,recovery_fence '
+                'FROM runtime_operator_checkpoint_plans WHERE action_id=?', (self.action_id,)).fetchone()
+        if owner is None or old_fence == self.fence:
+            return
+        self._retire_restore_owner(owner, deadline=deadline)
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL,recovery_fence=NULL '
+                'WHERE action_id=? AND recovery_owner=? AND recovery_fence=?', (self.action_id, owner, old_fence))
+
+    def restore_carriers(self, *, deadline):
+        """Page typed dispatch roots; only 13 can authenticate their saved bytes."""
+        import time
+        after = ''
+        while True:
+            if time.monotonic() >= deadline:
+                _fail('restore carrier page exceeded its deadline', 'DEADLINE_EXCEEDED')
+            with self.journal._execution_read(self.fence) as db:
+                self._check(db)
+                row = db.execute('SELECT operation_id,owner,CASE WHEN length(CAST(root_document AS BLOB))<=? '
+                    'THEN root_document END FROM runtime_artifact_closures '
+                    "WHERE operation_id>? AND status!='released' AND "
+                    "json_extract(root_document,'$.media_type')='application/vnd.demiflow.operator_work_restore.v1' "
+                    'ORDER BY operation_id LIMIT 1', (min(8192, self.bounds.max_control_bytes), after)).fetchone()
+            if row is None:
+                return
+            after = row[0]
+            if row[2] is None:
+                _fail('restore carrier root exceeds its original reference bound', 'CORRUPT_ARTIFACT')
+            yield row[1], ArtifactRef(**json.loads(row[2]))
+
+    def retire_previous_restore(self, value, *, reference, owner, deadline):
+        """Release only an authenticated prior attempt's original dispatch owner."""
+        from ..contracts.operator_restore import decode_operator_restore, MEDIA
+        value = decode_operator_restore(value, bounds=self.bounds)
+        if (value['run_id'] != self.run['run_id'] or value['action_id'] != self.action_id
+                or value['plan_id'] != self.physical.plan_id or value['plan_revision'] != self.physical.plan_revision
+                or reference.media_type != MEDIA or reference.digest != identity(thaw_json(value))
+                or owner != identity(['operator-work-restore-v1', value['run_id'], value['action_id'],
+                                     value['attempt'], value['work_id']])):
+            _fail('prior dispatch root changed its original identity')
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            attempt, current = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+            if value['fence'] == current or value['attempt'] >= attempt:
+                _fail('current dispatch is not an abandoned original owner')
+        self._retire_restore_owner(owner, deadline=deadline)
+
+    def _retire_restore_owner(self, owner, *, deadline):
+        import time
+        while True:
+            if time.monotonic() >= deadline:
+                _fail('original restore owner retirement expired', 'DEADLINE_EXCEEDED')
+            with self.journal.execution_guard(self.fence) as db:
+                self._check(db)
+                row = db.execute('SELECT operation_id,CASE WHEN length(CAST(root_document AS BLOB))<=? '
+                    'THEN root_document END,release_operation_id '
+                    "FROM runtime_artifact_closures WHERE owner=? AND status!='released' ORDER BY operation_id LIMIT 1",
+                    (min(8192, self.bounds.max_control_bytes), owner)).fetchone()
+                if row is None:
+                    return
+                if row[1] is None:
+                    _fail('original restore root exceeds its reference bound', 'CORRUPT_ARTIFACT')
+                operation = row[2] or identity(['operator-abandoned-restore-v1', owner, row[0]])
+                db.execute("UPDATE runtime_artifact_closures SET status='releasing',release_operation_id=? "
+                           'WHERE operation_id=?', (operation, row[0]))
+            self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(row[1])),
+                                                 owner=owner, operation_id=operation)
 
 
 def roots(journal, *, max_document_bytes):
@@ -796,3 +877,41 @@ def roots(journal, *, max_document_bytes):
                 _fail('local GC root exceeds its original metadata budget', 'CORRUPT_ARTIFACT')
             value = json.loads(row[-1])
             yield dict(role='material', reference=value if column == 'head_ref' else value['material'])
+
+
+def confirmed_closures(journal, action_id, *, fence, bounds, deadline):
+    """Page only actual confirmed head/output custody for the source gate.
+
+    Candidate saves, selection pins and arbitrary artifact owners do not
+    qualify. The original sealed protocol and each exact complete closure are
+    authenticated before its small identity is exposed to 13.
+    """
+    import time
+    with journal._connection() as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoint_plans'").fetchone()
+        if not exists or not db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                       (action_id,)).fetchone():
+            return
+    ledger = OperatorCheckpointJournal(journal, fence, action_id)
+    after = ''
+    while True:
+        if time.monotonic() >= deadline:
+            _fail('confirmed custody page exceeded its deadline', 'DEADLINE_EXCEEDED')
+        with journal._connection() as db:
+            ledger._check(db, unfinished=False)
+            row = db.execute(
+                'SELECT c.operation_id,c.owner,CASE WHEN length(CAST(c.root_document AS BLOB))<=? '
+                'THEN c.root_document END,c.status,c.closure_state '
+                'FROM runtime_artifact_closures c WHERE c.operation_id>? AND c.operation_id IN ('
+                'SELECT head_closure FROM runtime_operator_checkpoints WHERE action_id=? AND head IS NOT NULL '
+                'UNION SELECT closure_id FROM runtime_operator_segments WHERE action_id=?) '
+                'ORDER BY c.operation_id LIMIT 1', (min(bounds.max_control_bytes, 8192), after, action_id, action_id)).fetchone()
+            if row is None:
+                return
+            from .artifact_closures import complete
+            if row[3:] != ('complete', 'live') or not complete(db, row[0]):
+                _fail('confirmed unit lost its actual original material closure', 'CORRUPT_ARTIFACT')
+            if row[2] is None:
+                _fail('confirmed closure root exceeds its original reference bound', 'CORRUPT_ARTIFACT')
+        after = row[0]
+        yield dict(operation_id=row[0], owner=row[1], reference=json.loads(row[2]))

@@ -6,6 +6,88 @@ from demiflow.execution.pipeline.run_context import RunContext
 import pytest
 
 
+def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(tmp_path, monkeypatch):
+    import json
+    from pathlib import Path
+    from demiflow.execution.action_driver import dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    audit = str(tmp_path / 'paid-calls.jsonl')
+    def paid(row):
+        import json
+        import uuid
+        result = dict(id=row['id'], answer=uuid.uuid4().hex)
+        with open(audit, 'a') as stream:
+            stream.write(json.dumps(result) + '\n')
+        return result
+    original, confirmed = dataflow.DataflowExecution._pump_once, []
+    def interrupt(execution, **kwargs):
+        result = original(execution, **kwargs)
+        with execution._action.context.journal._connection() as db:
+            heads = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
+                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL").fetchall()
+        if heads:
+            confirmed.extend(json.loads(head)['inputs'][0]['completed'] for head, in heads)
+            raise RuntimeError('interrupt after paid result confirmation')
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='interrupt after paid result confirmation'):
+        with RunContext.start(tmp_path / 'run', limits={
+                'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+                'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'timeout_s': 60,
+                'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+            reference = run.ref
+            data.range(12).map(paid, concurrency=1, node_concurrency=1).take_all(max_rows=100, max_bytes=1048576)
+    assert len(confirmed) == 1
+    before = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    with RunContext.resume(reference, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+        rows = data.range(12).map(paid, concurrency=1, node_concurrency=1).take_all(max_rows=100, max_bytes=1048576)
+    after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
+    assert sorted(row['id'] for row in rows) == list(range(12))
+    for start, end in confirmed[0]:
+        for index in range(start, end):
+            original_result, = [row for row in before if row['id'] == index]
+            assert [row for row in after if row['id'] == index] == [original_result]
+            assert [row for row in rows if row['id'] == index] == [original_result]
+
+
+def test_partial_business_batch_restores_exact_members_before_final_tail(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver import dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    def batch(rows):
+        return [{'members': [row['id'] for row in rows]}]
+    def pipeline():
+        return data.range(11).map_batches(batch, batch_size=3, batch_format='rows')
+    original, saved = dataflow.DataflowExecution._pump_once, []
+    def interrupt(execution, **kwargs):
+        result = original(execution, **kwargs)
+        with execution._action.context.journal._connection() as db:
+            pending = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
+                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND json_extract(head,'$.inputs[0].pending[0][1]')>0 LIMIT 1").fetchone()
+        if pending:
+            saved.append(pending[0])
+            raise RuntimeError('interrupt with saved partial business batch')
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='interrupt with saved partial business batch'):
+        with RunContext.start(tmp_path / 'run', limits={
+                'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+                'max_row_bytes': 4096, 'max_batch_bytes': 16384, 'max_output_rows': 4, 'timeout_s': 60,
+                'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+            reference = run.ref
+            pipeline().take_all(max_rows=20, max_bytes=1048576)
+    assert len(saved) == 1
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    with RunContext.resume(reference, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+        assert pipeline().take_all(max_rows=20, max_bytes=1048576) == [
+            {'members': [0, 1, 2]}, {'members': [3, 4, 5]}, {'members': [6, 7, 8]}, {'members': [9, 10]}]
+
+
 @pytest.mark.parametrize('worker_mode,count', [('thread', 0), ('thread', 3), ('process', 19)])
 def test_original_worker_runs_and_publishes_without_a_global_cut(tmp_path, monkeypatch, worker_mode, count):
     from demiflow.execution.action_driver import dataflow
@@ -35,7 +117,36 @@ def test_original_worker_runs_and_publishes_without_a_global_cut(tmp_path, monke
         assert len(run.journal.execution_commits('action-1')) == 1
 
 
-def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(tmp_path, monkeypatch):
+@pytest.mark.parametrize('point', ['after_intent', 'after_prepared', 'after_sink_commit_before_receipt'])
+def test_final_target_reconciliation_does_not_restart_independent_units(tmp_path, monkeypatch, point):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint import commit
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    def fail(name, commit_id):
+        if name == point:
+            raise RuntimeError('interrupt original target publication')
+    with monkeypatch.context() as fault:
+        fault.setattr(commit, 'fault_point', fail)
+        with pytest.raises(RuntimeError, match='interrupt original target publication'):
+            with RunContext.start(tmp_path / 'run', limits={
+                    'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+                    'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'timeout_s': 60},
+                    execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+                reference = run.ref
+                data.range(3).select_columns(['id']).take_all(max_rows=10, max_bytes=1048576)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Final target recovery started new computation')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_launch_phase', forbidden)
+    with RunContext.resume(reference, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+        assert data.range(3).select_columns(['id']).take_all(max_rows=10, max_bytes=1048576) == [
+            {'id': index} for index in range(3)]
+        facts = run.journal.execution_commits('action-1')
+        assert len(facts) == 1 and facts[0]['status'] == 'acked'
+
+
+@pytest.mark.parametrize('worker_mode,interruption', [('thread', 'source'), ('process', 'terminal')])
+def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(tmp_path, monkeypatch, worker_mode, interruption):
     from demiflow.execution.action_driver import dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
     original = dataflow.DataflowExecution._pump_once
@@ -43,10 +154,11 @@ def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(t
     def interrupt(execution, **kwargs):
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
+            predicate = ("json_extract(head,'$.source_cursor.next_sequence')>0" if interruption == 'source' else
+                "json_extract(head,'$.state_refs.terminal') IS NOT NULL "
+                "AND json_extract(head,'$.inputs[0].represented[0][1]')>0")
             saved = db.execute("SELECT head_version FROM runtime_operator_checkpoints WHERE "
-                "json_extract(unit,'$.scope_kind')='source' AND head IS NOT NULL "
-                "AND json_extract(head,'$.completion') IS NULL "
-                "AND json_extract(head,'$.source_cursor.next_sequence')>0 LIMIT 1").fetchone()
+                "head IS NOT NULL AND json_extract(head,'$.completion') IS NULL AND " + predicate + " LIMIT 1").fetchone()
         if saved is not None:
             observed.append(execution)
             raise RuntimeError('interrupt after independent source confirmation')
@@ -57,7 +169,7 @@ def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(t
                 'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
                 'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'timeout_s': 60,
                 'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
-                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode=worker_mode)):
             data.range(30).select_columns(['id']).take_all(max_rows=100, max_bytes=1048576)
     assert len(observed) == 1
     execution = observed[0]
@@ -66,3 +178,70 @@ def test_interruption_retires_only_exited_candidates_and_keeps_confirmed_heads(t
         assert db.execute('SELECT count(*) FROM runtime_operator_checkpoints WHERE candidate_id IS NOT NULL').fetchone() == (0,)
         assert db.execute('SELECT count(*) FROM runtime_operator_checkpoints WHERE head IS NOT NULL').fetchone()[0] > 0
         assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (0,)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent recovery attempted compilation or global recovery')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    if interruption == 'source':
+        from demiflow.execution.journal.run_journal import RunJournal
+        from demiflow.execution.contracts.operator_restore import MEDIA
+        retain, lost = RunJournal.retain_artifact_closure, []
+        def lose_carrier_reply(journal, fence, reference, **kwargs):
+            result = retain(journal, fence, reference, **kwargs)
+            if reference.media_type == MEDIA and not lost:
+                lost.append(reference)
+                raise ConnectionError('original restore carrier reply lost')
+            return result
+        with monkeypatch.context() as fault:
+            fault.setattr(RunJournal, 'retain_artifact_closure', lose_carrier_reply)
+            with pytest.raises(ConnectionError, match='original restore carrier reply lost'):
+                with RunContext.resume(execution._action.context.ref,
+                        execution=ExecutionConfig(workers=1, partitions=1, worker_mode=worker_mode)):
+                    data.range(30).select_columns(['id']).take_all(max_rows=100, max_bytes=1048576)
+        assert lost
+        # A killed Driver cannot run __exit__ or close. Exercise both the
+        # live selection pin and the later transferred dispatch root using
+        # independent interpreters, then let the original resume path retire
+        # only the fenced-out owners before opening source credits again.
+        import subprocess
+        import sys
+        script = '''
+import os, sys
+from demiflow import data
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from demiflow.execution.contracts.recovery_contract import RunRef
+from demiflow.execution.journal.run_journal import RunJournal
+from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+from demiflow.execution.contracts.operator_restore import MEDIA
+retain = RunJournal.retain_artifact_closure
+end = OperatorCheckpointJournal.end_recovery_selection
+def killed_retain(journal, fence, reference, **kwargs):
+    result = retain(journal, fence, reference, **kwargs)
+    if reference.media_type == MEDIA and sys.argv[3] == 'selection':
+        os._exit(73)
+    return result
+def killed_end(ledger, owner):
+    result = end(ledger, owner)
+    if sys.argv[3] == 'carrier':
+        os._exit(73)
+    return result
+RunJournal.retain_artifact_closure = killed_retain
+OperatorCheckpointJournal.end_recovery_selection = killed_end
+with RunContext.resume(RunRef(sys.argv[1], sys.argv[2]),
+        execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+    data.range(30).select_columns(['id']).take_all(max_rows=100, max_bytes=1048576)
+'''
+        reference = execution._action.context.ref
+        for window in ('selection', 'carrier'):
+            result = subprocess.run([sys.executable, '-B', '-c', script,
+                str(reference.directory), reference.run_id, window], capture_output=True, text=True, timeout=60)
+            assert result.returncode == 73, result.stdout + result.stderr
+    with RunContext.resume(execution._action.context.ref,
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode=worker_mode)) as run:
+        assert data.range(30).select_columns(['id']).take_all(max_rows=100, max_bytes=1048576) == [
+            {'id': index} for index in range(30)]
+        assert len(run.journal.execution_commits('action-1')) == 1

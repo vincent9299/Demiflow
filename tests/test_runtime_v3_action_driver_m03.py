@@ -2180,6 +2180,20 @@ def test_stop_broadcasts_before_waiting_and_keeps_original_first_failure():
     assert any('second-stop-failed' in note for note in primary.__notes__)
 
 
+def test_stop_receives_original_reply_even_if_physical_exit_overtakes_it():
+    execution = driver_double()
+    events = []
+    class Endpoint:
+        def closed(self):
+            return bool(events)
+        def begin_stop(self, **kwargs):
+            events.append('physical exit')
+        def finish_stop(self, **kwargs):
+            events.append('original reply consumed')
+    execution._stop_endpoints((Endpoint(),), reason='test', cancel=True, deadline=time.monotonic() + 1)
+    assert events == ['physical exit', 'original reply consumed']
+
+
 def test_chunk_initialization_preserves_each_original_source_and_split_order():
     from demiflow.execution.action_driver.chunk_domains import initialize
     stages = tuple(SimpleNamespace(stage_id=name, occurrences=(name,))

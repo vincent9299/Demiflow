@@ -91,3 +91,49 @@ def test_unknown_pin_reply_retries_original_owner_before_exposing_state(tmp_path
                     view.head(unit_id)
                 assert view.head(unit_id)['candidate']['version'] == 1
                 assert attempts[0] == attempts[1]
+
+
+def test_partial_pin_registration_retires_without_fabricating_completion(tmp_path, monkeypatch):
+    from demiflow.execution.journal import artifact_closures
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, consumer, _ = confirmed_pair(execution)
+        registering, seen = artifact_closures._registering, []
+        def fail_page(db, operation):
+            registering(db, operation)
+            if db.execute('SELECT owner FROM runtime_artifact_closures WHERE operation_id=?',
+                          (operation,)).fetchone() == ('partial-pin',):
+                seen.append(operation)
+                raise ConnectionError('pin membership page lost')
+        monkeypatch.setattr(artifact_closures, '_registering', fail_page)
+        with pytest.raises(DataflowError, match='Cannot verify the original typed closure') as failure:
+            with OperatorRecoverySelection(ledger, store=execution._store, owner='partial-pin',
+                    deadline=time.monotonic() + 20) as view:
+                view.head(operator_unit_id(consumer['unit'], bounds=execution._bounds))
+        assert isinstance(failure.value.__cause__, ConnectionError)
+        assert seen and not view.active
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                              (seen[0],)).fetchone() == ('released',)
+            assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='partial-pin'").fetchone()
+            assert db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                              (ledger.action_id,)).fetchone() == (None,)
+
+
+def test_restore_carrier_rejects_overlapping_original_replay_selections(tmp_path):
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.operator_restore import SCHEMA, decode_operator_restore
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, emitted = confirmed_pair(execution, pending=False)
+        producer = emitted['stream']['producer_unit_id']
+        with OperatorRecoverySelection(ledger, store=execution._store, owner='overlap-check',
+                deadline=time.monotonic() + 20) as view:
+            selected = ledger.selected_head(producer, owner=view.owner)
+            carrier = dict(schema=SCHEMA, run_id=selected['unit']['run_id'], action_id=ledger.action_id,
+                attempt=1, fence=ledger.fence, plan_id=ledger.physical.plan_id,
+                plan_revision=ledger.physical.plan_revision, work_id='a'*64, work_digest='b'*64,
+                units={producer:selected}, replay=[dict(stream=emitted['stream'],
+                    descriptor=emitted['segments'][0], missing=[[80,90]])])
+            assert decode_operator_restore(carrier, bounds=ledger.bounds)
+            carrier['replay'].append(dict(thaw_json(carrier['replay'][0]), missing=[[85,100]]))
+            with pytest.raises(DataflowError, match='repeats its selected original range'):
+                decode_operator_restore(carrier, bounds=ledger.bounds)

@@ -25,9 +25,10 @@ class OperatorRecoverySelection:
     are still needed. Missing or positively retired originals fail explicitly.
     """
 
-    def __init__(self, ledger, *, store, owner, deadline):
+    def __init__(self, ledger, *, store, owner, deadline, workspace=None):
         self.ledger, self.store, self.owner = ledger, store, owner
         self.bounds, self.deadline = ledger.bounds, deadline
+        self.workspace = workspace
         self._roots = {}
         self._bytes = 0
         self._active = False
@@ -37,6 +38,11 @@ class OperatorRecoverySelection:
             raise DataflowError('FENCED', 'Recovery selection is not active')
         if time.monotonic() >= self.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Recovery selection reached its original deadline')
+
+    @property
+    def active(self):
+        """Whether the original selection still owns its recovery hold or pins."""
+        return self._active
 
     def __enter__(self):
         if self._active:
@@ -54,7 +60,8 @@ class OperatorRecoverySelection:
             entry = self._roots[key]
             if not entry[2]:
                 self.ledger.journal.retain_artifact_closure(self.ledger.fence, reference,
-                    owner=self.owner, operation_id=entry[1], bounds=self.bounds)
+                    owner=self.owner, operation_id=entry[1], bounds=self.bounds,
+                    workspace_bytes=self._remaining_workspace())
                 entry[2] = True
             return
         size = 4096 + 4 * len(key.encode())
@@ -67,8 +74,15 @@ class OperatorRecoverySelection:
         self._roots[key] = [reference, operation, False]
         self._bytes += size
         self.ledger.journal.retain_artifact_closure(self.ledger.fence, reference,
-            owner=self.owner, operation_id=operation, bounds=self.bounds)
+            owner=self.owner, operation_id=operation, bounds=self.bounds,
+            workspace_bytes=self._remaining_workspace())
         self._roots[key][2] = True
+
+    def _remaining_workspace(self):
+        if self.workspace is None:
+            return None
+        self.workspace.admit(self._bytes + 4096)
+        return self.workspace.capacity - self.workspace.retained - self._bytes
 
     def head(self, unit_id):
         """Pin before reading the selected state; return None for no confirmed head."""
@@ -78,7 +92,13 @@ class OperatorRecoverySelection:
             return None
         reference = ArtifactRef(**selected['reference'])
         self._retain(reference)
-        value = decode_operator_manifest(read_document(reference, self.store, self.bounds), bounds=self.bounds)
+        if self.workspace is None:
+            value = decode_operator_manifest(read_document(reference, self.store, self.bounds), bounds=self.bounds)
+        else:
+            from .operator_validation import _read_value
+            with self.workspace.holding(self._roots):
+                value = _read_value(reference, store=self.store, bounds=self.bounds,
+                    decoder=decode_operator_manifest, workspace=self.workspace)
         if (operator_unit_id(value['candidate']['unit'], bounds=self.bounds) != unit_id
                 or value['candidate']['version'] != selected['version']):
             raise DataflowError('CORRUPT_ARTIFACT', 'Recovery state differs from its original selected head')

@@ -1134,6 +1134,10 @@ class _Trace:
                     raw = self.read_control_material(store, ref)
                     for dependency in project(raw, bounds=self.bounds):
                         self.add(dependency)
+                elif media == 'application/vnd.demiflow.operator_work_restore.v1':
+                    from ..contracts.operator_restore import operator_restore_roots
+                    for dependency in operator_restore_roots(self.read_control_material(store, ref), bounds=self.bounds):
+                        self.add(dependency)
                 elif media == 'application/vnd.demiflow.operator_runtime.v1':
                     from ..contracts.operator_runtime import decode_operator_runtime
                     # This closed runner grammar contains only scalar

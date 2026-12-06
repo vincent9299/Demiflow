@@ -1,0 +1,111 @@
+"""An attempt-bound selection of independent heads for one original work.
+
+This is a dispatch carrier, never a checkpoint round or a replacement journal.
+13 authenticates the selected heads and original replay; 07 binds its exact
+reference to the new work epoch before 09 may read any business state.
+"""
+from .dataflow import ArtifactRef, thaw_json
+from .dataflow_errors import DataflowError
+from .local_boundary import _Budget, _fields, _freeze, _id, _digest, _uint
+from .operator_checkpoint import (
+    MANIFEST_MEDIA, decode_operator_unit, decode_operator_output,
+    decode_operator_ranges, operator_ranges_contain, operator_unit_id,
+    operator_stream_id, operator_ranges_difference, merge_operator_ranges,
+)
+
+SCHEMA = 'demiflow.operator_work_restore.v1'
+MEDIA = 'application/vnd.demiflow.operator_work_restore.v1'
+
+
+def work_units(physical, work, *, run_id, action_id, bounds):
+    """Derive logical units only from the sealed stage and original split set."""
+    from .operator_checkpoint import UNIT_SCHEMA
+    stage = next((stage for stage in physical.stages if stage.stage_id == work.stage_id), None)
+    if (physical.operator_checkpoint is None or stage is None or work.partition_id not in stage.partitions
+            or work.chunk is not None):
+        raise DataflowError('FENCED', 'Independent restore requires its original whole work')
+    result = {}
+    for occurrence in stage.occurrences:
+        template = physical.operator_checkpoint['units'][occurrence]
+        source = template['scope_kind'] == 'source'
+        scopes = (tuple(split.split_id for split in physical.splits
+                        if split.source_id == occurrence and split.split_id in work.source_split_ids)
+                  if source else (work.partition_id,))
+        for scope in scopes:
+            unit = decode_operator_unit(dict(schema=UNIT_SCHEMA, run_id=run_id, action_id=action_id,
+                plan_revision=physical.plan_revision, occurrence_id=occurrence,
+                partition_id=work.partition_id, scope_kind=template['scope_kind'], scope_id=scope), bounds=bounds)
+            result[operator_unit_id(unit, bounds=bounds)] = unit
+    if len(result) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Independent restore exceeds its original unit window')
+    return result
+
+
+def decode_operator_restore(value, *, bounds):
+    """Validate bounded references and exact replay selections without I/O."""
+    from .dataflow_codec import _validate_payload
+    value = _Budget(bounds).copy(value)
+    _fields(value, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id',
+                    'plan_revision', 'work_id', 'work_digest', 'units', 'replay'))
+    if value['schema'] != SCHEMA:
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown independent work restore carrier')
+    for key in ('run_id', 'action_id', 'fence'):
+        _id(value[key])
+    for key in ('plan_id', 'work_id', 'work_digest'):
+        _digest(value[key])
+    _uint(value['attempt'], positive=True); _uint(value['plan_revision'])
+    if type(value['units']) is not dict or not value['units'] or len(value['units']) > bounds.max_pending_events:
+        raise DataflowError('INVALID_CONTRACT', 'Independent restore requires bounded original units')
+    for key, selected in value['units'].items():
+        _fields(selected, ('unit', 'version', 'issued_version', 'reference'))
+        unit = decode_operator_unit(selected['unit'], bounds=bounds)
+        if (operator_unit_id(unit, bounds=bounds) != key
+                or any(unit[name] != value[name] for name in ('run_id', 'action_id', 'plan_revision'))):
+            raise DataflowError('FENCED', 'Independent restore changed its original unit identity')
+        _uint(selected['version']); _uint(selected['issued_version'])
+        if selected['issued_version'] < selected['version'] or bool(selected['version']) != (selected['reference'] is not None):
+            raise DataflowError('FENCED', 'Independent restore lost its confirmed or issued version')
+        if selected['reference'] is not None:
+            _validate_payload(selected['reference'], 'ArtifactRef')
+            if selected['reference']['media_type'] != MANIFEST_MEDIA:
+                raise DataflowError('FENCED', 'Independent restore requires its typed original head')
+    if type(value['replay']) is not list or len(value['replay']) > bounds.max_pending_events:
+        raise DataflowError('BUDGET_EXCEEDED', 'Independent replay exceeds its original selection window')
+    occupied = {}
+    for item in value['replay']:
+        _fields(item, ('stream', 'descriptor', 'missing'))
+        _fields(item['descriptor'], ('segment_id', 'coverage', 'selection', 'material'))
+        output = decode_operator_output(dict(stream=item['stream'], coverage=item['descriptor']['coverage'],
+            segments=[item['descriptor']]), bounds=bounds)
+        missing = decode_operator_ranges(item['missing'], bounds=bounds)
+        if (not missing or output['stream']['producer_unit_id'] not in value['units']
+                or not operator_ranges_contain(output['coverage'], missing, bounds=bounds)):
+            raise DataflowError('FENCED', 'Independent replay changed its selected original range')
+        stream = operator_stream_id(output['stream'])
+        prior = occupied.get(stream, ())
+        if operator_ranges_difference(missing, prior, bounds=bounds) != missing:
+            raise DataflowError('FENCED', 'Independent replay repeats its selected original range')
+        occupied[stream] = merge_operator_ranges((*prior, *missing), bounds=bounds)
+    return _freeze(value)
+
+
+def validate_operator_restore(value, *, assignment, physical, work, bounds):
+    """Authenticate a carrier against the current original granted work."""
+    from .dataflow_codec import wire_digest
+    value = decode_operator_restore(value, bounds=bounds)
+    names = ('run_id', 'action_id', 'attempt', 'fence', 'plan_id', 'plan_revision')
+    if (any(value[name] != getattr(assignment, name) for name in names)
+            or value['work_id'] != work.work_id
+            or value['work_digest'] != wire_digest(work, 'PartitionWork', bounds)
+            or {key: item['unit'] for key, item in value['units'].items()} != work_units(
+                physical, work, run_id=assignment.run_id, action_id=assignment.action_id, bounds=bounds)):
+        raise DataflowError('FENCED', 'Independent restore differs from its current assigned work')
+    return value
+
+
+def operator_restore_roots(value, *, bounds):
+    """Expose every selected original head and replay segment to typed GC."""
+    value = decode_operator_restore(value, bounds=bounds)
+    refs = [selected['reference'] for selected in value['units'].values() if selected['reference'] is not None]
+    refs.extend(item['descriptor']['material'] for item in value['replay'])
+    return tuple(ArtifactRef(**thaw_json(ref)) for ref in refs)

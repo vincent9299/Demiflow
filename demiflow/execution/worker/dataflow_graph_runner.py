@@ -923,6 +923,15 @@ class WorkerGraphRunner:
 
     def _restore_terminal(self):
         contribution = self._restore_contribution
+        operator = getattr(self.e, '_operator_checkpoint_work', None)
+        if self._terminal_spec is not None and operator is not None and operator.restore is not None:
+            occurrence = next(occ for occ, node in self.e._node_specs.items() if node.kind == 'terminal')
+            head = operator.restore['heads'].get(occurrence)
+            if head is not None:
+                sink_id = self._terminal_spec.configuration.get('sink_id', self._terminal_spec.kind)
+                self._restore_terminal_reference(ArtifactRef(**head['state_refs']['terminal']),
+                    work=self._work_binding[0], sink_id=sink_id)
+            return
         if self._terminal_spec is None or contribution is None:
             return
         from demiflow.execution.contracts.dataflow import CutContribution, PartitionWork
@@ -948,6 +957,11 @@ class WorkerGraphRunner:
         ref = contribution.sinks.get(sink_id)
         if ref is None:
             return
+        self._restore_terminal_reference(ref, work=work, sink_id=sink_id)
+
+    def _restore_terminal_reference(self, ref, *, work, sink_id):
+        from demiflow.execution.outputs.manifests import MANIFEST_MEDIA, validate_work_manifest
+        from demiflow.execution.contracts.dataflow_codec import decode_sink_reference as _artifact_from_json
         if type(ref) is not ArtifactRef or ref.media_type != MANIFEST_MEDIA:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Terminal restore needs its original work manifest')
         blocks = self._terminal_blocks
@@ -1137,6 +1151,10 @@ class WorkerGraphRunner:
             return
         frontier = self._read_restore_frontier()
         self._restore_terminal()
+        operator = getattr(self.e, '_operator_checkpoint_work', None)
+        if operator is not None:
+            from .operator_restore import restore_runtime
+            restore_runtime(operator, self)
         if self._terminal_spec is not None and not self._restored_terminal:
             from demiflow.execution.compiler_support.dataflow_schema import terminal_schema
             from demiflow.execution.storage.record_schema import RecordSchemas
@@ -2417,7 +2435,12 @@ class WorkerGraphRunner:
                 from .terminal_stop import apply_authorized_closes
                 apply_authorized_closes(self)
                 from .work_frontier import publish_frontiers
-                if publish_frontiers(self):
+                replay = getattr(self, '_operator_replay', None)
+                if (replay is not None and not replay.closed
+                        and (self._storage_pause_id is None or self._active_graph is not None)):
+                    count = replay.step()
+                    result = WorkerStep(count or 0, not bool(count), False, ())
+                elif publish_frontiers(self):
                     result = WorkerStep(0, True, False, ())
                 else:
                     result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
@@ -3247,6 +3270,9 @@ class WorkerGraphRunner:
                               if self._checkpoint_window is not None else 0)
             retained = (restored_bytes + kernel_bytes + reader_bytes + source_bytes + _frame_retained
                         + self._checkpoint_metadata_bytes + replay_bytes)
+            operator_replay = getattr(self, '_operator_replay', None)
+            if operator_replay is not None and not operator_replay.closed:
+                retained += operator_replay.retained_bytes
             completion_capture = getattr(self, '_completion_capture', None)
             if completion_capture is not None:
                 retained += completion_capture.retained
@@ -5431,6 +5457,9 @@ class WorkerGraphRunner:
             return True
 
         graph = getattr(self, '_active_graph', None)
+        replay = getattr(self, '_operator_replay', None)
+        if replay is not None and close(replay):
+            self._operator_replay = None
         if graph is not None and close(graph):
             self._active_graph = None
 

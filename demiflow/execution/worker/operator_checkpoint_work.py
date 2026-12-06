@@ -48,11 +48,13 @@ class OperatorCheckpointWork:
         self.store = executor._services.store
         self.assignment = executor.assignment
         self.runner = None
+        self.restore = getattr(executor, '_operator_restore', None)
         self.units, self.snapshots, self.spools = {}, {}, {}
         self.ready = self.closed = False
         self._held = 0
-        if self.spec is None or executor._checkpoint_saver is not None or executor._work_restore_ref is not None:
-            raise DataflowError('FENCED', 'Operator work requires its original fresh sealed protocol binding')
+        if (self.spec is None or executor._checkpoint_saver is not None
+                or (executor._work_restore_ref is not None) != (self.restore is not None)):
+            raise DataflowError('FENCED', 'Operator work requires its original sealed protocol binding')
         self.templates = {occ: self.spec['units'][occ] for occ in executor._node_specs}
         # Reject a missing adapter before starting user code. These modes are
         # admitted only after their own original token/recovery adapters exist.
@@ -114,14 +116,22 @@ class OperatorCheckpointWork:
         origin = dict(attempt=assignment.attempt, fence=assignment.fence, work_id=self.work.work_id,
             allocation_id=assignment.lease.allocation_id, boot_id=assignment.lease.boot_id,
             assignment_epoch=self.epoch)
+        from ..contracts.operator_checkpoint import operator_unit_id
+        selected = None if self.restore is None else self.restore['carrier']['units'][operator_unit_id(key, bounds=self.bounds)]
+        head = None if self.restore is None else self.restore['heads'].get(occurrence)
+        runtime = None if self.restore is None else self.restore['runtimes'].get(occurrence)
         slot = OperatorCheckpointSlot(key, bounds=self.bounds, origin=origin, capture=_not_bound,
-            persist=_not_bound, close_capture=_not_bound, safe=lambda: True, capture_bytes=limits['capture_bytes'])
+            persist=_not_bound, close_capture=_not_bound, safe=lambda: True, capture_bytes=limits['capture_bytes'],
+            confirmed_version=0 if selected is None else selected['version'],
+            issued_version=0 if selected is None else selected['issued_version'])
         inputs = OperatorInputProgress(key, bounds=self.bounds, max_streams=limits['input_streams'],
-            max_ranges=limits['input_ranges'], max_pending=limits['pending_inputs'], admit=self._hold)
+            max_ranges=limits['input_ranges'], max_pending=limits['pending_inputs'], admit=self._hold,
+            initial=() if head is None else head['inputs'])
         if inputs.reserved_bytes != limits['progress_bytes']:
             raise DataflowError('FENCED', 'Operator input proof differs from its sealed original owner')
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=self.bounds, memory_bytes=limits['output_bytes'],
-            max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace, limits=limits)
+            max_rows=limits['output_rows'], frame_call=self._frame_call, workspace=self.workspace, limits=limits,
+            next_positions=None if runtime is None else runtime['output_positions'])
         try:
             source_window = None
             if source:
@@ -131,6 +141,9 @@ class OperatorCheckpointWork:
                     admit=partial(_source_metadata, limit=limits['source_window_bytes']))
             unit = OperatorUnitBinding(slot=slot, inputs=inputs, outputs=outputs, kernel=kernel,
                                        source_window=source_window)
+            if head is not None:
+                slot.last_confirmed = head['candidate']
+                slot.final = head['completion'] is not None
         except BaseException:
             outputs.close()
             raise
@@ -163,6 +176,8 @@ class OperatorCheckpointWork:
                 metadata_bytes=limits['snapshot_metadata_bytes'], image_bytes=limits['image_bytes'],
                 image_workspace=limits['image_workspace_bytes'], source=source, terminal=terminal,
                 source_window=unit.source_window,
+                previous=() if self.restore is None or occurrence not in self.restore['heads']
+                    else self.restore['heads'][occurrence]['outputs'],
                 captured=self.channel.captured,
                 completion=partial(self._completion, occurrence))
             self.controller.add(unit.slot)

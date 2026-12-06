@@ -488,6 +488,26 @@ class TerminalSubscription:
         self._replay = PublishedRecordReader(publication, store=store, bounds=self._bounds)
         self._replay_work = work_ranges
 
+    def restore_confirmed_work_prefix(self, reference, *, work, action_id, sink_id):
+        """Read 13's independent terminal prefix without publishing a target.
+
+        Only a whole-work material prefix is supported here. Its independent
+        head already owns the original bytes; this reader neither invents a
+        target ACK nor advances any operator or input-consumption checkpoint.
+        """
+        from .manifests import MANIFEST_MEDIA, validate_work_manifest
+        from .replay import PublishedRecordReader
+        from ..storage.reading import read_sink_json
+        if work.chunk is not None:
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent chunk prefix needs its consumption adapter')
+        self._require_empty_reader()
+        manifest = read_sink_json(self._store, reference,
+            max_bytes=self._bounds.max_control_bytes, media_type=MANIFEST_MEDIA)
+        validate_work_manifest(manifest, action_id=action_id, sink_id=sink_id,
+                               expected_work=work, bounds=self._bounds)
+        self._replay = PublishedRecordReader({'manifest': manifest}, store=self._store, bounds=self._bounds)
+        return manifest['rows']
+
     @property
     def replay_pending(self):
         """Existing result reader must finish before new publication attaches."""

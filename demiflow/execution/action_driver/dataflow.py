@@ -283,6 +283,8 @@ class DataflowExecution:
         self._scheduler: DataflowScheduler | None = None
         self._checkpoint: DataflowCheckpointCoordinator | None = None
         self._operator_checkpoint = None
+        self._operator_restore_selection = None
+        self._operator_restore_hold = None
         self._endpoints: dict[str, object] = {}
         self._works = {}
         self._chunk_domains = {}
@@ -1041,6 +1043,8 @@ class DataflowExecution:
             routes=tuple(routes), deadline_ms=_startup_remaining(deadline))
 
     def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None):
+        if self._operator_checkpoint is not None:
+            return self._work_restore_refs.get(work.work_id)
         from ..contracts.dataflow_codec import encode_wire
         residency = self._control_residency
         if refresh or work.work_id not in self._work_restore_refs:
@@ -1126,7 +1130,7 @@ class DataflowExecution:
             # pending so existing completions, cuts and stop controls can run.
             return False
         restore_ref = self._prepare_work_restore(work, stage)
-        if restore_ref is not None:
+        if restore_ref is not None and self._operator_checkpoint is None:
             from .restore_index import validate_work
             validate_work(self, endpoint, work, restore_ref)
         if self._services.execution_shares is not None:
@@ -1615,8 +1619,6 @@ class DataflowExecution:
             from .confirmed import start_confirmed_execution
             start_confirmed_execution(self)
             return
-        if self._operator_checkpoint is not None and self._action.replaying:
-            raise DataflowError('INCOMPATIBLE_HISTORY', 'Independent recovery requires its original per-unit restore adapter')
         # Both selections use the same already fixed mandatory control lanes.
         # Unknown owner shapes are unavailable from the outset, never a flag
         # set after an exporter is already holding memory.
@@ -1665,7 +1667,12 @@ class DataflowExecution:
         self._scope_open = True
         self._restore_image = self._verified_completed_image or (self._checkpoint.recover(sinks=self._sinks,
                 initial_replay=self._verify_initial_replay)
-            if self._action.replaying else None)
+            if self._action.replaying and self._checkpoint is not None else None)
+        if self._operator_checkpoint is not None and self._action.replaying:
+            from .operator_execution import prepare_recovery
+            if prepare_recovery(self):
+                self._started = True
+                return
         if self._restore_image is not None:
             pub = (self._publication(self._restore_image)
                    if self._terminal_sink_id in self._restore_image.confirmed_sinks else None)
@@ -4768,9 +4775,10 @@ class DataflowExecution:
                 failure = _retain_cleanup_error(failure, exc)
         for endpoint in endpoints:
             try:
-                if not endpoint.closed():
-                    endpoint.finish_stop(deadline=deadline,
-                        progress=partial(self._progress_cleanup_controls, received_only=True))
+                # Physical exit can be observed between broadcast and receive.
+                # It does not consume this Driver's original pending reply.
+                endpoint.finish_stop(deadline=deadline,
+                    progress=partial(self._progress_cleanup_controls, received_only=True))
             except BaseException as exc:
                 failure = _retain_cleanup_error(failure, exc)
         if failure is not None:

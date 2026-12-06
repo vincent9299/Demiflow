@@ -1,0 +1,94 @@
+"""Authenticate independently confirmed heads before original work dispatch."""
+from ..contracts.dataflow import ArtifactRef, thaw_json
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import operator_stream_id
+from ..contracts.operator_restore import SCHEMA, MEDIA, decode_operator_restore, work_units
+from ..contracts.recovery_contract import document
+
+
+def retire_previous_operator_restore(action, *, ledger, store, deadline, workspace):
+    """Retire fenced-out dispatch custody after 03 has isolated old users.
+
+    Read the original typed root before asking 15 to release its authenticated
+    owner. Current-attempt and other-action material remains untouched.
+    """
+    from .operator_validation import _read_value
+    ledger.retire_previous_selection(deadline=deadline)
+    for owner, reference in ledger.restore_carriers(deadline=deadline):
+        value = _read_value(reference, store=store, bounds=ledger.bounds,
+            decoder=decode_operator_restore, workspace=workspace)
+        if (value['run_id'] != action.context.ref.run_id or value['action_id'] != action.action_id
+                or value['attempt'] >= action.context.attempt):
+            continue
+        with workspace.holding(value):
+            ledger.retire_previous_restore(value, reference=reference, owner=owner, deadline=deadline)
+
+
+def prepare_operator_work_restore(action, *, physical, graph, work, ledger, store, owner, deadline, workspace,
+                                  selection, register_carrier):
+    """Pin selected original material and transfer it to one dispatch carrier.
+
+    Old execution must already have physically exited. Each unit contributes
+    its own current version; there is no shared cut/version. Both pending and
+    completed inputs are excluded from original-output replay.
+    """
+    from ..contracts.dataflow_codec import wire_digest
+    from .operator_validation import validate_saved_operator_manifest
+    units = work_units(physical, work, run_id=action.context.ref.run_id,
+        action_id=action.action_id, bounds=ledger.bounds)
+    selected, heads, replay = {}, {}, []
+    with selection:
+        for unit_id, unit in units.items():
+            member = ledger.selected_head(unit_id, owner=owner)
+            if member is None:
+                member = dict(unit=thaw_json(unit), version=0, issued_version=0, reference=None)
+            if member['unit'] != unit:
+                raise DataflowError('FENCED', 'Selected head changed its original work unit')
+            selected[unit_id] = member
+            with workspace.holding((selected, heads)):
+                head = selection.head(unit_id)
+                if head is not None:
+                    reference = ArtifactRef(**member['reference'])
+                    with workspace.holding(head):
+                        checked = validate_saved_operator_manifest(reference, store=store, bounds=ledger.bounds,
+                            unit_spec=physical.operator_checkpoint['units'][unit['occurrence_id']],
+                            node=ledger.nodes[unit['occurrence_id']], workspace=workspace)
+                    if checked != head:
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Selected operator material changed during verification')
+                    heads[unit_id] = head
+                    del checked
+        by_occurrence = {unit['occurrence_id']: key for key, unit in units.items()}
+        with workspace.holding((selected, heads)):
+            for edge in graph.edges:
+                producer = by_occurrence.get(edge.producer)
+                consumer = by_occurrence.get(edge.consumer)
+                if producer is None or consumer is None:
+                    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent work restore requires its remote route adapter')
+                stream = dict(producer_unit_id=producer, edge_id=edge.edge_id, output_port=edge.output_port,
+                              target_partition=work.partition_id, route_epoch=0)
+                consumer_head = heads.get(consumer)
+                represented = () if consumer_head is None else next((item['represented']
+                    for item in consumer_head['inputs'] if item['stream'] == stream), ())
+                with workspace.holding(replay):
+                    replay.extend(selection.replay(operator_stream_id(stream), represented=represented))
+            value = decode_operator_restore(dict(schema=SCHEMA, run_id=action.context.ref.run_id,
+                action_id=action.action_id, attempt=action.context.attempt, fence=action.context.fence,
+                plan_id=physical.plan_id, plan_revision=physical.plan_revision, work_id=work.work_id,
+                work_digest=wire_digest(work, 'PartitionWork', ledger.bounds),
+                units=selected, replay=thaw_json(tuple(replay))), bounds=ledger.bounds)
+            with workspace.holding(value):
+                raw = document(thaw_json(value), ledger.bounds.max_control_bytes)
+                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=MEDIA)
+                register_carrier(reference)
+                # The original dispatch owner is registered before the caller
+                # releases selection pins. A lost retain reply keeps its root
+                # in the same original store's owner ledger for exit cleanup.
+                from dataclasses import asdict
+                from ..contracts.recovery_contract import identity
+                ledger.journal.retain_artifact_closure(ledger.fence, reference, owner=owner,
+                    operation_id=identity(['operator-restore-carrier-v1', ledger.fence, owner, asdict(reference)]),
+                    bounds=ledger.bounds, workspace_bytes=workspace.capacity - workspace.retained)
+        prefixes = tuple((ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.configuration.get(
+            'sink_id', ledger.nodes[head['candidate']['unit']['occurrence_id']].kernel.kind),
+            ArtifactRef(**head['state_refs']['terminal'])) for head in heads.values() if 'terminal' in head['state_refs'])
+    return reference, prefixes

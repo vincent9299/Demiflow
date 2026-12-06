@@ -441,7 +441,9 @@ def _source_recovery_closures(context, state, bounds):
             recovered = (generation is not None and row['recovery_commit_id'] == generation[0]
                 and (row['recovery_role'], row['store_id'], row['digest'], row['key']) in generation[1])
             published = (row['store_id'], row['digest'], row['key']) in state['published'].get(row['owner'], ())
-            if recovered or published:
+            independent = state['operator_closures'].get(op) == (
+                row['owner'], row['store_id'], row['digest'], row['key'])
+            if recovered or published or independent:
                 if compact[:2] != ('complete', 'live'):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Authenticated recovery root lost its complete descriptor')
                 _source_recovery_put(state, state['adopted'], op, True, bounds, page)
@@ -483,11 +485,12 @@ def assert_run_source_recovery(context, *, snapshot, bounds):
     context.assert_execution_control_ready()
     state = dict(snapshot=(snapshot.run_id, snapshot.attempt, snapshot.fence, snapshot.action_ids, snapshot.entries),
                  acks={}, states={}, generations={}, private_rows={}, private_refs={}, published={},
-                 closures={}, adopted={}, owners={}, scopes={},
+                 closures={}, adopted={}, owners={}, scopes={}, operator_closures={},
                  deadline=time.monotonic() + min(bounds.timeout_ms / 1000, max(0, context.deadline - time.time())))
     _source_recovery_private_rows(context, state, bounds)
     _source_recovery_commits(context, snapshot, state, bounds)
     state['private_rows'].clear()
+    _source_recovery_operator_closures(context, snapshot, state, bounds)
     _source_recovery_closures(context, state, bounds)
     # Remember only original identities. New metadata created after entry is
     # not mistaken for a previous attempt's anonymous driver material.
@@ -506,6 +509,20 @@ def assert_run_source_recovery(context, *, snapshot, bounds):
                     raise DataflowError('FENCED', 'Original source obligation changed its immutable origin')
                 if not _source_recovery_disposed(context, kind, row, state, bounds, page):
                     raise DataflowError('CAPACITY_PENDING', 'Original source recovery still owns unresolved ' + kind)
+
+
+def _source_recovery_operator_closures(context, snapshot, state, bounds):
+    from ..journal.operator_checkpoints import confirmed_closures
+    from ..contracts.dataflow import ArtifactRef
+    from ..storage.gc import material_closure_members
+    for action_id in snapshot.action_ids:
+        for item in confirmed_closures(context.journal, action_id, fence=context.fence,
+                bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline']):
+            reference = ArtifactRef(**item['reference'])
+            workspace = _source_recovery_workspace_bounds(state, bounds, item)
+            material_closure_members(context, workspace, (reference,))
+            _source_recovery_put(state, state['operator_closures'], item['operation_id'],
+                (item['owner'], reference.store_id, reference.digest, reference.key), bounds, item)
 
 
 def _source_recovery_disposed(context, kind, row, state, bounds, page):

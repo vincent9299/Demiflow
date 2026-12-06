@@ -119,6 +119,10 @@ def poll_publication(execution):
     execution._publication_thread.join()
     execution._publication_future = execution._publication_thread = None
     fact = future.result()
+    _accept_publication(execution, fact)
+
+
+def _accept_publication(execution, fact, *, replay=False):
     if fact['status'] != 'acked' or set(fact['prepared']['sinks']) != set(execution._sinks):
         raise DataflowError('FENCED', 'Independent final result lacks its original target ACK')
     from ..outputs.object_sink import row_preparation
@@ -127,6 +131,9 @@ def poll_publication(execution):
     prepared = row_preparation(execution._sinks[sink_id], fact['prepared']['sinks'][sink_id])
     reference = ArtifactRef(**prepared['ref'])
     publication = json.loads(b''.join(execution._store.read(reference, max_bytes=execution._bounds.max_control_bytes)))
+    if replay:
+        execution._terminal.restore(publication, store=execution._store)
+        execution._terminal_seen = publication['manifest']['total_rows']
     execution._terminal_result = published_result(execution._request.kind, publication,
         result_ref=reference, write_receipts={}, completion='source_exhausted')
     execution._confirmed_rows = publication['manifest']['total_rows']
@@ -144,6 +151,90 @@ def close(execution):
         raise DataflowError('CAPACITY_PENDING', 'Independent checkpoint owners have not physically stopped')
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     run = execution._action.context
+    if execution._operator_restore_selection is not None:
+        execution._operator_restore_selection.close()
+        execution._operator_restore_selection = None
+    if execution._operator_restore_hold is not None:
+        execution._operator_restore_hold.release()
+        execution._operator_restore_hold = None
     run.journal.cleanup_exited_worker_closures(run.fence, execution._action.action_id,
         bounds=execution._bounds, deadline=deadline)
-    return execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
+    result = execution._operator_checkpoint.retire_exited_candidates(deadline=deadline)
+    for work_id, reference in tuple(execution._work_restore_refs.items()):
+        if reference is not None:
+            receipt = execution._store.release_closure(reference, owner=_restore_owner(execution, work_id))
+            if receipt.present is not None or receipt.charged_bytes:
+                raise DataflowError('UNKNOWN_EFFECT', 'Independent dispatch material is still held')
+        del execution._work_restore_refs[work_id]
+    return result
+
+
+def _restore_owner(execution, work_id):
+    from ..contracts.recovery_contract import identity
+    return identity(['operator-work-restore-v1', execution._run_id(), execution._action.action_id,
+                     execution._attempt(), work_id])
+
+
+def prepare_recovery(execution):
+    """Select local heads after old physical isolation and before new dispatch."""
+    from ..checkpoint.operator_work_restore import prepare_operator_work_restore, retire_previous_operator_restore
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    from ..checkpoint.operator_recovery import OperatorRecoverySelection
+    run, ledger = execution._action.context, execution._operator_checkpoint
+    run.assert_execution_control_ready()
+    deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
+    ledger.retire_exited_candidates(deadline=deadline)
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Independent recovery awaits its original operation workspace')
+    try:
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds, deadline=deadline).scope() as memory:
+            retire_previous_operator_restore(execution._action, ledger=ledger, store=execution._store,
+                deadline=deadline, workspace=memory)
+            heads = ledger.final_heads(workspace=memory)
+            if heads is not None:
+                with memory.holding(heads):
+                    ledger.release_plan_for_publication(workspace=memory)
+                for stage in execution._physical.stages:
+                    for partition in stage.partitions:
+                        work = execution._initial_work(stage, partition)
+                        execution._control_residency.reserve_retained(work)
+                        execution._works[work.work_id] = work
+                # Native target reconciliation precedes any source grant.
+                # Reuse the original final membership/intent, including a
+                # prepared publication whose receipt was lost.
+                fact = _publish(execution, heads, size)
+                _accept_publication(execution, fact, replay=True)
+                return True
+            for stage in execution._physical.stages:
+                for partition in stage.partitions:
+                    work = execution._initial_work(stage, partition)
+                    owner = _restore_owner(execution, work.work_id)
+                    selection = OperatorRecoverySelection(ledger, store=execution._store,
+                        owner=owner, deadline=deadline, workspace=memory)
+                    execution._operator_restore_selection = selection
+                    def register(reference):
+                        execution._control_residency.reserve_retained((work.work_id, reference))
+                        execution._work_restore_refs[work.work_id] = reference
+                    try:
+                        reference, prefixes = prepare_operator_work_restore(execution._action,
+                            physical=execution._physical, graph=execution._graph, work=work, ledger=ledger,
+                            store=execution._store, owner=owner, deadline=deadline, workspace=memory,
+                            selection=selection, register_carrier=register)
+                    finally:
+                        if not selection.active:
+                            execution._operator_restore_selection = None
+                    for sink_id, prefix in prefixes:
+                        if sink_id == execution._terminal_sink_id:
+                            rows = execution._terminal.restore_confirmed_work_prefix(prefix, work=work,
+                                action_id=execution._action.action_id, sink_id=sink_id)
+                            execution._terminal_seen = rows
+    finally:
+        if execution._operator_restore_selection is None:
+            hold.release()
+        else:
+            # Failed pin cleanup still retains its original metadata. Keep
+            # the same operation loan until close actually retires the view.
+            execution._operator_restore_hold = hold
+    return False

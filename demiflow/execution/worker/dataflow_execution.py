@@ -150,6 +150,8 @@ class DataflowWorkerExecutor:
         self._restored_checkpoint_deliveries = frozenset()
         self._restored_cursors: dict = {}
         self._restored_states: dict = {}
+        self._operator_restore = None
+        self._operator_restore_bytes = 0
         self._pending_cuts: deque = deque()
         self._snapshot_contributions: dict = {}
         self._receipts: dict = {}
@@ -662,6 +664,11 @@ class DataflowWorkerExecutor:
                 or self._work_binding != (work, services.assignment_epoch)
                 or services.work != work):
             raise _dataflow_error('FENCED', 'Restore lacks its current registered work reference')
+        from ..contracts.operator_restore import MEDIA as OPERATOR_RESTORE_MEDIA
+        if ref.media_type == OPERATOR_RESTORE_MEDIA:
+            from .operator_restore import install
+            install(self, ref, work=work)
+            return
         from .restore_index import require_indexed_work
         indexed = require_indexed_work(self, work, ref)
         if ref.media_type == MEDIA and self.assignment.schema not in (
@@ -810,7 +817,11 @@ class DataflowWorkerExecutor:
                     self._operator_checkpoint_work.bind_kernel(occ, kernel)
                 state_ref = self._restored_states.get(occ)
                 if state_ref is not None:
-                    kernel._bind_restore(state_ref, contribution=self._restore_contribution)
+                    if self._operator_restore is not None:
+                        head = self._operator_restore['heads'][occ]
+                        kernel._bind_operator_restore(state_ref, unit=head['candidate']['unit'], manifest=head)
+                    else:
+                        kernel._bind_restore(state_ref, contribution=self._restore_contribution)
                 self._check_finite_stop()
                 kernel.start()
                 self._check_finite_stop()
@@ -956,7 +967,10 @@ class DataflowWorkerExecutor:
             except (TypeError, ValueError) as exc:
                 raise _dataflow_error('INVALID_CONTRACT', 'Invalid work restore reference') from exc
             from demiflow.execution.contracts.chunk_restore import MEDIA
-            if restore.media_type not in ('application/x-demiflow-cut-contribution-v4', MEDIA):
+            from ..contracts.operator_restore import MEDIA as OPERATOR_RESTORE_MEDIA
+            allowed = ((OPERATOR_RESTORE_MEDIA,) if self._physical.operator_checkpoint is not None else
+                       ('application/x-demiflow-cut-contribution-v4', MEDIA))
+            if restore.media_type not in allowed:
                 raise _dataflow_error('INVALID_CONTRACT', 'Work restore must name its explicit contribution version')
             if restore.size_bytes > self._instance_services.bounds.max_control_bytes:
                 raise _dataflow_error('BUDGET_EXCEEDED', 'Work restore exceeds the sealed control bound')
@@ -1957,6 +1971,8 @@ class DataflowWorkerExecutor:
             self._released_cuts.clear()
             self._restored_cursors.clear()
             self._restored_states.clear()
+            from .operator_restore import release
+            release(self)
             self._restore_contribution = None
             self._restored_boundary = None
             self._restored_source_frontier = None
@@ -2491,6 +2507,8 @@ class DataflowWorkerExecutor:
             # A real late view can still release through this mailbox/store.
             # Do not turn a failed first Drain into a successful second Drain.
             raise BaseExceptionGroup("worker cleanup failed", errors)
+        from .operator_restore import release
+        release(self)
         # Only actual peer drain and private-owner exit permit stopping the
         # original cleanup pump. Failed attempts retain it for late releases.
         with self._work_condition:
