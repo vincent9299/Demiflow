@@ -40,3 +40,30 @@ def test_cleanup_waits_actual_save_exit_without_manufacturing_contribution(monke
     saver.discard_stopped_completion()
     assert not saver.busy
     assert saver.take_completed() is None
+
+
+@pytest.mark.parametrize('failure', ['before_start', 'after_start', 'registration'])
+def test_failed_saver_start_never_accepts_the_capture_and_real_thread_exits(monkeypatch, failure):
+    import demiflow.resources.capacity as capacity
+    started, writes = [], []
+    original_start = threading.Thread.start
+    def start(thread):
+        if failure == 'before_start':
+            raise RuntimeError('physical start failed')
+        original_start(thread)
+        started.append(thread)
+        if failure == 'after_start':
+            raise RuntimeError('physical start reply failed')
+    def register(thread):
+        raise RuntimeError('physical registration failed')
+    saver = CheckpointSaver(lambda: None)
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, 'start', start)
+        if failure == 'registration':
+            patch.setattr(capacity, 'track_owned_thread', register)
+        with pytest.raises(RuntimeError, match='physical'):
+            saver.submit(object(), operation=lambda handle: writes.append(handle))
+    saver.stop(deadline=time.monotonic()+2)
+    assert not saver.busy and not writes
+    assert all(not thread.is_alive() for thread in started)
+    saver.discard_stopped_completion()

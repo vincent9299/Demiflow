@@ -1317,14 +1317,24 @@ class CheckpointSaver:
                 raise DataflowError('FENCED', 'Physical checkpoint saver is closing')
             if self._pending is not None or self._running is not None or self._completed is not None:
                 raise DataflowError('CAPACITY_PENDING', 'Physical checkpoint save slot is occupied')
-            self._pending = handle, operation
             if self._thread is None:
                 context = copy_context()
                 self._thread = threading.Thread(target=context.run, args=(self._run,),
                                                 name='dataflow-checkpoint-save', daemon=True)
-                self._thread.start()
-                from demiflow.resources.capacity import track_owned_thread
-                track_owned_thread(self._thread)
+                try:
+                    self._thread.start()
+                    from demiflow.resources.capacity import track_owned_thread
+                    track_owned_thread(self._thread)
+                except BaseException:
+                    # The condition excludes entry into _run. A failed start
+                    # or registration must never expose this handle to a real
+                    # writer after submit has reported failure to its owner.
+                    self._stopping = True
+                    if self._thread.ident is None and not self._thread.is_alive():
+                        self._thread = None
+                    self._condition.notify_all()
+                    raise
+            self._pending = handle, operation
             self._condition.notify_all()
 
     @property
