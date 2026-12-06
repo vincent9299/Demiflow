@@ -44,3 +44,24 @@ def cooperative_stop_error(reason):
 def is_cooperative_stop_error(error):
     """Recognize the same finite reason vocabulary after error transport."""
     return isinstance(error, ServiceStopped) and str(error) in _COOPERATIVE_STOPS.values()
+
+
+def is_physical_cleanup_pending(error):
+    """Recognize only completely known live-owner waits in a stop response.
+
+    A mixed/truncated group or an unknown effect remains a failure. This
+    permits another physical close attempt, never business replay or a refund.
+    The bound matches the existing original exception transport vocabulary.
+    """
+    from .dataflow_errors import DataflowError
+    remaining = 32
+    def known(value, depth):
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or getattr(value, 'code', None) == 'UNKNOWN_EFFECT':
+            return False
+        if isinstance(value, BaseExceptionGroup):
+            return (depth < 4 and len(value.exceptions) <= 16
+                    and all(known(child, depth + 1) for child in value.exceptions))
+        return type(value) is DataflowError and value.code == 'CAPACITY_PENDING'
+    return known(error, 0)

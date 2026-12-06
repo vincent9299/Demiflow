@@ -1243,7 +1243,11 @@ class PeerBuffers:
             self.drain_releases(limit=self._bounds.max_pending_events)
         with self._lock:
             if self._borrows or self._receiving or self._allocations or any(e.sending or e.snapshot_pins for e in self._buffers.values()):
-                _fail('UNKNOWN_EFFECT', 'transport still owns borrowed views or active transfers')
+                # This is an observed live owner before any physical close,
+                # not an unknown remote effect. A sibling's original drain
+                # may release it after this stop response has been consumed.
+                raise DataflowError('CAPACITY_PENDING',
+                    'transport still owns borrowed views or active transfers', retryable=True)
             if self._buffers and not cancelled:
                 _fail('UNKNOWN_EFFECT', 'producer bodies still await original release')
             # A cancelled producer may close its own idle mappings/FDs without

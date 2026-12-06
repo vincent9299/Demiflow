@@ -120,6 +120,13 @@ class _ThreadUnit:
                 if isinstance(exc, TimeoutError) and not self._close_future.done():
                     return False
                 self.cleanup_error = exc
+                from ..contracts.control_errors import is_physical_cleanup_pending
+                if is_physical_cleanup_pending(exc):
+                    # A fully observed live reader can drain after another
+                    # shell closes. Keep this same physical owner and retry
+                    # its close next time; no hook or exit has been confirmed.
+                    self._close_future = None
+                    return False
                 # A failed hook is not an exit proof. Once every original
                 # owned thread really exits, the control shell may also exit;
                 # preserve the hook error rather than retrying it forever.

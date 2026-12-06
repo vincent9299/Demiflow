@@ -482,6 +482,17 @@ def test_direct_receiver_uses_its_original_context_and_cannot_overlap_business_s
     runner.e._graph = SimpleNamespace(edges=(SimpleNamespace(
         edge_id='c'*64, consumer='consumer', input_port='input'),))
     payload = {'work_id': work.work_id, 'assignment_epoch': 2, 'edge_id': 'c'*64}
+    # Cold original-output replay precedes every live-input shortcut, even
+    # while no replay iterator is on the business stack. A native pending
+    # call can otherwise let local_ref overtake its selected input prefix.
+    for name, state, done in (
+            ('_checkpoint_replay', SimpleNamespace(pending=True), 'pending'),
+            ('_operator_replay', SimpleNamespace(closed=False), 'closed')):
+        setattr(runner, name, state)
+        assert runner.try_receive_direct(payload, object()) is False
+        assert runner._ready_peer_commands() == []
+        assert observed == []
+        setattr(state, done, name == '_operator_replay')
     with runner._step_lock:
         assert runner.try_receive_direct(payload, object()) is False
     assert observed == []

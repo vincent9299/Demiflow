@@ -203,7 +203,11 @@ class OperatorWorkReplay:
         unit = self.owner.units[occurrence]
         calls = getattr(unit.kernel, '_calls', None)
         if calls is not None and calls._deferred_restore is not None:
-            self._frame_call(calls.activate_restored)
+            # step() already owns the original business workspace. Activation
+            # uses the kernel's admitted invocation window, not a Record codec
+            # callback; keep its pending-membership mutation under this unit.
+            with unit.slot.mutation():
+                calls.activate_restored()
 
     def _iterate(self):
         from ..exchange.operator_replay import OperatorReplay

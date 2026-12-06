@@ -17,6 +17,23 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
+def operator_scalar_layout(spec):
+    """Prove preserved scalar block lineage from the original kernel adapter.
+
+    Native prompt output uses the original input's source position, including
+    its mapping result branch. Its trusted pending-image declaration bounds
+    one input and one output; it does not use the generic row_result setting.
+    This proof neither admits arbitrary model providers nor changes old cuts.
+    """
+    from ..contracts.dataflow_kinds import kinds_with
+    from ..operator_bindings.checkpoint import pending_image_capability
+    if spec.kind in kinds_with('keeps_layout') and spec.kind != 'RandomShuffleOp':
+        return True
+    pending = pending_image_capability(spec)
+    return (spec.kind == 'prompt' and pending is not None
+            and pending['input_rows'] == pending['output_rows'] == 1)
+
+
 def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
                           record_bytes, record_memory_bytes):
     """Prove a closed kernel image at its own legal boundary, or return None.

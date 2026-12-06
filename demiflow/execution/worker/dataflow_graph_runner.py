@@ -3560,7 +3560,7 @@ class WorkerGraphRunner:
             payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']
             if key is None and not self._transfer_descriptor_fits(payload, terminal=edge is None):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Durable descriptor exceeds its bound driver control receiver')
-            if key is not None or output_release is not None:
+            if key is not None or output_release is not None or getattr(self, '_operator_units', None) is not None:
                 work, epoch = self._work_binding
                 self.e._transport.publish(delivery, owner=(work.work_id, epoch),
                     partition=self.partition, key=key, lease=lease, channels=self.e._channels,
@@ -4155,7 +4155,7 @@ class WorkerGraphRunner:
             if (type(command['first_route_sequence']) is not int
                     or command['last_route_sequence'] != command['first_route_sequence'] + row_count - 1):
                 raise DataflowError('FENCED', 'Independent forward transfer lost its exact contiguous input positions')
-        if memory:
+        if memory or operator_stream is not None:
             sequence = command['first_route_sequence']
             if (type(sequence) is not int or sequence < 0
                     or type(command.get('route_epoch')) is not int or command['route_epoch'] != spec.route_epoch):
@@ -4164,9 +4164,10 @@ class WorkerGraphRunner:
             if operator_stream is not None and sequence != previous + 1:
                 raise DataflowError('FENCED', 'Independent forward transfer skipped its original input prefix')
             if sequence <= previous:
-                # A memory channel is ordered and has no replay owner. Reject
-                # duplicate/reordered transport before re-reading a released
-                # peer buffer or executing the business callback a second time.
+                # Live forward inputs are ordered. Independent cold replay
+                # already installed the selected logical prefix; it never
+                # redelivers old physical blocks. Reject duplicate transport
+                # before reading a released body or repeating a callback.
                 raise DataflowError('INVALID_CONTRACT', 'duplicate or reordered memory delivery')
         consumed = self._consumed_deliveries.get(command['delivery_id'])
         if consumed is not None and (memory or consumed != spec.channel_id):
@@ -4272,7 +4273,7 @@ class WorkerGraphRunner:
                     yield 1
             if count != row_count or logical_bytes != encoded_bytes:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Transfer record count/bytes differ from declaration')
-            if memory:
+            if memory or operator_stream is not None:
                 self._memory_frontiers.setdefault(edge_id, {})[command['producer_partition']] = command['last_route_sequence']
             elif consumed is None:
                 if len(self._consumed_deliveries) >= self.bounds.max_pending_events:
@@ -4360,7 +4361,9 @@ class WorkerGraphRunner:
     @property
     def _replaying_checkpoint(self):
         replay = getattr(self, '_checkpoint_replay', None)
-        return replay is not None and replay.pending
+        local = getattr(self, '_operator_replay', None)
+        return ((replay is not None and replay.pending)
+                or (local is not None and not local.closed))
 
     def _prepare_recovered_input(self, stream, block, index, spec):
         """Validate and prepare metadata before invoking the original callback."""

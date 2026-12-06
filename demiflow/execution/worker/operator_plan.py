@@ -21,7 +21,6 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     remote/chunk/native/shared owners require their corresponding proof.
     """
     from ..contracts.dataflow import shared_binding
-    from ..contracts.dataflow_kinds import kinds_with
     from ..contracts.relational_region import interpret_region
     from ..kernels.operator_image_budget import operator_image_memory
     from ..sources.chunk_metadata import (
@@ -55,7 +54,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     split_map = {}
     for split in splits:
         split_map.setdefault(split.source_id, []).append(split)
-    if any(source.kind not in ('range', 'items') for source in sources):
+    if any(source.kind not in ('range', 'items', 'materialized') for source in sources):
         return None  # No native schema/backing or split-switching proof yet.
     if any(len(split_map.get(node.occurrence_id, ())) != 1 for node in graph.nodes if node.kind == 'source'):
         return None
@@ -69,9 +68,9 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, stage.partitions[0],
             tuple(split.split_id for occ in stage.occurrences for split in splits if split.source_id == occ), ())
         wire_sizes[stage.stage_id] = len(encode_wire(work, type_name='PartitionWork', bounds=bounds))
-    preserving = kinds_with('keeps_layout')
+    from ..kernels.operator_image_budget import operator_scalar_layout
     single_forest = all(node.kind in ('source', 'terminal') or
-        node.kernel.kind in preserving and node.kernel.kind != 'RandomShuffleOp' for node in graph.nodes)
+        operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
         return None  # A different original block topology needs its own bound.
     if bounds.max_row_bytes + 2 > bounds.max_control_bytes or bounds.max_row_bytes // 3 + 2 > 65536:

@@ -143,6 +143,22 @@ class ControlMailbox:
                 raise DataflowError('UNKNOWN_EFFECT', 'Asynchronous request ended without its original reply')
             return waiter.reply
 
+    def retire_request(self, event):
+        """Drop a stopped asynchronous caller's exact local waiter.
+
+        The caller must first stop its original physical work. This cancels
+        no remote operation and supplies no success receipt: an in-flight
+        event and its durable effects remain with their original Driver owner.
+        Other business and cleanup RPCs keep their waiters and reply paths.
+        """
+        digest = _wire_digest(event, 'WorkerEvent', self._bounds)
+        with self._condition:
+            waiter = self._pending.get(event.operation_id)
+            if waiter is None or not waiter.asynchronous or waiter.digest != digest:
+                raise DataflowError('FENCED', 'Retirement requires the original asynchronous request')
+            del self._pending[event.operation_id]
+            self._condition.notify_all()
+
     def send(self, event):
         # Notifications share the bounded outbox but never wait for a journal RPC.
         _wire_digest(event, 'WorkerEvent', self._bounds)

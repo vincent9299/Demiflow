@@ -121,7 +121,12 @@ class OperatorCheckpointChannel:
         return reply
 
     def retire_waiters(self):
-        """Consume stopped original waiters without confirming their effects."""
+        """Retire exact local waiters after the original controller has stopped.
+
+        A reply may still be travelling through the Driver. Removing this
+        stopped receiver cannot cancel that remote effect or confirm a version;
+        15 retains candidate custody until the actual Worker exit is proved.
+        """
         for request in self.pending.values():
             if request.sent and not request.reply_consumed:
                 try:
@@ -131,7 +136,8 @@ class OperatorCheckpointChannel:
                         raise
                 else:
                     if reply is None:
-                        raise DataflowError('CAPACITY_PENDING', 'Original operator RPC still owns its pending waiter')
+                        self.mailbox.retire_request(request.event)
+                        request.reply_consumed = True
         self.pending.clear()
 
     def _send(self, request):

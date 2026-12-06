@@ -10,7 +10,7 @@ from .operator_checkpoint import UNIT_SCHEMA, decode_operator_unit, operator_uni
 
 def require_operator_forward(spec):
     """Require the closed whole-work transport with one contiguous target."""
-    if (spec.mode != 'memory_incremental' or spec.routing != 'forward'
+    if (spec.mode not in ('memory_incremental', 'durable_incremental') or spec.routing != 'forward'
             or spec.chunk_domain_id is not None
             or len(spec.producer_partitions) != 1 or len(spec.consumer_partitions) != 1):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent route requires its original forward whole-work adapter')

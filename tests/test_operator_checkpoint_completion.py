@@ -41,21 +41,24 @@ def test_changed_natural_prefix_cannot_override_durable_unit_receipts(
     assert changed == [True]
 
 
+@pytest.mark.parametrize('durability', ['ephemeral', 'durable'])
 def test_long_forward_run_keeps_no_legacy_per_delivery_checkpoint_history(
-        tmp_path, monkeypatch, operator_store_capability):
+        tmp_path, monkeypatch, operator_store_capability, durability):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from test_checkpoint_window_sdk import separated
+    separated(monkeypatch, durability)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
     original, observations = WorkerGraphRunner._remember_checkpoint_block, []
     def observe(runner, payload, **kwargs):
         result = original(runner, payload, **kwargs)
-        observations.append(sum(len(values) for table in
+        observations.append(len(runner._consumed_deliveries) + sum(len(values) for table in
             (runner._checkpoint_input_blocks, runner._checkpoint_output_blocks) for values in table.values()))
         return result
     monkeypatch.setattr(WorkerGraphRunner, '_remember_checkpoint_block', observe)
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
-            'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+            'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
             'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 150,
             'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
             execution=ExecutionConfig(workers=3, partitions=1, worker_mode='thread')):

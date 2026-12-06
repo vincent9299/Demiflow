@@ -940,16 +940,21 @@ class DataflowExecution:
         """Install only the sealed routes of the currently assigned work."""
         works = tuple(self._works[endpoint.logical_worker_identity[1][0]] for endpoint in self._endpoints.values()
                       if endpoint.logical_worker_identity[1] is not None)
-        from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
         physical = self._physical
-        windows = checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
-            sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
-            chunk_policies=physical.chunk_policies)
-        from ..worker.checkpoint_budget import checkpoint_capture_cohort
-        cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
+        if physical.operator_checkpoint is not None:
+            # These original independent owners have their own sealed output
+            # windows. Do not infer transport custody from an old cut cohort.
+            checkpoint_works = tuple(work.work_id for work in works)
+        else:
+            from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows, checkpoint_capture_cohort
+            windows = checkpoint_work_windows(self._graph, physical.stages, exchanges=physical.exchanges,
+                sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
+                chunk_policies=physical.chunk_policies)
+            cohort = checkpoint_capture_cohort(self._graph, physical, self._phase_capture_cohort)
+            checkpoint_works = tuple(work.work_id for work in works
+                if work.partition_id in cohort and windows is not None and work.stage_id in windows)
         self._exchange.bind_admission(physical, self._graph, works,
-            checkpoint_work_ids=tuple(work.work_id for work in works
-                if work.partition_id in cohort and windows is not None and work.stage_id in windows))
+            checkpoint_work_ids=checkpoint_works)
         def remaining():
             value = int((deadline - time.monotonic()) * 1000)
             if value <= 0:
@@ -1852,6 +1857,9 @@ class DataflowExecution:
                 'Original parked partition history has no sealed durable handoff; start a new run')
         if durable and (not fits or prior is not None and
                 prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
+            if self._physical.operator_checkpoint is not None:
+                raise DataflowError('UNSUPPORTED_CAPABILITY',
+                    'Independent durable execution requires its original work-parking adapter')
             from demiflow.execution.action_driver.durable_residency import DurableResidency
             if any(source.replay == 'attempt_only' for source in self._physical.sources):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'attempt-only source cannot park and restore within an action')

@@ -1361,6 +1361,15 @@ class _EndpointBase:
                 or type(cancel) is not bool or type(reason) is not str or not reason
                 or len(reason.encode()) > 4096):
             raise DataflowError('INVALID_CONTRACT', 'Invalid original Worker stop request')
+        pending = self._stop_pending
+        if (pending is not None and pending.get('observations_accepted')
+                and pending.get('result') is None and pending.get('future') is None):
+            from ..contracts.control_errors import is_physical_cleanup_pending
+            if is_physical_cleanup_pending(pending.get('failure')):
+                # The original response/frame was consumed. Its known busy
+                # owner may now have drained; retry close on the same shell.
+                # In-flight responses and unknown effects keep their owner.
+                self._stop_pending = None
         if self._cleanup_completed or self._stop_pending is not None:
             return
         _startup_remaining(deadline)
