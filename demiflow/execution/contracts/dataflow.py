@@ -2307,6 +2307,11 @@ def _validate_worker_event_binding(schema, kind, payload):
     # Runner idle describes the quiet frontier of its frozen original work.
     # It keeps that work/epoch even after the physical executor is rebound.
     # 03 authenticates the current owner and activity generation separately.
+    if kind == 'idle' and payload is not None and 'operator_heads' in payload:
+        # A local head observation must never acquire the physical-only v3
+        # identity accepted for historical idle events.
+        if schema != 'demiflow.dataflow_event.v4':
+            raise _err('Independent idle requires its original work identity')
 
 
 @dataclass(frozen=True)
@@ -2350,6 +2355,9 @@ class WorkerEvent:
         _int(self.controller_epoch, "WorkerEvent.controller_epoch", maximum=CONTROL_INT_MAX)
         _opt_ref(self.payload_ref, "WorkerEvent.payload_ref")
         _exactly_one(self.payload_ref, self.payload, "WorkerEvent payload")
+        if self.kind == 'idle' and self.payload is not None and 'operator_heads' in self.payload:
+            from .operator_park import validate_operator_idle
+            validate_operator_idle(self.payload, work_id=self.work_id, assignment_epoch=self.assignment_epoch)
         from .checkpoint_control import validate_checkpoint_event_shape
         validate_checkpoint_event_shape(self.kind, self.payload, work_id=self.work_id,
                                         assignment_epoch=self.assignment_epoch, event_schema=self.schema)

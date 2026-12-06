@@ -1504,6 +1504,14 @@ class DataflowScheduler(CompositionPlacement):
         from ..contracts.dataflow import RecoveryImage
         from ..contracts.recovery_contract import identity
         assignment = self._work_assignments.get(lease.allocation_id)
+        from ..contracts.operator_park import OperatorWorkPark, validate_operator_park_binding
+        if type(image) is OperatorWorkPark and assignment is not None:
+            work, epoch, _ = assignment
+            run_id, attempt, fence = self._owner_binding()
+            validate_operator_park_binding(image, physical=self._physical, work=work, lease=lease,
+                assignment_epoch=epoch, run_id=run_id, action_id=self._action_id,
+                attempt=attempt, fence=fence, bounds=self._bounds)
+            return
         if assignment is None or type(image) is not RecoveryImage:
             raise DataflowError('FENCED', 'Parking requires the original occupied work and ACK image')
         work, epoch, _ = assignment
@@ -1524,8 +1532,9 @@ class DataflowScheduler(CompositionPlacement):
     def retire_worker(self, lease: WorkerLease, *, deadline_ms: int, parked_image=None) -> None:
         """Retire a drained allocation, optionally parking its exact unfinished work.
 
-        The sole driver supplies 13's latest confirmed image after saver release
-        and Drain. This proves resumability, not natural completion or physical
+        The sole driver supplies 13's latest confirmed image or independent
+        quiet-work receipt after saver release and Drain. This proves
+        resumability, not natural completion or physical
         exit. Both physical and logical occupancy remain until 08 confirms exit.
         """
         if type(deadline_ms) is not int or deadline_ms <= 0:

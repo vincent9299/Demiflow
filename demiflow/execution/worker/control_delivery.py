@@ -11,10 +11,18 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 def transfer_event_fits(event, *, bounds, limits):
     """Check the same closed receive and handler shapes used by module 03."""
-    from demiflow.execution.contracts.dataflow_codec import encode_wire
-    from demiflow.execution.contracts.recovery_contract import document
     if event.kind not in {'data', 'terminal'}:
         raise DataflowError('INVALID_CONTRACT', 'Transfer fit only describes ordinary data events')
+    return control_event_fits(event, bounds=bounds, limits=limits)
+
+
+def control_event_fits(event, *, bounds, limits):
+    """Bound an original event's real receive/handler coexistence before send."""
+    from demiflow.execution.contracts.dataflow_codec import encode_wire
+    from demiflow.execution.contracts.recovery_contract import document
+    if (event.kind not in {'data', 'terminal'} and not
+            (event.kind == 'idle' and 'operator_heads' in (event.payload or {}))):
+        raise DataflowError('INVALID_CONTRACT', 'Control fit requires an original bounded event grammar')
     maximum = max(limits['control_bytes'], limits['ingress_bytes'])
     try:
         owned = owned_control_memory(event, maximum=maximum)

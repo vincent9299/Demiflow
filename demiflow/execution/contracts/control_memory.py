@@ -128,7 +128,7 @@ def control_completion(kind, payload):
     if kind == 'effect':
         return payload.get('kind') in {'confirm', 'unknown', 'release_unsent'}
     if kind == 'ack':
-        return payload.get('phase') in {'consumer', 'producer_released'}
+        return payload.get('phase') in {'consumer', 'producer_released', 'producer_handed_off'}
     return False
 
 

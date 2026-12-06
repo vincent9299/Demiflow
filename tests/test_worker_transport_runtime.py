@@ -221,6 +221,46 @@ def test_consumer_release_keeps_original_work_and_monotonic_real_facts():
     assert (executor.events[-1].work_id, executor.events[-1].assignment_epoch) == owner
 
 
+def test_independent_custody_returns_original_copy_without_consumer_ack():
+    from demiflow.execution.contracts.recovery_contract import identity
+    callbacks = []
+    executor, peer, runner, manager, credits, original = _published(key=None,
+        on_released=lambda: callbacks.append('actual release'))
+    delivery = original['delivery_id']
+    manager._published[delivery].payload_digest = identity({'original': 'descriptor'})
+    command = dict(original, kind='operator_delivery_custody',
+        park_receipt_id='f'*64, payload_digest=identity({'original': 'descriptor'}))
+    for change in (dict(assignment_epoch=2), dict(payload_digest='0'*64)):
+        with pytest.raises(DataflowError, match='absent-reader delivery'):
+            manager.handoff_delivery(dict(command, **change))
+    assert not credits and not callbacks and not executor.events
+    manager.handoff_delivery(command)
+    assert credits == ['lease'] and callbacks == ['actual release']
+    assert not peer.released and not runner.admitted
+    assert executor.events[-1].payload == dict(phase='producer_handed_off', delivery_id=delivery,
+        producer_partition='partition', park_receipt_id='f'*64)
+    manager.handoff_delivery(command)
+    assert len(callbacks) == len(credits) == 1
+    with pytest.raises(DataflowError):
+        manager.acknowledge(dict(original, phase='input_admitted'))
+    with pytest.raises(DataflowError):
+        manager.handoff_delivery(dict(command, park_receipt_id='a'*64))
+
+
+def test_failed_output_release_cannot_turn_into_success_on_retry():
+    calls = []
+    def failed():
+        calls.append(1)
+        raise RuntimeError('real output hold did not release')
+    executor, peer, runner, manager, credits, command = _published(on_released=failed)
+    manager.acknowledge(dict(command, phase='input_admitted'))
+    with pytest.raises(RuntimeError, match='real output hold'):
+        manager.acknowledge(dict(command, phase='release_body'))
+    with pytest.raises(DataflowError, match='did not confirm cleanup'):
+        manager.drain_confirmations()
+    assert calls == [1] and not executor.events and manager._published
+
+
 def test_decoder_can_release_independent_frames_before_input_admission():
     executor, peer = _Executor(), _Peer()
     manager = WorkerTransport(executor, peer)

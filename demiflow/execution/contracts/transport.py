@@ -408,12 +408,16 @@ def validate_transport_ack(payload):
     expected = {'phase', 'delivery_id', 'producer_partition'}
     if phase == 'consumer':
         expected |= {'consumed_rows', 'admitted', 'released'}
+    elif phase == 'producer_handed_off':
+        expected |= {'park_receipt_id'}
     elif phase != 'producer_released':
         _fail('unknown transport acknowledgement phase')
     if set(payload) != expected:
         _fail('transport acknowledgement has unexpected fields')
     _sha256(payload['delivery_id'], 'acknowledgement delivery')
     _ident(payload['producer_partition'], 'acknowledgement producer partition')
+    if phase == 'producer_handed_off':
+        _sha256(payload['park_receipt_id'], 'independent custody receipt')
     if phase == 'consumer':
         _integer(payload['consumed_rows'], 'acknowledgement consumed rows')
         if type(payload['admitted']) is not bool or type(payload['released']) is not bool:
@@ -435,7 +439,7 @@ def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
         _sha256(work_id, 'transport event original work')
         _integer(assignment_epoch, 'transport event original assignment', minimum=1)
         validate_transfer_payload(payload, terminal=kind == 'terminal')
-    elif kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released',
+    elif kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released', 'producer_handed_off',
             'queue_accepted', 'queue_deferred', 'receiver_capacity'):
         _sha256(work_id, 'transport acknowledgement original work')
         _integer(assignment_epoch, 'transport acknowledgement original assignment', minimum=1)

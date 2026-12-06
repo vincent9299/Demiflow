@@ -553,6 +553,68 @@ class OperatorCheckpointJournal:
                 workspace.admit(6 * raw_workspace(row['head'].encode(), typed=False))
             return decode_operator_manifest(row['head'].encode(), bounds=self.bounds)
 
+    def require_quiet_work_heads(self, work, *, origin, heads):
+        """Verify a quiet work's exact independently confirmed head identities.
+
+        03/13 must authenticate its current original idle activity first. This
+        read checks live work authority, complete declared membership, absence
+        of active candidates and retained head custody. It creates no version,
+        releases no physical owner and does not call an operator snapshot.
+        """
+        from .artifact_closures import complete as complete_closure
+        from ..contracts.operator_park import decode_operator_quiet_heads
+        from ..contracts.operator_restore import work_units
+        origin = decode_operator_origin(origin, bounds=self.bounds)
+        heads = decode_operator_quiet_heads(heads, bounds=self.bounds)
+        units = work_units(self.physical, work, run_id=self.run['run_id'],
+                          action_id=self.action_id, bounds=self.bounds)
+        if origin['work_id'] != work.work_id or set(heads) != set(units):
+            _fail('quiet work changed its original complete unit set')
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            for unit_id, unit in units.items():
+                stage_id = self._unit_work(unit, work)
+                self._origin(db, dict(unit=unit, origin=origin), stage_id, require_business=False)
+                row = db.execute('SELECT candidate_id,head_candidate_id,head_version,head_closure,status '
+                    'FROM runtime_operator_checkpoints WHERE action_id=? AND unit_id=?',
+                    (self.action_id, unit_id)).fetchone()
+                if (row is None or row[0] is not None or row[1] != heads[unit_id] or row[4] != 'idle'
+                        or (row[1] is None) != (row[2] == 0)
+                        or row[1] is not None and not complete_closure(db, row[3])):
+                    _fail('quiet work lacks its exact settled and retained local heads')
+        return heads
+
+    def require_parked_output(self, receipt, *, stream, coverage):
+        """Require saved original output that has not been retired as consumed.
+
+        The caller already authenticated a quiet original work. This read
+        checks its exact current head and the same output index used by cold
+        replay/GC. It neither marks consumption nor releases transport custody.
+        """
+        from ..contracts.operator_park import decode_operator_work_park
+        from ..contracts.operator_checkpoint import operator_ranges_difference
+        checked = decode_operator_work_park(receipt.value, bounds=self.bounds)
+        value = checked.value
+        unit_id = stream['producer_unit_id']
+        if (checked.receipt_id != receipt.receipt_id or value['action_id'] != self.action_id
+                or value['run_id'] != self.run['run_id'] or value['origin']['fence'] != self.fence
+                or value['plan_id'] != self.physical.plan_id
+                or value['heads'].get(unit_id) is None):
+            _fail('output custody differs from its original quiet work receipt')
+        with self.journal._execution_read(self.fence) as db:
+            self._check(db)
+            head = db.execute('SELECT head_candidate_id,candidate_id,status FROM runtime_operator_checkpoints '
+                'WHERE action_id=? AND unit_id=?', (self.action_id, unit_id)).fetchone()
+            row = db.execute('SELECT document FROM runtime_operator_outputs WHERE action_id=? AND stream_id=? '
+                'AND unit_id=?', (self.action_id, operator_stream_id(stream), unit_id)).fetchone()
+            if head != (value['heads'][unit_id], None, 'idle') or row is None:
+                _fail('output custody lost its original settled producer head')
+            output = json.loads(row[0])
+            if (output['stream'] != thaw_json(stream)
+                    or not operator_ranges_contain(output['coverage'], coverage, bounds=self.bounds)
+                    or operator_ranges_difference(coverage, output['retired'], bounds=self.bounds) != coverage):
+                _fail('output custody lacks its exact retained original range')
+
     def final_heads(self, *, read_only=False, bounds=None, workspace=None):
         """Read independently confirmed final units, or report unfinished work.
 

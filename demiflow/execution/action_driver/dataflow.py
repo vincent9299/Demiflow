@@ -343,6 +343,7 @@ class DataflowExecution:
         self._controller_transport = None
         self._terminal_seen = 0
         self._idle = set()
+        self._operator_parks = {}
         self._done = set()
         self._stopping = False
         self._terminal_stop_deadline = None
@@ -2566,7 +2567,7 @@ class DataflowExecution:
                         self._control_residency.finish_event(event)
                     processed += 1
                 except DataflowError as exc:
-                    if event.kind in {'data', 'terminal', 'eoi', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
+                    if event.kind in {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
                         if event.kind in {'data', 'terminal', 'eoi', 'chunk_ready', 'work_finished'}:
                             blocked.add(owner)
@@ -2959,13 +2960,17 @@ class DataflowExecution:
                 target.send_business(command)
                 self._idle.discard(target.worker_identity[0])
             return
-        if event.kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released'):
+        if event.kind == 'ack' and payload.get('phase') in ('consumer', 'producer_released', 'producer_handed_off'):
             from ..contracts.transport import validate_transport_ack
             validate_transport_ack(payload)
             owner = {'work_id': event.work_id, 'assignment_epoch': event.assignment_epoch,
                      'producer_partition': payload['producer_partition']}
-            if payload['phase'] == 'producer_released':
-                released = self._exchange.confirm_release(payload['delivery_id'], endpoint, **owner)
+            if payload['phase'] in ('producer_released', 'producer_handed_off'):
+                if payload['phase'] == 'producer_handed_off':
+                    released = self._exchange.confirm_operator_custody(payload['delivery_id'], endpoint,
+                        park_receipt_id=payload['park_receipt_id'], **owner)
+                else:
+                    released = self._exchange.confirm_release(payload['delivery_id'], endpoint, **owner)
                 if self._operator_checkpoint is not None and released is not None:
                     from ..contracts.transport import validate_transfer_payload
                     block = validate_transfer_payload(released)
@@ -3213,6 +3218,9 @@ class DataflowExecution:
             # held. A later resume/input invalidates it even if the old event
             # reaches the driver first; only the current quiet frontier cuts.
             if generation == expected:
+                if self._operator_checkpoint is not None and 'operator_heads' in payload:
+                    from .operator_execution import observe_quiet_work
+                    observe_quiet_work(self, endpoint=endpoint, event=event, work=work)
                 self._idle.add(event.allocation_id)
                 getattr(self, '_checkpoint_finite_wait', {}).pop(event.allocation_id, None)
                 if payload.get('source_done') is True and work.source_split_ids:

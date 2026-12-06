@@ -36,6 +36,7 @@ class _Delivery:
     offer: dict | None = None
     pending_whole: str | None = None
     pending_ack: tuple | None = None
+    operator_custody: tuple | None = None
 
     def __post_init__(self):
         if self.producer_identity is None:
@@ -245,7 +246,8 @@ class DeliveryExchange:
             domain_retained=entry.domain_retained, queue_state=entry.queue_state,
             queue_revision=entry.queue_revision, registration=entry.registration,
             admission_notified=entry.admission_notified, release_notified=entry.release_notified,
-            offer=entry.offer, pending_whole=entry.pending_whole, pending_ack=entry.pending_ack)]))
+            offer=entry.offer, pending_whole=entry.pending_whole, pending_ack=entry.pending_ack,
+            operator_custody=entry.operator_custody)]))
 
     def _control_metadata(self):
         """All live control descriptions share the original state allowance."""
@@ -333,6 +335,8 @@ class DeliveryExchange:
     def _remember(self, key, entry):
         self._released_peers[key] = (entry.producer_identity, entry.receiver_identity,
             entry.payload['producer_partition'] if entry.payload is not None else None, entry.registration)
+        if entry.operator_custody is not None:
+            self._released_peers[key] += (entry.operator_custody,)
         self._trim_recent()
 
     def _park_owner(self, key):
@@ -806,7 +810,7 @@ class DeliveryExchange:
         entry = self._inflight.get(key)
         if entry is None:
             previous = self._released_peers.get(key)
-            if previous is not None and producer_partition == previous[2] and self._matches(producer, previous[0], work_id, assignment_epoch):
+            if previous is not None and len(previous) == 4 and producer_partition == previous[2] and self._matches(producer, previous[0], work_id, assignment_epoch):
                 return
         if (entry is None or producer is not entry.producer
                 or not self._matches(producer, entry.producer_identity, work_id, assignment_epoch)):
@@ -821,6 +825,70 @@ class DeliveryExchange:
             self._target_last.pop(('chunk', key), None)
         self._trim_recent()
         return entry.payload if entry.physical_output else None
+
+    def begin_operator_custody(self, custody):
+        """Bind 13's proof to one absent consumer's actual parked transport.
+
+        No consumption is acknowledged. The caller sends the returned command
+        through the original producer endpoint; a lost send retains this same
+        bounded responsibility until its distinct physical release arrives.
+        """
+        from ..contracts.operator_park import (OperatorDeliveryCustody, decode_operator_work_park,
+                                             validate_operator_custody_command)
+        if type(custody) is not OperatorDeliveryCustody or self._physical.operator_checkpoint is None:
+            raise DataflowError('FENCED', 'Independent custody requires the original typed verifier receipt')
+        command, receipt = custody.command, custody.park
+        validate_operator_custody_command(command)
+        checked = decode_operator_work_park(receipt.value, bounds=self._bounds)
+        origin = checked.value['origin']
+        owner = ((origin['allocation_id'], origin['boot_id']), (origin['work_id'], origin['assignment_epoch']))
+        key = command['delivery_id']
+        entry = self._inflight.get(key)
+        if (checked.receipt_id != receipt.receipt_id or command['park_receipt_id'] != receipt.receipt_id
+                or checked.value['plan_id'] != self._physical.plan_id
+                or checked.value['plan_revision'] != self._physical.plan_revision
+                or (command['work_id'], command['assignment_epoch']) != owner[1]
+                or entry is None or entry.producer_identity != owner or entry.receiver_identity is not None
+                or entry.peer or entry.admitted or entry.consumed_rows or entry.released
+                or key not in self._parked or self._parked[key]['consumed']
+                or identity(entry.payload) != command['payload_digest']
+                or _logical_identity(entry.producer) != owner
+                or entry.producer.execution_view().activity_generation != checked.value['activity_generation']):
+            raise DataflowError('FENCED', 'Independent custody differs from its exact absent-reader delivery')
+        marker = receipt.receipt_id, command['payload_digest']
+        if entry.operator_custody not in (None, marker):
+            raise DataflowError('FENCED', 'Independent custody changed its pending original handoff')
+        if entry.operator_custody is None:
+            self._check_control_growth(len(document(marker)))
+            entry.operator_custody = marker
+        return entry.producer, dict(command)
+
+    def confirm_operator_custody(self, key, producer, *, park_receipt_id, work_id,
+                                assignment_epoch, producer_partition):
+        """Retire the transport copy only after its real producer release.
+
+        Independently saved segments now retain the still-unconsumed records.
+        The returned descriptor permits original staging retirement; consumer
+        ranges, ACK counters and source permissions remain unchanged.
+        """
+        entry = self._inflight.get(key)
+        if entry is None:
+            previous = self._released_peers.get(key)
+            if (previous is not None and len(previous) == 5 and previous[4][0] == park_receipt_id
+                    and previous[2] == producer_partition
+                    and self._matches(producer, previous[0], work_id, assignment_epoch)):
+                return None
+            raise DataflowError('FENCED', 'Independent custody release lacks its original pending transfer')
+        if (entry.producer is not producer or not self._matches(producer, entry.producer_identity, work_id, assignment_epoch)
+                or entry.operator_custody is None or entry.operator_custody[0] != park_receipt_id
+                or entry.receiver_identity is not None or entry.admitted or entry.consumed_rows or entry.released
+                or entry.payload['producer_partition'] != producer_partition or key not in self._parked):
+            raise DataflowError('FENCED', 'Independent custody release changed its original unconsumed delivery')
+        block = validate_transfer_payload(entry.payload)
+        self._release_parked_material(key, block.artifact)
+        del self._inflight[key]
+        self._remember(key, entry)
+        return entry.payload
 
     def chunk_borrows_released(self, *, domain_id, position):
         """Observe consumer borrow exits for one original memory chunk.

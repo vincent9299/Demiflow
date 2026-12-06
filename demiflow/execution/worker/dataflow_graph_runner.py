@@ -1698,6 +1698,27 @@ class WorkerGraphRunner:
             if (edge.consumer, edge.input_port) not in authorized_ports(self):
                 raise DataflowError('FENCED', 'Input drain precedes the original input stop')
 
+    def _release_operator_custody(self, command):
+        from ..contracts.operator_park import validate_operator_custody_command
+        validate_operator_custody_command(command)
+        delivery = command['delivery_id']
+        previous = self._parked_custody.get(delivery)
+        if previous is not None:
+            if previous != command:
+                raise DataflowError('FENCED', 'Independent custody retry changed its original command')
+            self.e._transport.handoff_delivery(command)
+            return
+        operator = getattr(self.e, '_operator_checkpoint_work', None)
+        payload = self._credit_payloads.get(delivery)
+        lease, peer = self._credits.get(delivery, (None, None))
+        if operator is None or payload is None or lease is None or peer is not None:
+            raise DataflowError('FENCED', 'Independent custody lacks its original durable credit')
+        operator.authorize_delivery_custody(command, payload)
+        self.e._transport.handoff_delivery(command)
+        del self._credits[delivery]
+        del self._credit_payloads[delivery]
+        self._parked_custody[delivery] = command
+
     def receive(self, command):
         from collections.abc import Mapping
         if not isinstance(command, Mapping) or type(command.get('kind')) is not str:
@@ -1712,7 +1733,7 @@ class WorkerGraphRunner:
         if kind == 'cut':
             raise DataflowError('FENCED', 'A new boundary requires its original registered checkpoint_capture')
         if kind not in {'data', 'deliver_local', 'finite_input', 'edge_eoi', 'input_drained',
-                        'close_output', 'satisfy', 'ack', 'parked_delivery_custody', 'park_policy',
+                        'close_output', 'satisfy', 'ack', 'parked_delivery_custody', 'operator_delivery_custody', 'park_policy',
                         'pause', 'park', 'resume', 'receipt', 'source_chunk_accepted', 'source_chunk_consumed'}:
             raise DataflowError('INVALID_CONTRACT', 'Unknown original business command')
         work, epoch = self._work_binding or (None, None)
@@ -1771,7 +1792,12 @@ class WorkerGraphRunner:
                 self._acknowledge_delivery(command)
             elif kind == 'parked_delivery_custody':
                 self._release_parked_custody(command)
+            elif kind == 'operator_delivery_custody':
+                self._release_operator_custody(command)
             elif kind == 'park_policy':
+                operator = getattr(self.e, '_operator_checkpoint_work', None)
+                if operator is not None:
+                    operator.check_idle_capacity()
                 retained = command.get('retain_consumed', ())
                 if (type(retained) not in (list, tuple)
                         or len(retained) > self.bounds.max_pending_events
@@ -2763,6 +2789,11 @@ class WorkerGraphRunner:
                            and (self._work_binding is None or self._closed_inputs_drained())
                            and not any(k.pending_calls for k in self.e._kernels.values()))
             notify_idle = quiet and (self._paused or done) and not self._idle_sent
+            operator = getattr(self.e, '_operator_checkpoint_work', None)
+            idle_heads = None
+            if notify_idle and operator is not None and self._park_mode:
+                idle_heads = operator.quiet_heads()
+                notify_idle = idle_heads is not None
             # Reserve this frontier before publishing. A pause/resume/input
             # arriving during mailbox backpressure invalidates it under this
             # same lock; never overwrite that invalidation after send returns.
@@ -2789,7 +2820,8 @@ class WorkerGraphRunner:
         if notify_idle:
             self._flush_metrics()
             self._send('idle', {'done': done, 'activity_generation': idle_generation,
-                'source_done': set(self._source_readers) <= self._finished_splits})
+                'source_done': set(self._source_readers) <= self._finished_splits,
+                **({} if idle_heads is None else {'operator_heads': idle_heads})})
         if self.e._checkpoint_command is not None and self.e._checkpoint_handle is None:
             self._flush_delivery_blocks(reason='pause')
         if remaining():

@@ -66,6 +66,8 @@ class _Published:
     ack_sending: bool = False
     release_requested: bool = False
     releasing: bool = False
+    park_receipt_id: str | None = None
+    release_failed: bool = False
 
 
 class _ConsumerRelease:
@@ -188,12 +190,14 @@ class WorkerTransport:
             entry = self._published.get(delivery)
             if entry is None:
                 settled = self._settled.get(delivery)
-                if settled is None or settled[:2] != owner:
+                if settled is None or settled[:2] != owner or len(settled) != 3:
                     raise DataflowError('FENCED', 'Release does not name an original delivery')
                 partition = settled[2]
             else:
                 if entry.owner != owner:
                     raise DataflowError('FENCED', 'Release differs from original producer work')
+                if entry.park_receipt_id is not None:
+                    raise DataflowError('FENCED', 'Custody handoff cannot become consumer admission')
                 partition = entry.partition
                 if phase == 'input_admitted':
                     if not entry.admitted:
@@ -222,8 +226,46 @@ class WorkerTransport:
         if executor is not None:
             executor._wake_transport()
 
+    def handoff_delivery(self, command):
+        """Release an absent reader's original copy after 09 verified 13 custody.
+
+        This does not mark the delivery admitted or consumed. Original channel
+        credit and output callbacks retire here; its distinct confirmation
+        follows real physical release through the same bounded outbox.
+        """
+        from ..contracts.operator_park import validate_operator_custody_command
+        validate_operator_custody_command(command)
+        delivery, receipt = command['delivery_id'], command['park_receipt_id']
+        owner = command['work_id'], command['assignment_epoch']
+        with self._lock:
+            entry = self._published.get(delivery)
+            if entry is None:
+                settled = self._settled.get(delivery)
+                if (settled is None or len(settled) != 5 or settled[:2] != owner
+                        or settled[3:] != (receipt, command['payload_digest'])):
+                    raise DataflowError('FENCED', 'Custody retry changed its original physical delivery')
+                partition = settled[2]
+            else:
+                if (entry.owner != owner or entry.key is not None or entry.receiver is not None
+                        or entry.admitted or entry.payload_digest != command['payload_digest']
+                        or entry.park_receipt_id not in (None, receipt)):
+                    raise DataflowError('FENCED', 'Custody handoff differs from its absent-reader delivery')
+                entry.park_receipt_id = receipt
+                if entry.lease is not None:
+                    entry.channels.release(entry.lease)
+                    entry.lease = entry.channels = None
+                entry.notify = lambda: None
+                entry.release_requested = True
+        if entry is None:
+            self.send_ack(owner, dict(phase='producer_handed_off', delivery_id=delivery,
+                producer_partition=partition, park_receipt_id=receipt), wait=False)
+        elif self._release_physical(entry):
+            self._confirm_released(delivery, entry, wait=False)
+
     def _release_physical(self, entry):
         with self._lock:
+            if entry.release_failed:
+                raise DataflowError('UNKNOWN_EFFECT', 'Original output release callback did not confirm cleanup')
             if entry.released:
                 return True
             if entry.releasing:
@@ -242,7 +284,12 @@ class WorkerTransport:
             entry.released = True
             callback, entry.on_released = entry.on_released, None
         if callback is not None:
-            callback()
+            try:
+                callback()
+            except BaseException:
+                with self._lock:
+                    entry.release_failed = True
+                raise
         return True
 
     def _confirm_released(self, delivery, entry, *, wait):
@@ -253,8 +300,10 @@ class WorkerTransport:
                 raise DataflowError('INVALID_CONTRACT', 'Unreleased original output cannot confirm')
             entry.ack_sending = True
         try:
-            sent = self.send_ack(entry.owner, {'phase': 'producer_released', 'delivery_id': delivery,
-                'producer_partition': entry.partition}, wait=wait)
+            payload = dict(phase='producer_released', delivery_id=delivery, producer_partition=entry.partition)
+            if entry.park_receipt_id is not None:
+                payload.update(phase='producer_handed_off', park_receipt_id=entry.park_receipt_id)
+            sent = self.send_ack(entry.owner, payload, wait=wait)
         except BaseException:
             with self._lock:
                 entry.ack_sending = False
@@ -265,6 +314,8 @@ class WorkerTransport:
                 return  # Retained in this same bounded original published table.
             self._published.pop(delivery, None)
             self._settled[delivery] = (*entry.owner, entry.partition)
+            if entry.park_receipt_id is not None:
+                self._settled[delivery] += (entry.park_receipt_id, entry.payload_digest)
             while len(self._settled) > self._maximum:
                 del self._settled[next(iter(self._settled))]
 

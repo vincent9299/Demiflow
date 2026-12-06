@@ -188,6 +188,77 @@ class OperatorCheckpointWork:
         self.ready = True
         self.executor._wake_checkpoint()
 
+    def check_idle_capacity(self):
+        """Check the complete quiet report before enabling original phase work."""
+        from .control_delivery import control_event_fits
+        # Check the full head map before business starts, including initial
+        # units whose first real candidate will later replace None. These IDs
+        # remain inside the original per-unit control metadata reservation.
+        event = self.executor._event('idle', work_binding=(self.work, self.epoch),
+            payload=dict(done=False, source_done=False, activity_generation=2**63-1,
+                operator_heads={unit.slot.unit_id: 'f'*64 for unit in self.units.values()}))
+        limits = self.executor._driver_control_limits
+        if limits is None or not control_event_fits(event, bounds=self.bounds, limits=limits):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Original control window cannot carry independent idle heads')
+
+    def quiet_heads(self):
+        """Observe clean saved heads without waiting for or initiating capture.
+
+        The caller holds the runner's activity lock at an actual quiet point,
+        with no pending native calls. A busy unit lock or unfinished local save
+        postpones the observation; it never blocks computation or the pump.
+        """
+        if not self.ready or self.closed:
+            return None
+        from ..contracts.operator_checkpoint import operator_candidate_id
+        heads = {}
+        for unit in self.units.values():
+            slot = unit.slot
+            if not slot.lock.acquire(blocking=False):
+                return None
+            try:
+                if slot.failed or slot.mutating or slot.dirty or slot.current is not None or not slot.safe():
+                    return None
+                heads[slot.unit_id] = (None if slot.last_confirmed is None else
+                    operator_candidate_id(slot.last_confirmed, bounds=self.bounds))
+            finally:
+                slot.lock.release()
+        return heads
+
+    def authorize_delivery_custody(self, command, payload):
+        """Match 13's handoff to this still-quiet work and saved original range.
+
+        Called under the runner activity lock. Neither a different generation,
+        a newer local mutation nor an unsaved output can reuse an old receipt.
+        No artifact I/O or global capture is performed on this control path.
+        """
+        from ..contracts.operator_park import (validate_operator_custody_command,
+            describe_operator_work_park, operator_delivery_selection)
+        from ..contracts.operator_checkpoint import operator_ranges_contain
+        from ..contracts.recovery_contract import identity
+        validate_operator_custody_command(command)
+        heads = self.quiet_heads()
+        runner, assignment = self.runner, self.assignment
+        if (heads is None or not runner._park_mode or not runner._idle_sent
+                or payload['delivery_id'] != command['delivery_id']
+                or identity(payload) != command['payload_digest']):
+            raise DataflowError('FENCED', 'Independent custody lost its original quiet output')
+        receipt = describe_operator_work_park(physical=self.executor._physical, work=self.work,
+            run_id=assignment.run_id, action_id=assignment.action_id,
+            origin=dict(attempt=assignment.attempt, fence=assignment.fence, work_id=self.work.work_id,
+                allocation_id=assignment.lease.allocation_id, boot_id=assignment.lease.boot_id,
+                assignment_epoch=self.epoch), activity_generation=runner._activity_generation,
+            heads=heads, bounds=self.bounds)
+        if receipt.receipt_id != command['park_receipt_id']:
+            raise DataflowError('FENCED', 'Independent custody changed its original quiet head receipt')
+        stream, coverage = operator_delivery_selection(payload, physical=self.executor._physical,
+            graph=self.executor._graph, run_id=assignment.run_id, action_id=assignment.action_id, bounds=self.bounds)
+        occurrence = next((occ for occ, unit in self.units.items() if unit.slot.unit_id == stream['producer_unit_id']), None)
+        snapshot = self.snapshots.get(occurrence)
+        output = None if snapshot is None else next((value for value in snapshot.previous if value['stream'] == stream), None)
+        if output is None or not operator_ranges_contain(output['coverage'], coverage, bounds=self.bounds):
+            raise DataflowError('FENCED', 'Independent custody precedes saving the original output range')
+
     def _completion(self, occurrence):
         unit = self.units[occurrence]
         if not unit.slot.final:

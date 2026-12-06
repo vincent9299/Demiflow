@@ -52,6 +52,13 @@ def declare_work(execution, lease, stage, work, epoch):
 
 def advance(execution):
     """Publish only after actual work release and independent final receipts."""
+    for allocation, receipt in tuple(execution._operator_parks.items()):
+        endpoint = execution._endpoints.get(allocation)
+        origin = receipt['origin']
+        if (endpoint is None or endpoint.logical_worker_identity[1] != (origin['work_id'], origin['assignment_epoch'])
+                or endpoint.worker_identity != (allocation, origin['boot_id'])
+                or endpoint.execution_view().activity_generation != receipt['activity_generation']):
+            del execution._operator_parks[allocation]
     if execution._publication_future is not None:
         poll_publication(execution)
         return
@@ -96,6 +103,46 @@ def advance(execution):
     finally:
         if hold is not None:
             hold.release()
+
+
+def observe_quiet_work(execution, *, endpoint, event, work):
+    """Verify one current quiet observation using the original serial O lane.
+
+    A delayed idle cannot authorize a different work or activity generation.
+    Keep at most one passive receipt per physical Worker, charged to the
+    driver's existing control account. The caller still owns actual Drain and
+    retirement; this function neither captures state nor releases resources.
+    """
+    from ..checkpoint.operator_park import verify_operator_work_park
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    payload = event.payload
+    if 'operator_heads' not in payload:
+        raise DataflowError('FENCED', 'Independent idle omitted its exact local head observation')
+    binding = (event.work_id, event.assignment_epoch)
+    generation = payload['activity_generation']
+    def current():
+        return (endpoint.worker_identity == (event.allocation_id, event.boot_id)
+            and endpoint.logical_worker_identity[1] == binding
+            and endpoint.execution_view().activity_generation == generation)
+    if not current():
+        raise DataflowError('FENCED', 'Independent idle changed its original active work')
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Independent idle awaits its original operation workspace', retryable=True)
+    try:
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
+                deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
+            receipt = verify_operator_work_park(execution._action, ledger=execution._operator_checkpoint,
+                work=work, origin=dict(attempt=event.attempt, fence=event.fence, work_id=event.work_id,
+                    allocation_id=event.allocation_id, boot_id=event.boot_id, assignment_epoch=event.assignment_epoch),
+                activity_generation=generation, heads=payload['operator_heads'], workspace=memory)
+            if not current():
+                raise DataflowError('FENCED', 'Independent work changed during idle verification')
+            execution._control_residency.reserve_retained((event.allocation_id, receipt.value))
+            execution._operator_parks[event.allocation_id] = receipt.value
+    finally:
+        hold.release()
 
 
 def validate_completion(execution, work, frontiers):

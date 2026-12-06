@@ -206,7 +206,25 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                     producer, consumer = owners[edge.producer], owners[edge.consumer]
                     if producer != consumer and stage_satisfactions.get(consumer):
                         r4 += 4 * len(spec.consumer_partitions) * stage_satisfactions.get(producer, 0)
-        result = (r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
+        independent_parks = 0
+        if physical.operator_checkpoint is not None and any(
+                edge.mode == 'durable_incremental' for edge in physical.exchanges):
+            from ..contracts.operator_park import operator_work_park_bound
+            stage_parks = {}
+            for stage in physical.stages:
+                proof = operator_work_park_bound(units=len(stage.occurrences))
+                if proof is None:
+                    return None
+                # The existing serial O lane owns decode/verification. Only
+                # immutable receipt values survive here; keep old and new
+                # values during replacement without duplicating that O peak.
+                stage_parks[stage.stage_id] = (2 * min(stage.replica_target, len(stage.partitions))
+                                               * proof.decoded_resident_bytes)
+            # Only the current original memory cohort is occupied. All its
+            # receipts retire before another durable cohort starts.
+            independent_parks = max((sum(stage_parks[sid] for sid in group)
+                for group in physical.residency.simultaneous_groups), default=0)
+        result = (independent_parks + r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
     except DataflowError as error:
@@ -224,7 +242,7 @@ _RETAINED_FIELDS = (
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
-    '_completed_stages', '_source_done', '_idle', '_done',
+    '_completed_stages', '_source_done', '_idle', '_done', '_operator_parks',
     '_publication_ack_summaries', '_publication_frontiers', '_capture_progress_frontiers', '_source_windows',
 )
 

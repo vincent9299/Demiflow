@@ -979,13 +979,13 @@ class _EndpointBase:
                 self._activity_generation = generation
                 self._work_activity_binding = binding
             return command
-        if kind in ('ack', 'receipt', 'work_completion_accepted', 'parked_delivery_custody'):
+        if kind in ('ack', 'receipt', 'work_completion_accepted', 'parked_delivery_custody', 'operator_delivery_custody'):
             work_id, epoch = command.get('work_id'), command.get('assignment_epoch')
             if (type(work_id) is not str or len(work_id) != 64
                     or any(char not in '0123456789abcdef' for char in work_id)
                     or type(epoch) is not int or not 0 < epoch < 2**63):
                 raise DataflowError('FENCED', 'Work cleanup command requires its original logical owner')
-            if kind in ('work_completion_accepted', 'parked_delivery_custody'):
+            if kind in ('work_completion_accepted', 'parked_delivery_custody', 'operator_delivery_custody'):
                 if (work_id, epoch) != binding:
                     raise DataflowError('FENCED', 'Completion control differs from the current work')
             elif kind == 'receipt':
