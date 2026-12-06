@@ -41,6 +41,8 @@ class OperatorCheckpointControl:
         self.bounds = ledger.bounds
         self.workspace_bytes, self.deadline = workspace_bytes, deadline
         self.source_windows = source_windows
+        self._gc_cursor = ('', '')
+        self.last_gc_result = None
         specification = ledger.physical.operator_checkpoint
         if (specification is not None and any(unit['state_adapter'] == 'source' for unit in specification['units'].values())
                 and source_windows is None):
@@ -88,6 +90,10 @@ class OperatorCheckpointControl:
                     # downstream membership retires its original index/hold;
                     # a bounded fair page keeps this control operation finite.
                     self.ledger.retire_consumed_outputs(deadline=deadline)
+                    from ..storage.operator_gc import collect_retired_operator_material
+                    self.last_gc_result = collect_retired_operator_material(self.action,
+                        bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline)
+                    self._gc_cursor = self.last_gc_result['next_cursor']
                 status = 'confirmed' if confirmed else 'waiting'
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
 

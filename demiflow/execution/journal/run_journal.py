@@ -1513,14 +1513,16 @@ class RunJournal:
         from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
         from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, require_unowned, require_candidate, physical
-        if mode not in ('run_exclusive', 'chunk_object'):
+        if mode not in ('run_exclusive', 'chunk_object', 'operator_object'):
             raise RecoveryContractError('Unknown original GC mode')
         if mode == 'run_exclusive':
             if (allocation_scope_id is not None or root_revision is not None or physical_proof is not None
                     or not exclusive_here(self.directory / '.dataflow-store')):
                 raise RecoveryContractError('GC requires the original exclusive physical lease')
         elif checkpoint is not None:
-            raise RecoveryContractError('Chunk GC cannot replace the original checkpoint pause')
+            raise RecoveryContractError('Object GC cannot replace the original checkpoint pause')
+        elif mode == 'operator_object' and (allocation_scope_id is not None or root_revision is not None):
+            raise RecoveryContractError('Operator material cannot invent an original chunk scope or global revision')
         if (type(inode) is not tuple or len(inode) != 2
                 or any(type(value) is not int or not 0 <= value < 2**63 for value in inode)):
             raise RecoveryContractError('GC requires its original physical object identity')
@@ -1534,7 +1536,7 @@ class RunJournal:
                         previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['inode']) != (
                         store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, inode[1]):
                     raise RecoveryContractError('GC changed its original allocation or responsibility')
-                if mode == 'chunk_object':
+                if mode in ('chunk_object', 'operator_object'):
                     phase = {'prepared': 'prepare', 'quarantined': 'quarantine', 'done': 'finish'}[previous['status']]
                     physical(self, db, previous, physical_proof, phase=phase)
                 elif previous['device'] != inode[0] or previous['physical_proof'] != physical_proof:
@@ -1554,8 +1556,12 @@ class RunJournal:
             if mode == 'chunk_object':
                 require_candidate(db, scope_id=allocation_scope_id, revision=root_revision,
                                   store_id=store_id, digest=digest, charge_id=charge_id)
+            elif mode == 'operator_object':
+                from .operator_gc import require_candidate as require_operator_candidate
+                require_operator_candidate(db, store_id=store_id, digest=digest, charge_id=charge_id)
+            if mode in ('chunk_object', 'operator_object'):
                 proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size,
-                                 inode=inode[1], allocation_scope_id=allocation_scope_id),
+                                 inode=inode[1], allocation_scope_id=allocation_scope_id, mode=mode, charge_id=charge_id),
                                  physical_proof, phase='prepare')
             if db.execute('SELECT count(*) FROM runtime_dataflow_gc').fetchone()[0] >= 100000:
                 raise RecoveryContractError('GC journal count exceeds budget')
@@ -1574,7 +1580,7 @@ class RunJournal:
             item = intent(row)
             if item['status'] == 'done':
                 return
-            if item['mode'] == 'chunk_object':
+            if item['mode'] in ('chunk_object', 'operator_object'):
                 physical(self, db, item, physical_proof, phase='quarantine')
             elif physical_proof is not None:
                 raise RecoveryContractError('Physical object proof cannot change the original GC mode')
@@ -1592,7 +1598,7 @@ class RunJournal:
             item = intent(row)
             if item['status'] == 'done':
                 return 0
-            if item['mode'] == 'chunk_object':
+            if item['mode'] in ('chunk_object', 'operator_object'):
                 physical(self, db, item, physical_proof, phase='finish')
             elif physical_proof is not None or not exclusive_here(self.directory / '.dataflow-store'):
                 raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
@@ -1619,6 +1625,14 @@ class RunJournal:
             db.execute("UPDATE runtime_artifact_scope_members SET status='removed' WHERE store_id=? AND digest=?",
                        (store_id, digest))
             return size
+
+    def operator_gc_action(self, charge_id):
+        """Read this allocation's original positively retired operator action."""
+        from .operator_gc import action
+        from ..contracts.recovery_contract import identifier
+        identifier(charge_id)
+        with self._connection() as db:
+            return action(db, charge_id)
 
     def bind_execution_action(self, fence, action_id, declaration):
         from demiflow.execution.contracts.recovery_contract import document, identifier, RecoveryContractError
@@ -2570,11 +2584,12 @@ class RunJournal:
                 if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                     raise RecoveryContractError('Checkpoint staging cannot reuse another original reservation')
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, size)
-            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document,operator_candidate_id,operator_plan_key) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document,operator_candidate_id,operator_plan_key,operator_action_id) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?)',
                        (reservation_id, store_id, inode[0], inode[1], size, origin, cut_key,
                         checkpoint.get('checkpoint_capture_id') if checkpoint else None, allocation_scope_id, proof_raw,
                         kernel_context.scope['scope_id'] if kernel_context is not None else None, kernel_raw,
-                        checkpoint.get('operator_candidate_id') if checkpoint else None, local_plan))
+                        checkpoint.get('operator_candidate_id') if checkpoint else None, local_plan,
+                        checkpoint['action_id'] if checkpoint and checkpoint.get('operator_candidate_id') else None))
             return size
 
     def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None,

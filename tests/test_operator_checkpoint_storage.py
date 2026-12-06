@@ -143,3 +143,77 @@ def test_candidate_staging_has_explicit_wire_and_cannot_borrow_chunk_or_cut():
                     dict(kind='pin')]:
         with pytest.raises(DataflowError, match='original registered candidate'):
             replace(command, **changed)
+
+
+@contextmanager
+def online_worker_store(tmp_path):
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    from test_host_domain_proofs import declaration
+    with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
+        with worker_store(tmp_path) as values:
+            yield values
+
+
+def test_online_gc_requires_retired_writer_owner_release_and_actual_reader_exit(tmp_path):
+    from demiflow.execution.storage.operator_gc import collect_retired_operator_material
+    with online_worker_store(tmp_path) as (execution, ledger, candidate, work, client, store, wire):
+        raw = b'protected-reader' * (1 << 17)
+        ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+        collect = lambda: collect_retired_operator_material(execution._action, bounds=execution._bounds)
+        assert collect()['removed'] == 0  # Actual writer still owns the saved file.
+        cid, head, _ = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(cid)
+        assert collect()['removed'] == 0  # Confirmation has not finished the custody handoff.
+        ledger.finish(cid)
+        execution._store.retain(ref, owner='original-test-reader')
+        assert collect()['removed'] == 0
+        reader = store.read(ref, max_bytes=ref.size_bytes)
+        try:
+            assert next(reader)
+            execution._store.release(ref, owner='original-test-reader')
+            blocked = collect()
+            assert blocked['blocked'] and blocked['removed'] == 0 and store.inspect(ref)
+        finally:
+            reader.close()
+        plan = identity(['checkpoint-plan-reservation-v1', ledger.run['run_id'], ledger.action_id,
+                         execution._physical.plan_id])
+        before = _amounts(ledger.journal)[1][plan]
+        result = collect()
+        assert result['blocked'] is None and result['bytes'] == ref.size_bytes
+        assert result['removed'] == 1 and not store.inspect(ref) and store.inspect(head)
+        assert _amounts(ledger.journal)[1][plan] == before + ref.size_bytes
+        assert collect()['removed'] == 0
+        with ledger.journal._connection() as db:
+            assert db.execute("SELECT mode,allocation_scope_id,root_revision,status "
+                "FROM runtime_dataflow_gc").fetchall() == [('operator_object', None, None, 'done')]
+
+
+@pytest.mark.parametrize('point', [
+    'after_prepare', 'after_rename', 'after_quarantine', 'after_unlink', 'after_refund'])
+def test_online_gc_reconciles_original_intent_and_returns_capacity_once(tmp_path, monkeypatch, point):
+    from demiflow.execution.storage import gc
+    from demiflow.execution.storage.operator_gc import collect_retired_operator_material
+    with online_worker_store(tmp_path) as (execution, ledger, candidate, work, client, store, wire):
+        ref = store.put(iter((b'original allocation',)), max_bytes=256, media_type='application/octet-stream')
+        cid, head, _ = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(cid)
+        ledger.finish(cid)
+        plan = identity(['checkpoint-plan-reservation-v1', ledger.run['run_id'], ledger.action_id,
+                         execution._physical.plan_id])
+        before = _amounts(ledger.journal)[1][plan]
+        observed = []
+        def interrupt(actual):
+            if actual == point:
+                observed.append(actual)
+                raise RuntimeError('interrupt original physical collector')
+        with monkeypatch.context() as fault:
+            fault.setattr(gc, '_fault', interrupt)
+            first = collect_retired_operator_material(execution._action, bounds=execution._bounds)
+            assert first['blocked'] and observed == [point]
+        result = collect_retired_operator_material(execution._action, bounds=execution._bounds)
+        assert result['blocked'] is None
+        assert not store.inspect(ref) and store.inspect(head)
+        assert _amounts(ledger.journal)[1][plan] == before + ref.size_bytes
+        assert collect_retired_operator_material(execution._action, bounds=execution._bounds)['bytes'] == 0
+        with ledger.journal._connection() as db:
+            assert db.execute("SELECT status FROM runtime_dataflow_gc WHERE mode='operator_object'").fetchall() == [('done',)]

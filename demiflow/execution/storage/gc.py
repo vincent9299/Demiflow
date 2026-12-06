@@ -129,7 +129,8 @@ def _scope_recovery_bounds(journal, item, *, deadline):
     from ..contracts.dataflow import Bounds
     from ..seal.sealed_plans import load_sealed_plan, sealed_read_bounds
     _check_time(deadline)
-    action_id = journal.artifact_scope_action(item['allocation_scope_id'])
+    action_id = (journal.operator_gc_action(item['charge_id']) if item.get('mode') == 'operator_object'
+                 else journal.artifact_scope_action(item['allocation_scope_id']))
     bootstrap = sealed_read_bounds()
     original = load_sealed_plan(journal.directory, action_id,
         _max_carrier_bytes=bootstrap.max_control_bytes, _deadline=deadline)
@@ -144,14 +145,16 @@ def _scope_recovery_bounds(journal, item, *, deadline):
 def _reconcile(journal, fence, item, *, deadline=None, object_lease=None, bounds=None):
     _check_time(deadline)
     mode = item.get('mode', 'run_exclusive')
-    if mode == 'chunk_object':
+    if mode in ('chunk_object', 'operator_object'):
         from .lease import collector_domain
         if deadline is None:
             raise UnprovenGC('Online GC recovery requires its original maintenance deadline')
         if bounds is None:
             bounds = _scope_recovery_bounds(journal, item, deadline=deadline)
+        purpose = (dict(action_id=journal.operator_gc_action(item['charge_id'])) if mode == 'operator_object'
+                   else dict(allocation_scope_id=item['allocation_scope_id']))
         with collector_domain(journal, store_id=item['store_id'], bounds=bounds,
-                deadline=deadline, allocation_scope_id=item['allocation_scope_id']) as (view, binding, host):
+                deadline=deadline, **purpose) as (view, binding, host):
             with view.file_slots(3):
                 return _reconcile_chunk(journal, fence, item, binding=binding, collector_host=host,
                                         deadline=deadline, object_lease=object_lease)
@@ -287,7 +290,7 @@ def recover_published_gc(journal, fence, *, deadline=None, bounds=None):
         for item in journal.dataflow_gc_intents():
             _check_time(deadline)
             mode = item.get('mode', 'run_exclusive')
-            if mode == 'chunk_object':
+            if mode in ('chunk_object', 'operator_object'):
                 # The persisted original intent retains its own object EX
                 # protocol; another live writer does not justify run-wide EX.
                 result['bytes'] += _reconcile(journal, fence, item, deadline=deadline, bounds=bounds)
@@ -1483,7 +1486,7 @@ def _collect(journal, fence, *, bounds, max_objects=64, deadline=None, checkpoin
                     journal.validate_checkpoint_retired_object(fence,
                         action_id=checkpoint[0], pause_id=checkpoint[1], bounds=bounds,
                         store_id=item['store_id'], digest=item['digest'], charge_id=item['charge_id'])
-                options = {'bounds': bounds} if item.get('mode', 'run_exclusive') == 'chunk_object' else {}
+                options = {'bounds': bounds} if item.get('mode', 'run_exclusive') in ('chunk_object', 'operator_object') else {}
                 result['bytes'] += _reconcile(journal, fence, item, deadline=deadline, **options)
                 result['removed'] += 1
             if journal.pending_dataflow_gc():

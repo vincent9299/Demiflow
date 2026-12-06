@@ -18,7 +18,7 @@ def intent(row):
 
 
 def where(*, mode=None, action_id=None, mode_column='g.mode'):
-    if mode not in (None, 'run_exclusive', 'chunk_object'):
+    if mode not in (None, 'run_exclusive', 'chunk_object', 'operator_object'):
         raise ValueError('Unsupported GC mode')
     terms, values = [], []
     if mode is not None:
@@ -26,8 +26,10 @@ def where(*, mode=None, action_id=None, mode_column='g.mode'):
         values.append(mode)
     if action_id is not None:
         identifier(action_id)
-        terms.append('EXISTS (SELECT 1 FROM runtime_artifact_scopes s '
-                     'WHERE s.scope_id=g.allocation_scope_id AND s.action_id=?)')
+        terms.append(('EXISTS (SELECT 1 FROM runtime_dataflow_staging s '
+                      'WHERE s.reservation_id=g.charge_id AND s.operator_action_id=?)') if mode == 'operator_object' else
+                     ('EXISTS (SELECT 1 FROM runtime_artifact_scopes s '
+                      'WHERE s.scope_id=g.allocation_scope_id AND s.action_id=?)'))
         values.append(action_id)
     return ''.join(' AND ' + term for term in terms), tuple(values)
 
@@ -95,8 +97,12 @@ def physical(journal, db, item, proof, *, phase):
             or any(c not in '0123456789abcdef' for c in proof['object_version'])):
         raise DataflowError('FENCED', 'GC physical proof differs from the authenticated provider')
     root = journal.directory / '.dataflow-store'
+    authority = dict(allocation_scope_id=item['allocation_scope_id'])
+    if item.get('mode') == 'operator_object':
+        from .operator_gc import action
+        authority = dict(action_id=action(db, item['charge_id']))
     artifact_domains.require_collector(journal, db, binding=binding, store_id=item['store_id'],
-        host_id=proof['creator_host'], allocation_scope_id=item['allocation_scope_id'])
+        host_id=proof['creator_host'], **authority)
     old = item.get('physical_proof')
     if old is not None and any(proof[k] != old[k] for k in ('schema','capability_digest','lock_domain','object_version')):
         raise DataflowError('FENCED', 'GC physical object version changed')

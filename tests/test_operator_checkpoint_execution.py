@@ -6,7 +6,16 @@ from demiflow.execution.pipeline.run_context import RunContext
 import pytest
 
 
-def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(tmp_path, monkeypatch):
+@pytest.fixture
+def operator_store_capability(tmp_path):
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    from test_host_domain_proofs import declaration
+    with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
+        yield
+
+
+def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
+        tmp_path, monkeypatch, operator_store_capability):
     import json
     from pathlib import Path
     from demiflow.execution.action_driver import dataflow
@@ -54,7 +63,8 @@ def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(tmp_p
             assert [row for row in rows if row['id'] == index] == [original_result]
 
 
-def test_partial_business_batch_restores_exact_members_before_final_tail(tmp_path, monkeypatch):
+def test_partial_business_batch_restores_exact_members_before_final_tail(
+        tmp_path, monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
     def batch(rows):
@@ -89,7 +99,8 @@ def test_partial_business_batch_restores_exact_members_before_final_tail(tmp_pat
 
 
 @pytest.mark.parametrize('worker_mode,count', [('thread', 0), ('thread', 3), ('process', 19)])
-def test_original_worker_runs_and_publishes_without_a_global_cut(tmp_path, monkeypatch, worker_mode, count):
+def test_original_worker_runs_and_publishes_without_a_global_cut(
+        tmp_path, monkeypatch, worker_mode, count, operator_store_capability):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -108,6 +119,9 @@ def test_original_worker_runs_and_publishes_without_a_global_cut(tmp_path, monke
         with run.journal._connection() as db:
             heads = db.execute("SELECT status,json_extract(head,'$.completion.reason') FROM runtime_operator_checkpoints").fetchall()
             assert db.execute('SELECT count(*) FROM runtime_operator_segments').fetchone() == (0,)
+            if count >= 19:
+                assert db.execute("SELECT count(*) FROM runtime_dataflow_gc "
+                    "WHERE mode='operator_object' AND status='done'").fetchone()[0] > 0
         assert heads == [('idle', 'input_exhausted')] * 3
         reference = run.ref
         raise RuntimeError('interrupt after confirmed action')

@@ -1956,9 +1956,9 @@ def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
     """Read at most 64 candidates; only the original claim transaction authorizes GC."""
     from demiflow.execution.journal.chunk_gc import OBJECT_FIELDS
     from demiflow.execution.contracts.recovery_contract import identifier
-    if mode not in ('run_exclusive', 'chunk_object'):
+    if mode not in ('run_exclusive', 'chunk_object', 'operator_object'):
         raise ValueError('Unsupported GC object page mode')
-    if mode == 'chunk_object' and action_id is None:
+    if mode in ('chunk_object', 'operator_object') and action_id is None:
         raise ValueError('Chunk candidates require their original action')
     if action_id is not None:
         identifier(action_id)
@@ -1967,6 +1967,9 @@ def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
             rows = db.execute("SELECT store_id,digest,bytes,charge_id,'run_exclusive',NULL,NULL "
                 'FROM runtime_dataflow_objects WHERE (store_id,digest)>(?,?) '
                 'ORDER BY store_id,digest LIMIT 64', after).fetchall()
+        elif mode == 'operator_object':
+            from .operator_gc import candidates
+            rows = candidates(db, action_id=action_id, after=after)
         else:
             rows = db.execute("SELECT o.store_id,o.digest,o.bytes,o.charge_id,'chunk_object',s.scope_id,s.revision "
                 'FROM runtime_dataflow_objects o JOIN runtime_artifact_scope_members m '

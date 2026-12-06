@@ -463,6 +463,8 @@ class OperatorCheckpointJournal:
             row = _row(db, found[0])
             if row['candidate_id'] != candidate_id or row['status'] != 'confirmed':
                 _fail('candidate changed during cleanup')
+            from .operator_storage import retire_writer
+            retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
             removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
             self._charge(db, size=-removed)
             db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
@@ -607,6 +609,8 @@ class OperatorCheckpointJournal:
                 current = _row(db, found[0])
                 if current['candidate_id'] != candidate_id or current['status'] != row['status']:
                     _fail('exited candidate changed during original retirement')
+                from .operator_storage import retire_writer
+                retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
                 removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
                 self._charge(db, size=-removed)
                 db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"

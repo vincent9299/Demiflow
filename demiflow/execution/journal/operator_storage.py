@@ -14,13 +14,32 @@ from ..contracts.recovery_contract import identity
 def migrate(db):
     """Add candidate attribution without reinterpreting historical cut rows."""
     columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
-    for name in ('operator_candidate_id', 'operator_plan_key'):
+    for name in ('operator_candidate_id', 'operator_plan_key', 'operator_action_id'):
         if name not in columns:
             db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
+    if 'operator_writer_retired' not in columns:
+        db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN operator_writer_retired INTEGER NOT NULL DEFAULT 0')
     db.execute('CREATE INDEX IF NOT EXISTS operator_staging_candidate ON runtime_dataflow_staging '
                '(operator_candidate_id) WHERE operator_candidate_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS settled_dataflow_object ON runtime_dataflow_settlements '
                '(store_id,digest,reservation_id)')
+    db.execute('CREATE INDEX IF NOT EXISTS operator_retired_staging ON runtime_dataflow_staging '
+               '(operator_action_id,operator_writer_retired,reservation_id) WHERE operator_candidate_id IS NOT NULL')
+
+
+def retire_writer(db, *, action_id, candidate_id):
+    """Record actual save retirement while 15 still owns the candidate fact.
+
+    Call only after confirmed head/output custody handoff, or original exited
+    Worker proof and abandoned-candidate cleanup. This never retires a live
+    material owner or refunds bytes. Old unattributed rows gain no authority.
+    """
+    if db.execute('SELECT 1 FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d '
+            'USING(reservation_id) WHERE s.operator_candidate_id=? AND d.reservation_id IS NULL LIMIT 1',
+            (candidate_id,)).fetchone():
+        raise DataflowError('CAPACITY_PENDING', 'Original operator writer still owns unsettled staging')
+    db.execute('UPDATE runtime_dataflow_staging SET operator_writer_retired=1 '
+        'WHERE operator_action_id=? AND operator_candidate_id=?', (action_id, candidate_id))
 
 
 def authority(journal, db, fence, binding, checkpoint, *, cleanup=False):
