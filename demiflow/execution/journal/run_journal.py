@@ -327,6 +327,8 @@ class RunJournal:
         for name in ('checkpoint_cut_key', 'checkpoint_capture_id'):
             if name not in staging_columns:
                 db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
+        from .operator_storage import migrate as migrate_operator_storage
+        migrate_operator_storage(db)
         from demiflow.execution.journal.request_budget import migrate as migrate_request_budget
         migrate_request_budget(db)
         source_columns = {r[1] for r in db.execute('PRAGMA table_info(runtime_sources)')}
@@ -1603,7 +1605,9 @@ class RunJournal:
             if obj != (size, charge_id) or charge != (size,):
                 raise RecoveryContractError('GC allocation charge changed')
             db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (charge_id,))
-            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (size,))
+            from .operator_storage import refund as refund_operator_storage
+            returned_to_plan = refund_operator_storage(db, charge_id, size)
+            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (size - returned_to_plan,))
             db.execute('DELETE FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id, digest))
             db.execute("UPDATE runtime_dataflow_gc SET status='done' WHERE gc_id=?", (gc_id,))
             # The original physical allocation is unique even when several scopes
@@ -2453,6 +2457,9 @@ class RunJournal:
     def _staging_authority(self, db, fence, binding, checkpoint, *, cleanup=False, program_scratch=False):
         if checkpoint is None:
             return self._artifact_worker_origin(db, binding, cleanup=cleanup, program_scratch=program_scratch), None
+        if 'operator_candidate_id' in checkpoint:
+            from .operator_storage import authority
+            return authority(self, db, fence, binding, checkpoint, cleanup=cleanup), None
         if 'driver_cut_key' in checkpoint:
             from demiflow.execution.contracts.dataflow_errors import DataflowError
             cut_key = checkpoint['driver_cut_key']
@@ -2467,6 +2474,9 @@ class RunJournal:
     @staticmethod
     def _check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding, *, reconcile=False):
         from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from .operator_storage import check_purpose
+        check_purpose(db, reservation_id, checkpoint,
+                      reconcile=reconcile and binding is None and checkpoint is None)
         row = db.execute('SELECT checkpoint_cut_key,checkpoint_capture_id FROM runtime_dataflow_staging WHERE reservation_id=?',
                          (reservation_id,)).fetchone()
         expected = (cut_key, checkpoint.get('checkpoint_capture_id') if checkpoint else None)
@@ -2546,16 +2556,21 @@ class RunJournal:
                     reservation_id=reservation_id, store_id=store_id, inode=inode, binding=binding,
                     origin=origin, size=size, ceiling=ceiling, checkpoint=checkpoint)
             from demiflow.execution.journal.checkpoint_plans import unreserved_capture
-            if cut_key is None or unreserved_capture(db, cut_key):
+            from .operator_storage import plan_key as operator_plan_key
+            local_plan = operator_plan_key(db, checkpoint)
+            if local_plan is not None:
+                self._borrow_checkpoint_storage(db, local_plan, reservation_id, size)
+            elif cut_key is None or unreserved_capture(db, cut_key):
                 self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
             else:
                 if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                     raise RecoveryContractError('Checkpoint staging cannot reuse another original reservation')
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, size)
-            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document,operator_candidate_id,operator_plan_key) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?)',
                        (reservation_id, store_id, inode[0], inode[1], size, origin, cut_key,
                         checkpoint.get('checkpoint_capture_id') if checkpoint else None, allocation_scope_id, proof_raw,
-                        kernel_context.scope['scope_id'] if kernel_context is not None else None, kernel_raw))
+                        kernel_context.scope['scope_id'] if kernel_context is not None else None, kernel_raw,
+                        checkpoint.get('operator_candidate_id') if checkpoint else None, local_plan))
             return size
 
     def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None,
@@ -2719,7 +2734,15 @@ class RunJournal:
                 from demiflow.execution.journal.chunk_scopes import consume
                 consume(db, scope_id, delta)
             from demiflow.execution.journal.checkpoint_plans import unreserved_capture
-            if cut_key is not None and not unreserved_capture(db, cut_key):
+            from .operator_storage import plan_key as operator_plan_key
+            local_plan = operator_plan_key(db, checkpoint)
+            if local_plan is not None:
+                original_plan = db.execute('SELECT operator_plan_key FROM runtime_dataflow_staging '
+                                           'WHERE reservation_id=?', (reservation_id,)).fetchone()
+                if original_plan != (local_plan,):
+                    raise RecoveryContractError('Operator staging changed its original plan reservation')
+                self._borrow_checkpoint_storage(db, local_plan, reservation_id, delta)
+            elif cut_key is not None and not unreserved_capture(db, cut_key):
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, delta)
             else:
                 if budget[0] + delta > ceiling:
@@ -2774,6 +2797,8 @@ class RunJournal:
             if digest:
                 db.execute('INSERT OR IGNORE INTO runtime_dataflow_objects(store_id,digest,bytes,charge_id) VALUES (?,?,?,?)', (store_id, digest, size, reservation_id))
             returned = reservation[0] - charged
+            from .operator_storage import refund as refund_operator_storage
+            returned -= refund_operator_storage(db, reservation_id, returned)
             original = db.execute('SELECT checkpoint_cut_key,allocation_scope_id,worker_origin FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             if original is not None and original[1] is not None:
                 from demiflow.execution.journal.chunk_scopes import restore_unused

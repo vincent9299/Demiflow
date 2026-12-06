@@ -387,8 +387,8 @@ class RunArtifactStore:
             return facts
 
     def scoped(self, allocation_scope_id, *, bounds, scope_proposal=None,
-               checkpoint_id=None, checkpoint_capture_id=None):
-        """Borrow the original writer for one fixed chunk or registered cut capture.
+               checkpoint_id=None, checkpoint_capture_id=None, operator_candidate_id=None):
+        """Borrow the original writer for one fixed chunk or registered capture.
 
         This view survives release of its earlier logical-work view, while the
         physical parent still fences all writes. Its fixed purpose is validated
@@ -397,7 +397,7 @@ class RunArtifactStore:
         from copy import copy
         from dataclasses import fields
         from demiflow.execution.contracts.dataflow import Bounds
-        from demiflow.execution.storage.staging import CheckpointArtifactPort, ChunkArtifactPort
+        from demiflow.execution.storage.staging import CheckpointArtifactPort, ChunkArtifactPort, OperatorCheckpointArtifactPort
         self._check_writer_open()
         if (type(bounds) is not Bounds or any(getattr(bounds, field.name) > getattr(self._bounds, field.name)
                                               for field in fields(Bounds))):
@@ -406,8 +406,14 @@ class RunArtifactStore:
         # goes through the same 15 transaction with the original worker binding.
         ArtifactCommand(identity(['artifact-scope', allocation_scope_id, checkpoint_id, checkpoint_capture_id]),
             'begin_staging', None, self.store_id, 1, allocation_scope_id=allocation_scope_id,
-            scope_proposal=scope_proposal, checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id)
-        if checkpoint_id is None:
+            scope_proposal=scope_proposal, checkpoint_id=checkpoint_id, checkpoint_capture_id=checkpoint_capture_id,
+            operator_candidate_id=operator_candidate_id)
+        if operator_candidate_id is not None:
+            if self._allocation_scope_id is not None or isinstance(self._journal, (
+                    CheckpointArtifactPort, OperatorCheckpointArtifactPort)):
+                raise DataflowError('FENCED', 'Operator save must borrow its original unscoped work writer')
+            port = OperatorCheckpointArtifactPort(self._journal, candidate_id=operator_candidate_id)
+        elif checkpoint_id is None:
             port = ChunkArtifactPort(self._journal, allocation_scope_id=allocation_scope_id,
                                      scope_proposal=scope_proposal)
         else:

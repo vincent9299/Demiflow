@@ -1,0 +1,139 @@
+"""Local save purposes on the original staging and plan-byte reservations.
+
+No cut row or per-unit action is created. Each staging operation retains its
+exact candidate and original Worker birth. Physical deletion or settlement,
+never logical confirmation, can return unused bytes to the existing plan P.
+"""
+import json
+
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import decode_operator_candidate, operator_candidate_id
+from ..contracts.recovery_contract import identity
+
+
+def migrate(db):
+    """Add candidate attribution without reinterpreting historical cut rows."""
+    columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
+    for name in ('operator_candidate_id', 'operator_plan_key'):
+        if name not in columns:
+            db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS operator_staging_candidate ON runtime_dataflow_staging '
+               '(operator_candidate_id) WHERE operator_candidate_id IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS settled_dataflow_object ON runtime_dataflow_settlements '
+               '(store_id,digest,reservation_id)')
+
+
+def authority(journal, db, fence, binding, checkpoint, *, cleanup=False):
+    """Authenticate the one registered candidate inside the original mutation."""
+    if (binding is None or binding[2] is None or set(checkpoint) != {
+            'action_id', 'operator_candidate_id', 'bounds'}):
+        raise DataflowError('FENCED', 'Operator saving requires its original Worker work')
+    # Business may have ended while its original saver is still writing.
+    # This only validates birth/work/revision; the candidate gates every write.
+    origin = journal._artifact_worker_origin(db, binding, cleanup=True)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoints'").fetchone():
+        raise DataflowError('FENCED', 'Operator save protocol is not active')
+    row = db.execute('SELECT candidate,status,action_id FROM runtime_operator_checkpoints WHERE candidate_id=?',
+                     (checkpoint['operator_candidate_id'],)).fetchone()
+    if row is None:
+        if cleanup:
+            # Only an already existing exact staging row can settle below.
+            # No begin/grow or new reservation follows this cleanup branch.
+            return origin
+        raise DataflowError('FENCED', 'Operator save has no original admitted candidate')
+    candidate = decode_operator_candidate(row[0].encode(), bounds=checkpoint['bounds'])
+    original = candidate['origin']
+    attempt, current_fence = db.execute('SELECT attempt,fence FROM runtime_owner').fetchone()
+    if (row[2] != checkpoint['action_id'] or row[1] != 'capturing' and not cleanup
+            or (original['attempt'], original['fence']) != (attempt, fence) or fence != current_fence
+            or tuple(original[key] for key in ('allocation_id', 'boot_id', 'work_id', 'assignment_epoch')) != binding[:4]
+            or operator_candidate_id(candidate, bounds=checkpoint['bounds']) != checkpoint['operator_candidate_id']):
+        raise DataflowError('FENCED', 'Operator save changed its original candidate or execution owner')
+    return origin
+
+
+def plan_key(db, checkpoint):
+    """Locate the already admitted original P; a view never creates capacity."""
+    if checkpoint is None or checkpoint.get('operator_candidate_id') is None:
+        return None
+    row = db.execute('SELECT document FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                     (checkpoint['action_id'],)).fetchone()
+    if row is None:
+        raise DataflowError('FENCED', 'Operator save lost its original sealed plan')
+    plan = json.loads(row[0])
+    key = identity(['checkpoint-plan-reservation-v1', plan['run_id'], plan['action_id'], plan['plan_id']])
+    row = db.execute('SELECT document FROM runtime_sources WHERE action_id=? AND checkpoint_plan_key=?',
+                     (key, key)).fetchone()
+    if row is None:
+        # A historical ordinary-capacity plan has no P. It uses the existing
+        # actual byte admission, never an inferred reservation or a fake cut.
+        return None
+    value = json.loads(row[0])
+    if value['action_id'] != plan['action_id'] or value['physical_digest'] != plan['plan_id']:
+        raise DataflowError('FENCED', 'Operator save differs from its original admitted plan storage')
+    return key
+
+
+def check_purpose(db, reservation_id, checkpoint, *, reconcile=False):
+    """Keep exact candidate attribution through retries and physical cleanup."""
+    row = db.execute('SELECT operator_candidate_id FROM runtime_dataflow_staging WHERE reservation_id=?',
+                     (reservation_id,)).fetchone()
+    expected = None if checkpoint is None else checkpoint.get('operator_candidate_id')
+    if row is not None and row[0] != expected and not reconcile:
+        raise DataflowError('FENCED', 'Staging reservation belongs to another original operator candidate')
+
+
+def active_material(db, store_id, digest):
+    """A settled file remains owned while its original save is in flight."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoints'").fetchone():
+        return False
+    return db.execute('SELECT 1 FROM runtime_dataflow_settlements d '
+        'JOIN runtime_dataflow_staging s USING(reservation_id) '
+        'JOIN runtime_operator_checkpoints c ON c.candidate_id=s.operator_candidate_id '
+        'WHERE d.store_id=? AND d.digest=? LIMIT 1', (store_id, digest)).fetchone() is not None
+
+
+def material_roots(journal, *, max_document_bytes):
+    """Page settled candidate roots until confirmed closures take custody."""
+    after = ''
+    while True:
+        with journal._connection() as db:
+            if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoints'").fetchone():
+                return
+            row = db.execute('SELECT s.reservation_id,length(CAST(s.publication AS BLOB)),'
+                'CASE WHEN length(CAST(s.publication AS BLOB))<=? THEN s.publication END '
+                'FROM runtime_dataflow_staging s JOIN runtime_operator_checkpoints c '
+                'ON c.candidate_id=s.operator_candidate_id '
+                'JOIN runtime_dataflow_settlements d USING(reservation_id) '
+                'WHERE s.reservation_id>? AND d.digest IS NOT NULL ORDER BY s.reservation_id LIMIT 1',
+                (max_document_bytes, after)).fetchone()
+        if row is None:
+            return
+        after, size, raw = row
+        if raw is None or size is None or size > max_document_bytes:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Operator candidate lost its original material root')
+        yield dict(role='material', reference=json.loads(raw))
+
+
+def refund(db, reservation_id, amount):
+    """Return actual freed bytes to live P, leaving all durable bytes charged.
+
+    The caller already proved physical settlement/deletion. The return value
+    is the portion transferred, so it stays in the original global byte charge.
+    Replenishment is capped by the sealed P, including after a cold attempt.
+    """
+    row = db.execute('SELECT s.operator_plan_key,p.document,r.amount '
+        'FROM runtime_dataflow_staging s JOIN runtime_sources p ON p.action_id=s.operator_plan_key '
+        'JOIN runtime_reservations r ON r.reservation_id=p.action_id AND r.name=\'artifact_staging_bytes\' '
+        'WHERE s.reservation_id=? AND p.checkpoint_plan_key=p.action_id '
+        'AND EXISTS (SELECT 1 FROM runtime_actions a WHERE a.action_id=json_extract(p.document,\'$.action_id\') '
+        'AND a.result IS NULL)', (reservation_id,)).fetchone()
+    if row is None:
+        return 0
+    maximum = json.loads(row[1])['reserved_bytes']
+    if type(amount) is not int or not 0 <= amount < 2**63 or not 0 <= row[2] <= maximum:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Operator storage refund differs from its original byte proof')
+    returned = min(amount, maximum - row[2])
+    db.execute('UPDATE runtime_reservations SET amount=amount+? WHERE name=\'artifact_staging_bytes\' '
+               'AND reservation_id=?', (returned, row[0]))
+    return returned

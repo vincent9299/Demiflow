@@ -175,7 +175,7 @@ class OperatorCheckpointJournal:
             _fail('work has another original identity')
         return stage.stage_id
 
-    def _origin(self, db, candidate, stage_id):
+    def _origin(self, db, candidate, stage_id, *, require_business=True):
         unit, origin = candidate['unit'], candidate['origin']
         attempt = db.execute('SELECT attempt FROM runtime_owner').fetchone()[0]
         if origin['fence'] != self.fence or origin['attempt'] != attempt:
@@ -185,7 +185,9 @@ class OperatorCheckpointJournal:
         binding = {} if row is None else json.loads(row[0])
         expected = dict(action_id=self.action_id, fence=self.fence, boot_id=origin['boot_id'],
             work_id=origin['work_id'], assignment_epoch=origin['assignment_epoch'],
-            partition_id=unit['partition_id'], business_enabled=True)
+            partition_id=unit['partition_id'])
+        if require_business:
+            expected['business_enabled'] = True
         if (any(binding.get(key) != value for key, value in expected.items())
                 or binding.get('kernel_scope_authority', {}).get('stage_id') != stage_id):
             _fail('candidate lost its original Worker work authorization')
@@ -268,7 +270,11 @@ class OperatorCheckpointJournal:
                 if (row['saved'], row['saved_ref'], row['closures']) != (raw, ref_raw, closure_raw):
                     _fail('saved retry changed original material')
                 return
-            self._origin(db, candidate, row['stage_id'])
+            self._origin(db, candidate, row['stage_id'], require_business=False)
+            if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE operator_candidate_id=? '
+                'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
+                'WHERE d.reservation_id=s.reservation_id) LIMIT 1', (candidate_id,)).fetchone():
+                _fail('save still has unsettled original physical staging', 'CAPACITY_PENDING')
             validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds)
             self._streams(db, manifest)
             self._materials(db, candidate_id, manifest, reference, closures)
@@ -576,6 +582,8 @@ class OperatorCheckpointJournal:
 
 def roots(journal, *, max_document_bytes):
     """Page local heads and live segments for the existing typed GC traversal."""
+    from .operator_storage import material_roots
+    yield from material_roots(journal, max_document_bytes=max_document_bytes)
     for table, keys, column in (
         ('runtime_operator_checkpoints', ('unit_id',), 'head_ref'),
         ('runtime_operator_segments', ('stream_id', 'segment_id'), 'document'),

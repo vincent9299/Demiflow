@@ -34,7 +34,9 @@ def where(*, mode=None, action_id=None, mode_column='g.mode'):
 
 def require_unowned(db, store_id, digest):
     """Publication, membership and tombstone claims serialize in the same DB."""
-    if (db.execute('SELECT 1 FROM artifact_owner WHERE store_id=? AND digest=? LIMIT 1',
+    from .operator_storage import active_material
+    if (active_material(db, store_id, digest)
+            or db.execute('SELECT 1 FROM artifact_owner WHERE store_id=? AND digest=? LIMIT 1',
                    (store_id, digest)).fetchone()
             or db.execute('SELECT 1 FROM runtime_artifact_closure_members m '
                 'JOIN runtime_artifact_closures c ON c.operation_id=m.operation_id '

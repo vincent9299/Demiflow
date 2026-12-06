@@ -709,6 +709,31 @@ class ChunkArtifactPort:
             scope_proposal=self._proposal if command.kind == 'begin_staging' else None))
 
 
+class OperatorCheckpointArtifactPort:
+    """Bind one registered local candidate to the original staging authority."""
+
+    def __init__(self, original, *, candidate_id):
+        self._original, self._candidate = original, candidate_id
+
+    def staging_status(self, operation_id, *, bounds, kernel_scope=None):
+        """Read the same original operation; no new save permission is granted."""
+        return self._original.staging_status(operation_id, bounds=bounds, kernel_scope=kernel_scope)
+
+    def kernel_spill_usage(self, *, kernel_scope, bounds, deadline):
+        """Preserve the original kernel's shared spill attribution."""
+        return self._original.kernel_spill_usage(kernel_scope=kernel_scope, bounds=bounds, deadline=deadline)
+
+    def artifact(self, command):
+        """15 checks candidate, work, fence and bytes in each original transaction."""
+        from dataclasses import replace
+        if (command.kind not in {'begin_staging', 'grow_staging', 'prepare_staging', 'settle_staging', 'release_staging'}
+                or command.operator_candidate_id not in (None, self._candidate)
+                or command.checkpoint_id is not None or command.allocation_scope_id is not None
+                or command.scope_proposal is not None):
+            raise DataflowError('FENCED', 'Operator storage view requires its own original staging purpose')
+        return self._original.artifact(replace(command, operator_candidate_id=self._candidate))
+
+
 class CheckpointArtifactPort:
     """Attach one immutable cut purpose to existing staging commands only."""
 
@@ -752,6 +777,9 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
                        checkpoint_capture_id=command.checkpoint_capture_id,
                        allocation_scope_id=command.allocation_scope_id, bounds=bounds)
                   if command.checkpoint_id is not None else None)
+    if command.operator_candidate_id is not None:
+        checkpoint = dict(action_id=action.action_id, operator_candidate_id=command.operator_candidate_id,
+                          bounds=bounds)
     if checkpoint_cut_key is not None:
         if binding is not None or checkpoint is not None:
             raise DataflowError('FENCED', 'Driver checkpoint purpose cannot replace worker capture authority')

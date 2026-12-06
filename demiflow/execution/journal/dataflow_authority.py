@@ -1357,7 +1357,8 @@ class DriverJournalService:
         if (lease is None or lease.boot_id != event.boot_id
                 or (not cleanup and lease.expires_at_ms <= _now_ms())):
             raise DataflowError('FENCED', 'Command has no live worker authority')
-        if (event.kind == 'artifact' and payload.get('checkpoint_id') is not None
+        if (event.kind == 'artifact' and (payload.get('checkpoint_id') is not None
+                                        or payload.get('operator_candidate_id') is not None)
                 or event.kind == 'check_grant' and payload):
             # All preliminary facts belong to one original journal snapshot.
             # Neither successful admission nor this read lock grants a write;
@@ -1394,16 +1395,23 @@ class DriverJournalService:
         if event.kind == 'check_grant' and ('purpose' in payload or 'restore_index' in payload):
             raise DataflowError('FENCED', 'Business work cannot reuse a physical restore loading purpose')
         source = (event.work_id, event.assignment_epoch)
-        capture = event.kind == 'artifact' and payload.get('checkpoint_id') is not None
+        operator_capture = event.kind == 'artifact' and payload.get('operator_candidate_id') is not None
+        capture = event.kind == 'artifact' and (payload.get('checkpoint_id') is not None or operator_capture)
         if capture:
             command = _artifact_command(payload, work_wire=True)
-            self._journal.checkpoint_capture_in_transaction(db, self._fence,
-                action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
-                checkpoint_capture_id=command.checkpoint_capture_id,
-                binding=(event.allocation_id, event.boot_id, event.work_id,
-                         event.assignment_epoch, binding['revision']),
-                allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
-                cleanup=command.kind not in {'begin_staging', 'grow_staging'})
+            original_binding = (event.allocation_id, event.boot_id, event.work_id,
+                                event.assignment_epoch, binding['revision'])
+            if operator_capture:
+                from .operator_storage import authority
+                authority(self._journal, db, self._fence, original_binding,
+                    dict(action_id=self._action.action_id, operator_candidate_id=command.operator_candidate_id,
+                         bounds=self._bounds), cleanup=command.kind not in {'begin_staging', 'grow_staging'})
+            else:
+                self._journal.checkpoint_capture_in_transaction(db, self._fence,
+                    action_id=self._action.action_id, checkpoint_id=command.checkpoint_id,
+                    checkpoint_capture_id=command.checkpoint_capture_id, binding=original_binding,
+                    allocation_scope_id=command.allocation_scope_id, bounds=self._bounds,
+                    cleanup=command.kind not in {'begin_staging', 'grow_staging'})
         if not binding['business_enabled'] or source != current:
             if capture:
                 pass  # Only this original capture's five staging operations.

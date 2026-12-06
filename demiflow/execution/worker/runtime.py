@@ -856,13 +856,15 @@ class WorkerJournalClient:
     def _request(self, kind: str, operation_id: str, payload):
         identifier(operation_id)
         capture = kind == 'artifact' and (payload.get('checkpoint_id') is not None
-                                              or payload.get('checkpoint_capture_id') is not None)
+                                              or payload.get('checkpoint_capture_id') is not None
+                                              or payload.get('operator_candidate_id') is not None)
         if capture:
             from demiflow.execution.contracts.dataflow_codec import decode_artifact_command
             decoded = decode_artifact_command(payload, work_wire=True)
             # Only the registered capture purpose survives logical work release.
             # A legacy cut id alone is still ordinary work-scoped traffic.
-            capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None)
+            capture = (decoded.checkpoint_id is not None and decoded.checkpoint_capture_id is not None
+                       or decoded.operator_candidate_id is not None)
         root = self._root
         event = self._event(kind, operation_id, payload)
         wire_id = event.operation_id
@@ -935,6 +937,10 @@ class WorkerJournalClient:
                            scope_proposal=thaw_json(command.scope_proposal),
                            transfer_operation_id=command.transfer_operation_id, checkpoint_id=command.checkpoint_id,
                            checkpoint_capture_id=command.checkpoint_capture_id)
+            if command.operator_candidate_id is not None:
+                payload['operator_candidate_id'] = command.operator_candidate_id
+            if command.kernel_scope is not None:
+                payload['kernel_scope'] = thaw_json(command.kernel_scope)
         value = self._request("artifact", command.operation_id, payload)
         if command.kind == 'release_closure' and (
                 value.keys() != {'operation_id', 'present', 'charged_bytes'}

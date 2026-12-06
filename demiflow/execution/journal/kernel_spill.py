@@ -125,7 +125,17 @@ def begin(journal, db, context, *, reservation_id, store_id, binding, checkpoint
         raise DataflowError('FENCED', 'Kernel spill belongs to another original stage or action')
     # _staging_authority already checks the current work, or the original capture
     # registration for a retired work. Attribution cannot reopen business IO.
-    if checkpoint is not None:
+    if checkpoint is not None and checkpoint.get('operator_candidate_id') is not None:
+        row = db.execute('SELECT candidate,stage_id FROM runtime_operator_checkpoints WHERE candidate_id=?',
+                         (checkpoint['operator_candidate_id'],)).fetchone()
+        if row is None:
+            raise DataflowError('FENCED', 'Kernel save lost its original operator candidate')
+        unit = json.loads(row[0])['unit']
+        if (checkpoint['action_id'] != value['action_id'] or row[1] != value['stage_id']
+                or unit['occurrence_id'] != value['occurrence_id']
+                or unit['plan_revision'] != value['plan_revision']):
+            raise DataflowError('FENCED', 'Kernel save attribution differs from its original unit')
+    elif checkpoint is not None:
         if checkpoint['action_id'] != value['action_id'] or 'driver_cut_key' in checkpoint:
             raise DataflowError('FENCED', 'Kernel capture requires its original registered work')
         from demiflow.execution.contracts.local_boundary import decode_checkpoint_capture_binding
@@ -199,7 +209,7 @@ def captured(db, scope_id, bounds):
       SELECT coalesce(sum(o.bytes),0) FROM (""" + _OBJECTS + """) o WHERE
         EXISTS (SELECT 1 FROM runtime_dataflow_staging s
           JOIN runtime_dataflow_settlements d USING(reservation_id)
-          WHERE s.kernel_scope_id=? AND s.checkpoint_cut_key IS NOT NULL
+          WHERE s.kernel_scope_id=? AND (s.checkpoint_cut_key IS NOT NULL OR s.operator_candidate_id IS NOT NULL)
             AND d.store_id=o.store_id AND d.digest=o.digest)
         OR EXISTS (SELECT 1 FROM runtime_artifact_closure_members m
           JOIN captured c ON c.operation_id=m.operation_id
@@ -210,7 +220,7 @@ def captured(db, scope_id, bounds):
 def usage(db, scope, *, bounds=None):
     """Project overlapping holding categories and the original unique charge."""
     scope_id = scope['scope_id']
-    pending = db.execute("SELECT coalesce(sum(r.amount),0),coalesce(sum(CASE WHEN s.checkpoint_cut_key IS NOT NULL "
+    pending = db.execute("SELECT coalesce(sum(r.amount),0),coalesce(sum(CASE WHEN s.checkpoint_cut_key IS NOT NULL OR s.operator_candidate_id IS NOT NULL "
         "THEN r.amount ELSE 0 END),0) FROM runtime_dataflow_staging s "
         "JOIN runtime_reservations r ON r.reservation_id=s.reservation_id AND r.name='artifact_staging_bytes' "
         "WHERE s.kernel_scope_id=? AND NOT EXISTS "

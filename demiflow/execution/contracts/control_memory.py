@@ -155,6 +155,7 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
         allowed = required | {'ref', 'size_bytes'}
         if event.work_id is not None:
             required = allowed = allowed | _ARTIFACT_SCOPE_FIELDS
+            allowed = allowed | {'kernel_scope', 'operator_candidate_id'}
         if (not required <= payload.keys() <= allowed or type(payload['kind']) is not str
                 or payload['kind'] not in _ARTIFACT_KINDS):
             return None
