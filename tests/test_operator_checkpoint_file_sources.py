@@ -18,6 +18,12 @@ from test_operator_checkpoint_remote import independent_unfused
 def file_source(tmp_path, kind, rows):
     path = tmp_path / ('input.' + kind)
     table = pa.Table.from_pylist(rows)
+    if kind == 'text':
+        path.write_text(''.join(row['text'] + '\n' for row in rows))
+        return lambda: data.read_text(str(path), drop_empty_lines=False)
+    if kind == 'json':
+        path.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in rows))
+        return lambda: data.read_json(str(path))
     if kind == 'lance':
         import lance
         lance.write_dataset(table, str(path))
@@ -36,7 +42,7 @@ def limits():
         checkpoint_unconfirmed_rows=2, checkpoint_unconfirmed_bytes=8192)
 
 
-@pytest.mark.parametrize(('kind', 'mode'), [('csv', 'thread'), ('parquet', 'process'), ('lance', 'thread')])
+@pytest.mark.parametrize(('kind', 'mode'), [('csv', 'thread'), ('parquet', 'process'), ('lance', 'thread'), ('json', 'thread')])
 def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
         tmp_path, monkeypatch, operator_store_capability, kind, mode):
     from demiflow.execution.action_driver import dataflow
@@ -67,7 +73,7 @@ def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 
 
-@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance'])
+@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json'])
 def test_native_file_cold_resume_reuses_confirmed_paid_rows(
         tmp_path, monkeypatch, operator_store_capability, kind):
     from demiflow.execution.action_driver import dataflow
@@ -126,14 +132,16 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
         assert [row for row in after if row['id'] == index] == [saved]
 
 
-@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance'])
+@pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json', 'text'])
 def test_native_file_reopens_its_unfinished_original_cursor(
         tmp_path, monkeypatch, operator_store_capability, kind):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.sources import snapshots
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
-    expected = [dict(id=i, text='原值-' + str(i)) for i in range(17)]
+    expected = ([dict(text='' if i % 3 == 0 else '原值-' + str(i)) for i in range(17)]
+                if kind == 'text' else [dict(id=i, text='原值-' + str(i)) for i in range(17)])
+    columns = list(expected[0])
     source = file_source(tmp_path, kind, expected)
     execution = ExecutionConfig(workers=3, partitions=1, worker_mode='thread')
     original, selected = dataflow.DataflowExecution._pump_once, []
@@ -152,7 +160,7 @@ def test_native_file_reopens_its_unfinished_original_cursor(
     with pytest.raises(RuntimeError, match='unfinished original file cursor') as interrupted:
         with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
             reference = run.ref
-            source().select_columns(['id', 'text']).take_all(max_rows=20, max_bytes=1048576)
+            source().select_columns(columns).take_all(max_rows=20, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(10)
@@ -174,7 +182,19 @@ def test_native_file_reopens_its_unfinished_original_cursor(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
     with RunContext.resume(reference, execution=execution):
-        rows = source().select_columns(['id', 'text']).take_all(max_rows=20, max_bytes=1048576)
+        rows = source().select_columns(columns).take_all(max_rows=20, max_bytes=1048576)
     assert rows == expected
     assert opened and all(cursor is not None and not cursor.end_of_input
         and selected[0]['next_sequence'] <= cursor.next_sequence < len(expected) for cursor in opened)
+
+
+@pytest.mark.parametrize('kind', ['json', 'text'])
+def test_scalar_file_proof_keeps_the_original_default_protocol(tmp_path, operator_store_capability, kind):
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    expected = [dict(text='') if i % 3 == 0 else dict(text='row-' + str(i)) for i in range(7)]
+    source = file_source(tmp_path, kind, expected)
+    with RunContext.start(tmp_path / 'run', limits=limits(),
+            execution=ExecutionConfig(workers=3, partitions=1, worker_mode='thread')) as run:
+        assert source().select_columns(['text']).take_all(max_rows=10, max_bytes=1048576) == expected
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert physical.operator_checkpoint is None

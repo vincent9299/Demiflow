@@ -162,7 +162,7 @@ def _native_source_formats(graph, *, sources, splits, bounds):
     """Ask the source owner about every original non-inline source split."""
     from demiflow.execution.sources.chunk_metadata import (
         source_native_layout_bound, source_chunk_metadata_bounds,
-        source_control_memory_bound,
+        source_control_memory_bound, source_scalar_file_layout,
     )
     snapshots = {source.source_id: source for source in sources}
     if len(snapshots) != len(sources):
@@ -176,6 +176,8 @@ def _native_source_formats(graph, *, sources, splits, bounds):
         if source is None or not members:
             return None
         for split in members:
+            if source_scalar_file_layout(source, split, bounds=bounds):
+                continue  # Original scalar Record proof below includes provenance.
             layout = source_native_layout_bound(source, split, bounds=bounds)
             metadata = source_chunk_metadata_bounds(source, split, bounds=bounds)
             control = source_control_memory_bound(source, split, bounds=bounds)

@@ -930,10 +930,11 @@ from contextvars import ContextVar
 from contextlib import contextmanager
 
 _codec_workspace_hook = ContextVar('demiflow_codec_workspace_hook', default=None)
+_codec_workspace_available = ContextVar('demiflow_codec_workspace_available', default=None)
 
 
 @contextmanager
-def codec_workspace_scope(callback):
+def codec_workspace_scope(callback, *, available=None):
     """Optional in-process physical accounting; no wire value or authority.
 
     The original codec still computes and checks its actual peak. A Worker may
@@ -942,12 +943,34 @@ def codec_workspace_scope(callback):
     immutable tuple of original facts and their exact included formula terms.
     Copies and ordinary metadata remain in peak minus those terms. The caller
     owns scope lifetime, including lazy iteration, native pins and real I/O.
+    Optional ``available()`` reports this same owner's remaining byte window
+    for bounded readers choosing their physical buffers. It grants nothing;
+    all actual codec peaks still pass through ``callback``.
     """
     token = _codec_workspace_hook.set(callback)
+    window = _codec_workspace_available.set(available)
     try:
         yield
     finally:
+        _codec_workspace_available.reset(window)
         _codec_workspace_hook.reset(token)
+
+
+def codec_workspace_limit(maximum):
+    """Narrow a reader's buffer limit to the active owner's remaining grant.
+
+    No active window preserves the caller's original limit. This passive
+    query neither reserves bytes nor replaces actual codec admission.
+    """
+    if type(maximum) is not int or not 0 <= maximum < 2**63:
+        _fail('INVALID_CONTRACT', 'Codec workspace limit requires finite nonnegative bytes')
+    current = _codec_workspace_available.get()
+    if current is None:
+        return maximum
+    remaining = current()
+    if type(remaining) is not int or not 0 <= remaining < 2**63:
+        _fail('INVALID_CONTRACT', 'Codec workspace owner returned invalid remaining bytes')
+    return min(maximum, remaining)
 
 
 def _native_basis(value, bounds, *, maximum=None):

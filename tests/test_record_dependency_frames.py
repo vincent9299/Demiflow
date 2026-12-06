@@ -257,3 +257,18 @@ def test_projected_payload_still_authenticates_complete_json_before_dependencies
         with pytest.raises(DataflowError) as failure:
             dependencies(raw, bounds, resident_bytes=65536)
         assert failure.value.code == 'CORRUPT_ARTIFACT'
+
+
+def test_dependency_trace_uses_the_callers_remaining_operation_window(tmp_path):
+    from demiflow.execution.checkpoint.operator_workspace import OperatorVerificationWorkspace
+    with store_fixture(tmp_path) as (run, store, port):
+        bounds = port._bounds
+        material = put(store, b'original dependency')
+        raw = codec.encode_frame(row_record({'text': 'original'}, bounds, materials=(material,)), bounds)
+        ref = put(store, raw, MATERIAL_RECORDS_MEDIA)
+        memory = OperatorVerificationWorkspace(capacity=1 << 20, bounds=bounds,
+                                               deadline=time.monotonic() + 20)
+        with memory.scope(), memory.holding({'already_retained': 'x' * 4096}):
+            assert set(material_closure_members(run, bounds, (ref,))) == {ref, material}
+            assert _Trace(run.journal, bounds, workspace_bytes=2 << 20).workspace_bytes == memory.capacity - memory.retained
+        assert _Trace(run.journal, bounds).workspace_bytes == bounds.max_resident_bytes

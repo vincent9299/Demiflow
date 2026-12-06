@@ -42,6 +42,23 @@ def source_inline_payload_bound(snapshot, *, bounds):
         return None
 
 
+def source_scalar_file_layout(snapshot, split, *, bounds):
+    """Prove file formats whose bounded rows have no shared native parent.
+
+    FileReader's JSON and text decoders yield ordinary mappings, checked by
+    the original Record byte/shape limits. The source cursor and provenance
+    still require their full closed grammar. This query never opens a file.
+    Images, binary buffers and unknown/custom readers are not scalar proofs.
+    """
+    if type(snapshot) is not SourceSnapshot or type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Scalar source proof requires original snapshot and Bounds')
+    if (snapshot.kind != 'file' or not snapshot.finite or snapshot.replay != 'seek'
+            or snapshot.immutable_identity.get('kind') != 'FileSource'
+            or snapshot.immutable_identity.get('format') not in ('json', 'jsonl', 'text')):
+        return False
+    return source_chunk_metadata_bounds(snapshot, split, bounds=bounds) is not None
+
+
 def source_native_layout_bound(snapshot, split, *, bounds):
     """Describe the existing bounded native source layout without reading data.
 

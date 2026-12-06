@@ -401,9 +401,13 @@ class _Trace:
         # A caller may borrow a smaller original operation window. Keep all
         # original format/source/row bounds while sizing this trace's own
         # buffers and metadata from that actual admitted workspace.
-        self.workspace_bytes = bounds.max_resident_bytes if workspace_bytes is None else workspace_bytes
-        if type(self.workspace_bytes) is not int or not 0 < self.workspace_bytes <= bounds.max_resident_bytes:
+        from ..contracts.record_codec import codec_workspace_limit
+        maximum = bounds.max_resident_bytes if workspace_bytes is None else workspace_bytes
+        if type(maximum) is not int or not 0 < maximum <= bounds.max_resident_bytes:
             raise _TraceBudget('Material trace requires its original finite workspace')
+        self.workspace_bytes = codec_workspace_limit(maximum)
+        if not self.workspace_bytes:
+            raise _TraceBudget('Material trace has no remaining original workspace')
         self.maximum = journal.recovery_identity()['limits']['max_artifacts']
         self._metadata_limit = min(bounds.max_state_bytes, self.workspace_bytes // 16)
         if not typed_roots:

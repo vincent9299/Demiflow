@@ -33,7 +33,7 @@ class OperatorVerificationWorkspace:
     @contextmanager
     def scope(self):
         """Keep every nested reader/codec inside the same actual dispatch."""
-        with codec_workspace_scope(self._codec):
+        with codec_workspace_scope(self._codec, available=lambda: self.capacity - self.retained):
             self.admit(0)
             yield self
 
