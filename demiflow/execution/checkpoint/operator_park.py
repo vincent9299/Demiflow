@@ -42,3 +42,36 @@ def verify_operator_delivery_custody(*, ledger, receipt, payload, workspace):
             payload_digest=identity(payload), park_receipt_id=receipt.receipt_id)
         validate_operator_custody_command(command)
         return OperatorDeliveryCustody(receipt, _freeze(command))
+
+
+def operator_phase_inputs(*, ledger, workspace):
+    """Project sealed phase readiness from current independently confirmed heads.
+
+    This is a bounded read of original 15 facts, not a capture or a recovery
+    selection. Actual dispatch separately pins and validates the selected
+    material. Received and pending inputs count as represented, never completed.
+    """
+    from ..contracts.operator_routes import input_stream, route_unit
+    from ..contracts.operator_checkpoint import operator_unit_id, operator_ranges_difference
+    ready, eof = set(), set()
+    edges = {edge.edge_id: edge for edge in ledger.graph.edges}
+    for spec in ledger.physical.exchanges:
+        edge = edges[spec.edge_id]
+        stream = input_stream(ledger.physical, edge, spec, run_id=ledger.run['run_id'],
+            action_id=ledger.action_id, partition=spec.consumer_partitions[0], bounds=ledger.bounds)
+        producer = ledger.head(stream['producer_unit_id'], workspace=workspace)
+        if producer is None:
+            continue
+        with workspace.holding(producer):
+            unit = route_unit(ledger.physical, edge.consumer, spec.consumer_partitions[0],
+                run_id=ledger.run['run_id'], action_id=ledger.action_id, bounds=ledger.bounds)
+            consumer = ledger.head(operator_unit_id(unit, bounds=ledger.bounds), workspace=workspace)
+            with workspace.holding(consumer):
+                output = next((item['coverage'] for item in producer['outputs'] if item['stream'] == stream), ())
+                represented = () if consumer is None else next((item['represented']
+                    for item in consumer['inputs'] if item['stream'] == stream), ())
+                if operator_ranges_difference(output, represented, bounds=ledger.bounds):
+                    ready.add(spec.consumer_partitions[0])
+                if producer['completion'] is not None:
+                    eof.add((spec.edge_id, spec.producer_partitions[0]))
+    return frozenset(ready), frozenset(eof)

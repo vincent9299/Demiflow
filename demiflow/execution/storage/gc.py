@@ -1139,7 +1139,8 @@ class _Trace:
                         self.add(dependency)
                 elif media in ('application/vnd.demiflow.operator_work_restore.v1',
                                'application/vnd.demiflow.operator_work_restore.v2',
-                               'application/vnd.demiflow.operator_work_restore.v3'):
+                               'application/vnd.demiflow.operator_work_restore.v3',
+                               'application/vnd.demiflow.operator_work_restore.v4'):
                     from ..contracts.operator_restore import operator_restore_roots
                     for dependency in operator_restore_roots(self.read_control_material(store, ref), bounds=self.bounds,
                                                             media_type=media):

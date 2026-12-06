@@ -2475,6 +2475,10 @@ class RunJournal:
     def _staging_authority(self, db, fence, binding, checkpoint, *, cleanup=False, program_scratch=False):
         if checkpoint is None:
             return self._artifact_worker_origin(db, binding, cleanup=cleanup, program_scratch=program_scratch), None
+        if 'operator_restore_id' in checkpoint:
+            from .operator_storage import restore_authority
+            restore_authority(db, fence, binding, checkpoint)
+            return None, None
         if 'operator_delivery_id' in checkpoint:
             from .operator_transport import authority
             return authority(self, db, fence, binding, checkpoint, cleanup=cleanup), None
@@ -2491,6 +2495,13 @@ class RunJournal:
         cut_key, origin, _ = self.checkpoint_capture_in_transaction(db, fence,
             binding=binding, cleanup=cleanup, **checkpoint)
         return origin, cut_key
+
+    def validate_operator_restore_storage(self, fence, *, action_id, owner, bounds):
+        """Authenticate a trusted Driver view of the original active selection."""
+        from .operator_storage import restore_authority
+        with self._execution_read(fence) as db:
+            restore_authority(db, fence, None,
+                dict(action_id=action_id, operator_restore_id=owner, bounds=bounds))
 
     @staticmethod
     def _check_staging_checkpoint(db, reservation_id, cut_key, checkpoint, binding, *, reconcile=False):
@@ -2587,14 +2598,15 @@ class RunJournal:
                 if db.execute("SELECT 1 FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone():
                     raise RecoveryContractError('Checkpoint staging cannot reuse another original reservation')
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, size)
-            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document,operator_candidate_id,operator_plan_key,operator_action_id,operator_delivery_id,operator_delivery_fence) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?)',
+            db.execute('INSERT INTO runtime_dataflow_staging(reservation_id,store_id,device,inode,initial_bytes,publication,worker_origin,checkpoint_cut_key,checkpoint_capture_id,allocation_scope_id,physical_proof,kernel_scope_id,kernel_scope_document,operator_candidate_id,operator_plan_key,operator_action_id,operator_delivery_id,operator_delivery_fence,operator_restore_id) VALUES (?,?,?,?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (reservation_id, store_id, inode[0], inode[1], size, origin, cut_key,
                         checkpoint.get('checkpoint_capture_id') if checkpoint else None, allocation_scope_id, proof_raw,
                         kernel_context.scope['scope_id'] if kernel_context is not None else None, kernel_raw,
                         checkpoint.get('operator_candidate_id') if checkpoint else None, local_plan,
-                        checkpoint['action_id'] if checkpoint and (checkpoint.get('operator_candidate_id') or checkpoint.get('operator_delivery_id')) else None,
+                        checkpoint['action_id'] if checkpoint and (checkpoint.get('operator_candidate_id') or checkpoint.get('operator_delivery_id') or checkpoint.get('operator_restore_id')) else None,
                         checkpoint.get('operator_delivery_id') if checkpoint else None,
-                        fence if checkpoint and checkpoint.get('operator_delivery_id') else None))
+                        fence if checkpoint and checkpoint.get('operator_delivery_id') else None,
+                        checkpoint.get('operator_restore_id') if checkpoint else None))
             return size
 
     def prepare_dataflow_staging(self, fence, reservation_id, ref, *, binding=None, checkpoint=None,

@@ -294,6 +294,8 @@ class DataflowExecution:
         self._phase_work_assignments = {}
         self._phase_capture_cohort = ()
         self._work_restore_refs = {}
+        self._operator_restore_owners = {}
+        self._operator_completed_work = set()
         self._restore_indexes = {}
         self._work_satisfactions = {}
         self._restored_input_demands = {}
@@ -1048,8 +1050,11 @@ class DataflowExecution:
         sender.bind_transport(producer, receiver, shared_allowed=shared,
             routes=tuple(routes), deadline_ms=_startup_remaining(deadline))
 
-    def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None):
+    def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None, lease=None):
         if self._operator_checkpoint is not None:
+            if self._durable_residency is not None:
+                from .operator_execution import prepare_phase_work
+                return prepare_phase_work(self, work, lease=lease)
             return self._work_restore_refs.get(work.work_id)
         from ..contracts.dataflow_codec import encode_wire
         residency = self._control_residency
@@ -1135,7 +1140,7 @@ class DataflowExecution:
             # No work epoch or send exists yet. Leave the same queue member
             # pending so existing completions, cuts and stop controls can run.
             return False
-        restore_ref = self._prepare_work_restore(work, stage)
+        restore_ref = self._prepare_work_restore(work, stage, lease=lease)
         if restore_ref is not None and self._operator_checkpoint is None:
             from .restore_index import validate_work
             validate_work(self, endpoint, work, restore_ref)
@@ -1858,9 +1863,6 @@ class DataflowExecution:
                 'Original parked partition history has no sealed durable handoff; start a new run')
         if durable and (not fits or prior is not None and
                 prior.get('schema') in ('demiflow.durable_residency.v1', 'demiflow.durable_residency.v2', 'demiflow.durable_residency.v3')):
-            if self._physical.operator_checkpoint is not None:
-                raise DataflowError('UNSUPPORTED_CAPABILITY',
-                    'Independent durable execution requires its original work-parking adapter')
             from demiflow.execution.action_driver.durable_residency import DurableResidency
             if any(source.replay == 'attempt_only' for source in self._physical.sources):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'attempt-only source cannot park and restore within an action')
@@ -1868,9 +1870,12 @@ class DataflowExecution:
                 self._exchange.restore_finite(prior['finite_seals'])
             self._durable_residency = DurableResidency(self._physical, self._graph, self._exchange,
                 bounds=self._bounds, prior=prior, image=self._restore_image,
-                assert_recovered_custody=self._checkpoint.assert_recovered_parked_custody,
-                restore_outputs=None if self._chunk_domains else self._restore_completed_channels)
+                assert_recovered_custody=(None if self._checkpoint is None else self._checkpoint.assert_recovered_parked_custody),
+                restore_outputs=None if self._chunk_domains or self._operator_checkpoint is not None else self._restore_completed_channels)
             self._phases = self._durable_residency.groups
+            if self._operator_checkpoint is not None:
+                from .operator_residency import select_initial_phase
+                select_initial_phase(self)
             if self._chunk_domains:
                 from .chunk_domains import next_phase
                 selected = next_phase(self)
@@ -2138,7 +2143,7 @@ class DataflowExecution:
         pending = {work.work_id: work for work in self._whole_runnable_cohort()}
         if not pending:
             return
-        if (any(work.source_split_ids for work in pending.values())
+        if (self._operator_checkpoint is None and any(work.source_split_ids for work in pending.values())
                 and any(item['completion'].sources and not item['committed']
                         for item in self._pending_completions.values())):
             # Whole completion retains the consumed source prefix but does not
@@ -2278,52 +2283,7 @@ class DataflowExecution:
                     and image.completed_work.get(last[0]) == last[2]):
                 keep.add(allocation_id)
                 needed[stage_id] -= 1
-        for allocation_id, endpoint in self._endpoints.items():
-            retiring = {relation.reader.identity for relation in endpoint.reader_relations()
-                if allocation_id not in keep or relation.reader.allocation_id not in keep}
-            if not endpoint.retire_transport_readers(readers=retiring,
-                    deadline_ms=self._policy.control_timeout_ms):
-                raise DataflowError('CAPACITY_PENDING', 'Retiring phase still has actual transport readers')
-        for allocation_id, endpoint in tuple(self._endpoints.items()):
-            if allocation_id in keep:
-                continue
-            try:
-                # Phase parking uses the same real cleanup pump as final exit.
-                # Late idle/return messages received by K3 still own ingress
-                # holds until the driver consumes them; dropping the retired
-                # endpoint cannot transfer that room to the next phase.
-                endpoint.drain(deadline_ms=self._policy.control_timeout_ms,
-                               progress=self._progress_cleanup_controls)
-            except BaseException as error:
-                try:
-                    self._drain_worker_observations(endpoint)
-                except BaseException as observation_error:
-                    _retain_cleanup_error(error, observation_error, 'Final observations also failed: ')
-                raise
-            else:
-                self._drain_worker_observations(endpoint)
-            # Drain settles business callbacks; only the original scheduler
-            # can join the physical instance and confirm its actual exit.
-            # Receive ownership must survive until that confirmation exists.
-            self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
-                deadline_ms=self._policy.control_timeout_ms,
-                parked_image=image if endpoint.logical_worker_identity[1] is not None else None)
-            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
-            self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
-            # A parked work never emitted a natural completion. Its future
-            # completion reservation ends only after this physical owner and
-            # its receive buffers have actually retired. The ACKed snapshot
-            # stays in the separately charged recovery/control state.
-            for work_id, owner in self._phase_work_assignments.items():
-                if owner[0] == allocation_id and work_id not in self._pending_completions:
-                    self._control_residency.retire_completion(work_id)
-            # The provider has now joined/retired this physical host. Sibling
-            # Drain progress must not poll its already removed connector unit.
-            # Remove it only after both original retirement owners confirm.
-            del self._endpoints[allocation_id]
-            self._worker_renewals.pop(allocation_id, None)
-            self._active_worker_allocations.discard(allocation_id)
-            self._current_worker_observations.pop(allocation_id, None)
+        self._retire_phase_workers(keep, parked_images={key: image for key in self._endpoints})
         from .restore_index import release_unused
         release_unused(self)
         from ..storage.staging import recover_staging
@@ -2353,6 +2313,55 @@ class DataflowExecution:
         self._checkpoint_requested = False
         self._clear_checkpoint_wait()
         self._launch_phase()
+
+    def _retire_phase_workers(self, keep, *, parked_images):
+        """Use the original Drain/07 exit/receive-owner chain for either protocol."""
+        for allocation_id, endpoint in self._endpoints.items():
+            retiring = {relation.reader.identity for relation in endpoint.reader_relations()
+                if allocation_id not in keep or relation.reader.allocation_id not in keep}
+            if not endpoint.retire_transport_readers(readers=retiring,
+                    deadline_ms=self._policy.control_timeout_ms):
+                raise DataflowError('CAPACITY_PENDING', 'Retiring phase still has actual transport readers')
+        for allocation_id, endpoint in tuple(self._endpoints.items()):
+            if allocation_id in keep:
+                continue
+            try:
+                # Phase parking uses the same real cleanup pump as final exit.
+                # Late idle/return messages received by K3 still own ingress
+                # holds until the driver consumes them; dropping the retired
+                # endpoint cannot transfer that room to the next phase.
+                endpoint.drain(deadline_ms=self._policy.control_timeout_ms,
+                               progress=self._progress_cleanup_controls)
+            except BaseException as error:
+                try:
+                    self._drain_worker_observations(endpoint)
+                except BaseException as observation_error:
+                    _retain_cleanup_error(error, observation_error, 'Final observations also failed: ')
+                raise
+            else:
+                self._drain_worker_observations(endpoint)
+            # Drain settles business callbacks; only the original scheduler
+            # can join the physical instance and confirm its actual exit.
+            # Receive ownership must survive until that confirmation exists.
+            self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
+                deadline_ms=self._policy.control_timeout_ms,
+                parked_image=parked_images.get(allocation_id) if endpoint.logical_worker_identity[1] is not None else None)
+            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
+            self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
+            # A parked work never emitted a natural completion. Its future
+            # completion reservation ends only after this physical owner and
+            # its receive buffers have actually retired. The ACKed snapshot
+            # stays in the separately charged recovery/control state.
+            for work_id, owner in self._phase_work_assignments.items():
+                if owner[0] == allocation_id and work_id not in self._pending_completions:
+                    self._control_residency.retire_completion(work_id)
+            # The provider has now joined/retired this physical host. Sibling
+            # Drain progress must not poll its already removed connector unit.
+            # Remove it only after both original retirement owners confirm.
+            del self._endpoints[allocation_id]
+            self._worker_renewals.pop(allocation_id, None)
+            self._active_worker_allocations.discard(allocation_id)
+            self._current_worker_observations.pop(allocation_id, None)
 
     # -- E005 pump --------------------------------------------------------
     def _validate_event(self, event: WorkerEvent) -> None:
@@ -3286,8 +3295,10 @@ class DataflowExecution:
     def _work_completed(self, stage, partition):
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
         image = self._restore_image
-        return image is not None and compute_whole_work_id(self._action.action_id,
-            self._physical.plan_revision, stage.stage_id, partition) in image.completed_work
+        key = compute_whole_work_id(self._action.action_id, self._physical.plan_revision, stage.stage_id, partition)
+        if self._operator_checkpoint is not None:
+            return key in self._operator_completed_work or bool(self._pending_completions.get(key, {}).get('released'))
+        return image is not None and key in image.completed_work
 
     def _confirmed_stage_ids(self):
         """Whole value dependencies need an entire original acknowledged input."""
@@ -4275,6 +4286,9 @@ class DataflowExecution:
             count = sum(len(self._works[endpoint.logical_worker_identity[1][0]].source_split_ids)
                         for endpoint in sources.values())
             for key, endpoint in sources.items():
+                if (self._durable_residency is not None
+                        and (key in self._operator_parks or self._exchange.operator_park_pending(endpoint))):
+                    continue  # Retain the current window until its absent consumer can run.
                 credit = source_credits(self, endpoint, source_count=count, resend=False)
                 if credit['units']:
                     self._idle.discard(key)

@@ -70,6 +70,21 @@ def test_foreign_selected_head_remains_a_typed_gc_root():
         operator_restore_roots(carrier,bounds=kwargs['bounds'],media_type='application/vnd.demiflow.operator_work_restore.v2')
 
 
+@pytest.mark.parametrize('changed', ['allocation_id', 'boot_id'])
+def test_phase_dispatch_carrier_cannot_be_reused_by_another_physical_birth(changed):
+    from demiflow.execution.contracts.operator_restore import BIRTH_SCHEMA, operator_restore_owner
+    carrier, kwargs = fixture()
+    birth = dict(allocation_id='worker-1', boot_id='boot-1')
+    carrier.update(schema=BIRTH_SCHEMA, dispatch_birth=dict(birth))
+    kwargs['assignment'].lease = NS(**birth)
+    assert validate_operator_restore(carrier, **kwargs)
+    old_owner = operator_restore_owner(carrier)
+    carrier['dispatch_birth'][changed] = 'another-birth'
+    assert operator_restore_owner(carrier) != old_owner
+    with pytest.raises(DataflowError, match='another physical birth'):
+        validate_operator_restore(carrier, **kwargs)
+
+
 def test_forward_proof_never_compresses_sparse_or_multiple_target_routing():
     _, kwargs = fixture()
     original = kwargs['physical'].exchanges[0]

@@ -395,6 +395,8 @@ class DeliveryExchange:
                 or payload['edge_id'] != spec.edge_id or payload['route_epoch'] != spec.route_epoch):
             raise DataflowError('FENCED', 'delivery is outside physical channel membership')
         target = by_partition.get(payload['target_partition'])
+        if self._physical.operator_checkpoint is not None and target is not None:
+            parking = False  # The actual resident consumer owns normal admission and release.
         target_snapshot = None if target is None else _binding_snapshot(target)
         producer_owner = _logical_identity(producer, producer_work, snapshot=snapshot)
         receiver_owner = _logical_identity(target, receiver_work, snapshot=target_snapshot)
@@ -468,7 +470,11 @@ class DeliveryExchange:
         entry.physical_output = (block.artifact is not None and target is not None
             and not parking and entry.producer_identity[1][0] in self._checkpoint_output_works)
         if parked is not None:
-            self._store.retain(block.artifact, owner=self._park_owner(key))
+            # Independent transport already has authenticated writer custody
+            # from publication through real handoff/physical exit. An extra
+            # legacy direct pin has no cut image to inherit it on cold resume.
+            if self._physical.operator_checkpoint is None:
+                self._store.retain(block.artifact, owner=self._park_owner(key))
             self._parked[key] = parked
             self._park_proofs[key] = dict(producer_owner=entry.producer_identity,
                 consumer_owner=entry.receiver_identity, producer=None, producer_exited=False)
@@ -1060,6 +1066,30 @@ class DeliveryExchange:
                 raise DataflowError('CORRUPT_ARTIFACT', 'parked material is absent from its original store')
         return copy.deepcopy(entries)
 
+    def operator_park_pending(self, endpoint):
+        """Whether an actual absent consumer holds this producer's finite window."""
+        owner = _logical_identity(endpoint)
+        return any(entry.producer_identity == owner and entry.receiver_identity is None
+                   and key in self._parked for key, entry in self._inflight.items())
+
+    def operator_park_payloads(self, endpoint):
+        """Borrow bounded original undelivered payloads for 13's custody proof."""
+        owner = _logical_identity(endpoint)
+        return tuple(entry.payload for key, entry in self._inflight.items()
+                     if entry.producer_identity == owner and entry.receiver_identity is None
+                     and key in self._parked and entry.operator_custody is None)
+
+    def independent_phase_drained(self):
+        """Actual physical deliveries must all settle before phase retirement."""
+        return not self._inflight and not self._parked
+
+    def retire_independent_phase_receivers(self):
+        """Drop exited receiver metadata, retaining original logical route tails."""
+        if self._physical.operator_checkpoint is None or not self.independent_phase_drained():
+            raise DataflowError('FENCED', 'Independent receiver retirement still owns physical deliveries')
+        self._receiver_status.clear()
+        self._whole_inputs.clear()
+
     def parked_snapshot(self):
         return copy.deepcopy(self._parked)
 
@@ -1299,7 +1329,8 @@ class DeliveryExchange:
             self._release_parked_material(key, ref)
 
     def _release_parked_material(self, key, ref):
-        self._store.release(ref, owner=self._park_owner(key))
+        if self._physical.operator_checkpoint is None:
+            self._store.release(ref, owner=self._park_owner(key))
         del self._parked[key]
         self._park_proofs.pop(key, None)
         self._custody_transfers.discard(key)

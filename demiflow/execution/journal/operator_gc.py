@@ -9,7 +9,7 @@ from ..contracts.recovery_contract import identifier
 
 def action(db, charge_id):
     """Read the original positive writer-retirement fact for this allocation."""
-    row = db.execute('SELECT operator_action_id,COALESCE(operator_candidate_id,operator_delivery_id),operator_writer_retired,allocation_scope_id '
+    row = db.execute('SELECT operator_action_id,COALESCE(operator_candidate_id,operator_delivery_id,operator_restore_id),operator_writer_retired,allocation_scope_id '
         'FROM runtime_dataflow_staging WHERE reservation_id=?', (charge_id,)).fetchone()
     if row is None or row[0] is None or row[1] is None or row[2:] != (1, None):
         raise DataflowError('FENCED', 'Object lacks its original retired independent writer')
@@ -45,7 +45,8 @@ def candidates(db, *, action_id, after):
         'JOIN runtime_dataflow_staging w USING(reservation_id) '
         'LEFT JOIN runtime_operator_checkpoints u ON u.candidate_id=w.operator_candidate_id '
         'WHERE d.store_id=o.store_id AND d.digest=o.digest AND (u.candidate_id IS NOT NULL '
-        'OR (w.operator_delivery_id IS NOT NULL AND w.operator_writer_retired=0))) '
+        'OR ((w.operator_delivery_id IS NOT NULL OR w.operator_restore_id IS NOT NULL) '
+        'AND w.operator_writer_retired=0))) '
         'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_staging w '
         'WHERE w.store_id=o.store_id AND json_extract(w.publication,\'$.digest\')=o.digest '
         'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=w.reservation_id)) '

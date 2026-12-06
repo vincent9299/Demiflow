@@ -224,7 +224,10 @@ def driver_control_retained_bound(graph, physical, *, bounds):
             # receipts retire before another durable cohort starts.
             independent_parks = max((sum(stage_parks[sid] for sid in group)
                 for group in physical.residency.simultaneous_groups), default=0)
-        result = (independent_parks + r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
+        # One fixed SHA owner and one completed work ID per sealed member;
+        # five 512-byte string/container slots include replacement and iteration.
+        independent_ids = members * 5 * 512 if physical.operator_checkpoint is not None else 0
+        result = (independent_ids + independent_parks + r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
     except DataflowError as error:
@@ -237,7 +240,7 @@ _RETAINED_FIELDS = (
     '_works', '_completed_frontier_coordinates', '_phase_work_assignments',
     '_chunk_domains', '_chunk_gc_cursor', '_chunk_metric_origins', '_restored_chunk_metric_rows',
     '_restored_window_frontiers', '_unavailable_node_metric_bases',
-    '_work_satisfactions', '_restored_input_demands', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_started_works', '_pending_completions', '_last_released_work',
+    '_work_satisfactions', '_restored_input_demands', '_whole_registrations', '_demand_frontier_requests', '_terminal_frontier_requests', '_restore_indexes', '_work_restore_refs', '_operator_restore_owners', '_operator_completed_work', '_started_works', '_pending_completions', '_last_released_work',
     '_lease_by_operation', '_worker_renewals', '_whole_pending', '_terminal_stop_progress', '_terminal_stop_sources', '_terminal_satisfaction',
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',

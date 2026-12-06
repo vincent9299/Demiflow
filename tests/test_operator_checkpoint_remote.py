@@ -80,7 +80,7 @@ def test_forward_cold_resume_replays_original_results_and_restores_target_tail(
             raise RuntimeError('interrupt independent forward prefix')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-    with pytest.raises(RuntimeError, match='independent forward prefix'):
+    with pytest.raises(RuntimeError, match='independent forward prefix') as interrupted:
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
@@ -89,6 +89,13 @@ def test_forward_cold_resume_replays_original_results_and_restores_target_tail(
                 execution=execution) as run:
             reference = run.ref
             pipeline().take_all(max_rows=10, max_bytes=1048576)
+    # Thread callbacks may still own original cleanup after bounded context
+    # exit. Recovery must await real retirement, never bypass the run lease.
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+        assert not finalizer.is_alive(), getattr(interrupted.value, '__notes__', ())
+    assert run._lease is None, getattr(interrupted.value, '__notes__', ())
     before = [json.loads(line) for line in Path(audit).read_text().splitlines()] if Path(audit).exists() else []
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent cold transport requested global recovery or recompilation')

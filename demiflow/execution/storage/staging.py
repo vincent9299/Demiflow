@@ -804,7 +804,7 @@ class CheckpointArtifactPort:
 
 
 def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bounds: "Bounds",
-                           binding=None, checkpoint_cut_key=None) -> ArtifactReply:
+                           binding=None, checkpoint_cut_key=None, operator_restore_id=None) -> ArtifactReply:
     """Apply driver and worker artifact operations to the original run journal."""
     from demiflow.execution.storage.objects import ARTIFACT_STAGING_BUDGET
     identifier(command.operation_id)
@@ -825,6 +825,11 @@ def apply_artifact_command(action: "RunAction", command: ArtifactCommand, *, bou
         if binding is not None or checkpoint is not None:
             raise DataflowError('FENCED', 'Driver checkpoint purpose cannot replace worker capture authority')
         checkpoint = dict(driver_cut_key=checkpoint_cut_key, action_id=action.action_id, bounds=bounds)
+    if operator_restore_id is not None:
+        if (binding is not None or checkpoint is not None or command.allocation_scope_id is not None
+                or command.kernel_scope is not None):
+            raise DataflowError('FENCED', 'Driver restore purpose cannot replace another writer authority')
+        checkpoint = dict(operator_restore_id=operator_restore_id, action_id=action.action_id, bounds=bounds)
     if command.kind == 'retain_closure':
         # The original journal drives typed traversal and authenticates the
         # worker/scope and original chunk descriptor before registering owners.
@@ -993,7 +998,8 @@ class DriverArtifactPort:
 
     def artifact(self, command: ArtifactCommand) -> ArtifactReply:
         return apply_artifact_command(self._action, command, bounds=self._bounds,
-                                      checkpoint_cut_key=getattr(self, '_checkpoint_cut_key', None))
+            checkpoint_cut_key=getattr(self, '_checkpoint_cut_key', None),
+            operator_restore_id=getattr(self, '_operator_restore_id', None))
 
     def staging_status(self, operation_id, *, bounds, kernel_scope=None, read_purpose=None):
         """Read the original registered inode/publication, without reopening it."""
@@ -1018,11 +1024,24 @@ class DriverArtifactPort:
         """Fix a trusted driver publication to its original action's existing P."""
         from copy import copy
         identifier(cut_key)
+        if getattr(self, '_operator_restore_id', None) is not None:
+            raise DataflowError('FENCED', 'A restore writer cannot borrow cut authority')
         self._action.context.journal.validate_checkpoint_publication(
             self._action.context.fence, action_id=self._action.action_id,
             cut_key=cut_key, bounds=self._bounds)
         view = copy(self)
         view._checkpoint_cut_key = cut_key
+        return view
+
+    def for_operator_restore(self, owner):
+        """Fix original Driver writes to the active selection without reserving P."""
+        from copy import copy
+        if getattr(self, '_checkpoint_cut_key', None) is not None or getattr(self, '_operator_restore_id', None) is not None:
+            raise DataflowError('FENCED', 'A Driver writer purpose cannot be replaced')
+        self._action.context.journal.validate_operator_restore_storage(self._action.context.fence,
+            action_id=self._action.action_id, owner=owner, bounds=self._bounds)
+        view = copy(self)
+        view._operator_restore_id = owner
         return view
 
     def checkpoint_context(self):

@@ -476,6 +476,17 @@ class RunArtifactStore:
             raise DataflowError('FENCED', 'Only the original driver can borrow cut publication storage')
         return self.with_journal(self._journal.for_checkpoint(cut_key))
 
+    def for_operator_restore(self, owner):
+        """Borrow the original Driver writer for one active restore selection.
+
+        Writes use existing actual byte admission. Selection retirement and
+        typed dispatch custody make obsolete pages eligible for original GC.
+        """
+        from demiflow.execution.storage.staging import DriverArtifactPort
+        if type(self._journal) is not DriverArtifactPort:
+            raise DataflowError('FENCED', 'Only the original Driver can write restore material')
+        return self.with_journal(self._journal.for_operator_restore(owner))
+
     def checkpoint_context(self):
         """Expose this fixed driver's internal cut purpose for original native state writes."""
         from demiflow.execution.storage.staging import DriverArtifactPort

@@ -237,8 +237,12 @@ class OperatorCheckpointWork:
         from ..contracts.operator_checkpoint import operator_ranges_contain
         from ..contracts.recovery_contract import identity
         validate_operator_custody_command(command)
-        heads = self.quiet_heads()
         runner, assignment = self.runner, self.assignment
+        # The runner froze these exact heads when it emitted this idle. Any
+        # later business command invalidates _idle_sent/generation under the
+        # same activity lock. A read-only control poll may temporarily own a
+        # slot lock; that is not loss of the already confirmed quiet receipt.
+        heads = getattr(runner, '_operator_idle_heads', None)
         if (heads is None or not runner._park_mode or not runner._idle_sent
                 or payload['delivery_id'] != command['delivery_id']
                 or identity(payload) != command['payload_digest']):

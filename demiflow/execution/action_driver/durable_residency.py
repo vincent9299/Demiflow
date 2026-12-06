@@ -105,6 +105,16 @@ class DurableResidency:
                     or by_partition.get(work.partition_id) is not endpoint):
                 raise DataflowError('FENCED', 'Parked inputs require their actual started work and epoch')
             assignments.append((endpoint, {work.partition_id}))
+        if self._physical.operator_checkpoint is not None:
+            # Independent restore already contains the exact original inputs.
+            # The bounded park policy was installed before the first resume.
+            source_stages = {stage.stage_id for stage in self._physical.stages
+                             if self._sources.intersection(stage.occurrences)}
+            for endpoint, _ in assignments:
+                work_id, epoch = endpoint.logical_worker_identity[1]
+                if active_work_assignments[work_id][0].stage_id not in source_stages:
+                    endpoint.send_business({'kind': 'park', 'work_id': work_id, 'assignment_epoch': epoch})
+            return
         yield from self._exchange.launch_parked(assignments, by_partition, self._physical.exchanges)
         active_sources = any(set(s.occurrences) & self._sources
                              for s in self._physical.stages if s.stage_id in self.groups[self.active_index])

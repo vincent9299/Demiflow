@@ -15,7 +15,7 @@ def migrate(db):
     """Add local writer attribution without reinterpreting historical cut rows."""
     columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
     for name in ('operator_candidate_id', 'operator_plan_key', 'operator_action_id',
-                 'operator_delivery_id', 'operator_delivery_fence'):
+                 'operator_delivery_id', 'operator_delivery_fence', 'operator_restore_id'):
         if name not in columns:
             db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
     if 'operator_writer_retired' not in columns:
@@ -26,6 +26,8 @@ def migrate(db):
                '(operator_action_id,operator_delivery_id) WHERE operator_delivery_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_transport_retired ON runtime_dataflow_staging '
                '(operator_action_id,operator_writer_retired,reservation_id) WHERE operator_delivery_id IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS operator_restore_staging ON runtime_dataflow_staging '
+               '(operator_action_id,operator_restore_id,operator_writer_retired) WHERE operator_restore_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS settled_dataflow_object ON runtime_dataflow_settlements '
                '(store_id,digest,reservation_id)')
     db.execute('CREATE INDEX IF NOT EXISTS operator_retired_staging ON runtime_dataflow_staging '
@@ -50,6 +52,39 @@ def retire_writer(db, *, action_id, candidate_id):
         raise DataflowError('CAPACITY_PENDING', 'Original operator writer still owns unsettled staging')
     db.execute('UPDATE runtime_dataflow_staging SET operator_writer_retired=1 '
         'WHERE operator_action_id=? AND operator_candidate_id=?', (action_id, candidate_id))
+
+
+def restore_authority(db, fence, binding, purpose):
+    """Bind Driver restore writes to the currently held original selection.
+
+    The trusted Driver port fixes this purpose; it is never Worker-supplied.
+    Selection closure requires all physical writes to have settled first.
+    """
+    from ..contracts.recovery_contract import identifier
+    if binding is not None or set(purpose) != {'action_id', 'operator_restore_id', 'bounds'}:
+        raise DataflowError('FENCED', 'Restore material requires its original Driver selection')
+    identifier(purpose['operator_restore_id'])
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoint_plans'").fetchone():
+        raise DataflowError('FENCED', 'Independent restore protocol is not active')
+    row = db.execute('SELECT recovery_owner,recovery_fence FROM runtime_operator_checkpoint_plans '
+        'WHERE action_id=?', (purpose['action_id'],)).fetchone()
+    if row != (purpose['operator_restore_id'], fence):
+        raise DataflowError('FENCED', 'Restore writer lost its original selection')
+
+
+def retire_restore_writer(db, *, action_id, owner):
+    """End a synchronous selection writer only after original physical settlement.
+
+    Call before releasing the selection, or after old Driver isolation and
+    original staging recovery. Retained dispatch closures still protect all
+    required material. No bytes are deleted or refunded by this operation.
+    """
+    if db.execute('SELECT 1 FROM runtime_dataflow_staging s LEFT JOIN runtime_dataflow_settlements d '
+            'USING(reservation_id) WHERE s.operator_action_id=? AND s.operator_restore_id=? '
+            'AND d.reservation_id IS NULL LIMIT 1', (action_id, owner)).fetchone():
+        raise DataflowError('CAPACITY_PENDING', 'Original restore writer still owns unsettled staging')
+    db.execute('UPDATE runtime_dataflow_staging SET operator_writer_retired=1 '
+        'WHERE operator_action_id=? AND operator_restore_id=?', (action_id, owner))
 
 
 def authority(journal, db, fence, binding, checkpoint, *, cleanup=False):
@@ -115,6 +150,11 @@ def check_purpose(db, reservation_id, checkpoint, *, reconcile=False):
     expected = None if checkpoint is None else checkpoint.get('operator_delivery_id')
     if row is not None and row[0] != expected and not reconcile:
         raise DataflowError('FENCED', 'Staging reservation belongs to another original operator delivery')
+    row = db.execute('SELECT operator_restore_id FROM runtime_dataflow_staging WHERE reservation_id=?',
+                     (reservation_id,)).fetchone()
+    expected = None if checkpoint is None else checkpoint.get('operator_restore_id')
+    if row is not None and row[0] != expected and not reconcile:
+        raise DataflowError('FENCED', 'Staging reservation belongs to another original restore selection')
 
 
 def active_material(db, store_id, digest):
@@ -125,7 +165,8 @@ def active_material(db, store_id, digest):
         'JOIN runtime_dataflow_staging s USING(reservation_id) '
         'LEFT JOIN runtime_operator_checkpoints c ON c.candidate_id=s.operator_candidate_id '
         'WHERE d.store_id=? AND d.digest=? AND (c.candidate_id IS NOT NULL OR '
-        '(s.operator_delivery_id IS NOT NULL AND s.operator_writer_retired=0)) LIMIT 1',
+        '((s.operator_delivery_id IS NOT NULL OR s.operator_restore_id IS NOT NULL) '
+        'AND s.operator_writer_retired=0)) LIMIT 1',
         (store_id, digest)).fetchone() is not None
 
 
@@ -142,7 +183,8 @@ def material_roots(journal, *, max_document_bytes):
                 'ON c.candidate_id=s.operator_candidate_id '
                 'JOIN runtime_dataflow_settlements d USING(reservation_id) '
                 'WHERE s.reservation_id>? AND d.digest IS NOT NULL AND (c.candidate_id IS NOT NULL '
-                'OR (s.operator_delivery_id IS NOT NULL AND s.operator_writer_retired=0)) '
+                'OR ((s.operator_delivery_id IS NOT NULL OR s.operator_restore_id IS NOT NULL) '
+                'AND s.operator_writer_retired=0)) '
                 'ORDER BY s.reservation_id LIMIT 1',
                 (max_document_bytes, after)).fetchone()
         if row is None:

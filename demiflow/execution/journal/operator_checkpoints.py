@@ -903,6 +903,8 @@ class OperatorCheckpointJournal:
                 return
             if current != (owner, self.fence):
                 _fail('restore selection belongs to another owner')
+            from .operator_storage import retire_restore_writer
+            retire_restore_writer(db, action_id=self.action_id, owner=owner)
             db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL,recovery_fence=NULL WHERE action_id=?',
                        (self.action_id,))
 
@@ -991,6 +993,8 @@ class OperatorCheckpointJournal:
         self._retire_restore_owner(owner, deadline=deadline)
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
+            from .operator_storage import retire_restore_writer
+            retire_restore_writer(db, action_id=self.action_id, owner=owner)
             db.execute('UPDATE runtime_operator_checkpoint_plans SET recovery_owner=NULL,recovery_fence=NULL '
                 'WHERE action_id=? AND recovery_owner=? AND recovery_fence=?', (self.action_id, owner, old_fence))
 
@@ -1007,7 +1011,8 @@ class OperatorCheckpointJournal:
                     'THEN root_document END FROM runtime_artifact_closures '
                     "WHERE operation_id>? AND status!='released' AND "
                     "json_extract(root_document,'$.media_type') IN ('application/vnd.demiflow.operator_work_restore.v1',"
-                    "'application/vnd.demiflow.operator_work_restore.v2','application/vnd.demiflow.operator_work_restore.v3') "
+                    "'application/vnd.demiflow.operator_work_restore.v2','application/vnd.demiflow.operator_work_restore.v3',"
+                    "'application/vnd.demiflow.operator_work_restore.v4') "
                     'ORDER BY operation_id LIMIT 1', (min(8192, self.bounds.max_control_bytes), after)).fetchone()
             if row is None:
                 return
@@ -1018,14 +1023,13 @@ class OperatorCheckpointJournal:
 
     def retire_previous_restore(self, value, *, reference, owner, deadline):
         """Release only an authenticated prior attempt's original dispatch owner."""
-        from ..contracts.operator_restore import decode_operator_restore, MEDIA_TYPES, SCHEMAS
+        from ..contracts.operator_restore import decode_operator_restore, MEDIA_TYPES, SCHEMAS, operator_restore_owner
         value = decode_operator_restore(value, bounds=self.bounds)
         if (value['run_id'] != self.run['run_id'] or value['action_id'] != self.action_id
                 or value['plan_id'] != self.physical.plan_id or value['plan_revision'] != self.physical.plan_revision
                 or reference.media_type != MEDIA_TYPES[SCHEMAS.index(value['schema'])]
                 or reference.digest != identity(thaw_json(value))
-                or owner != identity(['operator-work-restore-v1', value['run_id'], value['action_id'],
-                                     value['attempt'], value['work_id']])):
+                or owner != operator_restore_owner(value)):
             _fail('prior dispatch root changed its original identity')
         with self.journal._execution_read(self.fence) as db:
             self._check(db)

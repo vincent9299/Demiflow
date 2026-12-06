@@ -1358,6 +1358,19 @@ class DataflowScheduler(CompositionPlacement):
             raise DataflowError('INVALID_CONTRACT', 'Compaction does not match original released logical work')
         return work_ids
 
+    def retire_independent_releases(self, *, work_ids: tuple[str, ...]) -> None:
+        """Compact real work releases after 03 validates independent final heads.
+
+        This forgets only release deduplication metadata. It grants no physical
+        capacity, consumer progress, source credit, or whole-action publication.
+        """
+        if self._physical.operator_checkpoint is None:
+            raise DataflowError('FENCED', 'Independent completion lacks its sealed protocol')
+        members = self._released_members(work_ids)
+        for member in members:
+            del self._released_for_phase[member]
+        self._release_inactive_execution_progress()
+
     def retire_memory_releases(self, *, work_ids: tuple[str, ...]) -> None:
         """Compact memory releases after 03 verifies complete downstream custody.
 

@@ -1860,7 +1860,13 @@ class WorkerGraphRunner:
             if unit.source_window is None:
                 raise DataflowError('FENCED', 'Source unit lacks its original window owner')
             with unit.slot.lock:
-                return unit.ready_for_input() and unit.source_window.can_read()
+                ready = unit.ready_for_input() and unit.source_window.can_read()
+            if not ready and self._park_mode:
+                # A bounded phase has exhausted its current local window.
+                # Saving remains asynchronous; quiet_heads waits for the actual
+                # confirmation before the original driver may retire this work.
+                self._paused = True
+            return ready
         if self._source_window.can_read():
             return True
         self._paused = True
@@ -1901,6 +1907,8 @@ class WorkerGraphRunner:
             from demiflow.execution.contracts.execution_shares import decode_source_window_grant
             payload = command.get('source_credit')
             independent = getattr(self, '_operator_units', None) is not None
+            parked_after_send = (independent and self._park_requested
+                and command.get('activity_generation', 0) < self._activity_generation)
             grant = None if payload is None or independent else decode_source_window_grant(payload, bounds=self.bounds)
             if grant is not None and not self._source_splits:
                 raise DataflowError('FENCED', 'A source-free work cannot receive a source grant')
@@ -1918,13 +1926,13 @@ class WorkerGraphRunner:
             self._source_quantum = quantum
             self._observation_rows = observation_rows
             self._publication_overlap = publishing
-            self._park_requested = False
+            self._park_requested = parked_after_send
             self._source_rows_since_cut = 0
             # Resume can carry only a new source grant, or follow a capture
             # while business has already advanced. Only its original ACK
             # prefix may retire individual consumed-delivery descriptors.
-            self._paused = False
-            self._checkpoint_wait_requested = False
+            self._paused = parked_after_send
+            self._checkpoint_wait_requested = parked_after_send
             self._checkpoint_wait_signature = None
             self._idle_sent = False
             self._cut = None
@@ -2589,8 +2597,11 @@ class WorkerGraphRunner:
             # business stays ahead of an active cut in the original FIFO.
             control_ready = bool(self._cut_controls or
                 self._queue and self._queue[0]['kind'] == 'cut')
+            independent_quiet = (self._park_mode and self._paused
+                and getattr(self.e, '_operator_checkpoint_work', None) is not None
+                and all(k.checkpoint_ready and not k.pending_calls for k in self.e._kernels.values()))
             poll_ready = (self._sealed_cut is None and not control_ready
-                          and not (self._paused and self._idle_sent))
+                          and not independent_quiet and not (self._paused and self._idle_sent))
         if poll_ready:
             for (occurrence, _), kernel in self.e._kernels.items():
                 if not remaining():
@@ -2802,6 +2813,7 @@ class WorkerGraphRunner:
                 self._done_sent = True
             if notify_idle:
                 self._idle_sent = True
+                self._operator_idle_heads = idle_heads
             idle_generation = getattr(self, '_activity_generation', 0)
             wait_notice = self._checkpoint_wait_notification()
         if wait_notice is not None:

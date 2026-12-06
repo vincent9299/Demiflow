@@ -64,10 +64,13 @@ def advance(execution):
         return
     if execution._state == 'succeeded':
         return
+    retire_completions(execution)
     expected = {execution._initial_work(stage, partition).work_id
                 for stage in execution._physical.stages for partition in stage.partitions}
-    completions = execution._pending_completions
-    if not expected <= completions.keys() or any(not completions[key]['released'] for key in expected):
+    if not expected <= execution._operator_completed_work:
+        if execution._durable_residency is not None:
+            from .operator_residency import advance_phase
+            advance_phase(execution)
         return
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
     hold = execution._control_residency.acquire(size, lane='operation')
@@ -247,6 +250,8 @@ def close(execution):
 
 
 def _restore_owner(execution, work_id):
+    if work_id in execution._operator_restore_owners:
+        return execution._operator_restore_owners[work_id]
     from ..contracts.recovery_contract import identity
     return identity(['operator-work-restore-v1', execution._run_id(), execution._action.action_id,
                      execution._attempt(), work_id])
@@ -320,3 +325,82 @@ def prepare_recovery(execution):
             # the same operation loan until close actually retires the view.
             execution._operator_restore_hold = hold
     return False
+
+
+def prepare_phase_work(execution, work, *, lease):
+    """Refresh exact local/foreign heads after the prior physical owner exits.
+
+    The original fresh physical birth uniquely owns this dispatch carrier;
+    repeated work in one attempt cannot reuse an already released pin operation.
+    """
+    from ..contracts.recovery_contract import identity
+    from ..checkpoint.operator_recovery import OperatorRecoverySelection
+    from ..checkpoint.operator_work_restore import prepare_operator_work_restore
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    if lease is None or work.work_id in execution._phase_work_assignments:
+        raise DataflowError('FENCED', 'Independent work refresh requires a new inactive physical binding')
+    owner = identity(['operator-phase-restore-v1', execution._run_id(), execution._action.action_id,
+        execution._attempt(), work.work_id, lease.allocation_id, lease.boot_id])
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Independent work refresh awaits the original O lane', retryable=True)
+    deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
+    try:
+        prior = execution._work_restore_refs.get(work.work_id)
+        if prior is not None:
+            receipt = execution._store.release_closure(prior, owner=_restore_owner(execution, work.work_id))
+            if receipt.present is not None or receipt.charged_bytes:
+                raise DataflowError('UNKNOWN_EFFECT', 'Previous independent dispatch carrier is still held')
+            del execution._work_restore_refs[work.work_id]
+        execution._control_residency.reserve_retained((work.work_id, owner))
+        execution._operator_restore_owners[work.work_id] = owner
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds, deadline=deadline).scope() as memory:
+            selection = OperatorRecoverySelection(execution._operator_checkpoint, store=execution._store,
+                owner=owner, deadline=deadline, workspace=memory)
+            execution._operator_restore_selection = selection
+            def register(reference):
+                execution._control_residency.reserve_retained((work.work_id, reference))
+                execution._work_restore_refs[work.work_id] = reference
+            try:
+                reference, prefixes, routes = prepare_operator_work_restore(execution._action,
+                    physical=execution._physical, graph=execution._graph, work=work,
+                    ledger=execution._operator_checkpoint, store=execution._store, owner=owner,
+                    deadline=deadline, workspace=memory, selection=selection, register_carrier=register,
+                    dispatch_birth=dict(allocation_id=lease.allocation_id, boot_id=lease.boot_id))
+            finally:
+                if not selection.active:
+                    execution._operator_restore_selection = None
+            for fact in routes:
+                execution._exchange.restore_operator_prefix(fact)
+            # This same-attempt terminal subscription already received the
+            # prior phase's original outputs. Only the new Worker restores its
+            # writer prefix; resetting 12's reader would deliver it twice.
+            # Cold recovery installs its reader once in prepare_recovery.
+            return reference
+    finally:
+        if execution._operator_restore_selection is None:
+            hold.release()
+        else:
+            execution._operator_restore_hold = hold
+
+
+def retire_completions(execution):
+    """Compact actual released work already proved by its own final unit heads.
+
+    The natural completion was validated in 13 before acceptance. Its physical
+    work release permits dropping the old DTO; final publication still verifies
+    all current durable final heads and exact cross-edge input conservation.
+    """
+    for work_id in tuple(execution._pending_completions):
+        item = execution._pending_completions[work_id]
+        if not item['released']:
+            continue
+        execution._control_residency.reserve_retained(work_id)
+        item['committed'] = True  # Independent final receipt, not a synthetic cut ACK.
+        execution._release_completed_hold(item)
+        reference = item['ref']
+        del item  # End the DTO borrow before the original prepaid hold retires.
+        if execution._control_residency.retire_confirmed_whole_completion(work_id, completion_ref=reference):
+            execution._operator_completed_work.add(work_id)
+            execution._scheduler.retire_independent_releases(work_ids=(work_id,))

@@ -2,7 +2,7 @@
 from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_restore import (PAGED_SCHEMA, PAGED_MEDIA, ROUTED_SCHEMA, ROUTED_MEDIA,
-    decode_operator_restore, work_units)
+    decode_operator_restore, work_units, BIRTH_SCHEMA, BIRTH_MEDIA, operator_restore_owner)
 from ..contracts.recovery_contract import document
 
 
@@ -25,7 +25,7 @@ def retire_previous_operator_restore(action, *, ledger, store, deadline, workspa
 
 
 def prepare_operator_work_restore(action, *, physical, graph, work, ledger, store, owner, deadline, workspace,
-                                  selection, register_carrier):
+                                  selection, register_carrier, dispatch_birth=None):
     """Pin selected original material and transfer it to one dispatch carrier.
 
     Old execution must already have physically exited. Each unit contributes
@@ -43,6 +43,11 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
     all_units = {**units, **foreign}
     selected, heads, replay, routes = {}, {}, [], []
     with selection:
+        # Original Driver writer, fixed to this selection. The borrowed view
+        # opens no FD; ending selection retires settled staging, while the typed
+        # dispatch closure keeps every required page alive. Cold preparations
+        # use the same purpose even before a physical birth is assigned.
+        store = store.for_operator_restore(owner)
         for unit_id, unit in all_units.items():
             member = ledger.selected_head(unit_id, owner=owner)
             if member is None:
@@ -99,15 +104,18 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         store=store, workspace=workspace)
                     if index['roots']:
                         replay.append(index)
-            value = decode_operator_restore(dict(schema=ROUTED_SCHEMA if foreign else PAGED_SCHEMA, run_id=action.context.ref.run_id,
+            value = decode_operator_restore(dict(schema=BIRTH_SCHEMA if dispatch_birth is not None else ROUTED_SCHEMA if foreign else PAGED_SCHEMA, run_id=action.context.ref.run_id,
                 action_id=action.action_id, attempt=action.context.attempt, fence=action.context.fence,
                 plan_id=physical.plan_id, plan_revision=physical.plan_revision, work_id=work.work_id,
                 work_digest=wire_digest(work, 'PartitionWork', ledger.bounds),
                 units={key: selected[key] for key in units}, replay=thaw_json(tuple(replay)),
-                **({'upstream': {key: selected[key] for key in foreign}} if foreign else {})), bounds=ledger.bounds)
+                **({'upstream': {key: selected[key] for key in foreign}} if foreign or dispatch_birth is not None else {}),
+                **({'dispatch_birth': dispatch_birth} if dispatch_birth is not None else {})), bounds=ledger.bounds)
+            if operator_restore_owner(value) != owner:
+                raise DataflowError('FENCED', 'Dispatch carrier changed its original pin owner')
             with workspace.holding(value):
                 raw = document(thaw_json(value), ledger.bounds.max_control_bytes)
-                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=ROUTED_MEDIA if foreign else PAGED_MEDIA)
+                reference = store.put(iter((raw,)), max_bytes=len(raw), media_type=BIRTH_MEDIA if dispatch_birth is not None else ROUTED_MEDIA if foreign else PAGED_MEDIA)
                 register_carrier(reference)
                 # The original dispatch owner is registered before the caller
                 # releases selection pins. A lost retain reply keeps its root

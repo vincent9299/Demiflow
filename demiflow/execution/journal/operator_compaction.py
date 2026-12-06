@@ -42,7 +42,8 @@ def compact(ledger, *, deadline, limit=32):
                 "AND c.pending_commit_id IS NULL AND c.recovery_role IS NULL "
                 "AND c.allocation_scope_id IS NULL AND c.worker_origin IS NULL "
                 "AND EXISTS (SELECT 1 FROM runtime_dataflow_staging s "
-                "WHERE s.operator_action_id=? AND s.operator_candidate_id=c.owner AND s.operator_writer_retired=1) "
+                "WHERE s.operator_action_id=? AND (s.operator_candidate_id=c.owner OR s.operator_restore_id=c.owner) "
+                "AND s.operator_writer_retired=1) "
                 "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id) "
                 "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_dependencies d "
                 "WHERE d.operation_id=c.operation_id OR d.dependency_id=c.operation_id) "
@@ -57,7 +58,7 @@ def compact(ledger, *, deadline, limit=32):
             result['closures'] += 1
         page = db.execute("SELECT reservation_id FROM runtime_dataflow_staging "
             "WHERE operator_action_id=? AND operator_writer_retired=1 "
-            "AND (operator_candidate_id IS NOT NULL OR operator_delivery_id IS NOT NULL) AND reservation_id>? "
+            "AND (operator_candidate_id IS NOT NULL OR operator_delivery_id IS NOT NULL OR operator_restore_id IS NOT NULL) AND reservation_id>? "
             "ORDER BY reservation_id LIMIT ?", (ledger.action_id,
                 getattr(ledger, '_compact_staging_after', ''), limit)).fetchall()
         ledger._compact_staging_after = page[-1][0] if len(page) == limit else ''
@@ -69,10 +70,11 @@ def compact(ledger, *, deadline, limit=32):
                 "JOIN runtime_dataflow_settlements d USING(reservation_id) "
                 "JOIN runtime_reservations r ON r.reservation_id=s.reservation_id AND r.name='artifact_staging_bytes' "
                 "WHERE s.reservation_id=? AND s.operator_action_id=? AND s.operator_writer_retired=1 "
-                "AND (s.operator_candidate_id IS NOT NULL OR s.operator_delivery_id IS NOT NULL) "
+                "AND (s.operator_candidate_id IS NOT NULL OR s.operator_delivery_id IS NOT NULL OR s.operator_restore_id IS NOT NULL) "
                 "AND s.allocation_scope_id IS NULL AND s.checkpoint_cut_key IS NULL AND r.amount=0 AND r.request_binding IS NULL "
                 "AND NOT EXISTS (SELECT 1 FROM runtime_operator_checkpoints u WHERE u.candidate_id=s.operator_candidate_id) "
-                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closures c WHERE c.owner=s.operator_candidate_id) "
+                "AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closures c "
+                "WHERE c.owner=s.operator_candidate_id OR c.owner=s.operator_restore_id) "
                 "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_objects o "
                 "WHERE o.charge_id=s.reservation_id OR (o.store_id=d.store_id AND o.digest=d.digest)) "
                 "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_gc g WHERE g.charge_id=s.reservation_id AND g.status!='done') "

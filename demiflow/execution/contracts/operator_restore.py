@@ -19,8 +19,10 @@ PAGED_SCHEMA = 'demiflow.operator_work_restore.v2'
 PAGED_MEDIA = 'application/vnd.demiflow.operator_work_restore.v2'
 ROUTED_SCHEMA = 'demiflow.operator_work_restore.v3'
 ROUTED_MEDIA = 'application/vnd.demiflow.operator_work_restore.v3'
-MEDIA_TYPES = (MEDIA, PAGED_MEDIA, ROUTED_MEDIA)
-SCHEMAS = (SCHEMA, PAGED_SCHEMA, ROUTED_SCHEMA)
+BIRTH_SCHEMA = 'demiflow.operator_work_restore.v4'
+BIRTH_MEDIA = 'application/vnd.demiflow.operator_work_restore.v4'
+MEDIA_TYPES = (MEDIA, PAGED_MEDIA, ROUTED_MEDIA, BIRTH_MEDIA)
+SCHEMAS = (SCHEMA, PAGED_SCHEMA, ROUTED_SCHEMA, BIRTH_SCHEMA)
 
 
 def work_units(physical, work, *, run_id, action_id, bounds):
@@ -51,9 +53,11 @@ def decode_operator_restore(value, *, bounds):
     """Validate bounded references and exact replay selections without I/O."""
     from .dataflow_codec import _validate_payload
     value = _Budget(bounds).copy(value)
-    routed = value.get('schema') == ROUTED_SCHEMA
+    birth = value.get('schema') == BIRTH_SCHEMA
+    routed = value.get('schema') in (ROUTED_SCHEMA, BIRTH_SCHEMA)
     _fields(value, ('schema', 'run_id', 'action_id', 'attempt', 'fence', 'plan_id',
-                    'plan_revision', 'work_id', 'work_digest', 'units', 'replay', *(['upstream'] if routed else [])))
+                    'plan_revision', 'work_id', 'work_digest', 'units', 'replay', *(['upstream'] if routed else []),
+                    *(['dispatch_birth'] if birth else [])))
     if value['schema'] not in SCHEMAS:
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown independent work restore carrier')
     for key in ('run_id', 'action_id', 'fence'):
@@ -61,6 +65,10 @@ def decode_operator_restore(value, *, bounds):
     for key in ('plan_id', 'work_id', 'work_digest'):
         _digest(value[key])
     _uint(value['attempt'], positive=True); _uint(value['plan_revision'])
+    if birth:
+        _fields(value['dispatch_birth'], ('allocation_id', 'boot_id'))
+        for key in ('allocation_id', 'boot_id'):
+            _id(value['dispatch_birth'][key])
     if type(value['units']) is not dict or not value['units'] or len(value['units']) > bounds.max_pending_events:
         raise DataflowError('INVALID_CONTRACT', 'Independent restore requires bounded original units')
     upstream = value.get('upstream', {})
@@ -122,6 +130,9 @@ def validate_operator_restore(value, *, assignment, physical, graph, work, bound
             or {key: item['unit'] for key, item in value['units'].items()} != work_units(
                 physical, work, run_id=assignment.run_id, action_id=assignment.action_id, bounds=bounds)):
         raise DataflowError('FENCED', 'Independent restore differs from its current assigned work')
+    if value['schema'] == BIRTH_SCHEMA and value['dispatch_birth'] != {
+            'allocation_id': assignment.lease.allocation_id, 'boot_id': assignment.lease.boot_id}:
+        raise DataflowError('FENCED', 'Independent dispatch carrier belongs to another physical birth')
     from .operator_routes import incoming_units
     expected = incoming_units(physical, work, run_id=assignment.run_id,
         action_id=assignment.action_id, bounds=bounds)
@@ -158,3 +169,13 @@ def operator_restore_roots(value, *, bounds, media_type=None):
     else:
         refs.extend(item['descriptor']['material'] for item in value['replay'])
     return tuple(ArtifactRef(**thaw_json(ref)) for ref in refs)
+
+
+def operator_restore_owner(value):
+    """Derive the unique original dispatch owner for typed recovery cleanup."""
+    from .recovery_contract import identity
+    birth = value.get('dispatch_birth')
+    if birth is not None:
+        return identity(['operator-phase-restore-v1', value['run_id'], value['action_id'], value['attempt'],
+            value['work_id'], birth['allocation_id'], birth['boot_id']])
+    return identity(['operator-work-restore-v1', value['run_id'], value['action_id'], value['attempt'], value['work_id']])
