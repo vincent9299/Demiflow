@@ -512,17 +512,26 @@ def assert_run_source_recovery(context, *, snapshot, bounds):
 
 
 def _source_recovery_operator_closures(context, snapshot, state, bounds):
-    from ..journal.operator_checkpoints import confirmed_closures
+    from ..journal.operator_checkpoints import confirmed_closures, confirmed_closure_authority
     from ..contracts.dataflow import ArtifactRef
     from ..storage.gc import material_closure_members
     for action_id in snapshot.action_ids:
-        for item in confirmed_closures(context.journal, action_id, fence=context.fence,
-                bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline']):
-            reference = ArtifactRef(**item['reference'])
-            workspace = _source_recovery_workspace_bounds(state, bounds, item)
-            material_closure_members(context, workspace, (reference,))
-            _source_recovery_put(state, state['operator_closures'], item['operation_id'],
-                (item['owner'], reference.store_id, reference.digest, reference.key), bounds, item)
+        authority = confirmed_closure_authority(context.journal, action_id, fence=context.fence,
+            bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'])
+        if authority is None:
+            continue
+        _source_recovery_put(state, state, 'operator_authority', authority, bounds)
+        try:
+            for item in confirmed_closures(context.journal, action_id, fence=context.fence,
+                    bounds=_source_recovery_workspace_bounds(state, bounds), deadline=state['deadline'],
+                    authority=authority):
+                reference = ArtifactRef(**item['reference'])
+                workspace = _source_recovery_workspace_bounds(state, bounds, item)
+                material_closure_members(context, workspace, (reference,))
+                _source_recovery_put(state, state['operator_closures'], item['operation_id'],
+                    (item['owner'], reference.store_id, reference.digest, reference.key), bounds, item)
+        finally:
+            del state['operator_authority']
 
 
 def _source_recovery_disposed(context, kind, row, state, bounds, page):

@@ -31,6 +31,35 @@ def confirmed_pair(execution, *, pending=True, complete=False):
     return ledger, b, emitted
 
 
+def test_confirmed_custody_reader_respects_remaining_memory_and_rechecks_the_seal(tmp_path):
+    from dataclasses import replace
+    from demiflow.execution.journal.run_reader import RunReadError
+    from demiflow.execution.journal.operator_checkpoints import confirmed_closure_authority, confirmed_closures
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, _ = confirmed_pair(execution)
+        arguments = dict(fence=ledger.fence, deadline=time.monotonic() + 20)
+        with pytest.raises(RunReadError, match='BUDGET_EXCEEDED') as limited:
+            confirmed_closure_authority(ledger.journal, ledger.action_id,
+                bounds=replace(execution._bounds, max_resident_bytes=4096), **arguments)
+        assert limited.value.code == 'resource_limit'
+        authority = confirmed_closure_authority(ledger.journal, ledger.action_id,
+            bounds=execution._bounds, **arguments)
+        assert set(authority) == {'seal', 'plan'}
+        pages = confirmed_closures(ledger.journal, ledger.action_id, bounds=execution._bounds,
+                                   authority=authority, **arguments)
+        assert next(pages)['reference']['size_bytes'] > 0
+        with ledger.journal.execution_guard(ledger.fence) as db:
+            db.execute('UPDATE runtime_operator_checkpoint_plans SET document=? WHERE action_id=?',
+                       ('{}', ledger.action_id))
+        try:
+            with pytest.raises(DataflowError, match='authenticated original seal or protocol'):
+                next(pages)
+        finally:
+            with ledger.journal.execution_guard(ledger.fence) as db:
+                db.execute('UPDATE runtime_operator_checkpoint_plans SET document=? WHERE action_id=?',
+                           (authority['plan'], ledger.action_id))
+
+
 @pytest.mark.parametrize('pending', [False, True])
 def test_fresh_journal_selects_local_heads_and_replays_only_unsaved_input(tmp_path, pending):
     with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):

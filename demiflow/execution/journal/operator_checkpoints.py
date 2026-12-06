@@ -912,26 +912,59 @@ def roots(journal, *, max_document_bytes):
             yield dict(role='material', reference=value if column == 'head_ref' else value['material'])
 
 
-def confirmed_closures(journal, action_id, *, fence, bounds, deadline):
+def confirmed_closure_authority(journal, action_id, *, fence, bounds, deadline):
+    """Authenticate the seal within the caller's remaining recovery workspace.
+
+    Return only the small original marker and protocol document. The decoded
+    graph and physical plan leave scope before any material closure is read.
+    The caller must retain and account for this projection while paging.
+    """
+    from ..seal.sealed_plans import load_execution_plan
+    from ..contracts.control_memory import owned_control_memory
+    from ..contracts.record_codec import admit_workspace
+    with journal._execution_read(fence) as db:
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoint_plans'").fetchone()
+        if not exists or not db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                                       (action_id,)).fetchone():
+            return None
+    sealed = load_execution_plan(journal.directory, action_id, bounds=bounds, deadline=deadline,
+                                purpose='confirmed_results')
+    facts, physical = sealed['facts'], sealed['physical']
+    held = owned_control_memory(sealed, maximum=bounds.max_resident_bytes, unique=True)
+    admit_workspace(4096 + 4 * owned_control_memory(facts, maximum=bounds.max_resident_bytes),
+                    bounds, retained=held)
+    authority = dict(seal=document(facts, bounds.max_control_bytes).decode(),
+        plan=document(dict(schema=PROTOCOL, run_id=facts['run_id'], action_id=action_id,
+            plan_id=physical.plan_id, plan_revision=physical.plan_revision,
+            seal_digest=identity(facts)), bounds.max_control_bytes).decode())
+    with journal._execution_read(fence) as db:
+        _check_closure_authority(db, action_id, authority)
+    return authority
+
+
+def _check_closure_authority(db, action_id, authority):
+    if (not db.execute('SELECT 1 FROM runtime_sources WHERE action_id=? AND document=?',
+            (action_id + '-dataflow-sealed', authority['seal'])).fetchone()
+            or not db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=? AND document=?',
+                              (action_id, authority['plan'])).fetchone()):
+        _fail('confirmed custody changed its authenticated original seal or protocol')
+
+
+def confirmed_closures(journal, action_id, *, fence, bounds, deadline, authority):
     """Page only actual confirmed head/output custody for the source gate.
 
     Candidate saves, selection pins and arbitrary artifact owners do not
     qualify. The original sealed protocol and each exact complete closure are
-    authenticated before its small identity is exposed to 13.
+    authenticated before its small identity is exposed to 13. The authority is
+    the caller-accounted projection from confirmed_closure_authority.
     """
     import time
-    with journal._connection() as db:
-        exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_operator_checkpoint_plans'").fetchone()
-        if not exists or not db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=?',
-                                       (action_id,)).fetchone():
-            return
-    ledger = OperatorCheckpointJournal(journal, fence, action_id)
     after = ''
     while True:
         if time.monotonic() >= deadline:
             _fail('confirmed custody page exceeded its deadline', 'DEADLINE_EXCEEDED')
-        with journal._connection() as db:
-            ledger._check(db, unfinished=False)
+        with journal._execution_read(fence) as db:
+            _check_closure_authority(db, action_id, authority)
             row = db.execute(
                 'SELECT c.operation_id,c.owner,CASE WHEN length(CAST(c.root_document AS BLOB))<=? '
                 'THEN c.root_document END,c.status,c.closure_state '
