@@ -177,6 +177,11 @@ def _publish(execution, heads, capacity):
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     with OperatorVerificationWorkspace(capacity=capacity, bounds=execution._bounds, deadline=deadline).scope() as memory:
         with memory.holding(heads), ExitStack() as retained:
+            if execution._graph_write is not None:
+                completed = frozenset(head['candidate']['unit']['occurrence_id'] for head in heads)
+                with memory.holding(completed):
+                    execution._graph_write.verify_completed(None, completed_occurrences=completed)
+                del completed
             outputs = {}
             for sink_id, sink in execution._sinks.items():
                 selected = terminal_heads(heads, graph=execution._graph, sink_id=sink_id)
@@ -217,8 +222,12 @@ def _accept_publication(execution, fact, *, replay=False):
     rows = publication['manifest']['total_rows']
     completion = ('terminal_satisfied' if execution._request.kind == 'take'
         and execution._limit is not None and rows >= execution._limit else 'source_exhausted')
+    from ..journal.dataflow_stage_facts import confirmed_write_receipts
+    receipts = confirmed_write_receipts(execution._action.context.journal,
+        execution._action.action_id, {node.occurrence_id: node.kernel.configuration['commit_scope']
+            for node in execution._graph.nodes if node.kernel.kind == 'WriteOp'}, bounds=execution._bounds)
     execution._terminal_result = published_result(execution._request.kind, publication,
-        result_ref=reference, write_receipts={}, completion=completion)
+        result_ref=reference, write_receipts=receipts, completion=completion)
     execution._confirmed_rows = rows
     execution._source_exhausted = completion == 'source_exhausted'
     for item in execution._pending_completions.values():

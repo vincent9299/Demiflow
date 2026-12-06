@@ -12,6 +12,27 @@ _SCHEMA = WRITE_SCHEMA
 _FIELDS = {'schema', 'scope', 'work_id', 'partition', 'invocation', 'ordinal', 'manifest', 'eoi'}
 
 
+def whole_write_checkpoint_capability(spec):
+    """Describe the original stateless whole writer and its replayable input.
+
+    The kernel retains the authenticated finite port and finish cursor. Target
+    effects still reconcile through the original publication identity; this
+    proof neither invokes the target nor admits a stateful selection callback.
+    """
+    config = spec.configuration
+    facts = config.get('execution_contract', {})
+    return (spec.kind == 'WriteOp' and spec.implementation_ref is None
+        and spec.state == 'none' and spec.effect == 'committing'
+        and config.get('commit_scope') == 'whole'
+        and config.get('completion_barrier') == 'authenticated_finite_input'
+        and config.get('target_kind') in ('file', 'lance_whole', 'lance_schema_merge', 'datasink')
+        and config.get('reference_kind') != 'material'
+        and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'finite_complete'
+        and not config.get('write_selection') and not config.get('shared_binding')
+        and config.get('callable_scope') != 'worker' and not config.get('task_batch_rows'))
+
+
 def whole_work_id(plan_id, stage_id, partition):
     return identity(['demiflow.whole-write-work.v1', plan_id, stage_id, partition])
 
@@ -372,7 +393,8 @@ class GraphWriteService:
                 # Authenticate the complete selection before any target is opened.
                 for _ in selection_bits(selection, store=self.store, bounds=bounds):
                     self.run.check_stop()
-            residency = self.execution._checkpoint.residency or {}
+            residency = ({} if self.execution._checkpoint is None else
+                         self.execution._checkpoint.residency or {})
             completed = set(residency.get('completed_stages', ()))
             if residency.get('phase_complete'):
                 completed.update(residency.get('active_stages', ()))
@@ -403,7 +425,20 @@ class GraphWriteService:
             return self._commit(command, body, node, spec, manifest, selection=selection)
 
     def _confirmed_producers(self, ref, spec, stage_id, partition):
-        """Consume 13's original whole-work ACK and 11's existing finite proof."""
+        """Consume 13's confirmed producer facts and 11's existing finite proof."""
+        if self.execution._operator_checkpoint is not None:
+            import time
+            from ..checkpoint.operator_finite import confirmed_finite_input
+            from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+            physical = self.execution._physical
+            size = physical.operator_checkpoint['driver_workspace_bytes']
+            service = self.execution.services.journal_service
+            with service.driver_operation_workspace(size) as capacity:
+                with OperatorVerificationWorkspace(capacity=capacity, bounds=physical.bounds,
+                        deadline=time.monotonic() + physical.bounds.timeout_ms / 1000).scope() as memory:
+                    return confirmed_finite_input(ref, spec=spec, producer_stage=stage_id, target=partition,
+                        action=self.action, ledger=self.execution._operator_checkpoint, store=self.store,
+                        workspace=memory)
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id, decode_wire
         from demiflow.execution.exchange.dataflow_channels import (
             finite_scope_members, read_completion_frontiers, channel_producer_completions,
@@ -545,8 +580,13 @@ class GraphWriteService:
             raise DataflowError('CORRUPT_ARTIFACT', 'Writer completion belongs to another original work')
         return value
 
-    def verify_completed(self, image, *, occurrence=None):
-        """Inspect the original ACKed prefix without publishing or repairing it."""
+    def verify_completed(self, image, *, occurrence=None, completed_occurrences=()):
+        """Inspect original ACKs using verified work or independent completion.
+
+        ``completed_occurrences`` comes from 13's authenticated final unit heads.
+        It requires the same complete publication history as a whole-work ACK;
+        inspection never publishes or repairs a target.
+        """
         from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
         from demiflow.execution.journal.dataflow_stage_facts import stream_scopes
 
@@ -559,7 +599,8 @@ class GraphWriteService:
             work = compute_whole_work_id(self.action.action_id,
                 self.execution._physical.plan_revision, stage.stage_id, partition)
             completion = self.writer_completion(image, stage)
-            completed = completion is not None and completion.completion_reason == 'source_exhausted'
+            completed = (occurrence in completed_occurrences
+                or completion is not None and completion.completion_reason == 'source_exhausted')
             kind = node.kernel.configuration['commit_scope']
             previous = None
             next_ordinal, finished, pending = 0, False, False

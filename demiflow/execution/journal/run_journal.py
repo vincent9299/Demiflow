@@ -3349,6 +3349,26 @@ class RunJournal:
             return Path(row[1]).joinpath(*relative.parts[2:])
         return self.directory/relative
 
+    def confirmed_private_artifact_path(self, fence, name, *, commit_id, size_bytes):
+        """Resolve an ACK-owned private file through its registered namespace.
+
+        The caller must separately authenticate the original target receipt and
+        verify these bytes. This read grants no retention, deletion or replay.
+        """
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.contracts.recovery_contract import identifier
+        identifier(commit_id)
+        if (type(name) is not str or not 0 < len(name.encode()) <= 8192
+                or type(size_bytes) is not int or not 0 <= size_bytes < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Private file requires its bounded original identity')
+        with self._execution_read(fence) as db:
+            row = db.execute('SELECT a.bytes, COALESCE(a.commit_id,a.reference_commit_id), c.status '
+                'FROM runtime_artifacts a LEFT JOIN runtime_commits c '
+                'ON c.commit_id=COALESCE(a.commit_id,a.reference_commit_id) WHERE a.path=?', (name,)).fetchone()
+            if row != (size_bytes, commit_id, 'acked'):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Private file lost its original confirmed registration')
+            return self._artifact_path(db, name)
+
     def _owned_content_fact(self, ref, fact):
         from demiflow.execution.contracts.dataflow import ArtifactRef
         from demiflow.execution.contracts.dataflow_errors import DataflowError

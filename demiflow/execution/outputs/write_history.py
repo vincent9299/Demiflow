@@ -50,6 +50,18 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
         corrupt('Confirmed private output lost its original sink participants')
     for sink_id, value in prepared['sinks'].items():
         identifier(sink_id)
+        from .object_sink import is_object_write_preparation
+        if is_object_write_preparation(value):
+            if value['scope_id'] != action_id or value['parent_action_id'] == action_id:
+                corrupt('Private row preparation changed its original object write scope')
+            # Write-scope object envelopes preserve the native row receipt.
+            # Their object custody is verified by write_material_roots first.
+            value = value['rows']
+        native = _confirmed_file_preparation(artifact, declaration=declaration,
+            prepared=value, receipt=receipts[sink_id], commit_id=commit_id,
+            action_id=action_id, sink_id=sink_id)
+        if native is not None:
+            return native
         native = _confirmed_lance_preparation(artifact, declaration=declaration,
             prepared=value, receipt=receipts[sink_id], commit_id=commit_id,
             action_id=action_id, sink_id=sink_id)
@@ -89,6 +101,44 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
             corrupt('Confirmed private receipt changed its registered size')
         return dict(path=path, bytes=len(raw), sha256=sha256(raw).hexdigest())
     return None
+
+
+def _confirmed_file_preparation(artifact, *, declaration, prepared, receipt,
+                                commit_id, action_id, sink_id):
+    """Project the exact published file's original private staging reference."""
+    from pathlib import Path, PurePosixPath
+    from demiflow.data.datasink import FileWriteTarget
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    target = declaration.get('target')
+    if (declaration.get('schema') != 'demiflow.write.v1'
+            or declaration.get('request', {}).get('scope') != 'whole' or sink_id != 'file'
+            or not isinstance(target, Mapping) or set(target) != {'format', 'path', 'options'}
+            or not isinstance(prepared, Mapping) or artifact.get('path') != prepared.get('path')):
+        return None
+    required = {'path', 'target', 'baseline', 'bytes', 'sha256', 'rows', 'device', 'inode'}
+    if set(prepared) != required or type(prepared['path']) is not str:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed file lost its original preparation')
+    try:
+        declared = FileWriteTarget.from_arguments(target)
+    except (TypeError, ValueError, KeyError) as error:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed file target declaration is invalid') from error
+    path = PurePosixPath(prepared['path'])
+    namespace = path.parts[1] if len(path.parts) == 5 else ''
+    valid_digest = (type(prepared['sha256']) is str and len(prepared['sha256']) == 64
+                    and all(ch in '0123456789abcdef' for ch in prepared['sha256']))
+    expected = dict(commit_id=commit_id, sink_id='file', status='committed',
+        data=dict(path=prepared['target'], format=declared.format, rows=prepared['rows'],
+                  bytes=prepared['bytes'], sha256=prepared['sha256']))
+    if (path.parts != ('materializations', namespace, 'files', action_id, commit_id + '.prepared')
+            or not namespace.startswith('@objects-') or len(namespace) != 73
+            or any(ch not in '0123456789abcdef' for ch in namespace[9:])
+            or prepared['target'] != str(Path(declared.path).absolute()) or receipt != expected
+            or not valid_digest
+            or any(type(prepared[key]) is not int or not 0 <= prepared[key] < 2**63
+                   for key in ('bytes', 'rows', 'device', 'inode'))
+            or type(artifact.get('bytes')) is not int or artifact['bytes'] != prepared['bytes']):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed file preparation differs from its original ACK')
+    return {key: prepared[key] for key in ('path', 'bytes', 'sha256')}
 
 
 def _confirmed_lance_preparation(artifact, *, declaration, prepared, receipt,

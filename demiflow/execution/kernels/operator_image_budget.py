@@ -65,12 +65,15 @@ def operator_scalar_layout(spec):
 
 
 def structural_finite_state(spec):
-    """Recognize original deterministic scalar finite owners without callbacks.
+    """Recognize original scalar finite owners with a replayable finish.
 
     Their image contains original spool Records/references and the original
-    finish cursor. Algorithm temporaries are reconstructed from those inputs.
-    A user reducer, block repartition or native hook needs its own proof.
+    finish cursor. Algorithms reconstruct their temporaries; whole writes
+    reconcile their original target receipt. User state needs its own proof.
     """
+    from ..outputs.write_operator import whole_write_checkpoint_capability
+    if whole_write_checkpoint_capability(spec):
+        return True
     return (spec.kind in ('SortOp', 'join') and spec.implementation_ref is None and spec.state == 'none'
         and spec.effect == 'pure' and bool(spec.inputs)
         and all(port.requirement == 'finite_complete' for port in spec.inputs)

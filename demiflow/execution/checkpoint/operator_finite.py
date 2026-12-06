@@ -13,6 +13,57 @@ def read_finite_spool(reference, *, store, bounds, workspace=None):
                        workspace=workspace, maximum=FINITE_SPOOL_DOCUMENT_BYTES)
 
 
+def confirmed_finite_input(reference, *, spec, producer_stage, target, action, ledger, store, workspace):
+    """Prove a whole target's exact original seal from each producer's final head.
+
+    This read uses the caller's existing serial O grant. Final heads cannot
+    advance, and the writer's original work input already retains the seal;
+    no capture request, common version or additional publication is created.
+    """
+    from ..contracts.operator_routes import route_unit, operator_finite_outputs
+    from ..contracts.operator_checkpoint import operator_unit_id
+    from ..contracts.operator_runtime import decode_operator_runtime
+    from ..exchange.dataflow_channels import finite_scope_members
+    from ..storage.gc import validate_material_closure
+    from .operator_validation import _read_value
+    physical, graph, bounds = ledger.physical, ledger.graph, ledger.bounds
+    edge = next((edge for edge in graph.edges if edge.edge_id == spec.edge_id), None)
+    if (spec.mode != 'finite_sealed' or spec not in physical.exchanges or edge is None
+            or not any(stage.stage_id == producer_stage and edge.producer in stage.occurrences
+                       for stage in physical.stages)):
+        raise DataflowError('FENCED', 'Whole publication changed its original finite producer')
+    key = next(key for key, value in operator_finite_outputs(physical, graph, edge.producer).items()
+               if value == spec)
+    members = finite_scope_members(reference, spec, target=target, store=store,
+                                   bounds=bounds, frame_call=workspace.frame_call)
+    if {member['partition_id'] for member in members} != set(spec.producer_partitions):
+        return False
+    with workspace.holding(members):
+        for member in members:
+            unit = route_unit(physical, edge.producer, member['partition_id'],
+                run_id=ledger.run['run_id'], action_id=ledger.action_id, bounds=bounds)
+            with workspace.holding(unit):
+                head = ledger.head(operator_unit_id(unit, bounds=bounds), workspace=workspace)
+            if head is None or head['completion'] is None or head['candidate']['unit'] != unit:
+                return False
+            del unit
+            with workspace.holding(head):
+                runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
+                    bounds=bounds, decoder=decode_operator_runtime, workspace=workspace)
+                with workspace.holding(runtime):
+                    if spec.edge_id not in runtime['emitted_eoi']:
+                        return False
+                    saved = read_finite_spool(ArtifactRef(**head['state_refs'][key]), store=store,
+                                             bounds=bounds, workspace=workspace)
+                    with workspace.holding(saved):
+                        if (saved['ref'] != member['manifest_ref'] or saved['count'] - 1 != member['last_sequence']):
+                            return False
+                del runtime, saved
+            del head
+        validate_material_closure(action.context, bounds, (reference,))
+    return True
+
+
 def validate_finite_spools(head, *, physical, graph, store, bounds, workspace=None, previous=None):
     """Authenticate saved original frames and their exact per-target progress."""
     from ..contracts.operator_routes import operator_finite_outputs, operator_route_targets

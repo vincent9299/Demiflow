@@ -580,7 +580,11 @@ def _source_recovery_disposed(context, kind, row, state, bounds, page):
             workspace = _source_recovery_workspace_bounds(state, bounds, page)
             from demiflow.execution.contracts.recovery_contract import RecoveryContractError
             try:
-                result = verify_artifact(context, context.directory / relative, proof[0], proof[1],
+                path = context.directory / relative
+                if len(relative.parts) > 1 and relative.parts[1].startswith('@objects-'):
+                    path = context.journal.confirmed_private_artifact_path(context.fence, row['path'],
+                        commit_id=row['commit_id'] or row['reference_commit_id'], size_bytes=proof[0])
+                result = verify_artifact(context, path, proof[0], proof[1],
                     bounds=workspace, retained=0, deadline=state['deadline'])
             except RecoveryContractError as error:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original private publication digest differs') from error
