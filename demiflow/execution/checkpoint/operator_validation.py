@@ -12,7 +12,7 @@ from demiflow.execution.contracts.operator_checkpoint import (
 from demiflow.execution.storage.streams import read_document
 
 
-def validate_saved_operator_manifest(reference, *, store, bounds):
+def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None):
     """Read an immutable head and prove each new segment's exact selection.
 
     The caller retains the typed material closures before using this result in
@@ -21,10 +21,27 @@ def validate_saved_operator_manifest(reference, *, store, bounds):
     if reference.media_type != MANIFEST_MEDIA:
         raise DataflowError('INVALID_CONTRACT', 'Local confirmation requires its typed manifest')
     value = decode_operator_manifest(read_document(reference, store, bounds), bounds=bounds)
+    if unit_spec is not None:
+        adapter = unit_spec['state_adapter']
+        required = {'runtime'} | ({adapter} if adapter in ('kernel', 'terminal') else set())
+        if set(value['state_refs']) != required:
+            raise DataflowError('FENCED', 'Operator snapshot differs from its sealed state adapter')
+        if adapter == 'kernel':
+            from ..kernels.operator import IMAGE_MEDIA_TYPE
+            image = value['state_refs']['kernel']
+            if image['media_type'] != IMAGE_MEDIA_TYPE or image['size_bytes'] > unit_spec['limits']['image_bytes']:
+                raise DataflowError('BUDGET_EXCEEDED', 'Operator state exceeds its sealed image format or limit')
     runtime = _runtime(value, store=store, bounds=bounds)
     if runtime is not None:
         from ..contracts.operator_runtime import validate_operator_runtime_head
         validate_operator_runtime_head(runtime, value, bounds=bounds)
+    terminal = _terminal(value, store=store, bounds=bounds)
+    if terminal is not None:
+        if (runtime is None or terminal['rows'] != runtime['metrics']['rows_output']
+                or node is not None and (node.kind != 'terminal' or terminal['sink_id'] !=
+                    node.kernel.configuration.get('sink_id', node.kernel.kind))
+                or unit_spec is not None and terminal['stage_id'] != unit_spec['stage_id']):
+            raise DataflowError('FENCED', 'Terminal state differs from its original runner or sealed sink')
     # Keep only the current segment's bounded position map live. Multiple
     # routes may share a segment body; their selections stay independently exact.
     for output in value['outputs']:
@@ -61,6 +78,25 @@ def _runtime(manifest, *, store, bounds):
     return decode_operator_runtime(read_document(reference, store, bounds), bounds=bounds)
 
 
+def _terminal(manifest, *, store, bounds):
+    from ..outputs.manifests import MANIFEST_MEDIA, validate_work_shape
+    from ..contracts.record_codec import decode_metadata
+    raw = manifest['state_refs'].get('terminal')
+    if raw is None:
+        return None
+    reference = ArtifactRef(**raw)
+    if reference.media_type != MANIFEST_MEDIA:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Terminal state requires its original typed work manifest')
+    raw = read_document(reference, store, bounds, _maximum=bounds.max_control_bytes)
+    value = validate_work_shape(decode_metadata(raw, bounds), bounds=bounds)
+    unit, origin = manifest['candidate']['unit'], manifest['candidate']['origin']
+    if (unit['scope_kind'] == 'source' or value['work_id'] != origin['work_id']
+            or value['action_id'] != unit['action_id'] or value['partition_id'] != unit['partition_id']
+            or (unit['scope_kind'] == 'chunk') != (value['chunk'] is not None)):
+        raise DataflowError('FENCED', 'Terminal state changed its original candidate work')
+    return value
+
+
 def validate_saved_operator_runtime_transition(previous, current, *, store, bounds):
     """Read original immutable runner states outside the confirmation transaction."""
     from ..contracts.operator_runtime import validate_operator_runtime_head
@@ -70,3 +106,21 @@ def validate_saved_operator_runtime_transition(previous, current, *, store, boun
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Operator runtime protocol changed between local versions')
     if new is not None:
         validate_operator_runtime_head(new, current, bounds=bounds, previous=old)
+    old_terminal = None if previous is None else _terminal(previous, store=store, bounds=bounds)
+    new_terminal = _terminal(current, store=store, bounds=bounds)
+    if previous is not None and (old_terminal is None) != (new_terminal is None):
+        raise DataflowError('INCOMPATIBLE_HISTORY', 'Terminal state adapter changed between local versions')
+    if old_terminal is not None:
+        from ..outputs.ranges import verify_prefix
+        if any(old_terminal[name] != new_terminal[name] for name in
+               ('sink_id', 'work_id', 'stage_id', 'partition_id', 'chunk')):
+            raise DataflowError('FENCED', 'Terminal continuation changed its original output identity')
+        if old_terminal['rows'] and any(old_terminal[name] != new_terminal[name]
+                for name in ('columns', 'schema_ref', 'non_mapping_values')):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Terminal continuation changed its confirmed output format')
+        parts = {part['partition_id']: part for part in new_terminal['partitions']}
+        for before in old_terminal['partitions']:
+            after = parts.get(before['partition_id'])
+            if after is None or before['block_partition'] != after['block_partition']:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Terminal continuation dropped its confirmed block layout')
+            verify_prefix(before, after, store=store, bounds=bounds, schema_ref=new_terminal['schema_ref'])

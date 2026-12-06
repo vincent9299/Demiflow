@@ -1,5 +1,5 @@
 """Assemble one immutable unit capture for the Worker's existing Saver."""
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import time
 
 from ..contracts.dataflow import thaw_json
@@ -48,6 +48,9 @@ class OperatorSnapshotHandle:
     bounds: object
     capture_bytes: int
     deadline: float
+    terminal: object = None
+    services: object = None
+    save_roots: list = field(default_factory=list)
     closed: bool = False
 
     @property
@@ -58,6 +61,7 @@ class OperatorSnapshotHandle:
         from ..contracts.record_codec import metadata_bytes
         return (1024 + (0 if self.image is None else len(self.image)) + self.output.retained_bytes
             + (0 if self.source is None else self.source.unaccounted_bytes)
+            + (0 if self.terminal is None else self.terminal.retained_bytes)
             + metadata_bytes((self.candidate, self.inputs, self.runtime, self.staged, self.base,
                               self.coverage, self.completion)))
 
@@ -73,6 +77,19 @@ class OperatorSnapshotHandle:
             raise DataflowError('FENCED', 'Closed operator capture cannot persist')
         _check_deadline(self.deadline)
         states = {}
+        if self.terminal is not None:
+            from .operator_terminal import TerminalSaveServices
+            from .dataflow_graph_runner import _capture_sink_manifests
+            frozen = self.terminal.outputs
+            self.services = TerminalSaveServices(self.store, self.bounds, self.terminal.assignment,
+                                                 frozen.work, self.deadline)
+            saved = _capture_sink_manifests(frozen, services=self.services,
+                final=self.completion is not None, retained_metadata=(self.candidate, self.inputs, self.runtime),
+                save_owner=self)
+            sink = frozen.terminal_spec.configuration.get('sink_id', frozen.terminal_spec.kind)
+            if set(saved) != {sink}:
+                raise DataflowError('FENCED', 'Terminal snapshot lost its original sink manifest')
+            states['terminal'] = asdict(saved[sink])
         if self.image is not None:
             states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
                                                     media_type=IMAGE_MEDIA_TYPE))
@@ -105,10 +122,15 @@ class OperatorSnapshotHandle:
         """Release captures only after their real writers/readers have exited."""
         if self.closed:
             return
+        from .chunk_snapshot import close_save_roots
+        close_save_roots(self)
         self.output.close()
         if self.source is not None:
             self.source.close()
+        if self.terminal is not None:
+            self.terminal.close()
         self.image = self.source = self.runtime = self.inputs = None
+        self.terminal = self.services = None
         self.staged = self.base = self.coverage = self.completion = None
         self.closed = True
 
@@ -123,7 +145,7 @@ class OperatorSnapshot:
     """
 
     def __init__(self, unit, *, store, workspace, runtime, metadata_bytes,
-                 image_bytes, image_workspace, source=None, previous=(), completion=lambda: None):
+                 image_bytes, image_workspace, source=None, terminal=None, previous=(), completion=lambda: None):
         bounds = unit.slot.bounds
         from ..sources.chunk_reader import SourceChunkReader
         if isinstance(source, SourceChunkReader):
@@ -134,16 +156,18 @@ class OperatorSnapshot:
                 or any(type(size) is not int or not 0 <= size <= bounds.max_resident_bytes
                        for size in (image_bytes, image_workspace))
                 or (unit.kernel is not None and (not image_bytes or not image_workspace))
-                or (source is not None and (image_bytes or image_workspace))
+                or (unit.kernel is None and (image_bytes or image_workspace))
+                or (terminal is not None and not callable(terminal))
                 or metadata_bytes < 4096
                 or (unit.slot.unit['scope_kind'] == 'source') != (source is not None)
-                or (unit.kernel is None) != (source is not None)):
+                or sum((unit.kernel is not None, source is not None, terminal is not None)) != 1):
             raise DataflowError('FENCED', 'Operator snapshot requires its original unit, state adapter and workspace')
         if not workspace.hold_queue(metadata_bytes):
             raise DataflowError('CAPACITY_PENDING', 'Operator snapshot metadata awaits its original workspace', retryable=True)
         self.workspace, self.metadata_bytes = workspace, metadata_bytes
         self.unit, self.store, self.runtime = unit, store, runtime
         self.bounds, self.source = bounds, source
+        self.terminal = terminal
         self.image_bytes, self.image_workspace = image_bytes, image_workspace
         self.completion = completion
         self.pending = None
@@ -179,7 +203,7 @@ class OperatorSnapshot:
         if unit.kernel is not None:
             image = unit.kernel.snapshot(capture_bytes=self.image_bytes, capture_workspace=self.image_workspace,
                 capture_admit=lambda size: admit_workspace(size, bounds))
-        source = output = None
+        source = output = terminal = None
         try:
             output = unit.outputs.capture()
             staged = () if unit.slot.output_saver is None else unit.slot.output_saver.outputs
@@ -199,13 +223,22 @@ class OperatorSnapshot:
                 operator_candidate_id=operator_candidate_id(candidate, bounds=bounds))
             if self.source is not None:
                 source = capture_source_state(self.source, bounds=bounds)
+            if self.terminal is not None:
+                from .operator_terminal import OperatorTerminalCapture
+                terminal = self.terminal()
+                if (type(terminal) is not OperatorTerminalCapture
+                        or terminal.outputs.work.work_id != candidate['origin']['work_id']
+                        or terminal.outputs.work.partition_id != candidate['unit']['partition_id']):
+                    raise DataflowError('FENCED', 'Terminal capture changed its original work')
             return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
-                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0)
+                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0, terminal=terminal)
         except BaseException:
             if output is not None:
                 output.close()
             if source is not None:
                 source.close()
+            if terminal is not None:
+                terminal.close()
             raise
 
     def accept_capture(self, handle):
@@ -234,5 +267,6 @@ class OperatorSnapshot:
         """Drop metadata after the original controller/Saver has really stopped."""
         if not self.closed:
             self.previous = self.pending = None
+            self.runtime = self.source = self.terminal = self.completion = None
             self.workspace.release_queue(self.metadata_bytes)
             self.closed = True

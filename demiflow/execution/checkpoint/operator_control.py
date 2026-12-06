@@ -64,7 +64,11 @@ class OperatorCheckpointControl:
         return operator_checkpoint_reply(request, status, bounds=self.bounds)
 
     def _saved(self, candidate, candidate_id, reference):
-        value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds)
+        specification = self.ledger.physical.operator_checkpoint
+        occurrence = candidate['unit']['occurrence_id']
+        value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,
+            unit_spec=None if specification is None else specification['units'][occurrence],
+            node=self.ledger.nodes[occurrence])
         if value['candidate'] != candidate:
             raise DataflowError('FENCED', 'Saved operator material changed its original candidate')
         previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
