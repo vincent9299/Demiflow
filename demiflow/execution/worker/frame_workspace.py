@@ -237,14 +237,21 @@ class FrameWorkspace:
         if released:
             self._wake('business')
 
-    def hold_capture(self, key, retained, *, from_business=False):
+    def hold_capture(self, key, retained, *, from_business=False, from_save=False):
+        """Transfer a frozen root from its actual capture codec into a hold."""
         with self._lock:
+            if from_save and (from_business or not self._save_active):
+                raise DataflowError('FENCED', 'Capture transfer requires its original active save workspace')
             old = self._capture.get(key, 0)
-            transferred = min(retained, max(0, self._business_peak - self._business)) if from_business else 0
+            transferred = (min(retained, self._save_peak) if from_save else
+                min(retained, max(0, self._business_peak - self._business)) if from_business else 0)
             proposed = self._used() - old + retained - transferred
             if proposed > self.limit:
                 raise DataflowError('CAPACITY_PENDING', 'Physical capture memory is still occupied')
-            self._business_peak -= transferred
+            if from_save:
+                self._save_peak -= transferred
+            else:
+                self._business_peak -= transferred
             self._capture[key] = retained
 
     def release_capture(self, key):

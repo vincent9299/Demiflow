@@ -1,0 +1,225 @@
+"""Real saver/thread interleavings: slow neighbors, coalescing and exit custody."""
+from copy import deepcopy
+from types import SimpleNamespace
+import threading
+import time
+
+import pytest
+
+from demiflow.execution.contracts.dataflow import thaw_json
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.worker.frame_workspace import FrameWorkspace
+from demiflow.execution.worker.operator_checkpoints import OperatorCheckpointSlot, OperatorCheckpoints
+from demiflow.execution.worker.snapshot import CheckpointSaver
+from test_operator_checkpoint_contract import unit
+from test_runtime_v3_x import make_bounds
+
+
+def controller(*, saved=None, size=65536):
+    wake = threading.Event()
+    workspace = FrameWorkspace(size, lambda *args: wake.set())
+    saver = CheckpointSaver(wake.set)
+    received = []
+    units = OperatorCheckpoints(saver=saver, workspace=workspace, bounds=make_bounds(),
+        deadline=time.monotonic()+30, saved=saved or (lambda *args: received.append(args)), wake=wake.set)
+    return units, workspace, wake, received
+
+
+def slot(name, *, capture=None, persist=None, close=None, safe=None):
+    origin = dict(attempt=1, fence='fence', work_id='b'*64, allocation_id='allocation', boot_id='boot', assignment_epoch=1)
+    return OperatorCheckpointSlot(unit(name), bounds=make_bounds(), origin=origin,
+        capture=capture or (lambda candidate: SimpleNamespace(value=name)),
+        persist=persist or (lambda handle, **kwargs: handle.value),
+        close_capture=close or (lambda handle: None), safe=safe or (lambda: True), capture_bytes=1024)
+
+
+def receive(units, wake):
+    deadline = time.monotonic()+5
+    while time.monotonic() < deadline:
+        wake.clear()
+        if units.poll():
+            return
+        wake.wait(.05)
+    pytest.fail('Original physical saver did not exit')
+
+
+def test_idle_operator_captures_while_neighbor_runs_and_dirty_tail_coalesces(tmp_path):
+    units, workspace, wake, received = controller()
+    slow_entered, slow_release = threading.Event(), threading.Event()
+    save_entered, save_release = threading.Event(), threading.Event()
+    state, captures, writes = [1], [], []
+    def capture(candidate):
+        captures.append(state[0])
+        return SimpleNamespace(value=state[0])
+    def persist(handle, **kwargs):
+        save_entered.set()
+        assert save_release.wait(5)
+        path = tmp_path / ('immutable-' + str(handle.value))
+        path.write_text(str(handle.value))
+        writes.append(handle.value)
+        return path
+    a, b = slot('a', capture=capture, persist=persist), slot('b')
+    units.add(a); units.add(b)
+    with a.mutation():
+        pass
+    def slow_business():
+        with b.mutation():
+            slow_entered.set()
+            assert slow_release.wait(5)
+    thread = threading.Thread(target=slow_business)
+    thread.start()
+    try:
+        assert slow_entered.wait(1)
+        assert units.schedule()  # B still owns its long-running mutation lock.
+        assert save_entered.wait(1)
+        for value in range(2, 102):
+            with a.mutation():
+                state[0] = value
+        assert captures == [1] and not units.schedule()
+        save_release.set()
+        receive(units, wake)
+        first = received[0][0]
+        assert received[0][1].read_text() == '1'
+        assert not units.saver.busy
+        assert not units.schedule()  # A's previous local confirmation is pending.
+        units.confirm(first)
+        assert units.schedule()
+        receive(units, wake)
+        assert captures == [1, 101] and writes == [1, 101]
+        units.confirm(received[1][0])
+        assert workspace.query() == workspace.limit
+    finally:
+        slow_release.set(); save_release.set()
+        thread.join(2)
+        units.stop(deadline=time.monotonic()+2)
+    assert not thread.is_alive()
+
+
+def test_downstream_waiting_for_confirmation_does_not_occupy_upstream_saver():
+    units, workspace, wake, received = controller()
+    downstream, upstream = slot('downstream'), slot('upstream')
+    units.add(downstream); units.add(upstream)
+    with downstream.mutation():
+        pass
+    with upstream.mutation():
+        pass
+    try:
+        assert units.schedule()
+        receive(units, wake)
+        waiting = downstream.current
+        assert waiting.state == 'saved'
+        assert units.schedule()
+        receive(units, wake)
+        assert [value[1] for value in received] == ['downstream', 'upstream']
+        units.confirm(received[1][0])
+        assert downstream.current is waiting
+        units.confirm(received[0][0])
+        assert workspace.query() == workspace.limit
+    finally:
+        units.stop(deadline=time.monotonic()+2)
+
+
+def test_save_timeout_retains_memory_until_actual_writer_exit(tmp_path):
+    units, workspace, wake, _ = controller()
+    entered, release, exited = threading.Event(), threading.Event(), threading.Event()
+    closed = []
+    def persist(handle, **kwargs):
+        try:
+            entered.set()
+            assert release.wait(5)
+            (tmp_path / 'finished').write_text(handle.value)
+            return 'durable'
+        finally:
+            exited.set()
+    a = slot('a', persist=persist, close=lambda handle: closed.append(handle.value))
+    units.add(a)
+    with a.mutation():
+        pass
+    assert units.schedule() and entered.wait(1)
+    try:
+        with pytest.raises(DataflowError, match='still owns'):
+            units.stop(deadline=time.monotonic()+.02)
+        assert not exited.is_set() and not closed
+        assert workspace.query() < workspace.limit
+        assert a.current.handle is not None
+    finally:
+        release.set()
+        units.stop(deadline=time.monotonic()+2)
+    assert exited.is_set() and closed == ['a']
+    assert workspace.query() == workspace.limit
+
+
+def test_transient_capture_pressure_unwinds_without_poisoning_business():
+    units, workspace, wake, received = controller()
+    attempts = []
+    def capture(candidate):
+        attempts.append(candidate['version'])
+        if len(attempts) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'temporary capture overlap')
+        return SimpleNamespace(value='original')
+    a = slot('a', capture=capture)
+    units.add(a)
+    with a.mutation():
+        pass
+    try:
+        assert not units.schedule()
+        assert workspace.query() == workspace.limit
+        assert a.current is None and a.dirty and not a.failed
+        assert units.schedule()
+        receive(units, wake)
+        units.confirm(received[0][0])
+        assert workspace.query() == workspace.limit
+    finally:
+        units.stop(deadline=time.monotonic()+2)
+
+
+def test_saved_notification_retry_keeps_one_original_save_and_fences_wrong_receipts():
+    sent, writes = [], []
+    def saved(candidate, result):
+        sent.append(candidate)
+        if len(sent) == 1:
+            raise ConnectionError('saved notification outcome unknown')
+    units, workspace, wake, _ = controller(saved=saved)
+    a = slot('a', persist=lambda handle, **kwargs: writes.append(handle.value))
+    units.add(a)
+    a.complete()  # An empty/tail unit must save without waiting for another row.
+    try:
+        assert units.schedule()
+        with pytest.raises(ConnectionError):
+            receive(units, wake)
+        assert units.poll() and len(writes) == 1 and sent[0] == sent[1]
+        candidate = sent[0]
+        forged = thaw_json(candidate); forged['origin']['boot_id'] = 'foreign'
+        with pytest.raises(DataflowError, match='changed its binding'):
+            units.confirm(forged)
+        units.confirm(candidate)
+        units.confirm(candidate)
+        with pytest.raises(DataflowError, match='no original local candidate'):
+            units.confirm(forged)
+        assert not units.schedule() and a.final
+    finally:
+        units.stop(deadline=time.monotonic()+2)
+
+
+def test_failed_capture_close_keeps_original_hold_until_physical_cleanup():
+    units, workspace, wake, _ = controller()
+    attempts = []
+    def close(handle):
+        attempts.append(handle.value)
+        if len(attempts) == 1:
+            raise OSError('capture close has not exited')
+    a = slot('a', close=close)
+    units.add(a)
+    with a.mutation():
+        pass
+    assert units.schedule()
+    try:
+        with pytest.raises(OSError, match='has not exited'):
+            receive(units, wake)
+        assert a.current.handle is not None
+        assert workspace.query() < workspace.limit
+        assert not units.schedule()
+    finally:
+        units.stop(deadline=time.monotonic()+2)
+    assert attempts == ['a', 'a']
+    assert workspace.query() == workspace.limit

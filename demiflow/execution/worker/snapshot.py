@@ -1303,13 +1303,21 @@ class CheckpointSaver:
         self._pending = self._running = self._completed = None
         self._stopping = False
 
-    def submit(self, handle):
+    def submit(self, handle, *, operation=None):
+        """Use the one physical saver for either version's owned save operation.
+
+        ``operation`` is an internal 09 persister over an immutable capture.
+        It owns its existing workspace/physical cleanup, never live business
+        state. Omitting it preserves the original snapshot persistence path.
+        """
+        if operation is not None and not callable(operation):
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint save operation must be an original callable')
         with self._condition:
             if self._stopping:
                 raise DataflowError('FENCED', 'Physical checkpoint saver is closing')
             if self._pending is not None or self._running is not None or self._completed is not None:
                 raise DataflowError('CAPACITY_PENDING', 'Physical checkpoint save slot is occupied')
-            self._pending = handle
+            self._pending = handle, operation
             if self._thread is None:
                 context = copy_context()
                 self._thread = threading.Thread(target=context.run, args=(self._run,),
@@ -1330,23 +1338,26 @@ class CheckpointSaver:
                 self._condition.wait_for(lambda: self._pending is not None or self._stopping)
                 if self._pending is None:
                     return
-                handle, self._pending = self._pending, None
+                (handle, operation), self._pending = self._pending, None
                 self._running = handle
             result = error = None
             from contextlib import nullcontext
             try:
-                from .chunk_snapshot import close_save_roots
-                close_save_roots(handle)
-                scope = (nullcontext() if handle.workspace is None else handle.workspace.save_scope(
-                    key=handle.command.capture_id, retained_roots=lambda: bool(handle.save_roots)))
-                with scope:
-                    try:
-                        result = persist_snapshot(handle)
-                    except BaseException as failure:
-                        # The stack can own temporary buffers even after their
-                        # writers closed. Clear it before save_scope refunds.
-                        error = failure
-                        _clear_error_stacks(error)
+                if operation is not None:
+                    result = operation(handle)
+                else:
+                    from .chunk_snapshot import close_save_roots
+                    close_save_roots(handle)
+                    scope = (nullcontext() if handle.workspace is None else handle.workspace.save_scope(
+                        key=handle.command.capture_id, retained_roots=lambda: bool(handle.save_roots)))
+                    with scope:
+                        try:
+                            result = persist_snapshot(handle)
+                        except BaseException as failure:
+                            # The stack can own temporary buffers even after their
+                            # writers closed. Clear it before save_scope refunds.
+                            error = failure
+                            _clear_error_stacks(error)
             except BaseException as failure:
                 # Real temporary owners stay on the original handle. Stack
                 # removal cannot release their save peak or capture inputs.
@@ -1356,7 +1367,7 @@ class CheckpointSaver:
                 self._running = None
                 self._completed = handle, result, error
                 self._condition.notify_all()
-            del handle, result, error
+            del handle, operation, result, error
             self._wake()
 
     def take_completed(self):

@@ -1,0 +1,248 @@
+"""Local safe points and coalescing over the Worker's one physical saver.
+
+This is 09's lifecycle, not another scheduler or checkpoint authority. The
+runner supplies existing kernel/source capture and persistence functions; 13
+still verifies material and 15 alone confirms a recoverable version.
+"""
+from contextlib import contextmanager
+from dataclasses import dataclass
+import threading
+import time
+
+from ..contracts.dataflow import thaw_json
+from ..contracts.dataflow_errors import DataflowError
+from ..contracts.operator_checkpoint import (
+    CANDIDATE_SCHEMA, decode_operator_candidate, decode_operator_unit,
+    operator_candidate_id, operator_unit_id,
+)
+
+
+@dataclass
+class _Save:
+    slot: object
+    candidate: object
+    candidate_id: str
+    generation: int
+    deadline: float
+    handle: object = None
+    result: object = None
+    error: object = None
+    state: str = 'capturing'
+    notified: bool = False
+
+
+class OperatorCheckpointSlot:
+    """One logical unit's mutation lock, dirty flag and in-flight capture.
+
+    The lock covers only this unit's business state, including callback result
+    installation. A slow neighbor does not hold it. The runner must mark an
+    active non-snapshotable iterator via ``safe``; releasing a Python lock does
+    not prove a semantic safe point.
+    """
+
+    def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
+                 capture_bytes, confirmed_version=0):
+        self.unit = decode_operator_unit(unit, bounds=bounds)
+        self.unit_id = operator_unit_id(self.unit, bounds=bounds)
+        self.bounds, self.origin = bounds, dict(origin)
+        if (type(capture_bytes) is not int or not 0 < capture_bytes <= bounds.max_resident_bytes
+                or type(confirmed_version) is not int or not 0 <= confirmed_version < 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Unit capture requires its sealed finite workspace/version')
+        self.capture_bytes = capture_bytes
+        self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
+        self.version = self.issued = confirmed_version
+        self.generation = 0
+        self.dirty = False
+        self.final = False
+        self.failed = False
+        self.current = None
+        self.last_confirmed = None
+        self.lock = threading.RLock()
+        self.mutating = 0
+
+    @contextmanager
+    def mutation(self):
+        """Protect one existing business mutation; successful changes coalesce."""
+        with self.lock:
+            if self.final or self.failed:
+                raise DataflowError('FENCED', 'Finished or failed operator cannot mutate its state')
+            self.mutating += 1
+            try:
+                yield
+            except BaseException as error:
+                if isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
+                    self.dirty = True
+                else:
+                    self.failed = True
+                raise
+            else:
+                if self.generation >= 2**63 - 1:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
+                self.generation += 1
+                self.dirty = True
+            finally:
+                self.mutating -= 1
+
+    def complete(self):
+        """Mark a legal final local boundary; it still requires a durable save."""
+        with self.lock:
+            if self.failed or self.mutating:
+                raise DataflowError('FENCED', 'Operator completion is not at its original safe point')
+            if not self.final:
+                if self.generation >= 2**63 - 1:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
+                self.generation += 1
+                self.final = self.dirty = True
+
+
+class OperatorCheckpoints:
+    """Fair local captures sharing one existing Saver and FrameWorkspace.
+
+    ``saved`` is invoked by the control pump after real I/O exit. Waiting for
+    upstream confirmation occupies only that unit's bounded save descriptor;
+    the physical saver is available to another unit. Dirty progress made while
+    saving produces one subsequent candidate after confirmation.
+    """
+
+    def __init__(self, *, saver, workspace, bounds, deadline, saved, wake):
+        self.saver, self.workspace, self.bounds = saver, workspace, bounds
+        self.deadline, self.saved, self.wake = deadline, saved, wake
+        self.slots = {}
+        self._order = []
+        self._cursor = 0
+        self._closed = False
+
+    def add(self, slot):
+        """Attach a unit already bound to this Worker's current original work."""
+        if self._closed or slot.unit_id in self.slots:
+            raise DataflowError('FENCED', 'Unit checkpoint lifecycle cannot be rebound')
+        if slot.bounds != self.bounds or len(self.slots) >= min(self.bounds.max_nodes, self.bounds.max_pending_events):
+            raise DataflowError('BUDGET_EXCEEDED', 'Unit checkpoint table exceeds the original Worker bound')
+        self.slots[slot.unit_id] = slot
+        self._order.append(slot.unit_id)
+
+    def schedule(self):
+        """Capture at most one ready unit without waiting for another unit lock."""
+        if self._closed or self.saver.busy or self.workspace.save_occupied or not self._order:
+            return False
+        if time.monotonic() >= self.deadline:
+            raise DataflowError('DEADLINE_EXCEEDED', 'Operator checkpoint reached its original run deadline')
+        for _ in self._order:
+            unit_id = self._order[self._cursor]
+            self._cursor = (self._cursor + 1) % len(self._order)
+            slot = self.slots[unit_id]
+            if not slot.lock.acquire(blocking=False):
+                continue
+            try:
+                if not slot.dirty or slot.failed or slot.current is not None or slot.mutating or not slot.safe():
+                    continue
+                candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),
+                    version=slot.issued + 1, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
+                candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+                task = _Save(slot, candidate, candidate_id, slot.generation, self.deadline)
+                slot.current = task
+                try:
+                    # Snapshot uses the saver workspace while its physical I/O
+                    # slot is idle. The business thread retains its own peak.
+                    with self.workspace.save_scope(key=candidate_id,
+                            retained_roots=lambda: task.handle is not None):
+                        try:
+                            self.workspace.claim('save', slot.capture_bytes)
+                            task.handle = slot.capture(candidate)
+                            self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
+                        except BaseException as error:
+                            from .snapshot import _clear_error_stacks
+                            _clear_error_stacks(error)
+                            raise
+                    # Immutable capture ownership is now explicit. No physical
+                    # writer exists yet; the capture's transient codec exited.
+                    self.workspace.release_save_roots(candidate_id)
+                    self.saver.submit(task, operation=self._persist)
+                except BaseException as error:
+                    from .snapshot import _clear_error_stacks
+                    _clear_error_stacks(error)
+                    if task.handle is not None:
+                        slot.close_capture(task.handle)
+                        task.handle = None
+                    self.workspace.release_capture(candidate_id)
+                    self.workspace.release_save_roots(candidate_id)
+                    slot.current = None
+                    if isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
+                        continue
+                    raise
+                slot.issued = candidate['version']
+                slot.dirty = False
+                task.state = 'saving'
+                return True
+            finally:
+                slot.lock.release()
+        return False
+
+    def _persist(self, task):
+        from .snapshot import _clear_error_stacks
+        try:
+            with self.workspace.save_scope(key=task.candidate_id,
+                    retained_roots=lambda: task.handle is not None):
+                try:
+                    return task.slot.persist(task.handle, candidate=task.candidate, deadline=task.deadline)
+                except BaseException as error:
+                    _clear_error_stacks(error)
+                    raise
+        finally:
+            # A failing close keeps handle/capture and its save workspace held.
+            # Cleanup must retry after actual writer exit, never on a timer.
+            task.slot.close_capture(task.handle)
+            task.handle = None
+            self.workspace.release_capture(task.candidate_id)
+            self.workspace.release_save_roots(task.candidate_id)
+
+    def poll(self):
+        """Consume physical save exit before reporting durable material to 13."""
+        completion = self.saver.take_completed()
+        if completion is not None:
+            task, result, error = completion
+            if not isinstance(task, _Save) or task.slot.current is not task:
+                raise DataflowError('FENCED', 'Operator saver returned another capture owner')
+            task.result, task.error = result, error
+            task.state = 'failed' if error is not None else 'saved'
+            if error is not None:
+                raise error
+        for slot in self.slots.values():
+            task = slot.current
+            if task is not None and task.state == 'saved' and not task.notified:
+                self.saved(task.candidate, task.result)
+                task.notified = True
+                return True
+        return completion is not None
+
+    def confirm(self, candidate):
+        """Install only 13/15's matching receipt; dirty tail remains scheduled."""
+        candidate = decode_operator_candidate(candidate, bounds=self.bounds)
+        unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
+        slot = self.slots.get(unit_id)
+        if slot is None:
+            raise DataflowError('FENCED', 'Confirmation names another original unit')
+        with slot.lock:
+            task = slot.current
+            if task is None:
+                if candidate == slot.last_confirmed:
+                    return
+                raise DataflowError('FENCED', 'Confirmation has no original local candidate')
+            if (task.candidate != candidate or task.state != 'saved' or task.handle is not None):
+                raise DataflowError('FENCED', 'Confirmation precedes original save exit or changed its binding')
+            slot.version = candidate['version']
+            slot.last_confirmed = candidate
+            slot.current = None
+        self.wake()
+
+    def stop(self, *, deadline):
+        """Close admission and join real I/O before releasing failed captures."""
+        self._closed = True
+        self.saver.stop(deadline=min(deadline, self.deadline))
+        for slot in self.slots.values():
+            task = slot.current
+            if task is not None and task.handle is not None:
+                slot.close_capture(task.handle)
+                task.handle = None
+                self.workspace.release_capture(task.candidate_id)
+                self.workspace.release_save_roots(task.candidate_id)
