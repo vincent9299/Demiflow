@@ -1983,6 +1983,7 @@ def compile_physical_dataflow(
     node_groups=None,
     source_domains=None,
     execution=None,
+    _operator_checkpoints=False,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
 
@@ -2004,13 +2005,14 @@ def compile_physical_dataflow(
     try:
         # D11: the universal (any) candidate is always proved first.
         physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
-            hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
+            hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+            source_domains=source_domains, execution=execution, _operator_checkpoints=_operator_checkpoints)
     except DataflowError as error:
         if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
         physical = _restricted_transport_selection(graph, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, error=error, execution=execution)
+            source_domains=source_domains, error=error, execution=execution, _operator_checkpoints=_operator_checkpoints)
         restricted = True
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
@@ -2033,7 +2035,7 @@ def compile_physical_dataflow(
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
-                                    finite_spool_bound, source_domains, error, execution=None):
+                                    finite_spool_bound, source_domains, error, execution=None, _operator_checkpoints=False):
     """Select the restricted candidate after the universal (any) proof failed.
 
     Only consumers whose every input is a proved native shared edge may use
@@ -2051,7 +2053,7 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
     try:
         physical = _select_physical_dataflow(relieved, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, execution=execution)
+            source_domains=source_domains, execution=execution, _operator_checkpoints=_operator_checkpoints)
     except DataflowError as second:
         if second.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
@@ -2243,7 +2245,7 @@ def _validate_execution_progress(graph, physical, *, bound=True):
 
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
-    source_domains=None, execution=None,
+    source_domains=None, execution=None, _operator_checkpoints=False,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 
@@ -2258,7 +2260,8 @@ def _select_physical_dataflow(
     allocation. Without it, optional finite residency is not provable.
     """
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
-                     finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
+                     finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
+                     _operator_checkpoints=_operator_checkpoints)
     selected = refused = None
     try:
         selected = _compile_physical(graph, snapshots, splits, **arguments, _measured_relational=False)
@@ -2361,7 +2364,8 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
-                      _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None, execution=None) -> PhysicalDataflow:
+                      _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None,
+                      execution=None, _operator_checkpoints=False) -> PhysicalDataflow:
     """Compare complete whole/chunk layouts for this bounded search point.
 
     Whole keeps precedence on a tie. A chunk may remove a parked handoff or
@@ -2371,7 +2375,8 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
         finite_spool_bound=finite_spool_bound, _allow_specialized_relations=_allow_specialized_relations,
         _measured_relational=_measured_relational, _source_width=_source_width,
-        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains, execution=execution)
+        _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains,
+        execution=execution, _operator_checkpoints=_operator_checkpoints)
     whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
     if (not graph.jobs and policy.durability != 'durable'
             and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
@@ -2388,7 +2393,10 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
                 before = sum(edge.mode in _DURABLE_MODES for edge in whole.exchanges)
                 after = sum(edge.mode in _DURABLE_MODES for edge in memory.exchanges)
                 whole = _prefer_completion_feasible(graph, whole, memory, preferred=after < before, execution=execution, hosts=hosts, source_domains=source_domains)
-    if source_domains is None:
+    if source_domains is None or _operator_checkpoints:
+        # The optional chunk transform changes logical ownership and requires
+        # its own independent checkpoint proof. Keep this complete whole-work
+        # candidate until that adapter exists; never reuse stale unit windows.
         return whole
     from .dataflow_chunks import _compile_chunk_candidate, prefer_chunk_candidate, _domains
     # Optional whole-cut slack is a preference of that candidate, not a
@@ -2700,7 +2708,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
             source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
             _finite_memory=_finite_memory, execution=execution,
-            _capture_preferences=_capture_preferences, _finite_finish_material=True)
+            _capture_preferences=_capture_preferences, _finite_finish_material=True,
+            _operator_checkpoints=_operator_checkpoints)
     if checkpoint_bytes is None and not _ordered_finite:
         ordered = {node.occurrence_id for node in graph.nodes
                    if node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')}
@@ -2710,7 +2719,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                 bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
-                _ordered_finite=True, source_domains=source_domains, execution=execution)
+                _ordered_finite=True, source_domains=source_domains, execution=execution,
+                _operator_checkpoints=_operator_checkpoints)
     stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
     fixed_costs = {}
     if execution is not None:

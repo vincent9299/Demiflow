@@ -77,19 +77,10 @@ def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution,
     changes. It has no runtime flag, alternate allocator or dual checkpoint
     authority. Unsupported owner adapters fail before any execution starts.
     """
-    from demiflow.execution.pipeline.execution_config import ExecutionConfig
-    from .dataflow_place import _compile_whole_physical, _validate_execution_terminals
-    from .dataflow_control import seal_execution_proofs
-    if type(execution) is not ExecutionConfig:
-        raise DataflowError('INVALID_CONTRACT', 'Independent compilation requires its original ExecutionConfig')
-    if node_groups is not None and node_groups != execution.node_groups:
-        raise DataflowError('FENCED', 'Independent compilation changed original node groups')
-    _validate_execution_terminals(graph)
-    physical = _compile_whole_physical(graph, snapshots, splits, execution=execution, policy=policy,
+    from .dataflow_place import compile_physical_dataflow
+    return compile_physical_dataflow(graph, snapshots, splits, execution=execution, policy=policy,
         hosts=hosts, bounds=bounds, constants_ref=constants_ref, source_domains=source_domains,
-        finite_spool_bound=finite_spool_bound, _operator_checkpoints=True)
-    return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
-        source_domains=source_domains, node_groups=execution.node_groups)
+        finite_spool_bound=finite_spool_bound, node_groups=node_groups, _operator_checkpoints=True)
 
 
 def validate_operator_checkpoint_topology(graph, physical):

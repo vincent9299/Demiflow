@@ -73,6 +73,45 @@ def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 
 
+def test_independent_planner_retries_narrower_readers_without_changing_protocol(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from demiflow.planning import dataflow_place, dataflow_chunks
+    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    compile_whole, attempts = dataflow_place._compile_whole_physical, []
+    def refuse_widest(graph, sources, splits, **kwargs):
+        assert kwargs['_operator_checkpoints'] is True
+        attempts.append(kwargs.get('_source_width'))
+        if kwargs.get('_source_width') is None:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Injected original widest-reader refusal')
+        return compile_whole(graph, sources, splits, **kwargs)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent plan used an unproved old chunk transform')
+    monkeypatch.setattr(dataflow_place, '_compile_whole_physical', refuse_widest)
+    monkeypatch.setattr(dataflow_chunks, '_compile_chunk_candidate', forbidden)
+    paths, expected = [], []
+    for part, count in enumerate((3, 4)):
+        path = tmp_path / ('input' + str(part) + '.json')
+        rows = [dict(id=part * 10 + index) for index in range(count)]
+        path.write_text(json.dumps(rows))
+        paths.append(str(path))
+        expected.extend(rows)
+    with RunContext.start(tmp_path / 'run', limits=limits(),
+            execution=ExecutionConfig(workers=2, partitions=1, worker_mode='thread')) as run:
+        result = data.read_json(paths).select_columns(['id']).take_all(max_rows=8, max_bytes=1048576)
+        assert sorted(result, key=lambda row: row['id']) == expected
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert physical.operator_checkpoint and not physical.chunk_policies
+        assert len(physical.splits) == 2
+        with run.journal._connection() as db:
+            assert db.execute("SELECT count(*) FROM runtime_operator_checkpoints "
+                "WHERE json_extract(unit,'$.scope_kind')='source' AND head IS NOT NULL").fetchone() == (2,)
+    assert attempts[:2] == [None, 1]
+
+
 def test_multiple_file_cold_recovery_keeps_each_original_cursor(
         tmp_path, monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow

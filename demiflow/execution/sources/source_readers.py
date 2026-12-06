@@ -667,7 +667,14 @@ class _BaseReader:
         bounds = self._services.bounds
         shared = getattr(self, '_shared_frame_call', None)
         if shared is not None:
-            shared(admit_workspace, peak, bounds, _frame_source_reader_growth=self)
+            if type(peak) is not int or peak < 0:
+                raise DataflowError('INVALID_CONTRACT', 'Source decoder requires its nonnegative byte peak')
+            # A parser can retire a container before publishing its next hold.
+            # The shared frame still charges that older, larger buffer. Keep
+            # that charge through this admission instead of subtracting more
+            # than the proposed peak; the next actual hold retires it normally.
+            shared(admit_workspace, max(peak, self.buffered_bytes), bounds,
+                   _frame_source_reader_growth=self)
             return
         admit_workspace(peak, bounds,
                         resident_bytes=stage_resident_bytes(getattr(self._services, 'assignment', None)),
