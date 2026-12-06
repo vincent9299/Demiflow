@@ -73,6 +73,67 @@ def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 
 
+def test_multiple_file_cold_recovery_keeps_each_original_cursor(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.sources import snapshots
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    paths, expected = [], []
+    for part, count in enumerate((13, 17)):
+        directory = tmp_path / str(part)
+        directory.mkdir()
+        rows = [dict(id=i // 2, text='原值-' + str(i // 2)) for i in range(count)]
+        file_source(directory, 'json', rows)
+        paths.append(str(directory / 'input.json'))
+        expected.extend(rows)
+    execution = ExecutionConfig(workers=4, partitions=1, worker_mode='thread')
+    original, observed = dataflow.DataflowExecution._pump_once, {}
+    def interrupt(owner, **kwargs):
+        result = original(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        for head in heads:
+            cursor = head['source_cursor']
+            if cursor is not None and cursor['next_sequence'] and not cursor['end_of_input']:
+                observed[cursor['split_id']] = cursor['next_sequence']
+        if observed:
+            raise RuntimeError('interrupt independent file splits')
+        return result
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='independent file splits') as interrupted:
+        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+            reference = run.ref
+            data.read_json(paths).select_columns(['id', 'text']).take_all(max_rows=40, max_bytes=1048576)
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert run._lease is None, getattr(interrupted.value, '__notes__', ())
+    assert observed
+    opened, opening = {}, snapshots.open_source_reader
+    def observe(snapshot, split, *, cursor, **kwargs):
+        if snapshot.kind == 'file':
+            opened[split.split_id] = cursor
+        return opening(snapshot, split, cursor=cursor, **kwargs)
+    monkeypatch.setattr(snapshots, 'open_source_reader', observe)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Multiple file recovery requested a common cut or recompilation')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    with RunContext.resume(reference, execution=execution):
+        rows = data.read_json(paths).select_columns(['id', 'text']).take_all(max_rows=40, max_bytes=1048576)
+    assert Counter((row['id'], row['text']) for row in rows) == Counter(
+        (row['id'], row['text']) for row in expected)
+    assert len(opened) == 2
+    for split, sequence in observed.items():
+        assert opened[split] is not None and not opened[split].end_of_input
+        assert opened[split].next_sequence >= sequence
+
+
 @pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json'])
 def test_native_file_cold_resume_reuses_confirmed_paid_rows(
         tmp_path, monkeypatch, operator_store_capability, kind):
@@ -198,3 +259,53 @@ def test_scalar_file_proof_keeps_the_original_default_protocol(tmp_path, operato
         assert source().select_columns(['text']).take_all(max_rows=10, max_bytes=1048576) == expected
         physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         assert physical.operator_checkpoint is None
+
+
+@pytest.mark.parametrize(('kind', 'workers', 'mode'), [
+    ('json', 4, 'thread'), ('parquet', 4, 'process'), ('json', 1, 'thread')])
+def test_multiple_original_files_keep_independent_split_cursors(
+        tmp_path, monkeypatch, operator_store_capability, kind, workers, mode):
+    from dataclasses import replace
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.scheduler import native_limits
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    if workers == 1:
+        resolve = native_limits.resolve_runtime_policy
+        def durable(*args, **kwargs):
+            policy, bounds = resolve(*args, **kwargs)
+            return replace(policy, durability='durable'), bounds
+        monkeypatch.setattr(native_limits, 'resolve_runtime_policy', durable)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent file splits requested a common cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    paths, expected = [], []
+    for part, count in enumerate((5, 9)):
+        directory = tmp_path / str(part)
+        directory.mkdir()
+        rows = [dict(id=i // 2, text='原值-' + str(i // 2)) for i in range(count)]
+        file_source(directory, kind, rows)
+        paths.append(str(directory / ('input.' + kind)))
+        expected.extend(rows)
+    source = lambda: (data.read_json(paths) if kind == 'json' else data.read_parquet(paths))
+    with RunContext.start(tmp_path / 'run', limits=limits(),
+            execution=ExecutionConfig(workers=workers, partitions=1, worker_mode=mode)) as run:
+        rows = source().select_columns(['id', 'text']).take_all(max_rows=20, max_bytes=1048576)
+        assert Counter((row['id'], row['text']) for row in rows) == Counter(
+            (row['id'], row['text']) for row in expected)
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert len(physical.splits) == 2
+        source_stage, = [stage for stage in physical.stages
+            if physical.sources[0].source_id in stage.occurrences]
+        assert len(source_stage.partitions) == 2
+        with run.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+            cursors = [head['source_cursor'] for head in heads if head['source_cursor'] is not None]
+            assert sorted(cursor['next_sequence'] for cursor in cursors) == [5, 9]
+            assert len({cursor['split_id'] for cursor in cursors}) == 2
+            assert all(cursor['end_of_input'] for cursor in cursors)
+            assert all(head['completion'] is not None for head in heads)
+            assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
