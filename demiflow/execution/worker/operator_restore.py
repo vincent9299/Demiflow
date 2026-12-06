@@ -17,7 +17,10 @@ def install(executor, reference, *, work):
     def read(ref, decoder):
         with workspace.business_scope():
             retained = metadata_bytes((carrier, heads, runtimes, cursors, states))
-            workspace.claim('business', retained + ref.size_bytes + 4096)
+            # The store iterator, joined byte string and caller may coexist.
+            # Admit these raw copies before the first physical read; the
+            # following typed-codec claim separately covers decoded copies.
+            workspace.claim('business', retained + 3 * ref.size_bytes + 4096)
             raw = b''.join(store.read(ref, max_bytes=min(bounds.max_state_bytes, bounds.max_control_bytes)))
             workspace.claim('business', retained + 6 * raw_workspace(raw, typed=False))
             return decoder(raw)
