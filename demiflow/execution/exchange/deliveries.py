@@ -1733,6 +1733,9 @@ class DeliveryExchange:
         against both that prefix and subsequent live deliveries.
         """
         from ..contracts.operator_routes import require_operator_incremental, operator_route_targets
+        if 'finite' in fact:
+            spec = self._channels.get(fact['channel_id'])
+            return self.record_finite_completion(spec, fact['finite'], store=self._store)
         stream = fact['stream']
         spec = self._edges.get(stream['edge_id'])
         if spec is None:

@@ -36,6 +36,11 @@ def validate_operator_completion(*, ledger, physical, graph, work, frontiers, wo
             exact = doc.get('exact_coverage')
             if exact is None:
                 raise DataflowError('FENCED', 'Independent completion omitted its original logical prefix')
+            if specs[channel].mode == 'finite_sealed':
+                from .operator_finite import validate_finite_completion
+                validate_finite_completion(facts, exact, spec=specs[channel], ledger=ledger,
+                    physical=physical, graph=graph, work=work, store=store, workspace=workspace)
+                continue
             for direction in ('inputs', 'outputs'):
                 expected = [item for item in prefix[direction] if item['stream']['edge_id'] == edge]
                 if (thaw_json(exact['prefix'][direction]) != expected

@@ -13,7 +13,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
-                         state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0):
+                         state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
+                         extra_state_refs=0):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -26,7 +27,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     The caller supplies state and cursor proofs, not observed sample sizes.
     """
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
-              output_ranges, output_segments, cursor_nodes, remote_inputs)
+              output_ranges, output_segments, cursor_nodes, remote_inputs, extra_state_refs)
     sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes,
              state_capture_bytes, state_save_bytes)
     if (type(source_window) is not bool or type(restore_proof) is not bool
@@ -62,10 +63,10 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                        32 + 32 * output_streams + 6 * output_ranges)
     spool = control(coverage.encoded_bytes + 4096 * output_segments,
                     32 + 32 * output_streams + 6 * output_ranges + 32 * output_segments)
-    metadata = control(8192 + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
+    metadata = control(8192 + 8192 * extra_state_refs + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
         + (0 if source is None else source.encoded_bytes),
         128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
-        + 32 * output_segments + cursor_nodes + (64 if source_window else 0))
+        + 32 * (output_segments + extra_state_refs) + cursor_nodes + (64 if source_window else 0))
     # Candidate, slot and one asynchronous RPC coexist until confirmation.
     # Registration embeds the original work wire as a JSON string; its worst
     # escape expansion is six. The closed candidate/event/ref grammar adds
@@ -132,7 +133,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         # detaches its offset/pending refs; state/reference DTOs and lookup
         # shells also coexist. Bound those projections explicitly instead of
         # retaining six complete codec generations for the whole work lifetime.
-        projections = control(8192 + cursor_bytes, 64 + cursor_nodes)
+        projections = control(8192 + cursor_bytes + 8192 * extra_state_refs, 64 + cursor_nodes + 32 * extra_state_refs)
         result['restore_metadata_bytes'] = 4096 + sum(proof.decoded_resident_bytes
             for proof in (metadata, runtime, carrier, projections))
         result['restore_carrier_workspace_bytes'] = cold_decode(carrier)

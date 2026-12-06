@@ -13,13 +13,40 @@ from ..contracts.dataflow import ArtifactRef
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts import local_boundary as contract
 from ..contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, retained_record_bytes
-from ..storage.segments import block_chunks, block_totals, FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
+from ..storage.segments import block_totals, range_segments, tree_refs, FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
 from ..storage.streams import frame_stream
 from .streams import exchange_stream_targets
 
 
 def _fail(message, code='CORRUPT_ARTIFACT'):
     raise DataflowError(code, 'Finite boundary proof: ' + message)
+
+
+FINITE_SPOOL_DOCUMENT_BYTES = 8192
+
+
+def decode_finite_spool(raw, *, bounds, resident_bytes=None, retained=0):
+    """Decode the original three-field spool within its closed reference grammar.
+
+    The canonical descriptor contains one ArtifactRef (1024 key characters,
+    128 identifier characters), fixed media and three int63 values. Even six
+    bytes per escaped key character fit this bound before reading/parsing.
+    """
+    from ..contracts.record_codec import decode_metadata
+    if type(raw) is not bytes or len(raw) > FINITE_SPOOL_DOCUMENT_BYTES:
+        _fail('finite descriptor exceeds its original format bound', 'BUDGET_EXCEEDED')
+    value = decode_metadata(raw, bounds, resident_bytes=resident_bytes, retained=retained)
+    if (type(value) is not dict or set(value) != {'ref', 'count', 'bytes'}
+            or any(type(value[name]) is not int or not 0 <= value[name] < 2**63
+                   for name in ('count', 'bytes'))):
+        _fail('finite spool lost its original descriptor')
+    try:
+        reference = ArtifactRef(**value['ref'])
+    except (TypeError, ValueError) as error:
+        raise DataflowError('CORRUPT_ARTIFACT', 'Finite spool has an invalid original reference') from error
+    if reference.media_type not in (SEGMENTS_MEDIA, RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
+        _fail('finite spool changed its original frame format')
+    return value
 
 
 class _VerifiedReads:
@@ -67,20 +94,26 @@ class FiniteManifestProof:
     verified_frames: int | None = None
 
 
-def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, store, bounds, frame_call=None, on_retained=None, stop_at=None):
+def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, store, bounds,
+                    frame_call=None, on_retained=None, stop_at=None, start_at=0, prefix_bytes=0):
     """Scan original finite frames, yielding (Record, global index, target)."""
     if (spec.mode != 'finite_sealed' or type(total_frames) is not int or total_frames < 0
             or total_frames > bounds.max_output_rows or type(manifest_ref) is not ArtifactRef):
         _fail('missing original finite producer/count', 'INVALID_CONTRACT')
     targets = exchange_stream_targets(spec, producer_partition)
+    if (type(start_at) is not int or not 0 <= start_at <= total_frames
+            or type(prefix_bytes) is not int or prefix_bytes < 0
+            or spec.routing == 'broadcast' and start_at % len(targets)):
+        _fail('finite continuation lacks its original complete routed prefix')
     if manifest_ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA):
         _fail('manifest uses an unrecognized finite representation')
     verified = _VerifiedReads(store, finish_leaf=stop_at is not None)
     index_bytes = [0]
+    line_bytes = [0]
     broadcast = None
     stream = None
     def call(function, *args, retained=0, **kwargs):
-        held = index_bytes[0] + (len(broadcast[2]) + 512 if broadcast is not None else 0)
+        held = index_bytes[0] + line_bytes[0] + (len(broadcast[2]) + 512 if broadcast is not None else 0)
         if frame_call is not None:
             return frame_call(function, *args, retained=held + retained, **kwargs)
         return function(*args, retained=held + retained, **kwargs)
@@ -90,19 +123,64 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
     if (size > spec.storage_bytes or size > bounds.max_spill_bytes
             or declared is not None and declared != total_frames):
         _fail('manifest totals differ from original storage/member facts')
-    stream = frame_stream(block_chunks(verified, manifest_ref, bounds, chunk_bytes=read_chunk_bytes(bounds),
-        frame_call=index_call, on_retained=lambda size: index_bytes.__setitem__(0, size)), bounds,
-        check_workspace=lambda size: call(admit_workspace, size, bounds))
-    frames = byte_count = 0
+    def lines():
+        nonlocal stream
+        end = total_frames if stop_at is None else stop_at
+        if start_at == end and (total_frames or stop_at is not None):
+            return
+        if manifest_ref.media_type != SEGMENTS_MEDIA:
+            leaves = iter(((manifest_ref, 0, total_frames),))
+        else:
+            options = dict(frame_call=index_call, on_retained=lambda size: index_bytes.__setitem__(0, size))
+            leaves = (tree_refs(verified, manifest_ref, bounds, leaves_only=True, with_offsets=True, **options)
+                if start_at == 0 and stop_at is None else
+                range_segments(verified, manifest_ref, bounds, start=start_at, end=end, **options))
+        next_offset = None
+        try:
+            for ref, offset, rows in leaves:
+                if (next_offset is None and offset > start_at
+                        or next_offset is not None and offset != next_offset):
+                    _fail('finite leaves lost their original contiguous frame range')
+                if ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA):
+                    _fail('finite leaf changed its original frame format')
+                stream = frame_stream(verified.read(ref, max_bytes=max(1, ref.size_bytes),
+                    chunk_bytes=read_chunk_bytes(bounds)), bounds,
+                    check_workspace=lambda size: call(admit_workspace, size, bounds))
+                count = 0
+                while True:
+                    line = stream.readline(line_limit(bounds))
+                    if not line:
+                        break
+                    if count >= rows:
+                        _fail('finite leaf exceeds its original indexed frame count')
+                    index, count = offset + count, count + 1
+                    if index >= start_at:
+                        line_bytes[0] = len(line)
+                        yield line, index
+                        line_bytes[0] = 0
+                        if stop_at is not None and index + 1 >= stop_at:
+                            return
+                    del line
+                if count != rows:
+                    _fail('finite leaf differs from its original indexed frame count')
+                next_offset = offset + rows
+                stream.close()
+                stream = None
+        finally:
+            if stream is not None:
+                stream.close()
+            close = getattr(leaves, 'close', None)
+            if close is not None:
+                close()
+    original_lines = lines()
+    frames, byte_count = start_at, prefix_bytes
     from .dataflow_channels import _route_targets
     try:
-        while True:
-            if stop_at is not None and frames >= stop_at:
-                break
+        for line, index in original_lines:
+            if index != frames:
+                _fail('finite continuation lost its original frame position')
             if spec.routing == 'broadcast' and frames % len(targets) == 0:
                 broadcast = None
-            line = stream.readline(line_limit(bounds))
-            if not line: break
             byte_count += len(line)
             raw, metadata = call(decode_frame, line, bounds, finite=True, retained=stream.buffered_bytes)
             del line
@@ -141,7 +219,7 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
                     payload.close()
             del raw, metadata
             if on_retained is not None:
-                on_retained(index_bytes[0] + stream.buffered_bytes
+                on_retained(index_bytes[0] + line_bytes[0] + stream.buffered_bytes
                             + (len(broadcast[2]) + 512 if broadcast is not None else 0))
             yield record, frames, expected
             frames += 1
@@ -150,7 +228,7 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
                 or stop_at is None and (byte_count != size or spec.routing == 'broadcast' and frames % len(targets))):
             _fail('manifest did not complete its exact original range')
     finally:
-        stream.close()
+        original_lines.close()
         if on_retained is not None:
             on_retained(0)
 
@@ -178,6 +256,74 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
             _fail('selection exceeds its original manifest frame count')
     return _scan_finite_ranges(spec=spec, producer_partition=producer_partition, manifest_ref=manifest_ref,
         total_frames=total_frames, ranges=ranges, store=store, bounds=bounds, frame_call=frame_call)
+
+
+def verify_finite_spool_prefix(previous, current, *, store, bounds, frame_call=None):
+    """Prove that append-only finite saving preserves original frame bytes.
+
+    Reuse the original subtree comparison. Only an extended boundary leaf is
+    read twice; immutable complete subtrees remain authenticated by identity.
+    The literal frame comparison also preserves original targets and IDs.
+    """
+    from ..storage.segment_prefix import verify_segment_prefix
+    def boundary(old, old_rows, new, new_rows):
+        retained, row = [0, 0], [0]
+        def admit(index, size):
+            retained[index] = size
+            amount = sum(retained) + row[0]
+            if frame_call is None:
+                admit_workspace(amount, bounds)
+            else:
+                frame_call(admit_workspace, amount, bounds)
+        verified = _VerifiedReads(store, finish_leaf=True)
+        streams = [frame_stream(verified.read(ref, max_bytes=max(1, ref.size_bytes),
+            chunk_bytes=read_chunk_bytes(bounds)), bounds,
+            check_workspace=lambda size, index=index: admit(index, size)) for index, ref in enumerate((old, new))]
+        try:
+            for _ in range(old_rows):
+                left = streams[0].readline(line_limit(bounds))
+                row[0] = len(left)
+                right = streams[1].readline(line_limit(bounds))
+                if not left or left != right:
+                    _fail('finite continuation changed already confirmed original frames')
+                del left, right
+                row[0] = 0
+            if streams[0].readline(line_limit(bounds)):
+                _fail('finite prefix has more frames than its original descriptor')
+        finally:
+            for stream in streams:
+                stream.close()
+    verify_segment_prefix(store, ArtifactRef(**previous['ref']), ArtifactRef(**current['ref']), bounds,
+        previous_rows=previous['count'], previous_bytes=previous['bytes'],
+        current_rows=current['count'], current_bytes=current['bytes'], compare_boundary=boundary)
+
+
+def verify_finite_append(previous, current, *, previous_counts, spec, producer_partition,
+                         store, bounds, frame_call=None):
+    """Verify new original frames after an authenticated immutable prefix.
+
+    The caller supplies the preceding confirmed head's exact target counts.
+    Old subtrees are compared by identity; only new leaves and an extended
+    boundary leaf are read. This operation creates no receipt or authority.
+    """
+    targets = exchange_stream_targets(spec, producer_partition)
+    if (set(previous_counts) != set(targets)
+            or any(type(count) is not int or count < 0 for count in previous_counts.values())
+            or sum(previous_counts.values()) != previous['count']):
+        _fail('finite continuation lost its confirmed per-target counts')
+    verify_finite_spool_prefix(previous, current, store=store, bounds=bounds, frame_call=frame_call)
+    counts = dict(previous_counts)
+    records = _finite_records(spec=spec, producer_partition=producer_partition,
+        manifest_ref=ArtifactRef(**current['ref']), total_frames=current['count'],
+        store=store, bounds=bounds, frame_call=frame_call,
+        start_at=previous['count'], prefix_bytes=previous['bytes'])
+    try:
+        for record, _, target in records:
+            counts[target] += 1
+            del record
+    finally:
+        records.close()
+    return counts
 
 
 def _scan_finite_ranges(*, spec, producer_partition, manifest_ref, total_frames, ranges, store, bounds,

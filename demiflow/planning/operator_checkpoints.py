@@ -18,7 +18,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     )
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
-    from .dataflow_place import solve_residency
+    from .dataflow_place import (solve_residency, _share_exchange_storage,
+                                _kernel_spill_reservation, _source_widths)
     from .dataflow_compositions import physical_instance_overhead
     failure = None
     for rows in (16, 8, 4, 2, 1):
@@ -58,12 +59,31 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_reservation=PublicationReservation(floor_graph, proposed, bounds,
                     operator_workspace_bytes=operation), source_domains=source_domains, source_snapshots=sources)
+            selected_exchanges = exchanges
+            if any(edge.mode == 'finite_sealed' for edge in exchanges):
+                from demiflow.execution.compiler_support.capabilities import (checkpoint_business_minimum,
+                                                                              minimum_record_storage)
+                ordinary = (bounds.max_spill_bytes - storage - checkpoint_business_minimum(bounds=bounds)
+                    - _kernel_spill_reservation(proposed, residency.simultaneous_groups,
+                        source_widths=_source_widths(proposed, sources)))
+                if ordinary <= 0:
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Finite work cannot retain original checkpoint material')
+                selected_exchanges = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
+                minimum = minimum_record_storage(bounds=bounds)
+                if any(edge.mode != 'memory_incremental' and edge.storage_bytes < min(original.storage_bytes, minimum)
+                       for original, edge in zip(exchanges, selected_exchanges)):
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Finite work lacks its original minimum material extent')
+                residency = solve_residency(tuple(charged), selected_exchanges, hosts=hosts, bounds=bounds,
+                    max_active_workers=policy.max_active_workers,
+                    max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
+                    publication_reservation=PublicationReservation(floor_graph, proposed, bounds,
+                        operator_workspace_bytes=operation), source_domains=source_domains, source_snapshots=sources)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             failure = error
             continue
-        return proposed, residency, limits, operation, storage
+        return proposed, selected_exchanges, residency, limits, operation, storage
     if failure is not None:
         raise failure
     raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent checkpoints lack complete original local owner proofs')

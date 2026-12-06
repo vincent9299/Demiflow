@@ -69,6 +69,9 @@ def install(executor, reference, *, work):
             demands[occurrence] = demand
         if 'kernel' in head['state_refs']:
             states[occurrence] = ArtifactRef(**head['state_refs']['kernel'])
+        from ..contracts.operator_routes import operator_finite_outputs
+        for key in operator_finite_outputs(executor._physical, executor._graph, occurrence):
+            states[key] = ArtifactRef(**head['state_refs'][key])
         if head['source_cursor'] is not None:
             raw = thaw_json(head['source_cursor'])
             raw['lease_ref'] = None if raw['lease_ref'] is None else ArtifactRef(**raw['lease_ref'])
@@ -178,7 +181,7 @@ def restore_runtime(owner, runner):
                     action_id=owner.assignment.action_id, partition=target, bounds=owner.bounds,
                     producer_partition=runner.partition)
                 through, _ = confirmed_output_prefix(owner.restore['heads'][occurrence], runtime, stream, bounds=owner.bounds)
-                if through:
+                if through and spec.mode != 'finite_sealed':
                     runner._transport_tails[(edge.edge_id, target)] = through - 1
                     prefix['outputs'].append(dict(stream=dict(kind='edge', edge_id=edge.edge_id,
                         producer_partition=runner.partition, target_partition=target,
@@ -309,6 +312,8 @@ class OperatorWorkReplay:
         # Original transport resumes after this local replay has really
         # consumed (or restored pending membership for) the selected prefix.
         for (edge_id, _), fact in restore.get('upstream', {}).items():
+            if self.runner._exchange[edge_id].mode == 'finite_sealed':
+                continue  # The original fixed seal adopts its own ports and EOI.
             self.runner._memory_frontiers.setdefault(edge_id, {})[fact['producer_partition']] = fact['through'] - 1
             if fact['finished']:
                 self.runner._edge_eoi(edge_id, fact['producer_partition'])

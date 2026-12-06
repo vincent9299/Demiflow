@@ -56,6 +56,8 @@ def operator_phase_inputs(*, ledger, workspace):
     ready, eof = set(), set()
     edges = {edge.edge_id: edge for edge in ledger.graph.edges}
     for spec in ledger.physical.exchanges:
+        if spec.mode == 'finite_sealed':
+            continue  # The original phase selector already requires the complete finite seal.
         edge = edges[spec.edge_id]
         for target in spec.consumer_partitions:
             for producer_partition in operator_route_producers(spec, target):

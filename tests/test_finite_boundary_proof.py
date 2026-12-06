@@ -106,6 +106,69 @@ def test_finite_global_positions_are_not_target_row_counts(tmp_path):
                 selections={'c':[[0,4]],'d':[[0,4]]},store=store,bounds=bounds)
 
 
+def test_finite_append_checks_only_new_bodies_with_original_global_routing(tmp_path):
+    from demiflow.execution.exchange.finite_boundary import verify_finite_append
+    from demiflow.execution.storage.segments import block_totals
+    with store_fixture(tmp_path) as (_, store, _):
+        items, _ = finite_fixture(store)
+        bounds = items[0]
+        spec = replace(items[3].exchanges[0], routing='rebalance', consumer_partitions=('c', 'd'))
+        forest = SegmentForest(store, bounds)
+        prefix = set()
+        for index in range(16):
+            raw = encode_frame(make_record({'value': index}, sequence=index), bounds, target=('c', 'd')[index % 2])
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=FINITE_RECORDS_MEDIA)
+            forest.append(ref, rows=1)
+            if index < 6:
+                prefix.add(ref.key)
+            if index == 5:
+                root = forest.seal()
+                previous = dict(ref=asdict(root), count=6, bytes=block_totals(store, root, bounds)[1])
+                verify_finite_manifest(spec=spec, producer_partition='p', manifest_ref=root, total_frames=6,
+                    selections={'c': [], 'd': []}, store=store, bounds=bounds)
+        root = forest.seal()
+        current = dict(ref=asdict(root), count=16, bytes=block_totals(store, root, bounds)[1])
+        read = []
+        class ConfirmedPrefix:
+            def __getattr__(self, name): return getattr(store, name)
+            def read(self, ref, **kwargs):
+                assert ref.key not in prefix, 'Rescanned an already confirmed immutable body'
+                if ref.media_type == FINITE_RECORDS_MEDIA:
+                    read.append(ref.key)
+                yield from store.read(ref, **kwargs)
+        assert verify_finite_append(previous, current, previous_counts={'c': 3, 'd': 3}, spec=spec,
+            producer_partition='p', store=ConfirmedPrefix(), bounds=bounds) == {'c': 8, 'd': 8}
+        assert len(read) == len(set(read)) == 10
+
+
+def test_finite_full_validation_checks_each_indexed_leaf_count(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        items, _ = finite_fixture(store)
+        bounds, spec = items[0], items[3].exchanges[0]
+        forest = SegmentForest(store, bounds)
+        for index, declared in enumerate((2, 0)):
+            raw = encode_frame(make_record({'value': index}, sequence=index), bounds, target='c')
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=FINITE_RECORDS_MEDIA)
+            forest.append(ref, rows=declared)
+        with pytest.raises(DataflowError, match='indexed frame count'):
+            verify_finite_manifest(spec=spec, producer_partition='p', manifest_ref=forest.seal(),
+                total_frames=2, selections={'c': []}, store=store, bounds=bounds)
+
+
+def test_finite_descriptor_size_is_rejected_before_physical_read(tmp_path):
+    from demiflow.execution.checkpoint.operator_finite import read_finite_spool
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    from demiflow.execution.exchange.finite_boundary import FINITE_SPOOL_DOCUMENT_BYTES
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = ArtifactRef(digest='f' * 64, store_id=store.store_id, key='oversized',
+            media_type='application/json', size_bytes=FINITE_SPOOL_DOCUMENT_BYTES + 1)
+        class Unread:
+            def read(self, *args, **kwargs):
+                raise AssertionError('Oversized descriptor reached storage')
+        with pytest.raises(DataflowError, match='stored document exceeds'):
+            read_finite_spool(ref, store=Unread(), bounds=store._bounds)
+
+
 def test_finite_gap_cannot_hide_missing_frames_or_change_manifest(tmp_path):
     with store_fixture(tmp_path) as (_,store,_):
         items,completed=finite_fixture(store)

@@ -57,6 +57,12 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 total += (2 * record_tail_storage_bound(bounds=bounds)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                     + bounds.max_control_bytes + extent)
+            for exchange in exchanges:
+                if (exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
+                        and edge.producer == node.occurrence_id for edge in graph.edges)):
+                    total += (2 * record_tail_storage_bound(bounds=bounds)
+                        + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
+                        + bounds.max_control_bytes + extent)
             # Each original partition may own a candidate concurrently.
             total += (partitions[node.occurrence_id] - 1) * (total - before)
         publication = publication_storage_bound(graph, stages, bounds=bounds)

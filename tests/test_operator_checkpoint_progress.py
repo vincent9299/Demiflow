@@ -146,3 +146,19 @@ def test_progress_bound_is_a_full_grammar_and_malformed_restore_cannot_grow_it()
     with pytest.raises(DataflowError, match='Restored ranges'):
         progress(max_ranges=1, initial=[dict(stream=original, input_port='input',
             represented=[[0, 1], [2, 3]], completed=[[0, 1], [2, 3]], pending=[])])
+
+
+def test_borrowed_finite_progress_keeps_a_large_prefix_without_per_row_tokens():
+    facts = progress(max_ranges=1, max_pending=0)
+    original = stream()
+    facts.absorb_finite(original, 'input', 2**62)
+    saved, = facts.capture(())
+    assert saved['represented'] == saved['completed'] == ((0, 2**62),) and not saved['pending']
+    restored = progress(max_ranges=1, max_pending=0, initial=(saved,))
+    restored.absorb_finite(original, 'input', 2**62)
+    assert restored.capture(()) == (saved,)
+    with pytest.raises(DataflowError, match='already represented'):
+        restored.absorb_finite(original, 'input', 2**62 - 1)
+    with pytest.raises(DataflowError, match='already absorbed'):
+        restored.begin(original, 'input', 0)
+    assert restored.capture(()) == (saved,)

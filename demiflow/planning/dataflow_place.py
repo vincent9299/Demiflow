@@ -1044,6 +1044,11 @@ def completion_peak_bytes(graph, physical):
                 chunk_stages=chunk_stages, source_widths=source_widths)
             stage_slots[stage.stage_id] = sorted(values, reverse=True)[:count]
         slots.extend(stage_slots[stage.stage_id])
+    if physical.operator_checkpoint is not None:
+        # Independently running ready works can reserve completion before a
+        # finite predecessor finishes. There is no cut round retiring the
+        # entire predecessor phase first; retain every possible live hold.
+        return sum(sorted(slots, reverse=True)[:physical.policy.max_active_workers])
     # 03 retires every original phase completion hold before dispatching its
     # finite successors. 07 may pack independent ready cohorts together, so
     # they must still be summed. A chain cover of the dependency DAG gives a
@@ -2384,14 +2389,16 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     try:
         whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
     except DataflowError as error:
-        if not (_operator_checkpoints and finite_candidate and error.code == 'UNSUPPORTED_CAPABILITY'):
+        if not (_operator_checkpoints and finite_candidate and error.code in
+                ('UNSUPPORTED_CAPABILITY', 'RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED')):
             raise
         refusal = error
     if finite_candidate:
         try:
             memory = _compile_whole_physical(graph, snapshots, splits, **arguments, _finite_memory=True)
         except DataflowError as error:
-            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+            if (error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED')
+                    and not (_operator_checkpoints and error.code == 'UNSUPPORTED_CAPABILITY')):
                 raise
         else:
             # Compare complete layouts, including their actual checkpoint P.
@@ -2645,7 +2652,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     operator_limits, operator_workspace = None, 0
     if _operator_checkpoints:
         from .operator_checkpoints import admit_operator_checkpoint_windows
-        stages, residency, operator_limits, operator_workspace, checkpoint_bytes = admit_operator_checkpoint_windows(
+        stages, exchanges, residency, operator_limits, operator_workspace, checkpoint_bytes = admit_operator_checkpoint_windows(
             declared_graph, graph, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
             sources=snapshots, splits=splits, constants_ref=constants_ref, source_domains=source_domains)
     else:

@@ -364,7 +364,8 @@ def prepare_phase_work(execution, work, *, lease):
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
     hold = execution._control_residency.acquire(size, lane='operation')
     if hold is None:
-        raise DataflowError('CAPACITY_PENDING', 'Independent work refresh awaits the original O lane', retryable=True)
+        raise DataflowError('CAPACITY_PENDING', 'Independent work refresh awaits the original O lane',
+            retryable=True, context={'operator_dispatch_capacity_pending': True})
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     try:
         prior = execution._work_restore_refs.get(work.work_id)

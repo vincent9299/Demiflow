@@ -97,7 +97,16 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         from ..contracts.operator_runtime import decode_operator_runtime
                         runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
                             bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
-                        for target in operator_route_targets(spec, work.partition_id):
+                        if spec.mode == 'finite_sealed' and spec.edge_id in runtime['emitted_eoi']:
+                            from .operator_finite import read_finite_spool
+                            from ..contracts.recovery_contract import identity
+                            from ..contracts.dataflow import ProducerCompletion
+                            saved = read_finite_spool(ArtifactRef(**head['state_refs'][identity(
+                                ['finite-spool', spec.channel_id])]), store=store, bounds=ledger.bounds, workspace=workspace)
+                            routes.append(dict(channel_id=spec.channel_id, finite=ProducerCompletion(
+                                partition_id=work.partition_id, generation=spec.route_epoch, status='succeeded',
+                                manifest_ref=ArtifactRef(**saved['ref']), last_sequence=saved['count'] - 1)))
+                        for target in (() if spec.mode == 'finite_sealed' else operator_route_targets(spec, work.partition_id)):
                             stream = input_stream(physical, edge, spec, run_id=action.context.ref.run_id,
                                 action_id=action.action_id, partition=target,
                                 producer_partition=work.partition_id, bounds=ledger.bounds)
@@ -107,6 +116,8 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                         del runtime
                 if edge.consumer not in own_occurrences:
                     continue
+                if spec is not None and spec.mode == 'finite_sealed':
+                    continue  # Borrow the original fixed sealed port; never replay it as incremental input.
                 producers = by_occurrence.get(edge.producer)
                 if not producers:
                     raise DataflowError('FENCED', 'Independent restore omitted an original input producer')

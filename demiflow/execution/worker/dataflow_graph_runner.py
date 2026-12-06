@@ -1299,7 +1299,13 @@ class WorkerGraphRunner:
         for spec in self.e._output_specs:
             ref = self.e._restored_states.get(identity(['finite-spool', spec.channel_id]))
             if ref is not None:
-                value = json.loads(b''.join(self.services.store.read(ref, max_bytes=self.bounds.max_control_bytes)))
+                from ..exchange.finite_boundary import decode_finite_spool, FINITE_SPOOL_DOCUMENT_BYTES
+                from ..contracts.record_codec import decode_metadata
+                raw = self._frame_call(read_document, ref, self.services.store, self.bounds,
+                    _maximum=min(self.bounds.max_control_bytes, FINITE_SPOOL_DOCUMENT_BYTES))
+                decoder = decode_finite_spool if self.e._physical.operator_checkpoint is not None else decode_metadata
+                value = self._frame_call(decoder, raw, bounds=self.bounds)
+                del raw
                 data = ArtifactRef(**value['ref'])
                 from demiflow.execution.storage.segments import block_totals
                 rows, size = block_totals(self.services.store, data, self.bounds)
@@ -5405,6 +5411,22 @@ class WorkerGraphRunner:
         return stream
 
     def _seal_finite_producer(self, spec):
+        units = getattr(self, '_operator_units', None)
+        if units is None:
+            return self._seal_finite_producer_body(spec)
+        edge = next(edge for edge in self.e._graph.edges if edge.edge_id == spec.edge_id)
+        unit = units[edge.producer]
+        with unit.slot.mutation():
+            unit.begin_activity(spec)
+        failed = True
+        try:
+            self._seal_finite_producer_body(spec)
+            failed = False
+        finally:
+            with unit.slot.mutation():
+                unit.finish_activity(spec, completed=not failed)
+
+    def _seal_finite_producer_body(self, spec):
         stream = self._finite_buffer(spec)
         from demiflow.execution.contracts.dataflow import ProducerCompletion
         from demiflow.execution.exchange.segments import seal_finite_blocks
@@ -5439,6 +5461,34 @@ class WorkerGraphRunner:
             # All members are authenticated before mutating the kernel port.
             entries = validate_finite_members(self.e._finite_services, ref, spec, target=self.partition,
                                              frame_call=self._finite_frame_call)
+            unit = (getattr(self, '_operator_units', None) or {}).get(edge.consumer)
+            if unit is not None:
+                from ..contracts.operator_routes import input_stream
+                with unit.slot.lock if unit.slot.final else unit.slot.mutation():
+                    self.e._channels.set_seal(spec.channel_id, ref)
+                    for entry in entries:
+                        stream = input_stream(self.e._physical, edge, spec,
+                            run_id=self.e.assignment.run_id, action_id=self.e.assignment.action_id,
+                            partition=self.partition, producer_partition=entry['producer'], bounds=self.bounds)
+                        if (spec.edge_id, entry['producer']) not in self._finished_inputs:
+                            if edge.consumer in self._finished:
+                                raise DataflowError('FENCED', 'Finished finite owner lost its absorbed original input')
+                            following = (self._next_metric(edge.consumer, 'rows_input', entry['rows'])
+                                         if self._track_input_progress else None)
+                            kernel.adopt_finite_reference(edge.input_port, entry)
+                            if self._track_input_progress:
+                                self._metrics[edge.consumer]['rows_input'] = following
+                            self._dirty_metrics.add(edge.consumer)
+                        if unit.slot.final:
+                            represented = next((item['represented'] for item in unit.capture_inputs()
+                                if item['stream'] == stream and item['input_port'] == edge.input_port), ())
+                            expected = () if not entry['rows'] else ((0, entry['rows']),)
+                            if represented != expected:
+                                raise DataflowError('FENCED', 'Final finite owner changed its original input membership')
+                        else:
+                            unit.inputs.absorb_finite(stream, edge.input_port, entry['rows'])
+                        self._edge_eoi(spec.edge_id, entry['producer'])
+                return
             self.e._finite_services.check_stop()
             track = self._track_input_progress and edge.consumer not in self._finished
             if track:

@@ -27,8 +27,8 @@ class OperatorTerminalCapture:
 
 
 @dataclass(frozen=True)
-class TerminalSaveServices:
-    """Immutable original ports needed by the existing terminal forest writer.
+class OperatorSaveServices:
+    """Immutable original ports needed by the existing forest writers.
 
     The store is already candidate-scoped. No live runner, kernel or business
     callback crosses into the Saver through this view.
@@ -40,10 +40,10 @@ class TerminalSaveServices:
     deadline: float
 
     def check_stop(self):
-        """Keep physical terminal saving inside the original absolute deadline."""
+        """Keep physical saving inside the original absolute deadline."""
         import time
         if time.monotonic() >= self.deadline:
-            raise DataflowError('DEADLINE_EXCEEDED', 'Operator terminal save exceeded its original deadline')
+            raise DataflowError('DEADLINE_EXCEEDED', 'Operator forest save exceeded its original deadline')
 
 
 def capture_operator_terminal(runner, occurrence):

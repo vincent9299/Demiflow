@@ -78,17 +78,22 @@ def structural_finite_state(spec):
 
 
 def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
-                                 record_bytes, record_memory_bytes, input_rows):
+                                 record_bytes, record_memory_bytes, input_rows, borrowed_ports=None):
     """Bound the original finite spool image using a proved complete row count.
 
     Every row may coexist with its own spill descriptor; accounting both is
     conservative for the original inline/spilled mixture. This proof admits
-    incremental input ports only, not borrowed finite seals or hidden state.
+    incremental inputs and the original bounded borrowed finite descriptors.
     """
     from ..contracts.dataflow import ArtifactRef
     from .operator import _fixed_batch_image_template, IMAGE_MEDIA_TYPE
+    borrowed_ports = {} if borrowed_ports is None else borrowed_ports
     if (not structural_finite_state(spec) or type(input_rows) is not int
             or not 0 <= input_rows <= bounds.max_pending_events):
+        return None
+    if (set(borrowed_ports) - {port.name for port in spec.inputs}
+            or any(type(count) is not int or not 0 < count <= bounds.max_partitions
+                   for count in borrowed_ports.values())):
         return None
     maximum = 2**63 - 1
     image = _fixed_batch_image_template()
@@ -100,6 +105,12 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         key='\U0010ffff' * 1024, media_type=IMAGE_MEDIA_TYPE)
     image['ports'] = {port.name: dict(refs=[reference] * input_rows, pending=[],
         eoi=False, count=maximum, bytes=maximum) for port in spec.inputs}
+    for port, count in borrowed_ports.items():
+        from ..worker.finite_input import _SCHEMA
+        image['ports'][port] = dict(refs=[], pending=[], eoi=False, count=maximum, bytes=maximum,
+            borrowed=[dict(position=maximum, input=dict(schema=_SCHEMA, seal_ref=reference,
+                manifest_ref=reference, edge_id='e' * 256, producer='p' * 256, target='t' * 256,
+                rows=maximum, bytes=maximum, total_rows=maximum, total_bytes=maximum))] * count)
     try:
         encoded = len(state_codec.dumps(image, max_bytes=bounds.max_state_bytes))
         encoded += input_rows * (record_bytes + 16)

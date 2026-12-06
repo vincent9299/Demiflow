@@ -176,12 +176,19 @@ class OperatorCheckpointWork:
         # One local delivery per edge, independently of the byte-bounded output
         # saving window. The original unit proof reserves exactly these slots.
         runner.bind_operator_units(self.units, rows_per_edge=1)
+        for spec in self.executor._output_specs:
+            if spec.mode == 'finite_sealed':
+                runner._finite_buffer(spec)  # Create empty owners on the business path, before capture.
         for occurrence, unit in self.units.items():
             template, limits = self.templates[occurrence], self.templates[occurrence]['limits']
             source = (self.executor._readers[self.splits[occurrence][0].split_id]
                       if template['state_adapter'] == 'source' else None)
             terminal = (partial(capture_operator_terminal, runner, occurrence)
                         if template['state_adapter'] == 'terminal' else None)
+            from ..contracts.operator_routes import operator_finite_outputs
+            from .operator_finite import capture_operator_finite
+            finite = (partial(capture_operator_finite, runner, occurrence) if operator_finite_outputs(
+                self.executor._physical, self.executor._graph, occurrence) else None)
             self.snapshots[occurrence] = OperatorSnapshot(unit, store=self.store, workspace=self.workspace,
                 runtime=partial(runner.capture_operator_runtime, occurrence),
                 metadata_bytes=limits['snapshot_metadata_bytes'], image_bytes=limits['image_bytes'],
@@ -190,7 +197,7 @@ class OperatorCheckpointWork:
                 previous=() if self.restore is None or occurrence not in self.restore['heads']
                     else self.restore['heads'][occurrence]['outputs'],
                 captured=self.channel.captured,
-                completion=partial(self._completion, occurrence), demand=self._demand)
+                completion=partial(self._completion, occurrence), demand=self._demand, finite=finite)
             self.controller.add(unit.slot)
         self.ready = True
         self.executor._wake_checkpoint()

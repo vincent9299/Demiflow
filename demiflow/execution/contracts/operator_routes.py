@@ -7,10 +7,18 @@ def require_operator_incremental(spec):
     """Require an original whole-work route with explicit per-stream positions."""
     valid = (len(spec.producer_partitions) == len(spec.consumer_partitions) if spec.routing == 'forward'
               else spec.routing in ('hash', 'rebalance', 'broadcast', 'target'))
-    if (spec.mode not in ('memory_incremental', 'durable_incremental') or not valid
+    if (spec.mode not in ('memory_incremental', 'durable_incremental', 'finite_sealed') or not valid
             or spec.chunk_domain_id is not None or not spec.producer_partitions
             or not spec.consumer_partitions):
-        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent route requires its original incremental whole-work adapter')
+        raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent route requires its original whole-work adapter')
+
+
+def operator_finite_outputs(physical, graph, occurrence):
+    """Map original finite spool state keys to this producer's sealed edges."""
+    from .recovery_contract import identity
+    outgoing = {edge.edge_id for edge in graph.edges if edge.producer == occurrence}
+    return {identity(['finite-spool', spec.channel_id]): spec for spec in physical.exchanges
+            if spec.mode == 'finite_sealed' and spec.edge_id in outgoing}
 
 
 def operator_route_targets(spec, producer_partition):
@@ -124,6 +132,8 @@ def operator_work_prefix(facts, *, physical, graph, work, bounds):
     result = dict(inputs=[], outputs=[], output_positions=[])
     edges = {edge.edge_id: edge for edge in graph.edges}
     for spec in physical.exchanges:
+        if spec.mode == 'finite_sealed':
+            continue  # Original completion uses material-frame ranges, not dense route ordinals.
         edge = edges[spec.edge_id]
         if edge.producer in facts and edge.consumer in facts:
             continue  # Fused logical edges are not whole-work transport ports.

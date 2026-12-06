@@ -800,13 +800,20 @@ def close_capture_cleanup_roots(runner):
         raise BaseExceptionGroup('Original partial capture roots have not all closed', failures)
 
 
-def capture_finite_outputs(runner, *, capture_limit, captures):
-    """Fix every unsealed original finite output, including its empty prefix."""
+def capture_finite_outputs(runner, *, capture_limit, captures, occurrence=None):
+    """Freeze original finite prefixes, or one independent producer's outputs.
+
+    A local version also keeps already sealed outputs: its final receipt may
+    survive an exit before the original finite completion reaches the Driver.
+    """
     from demiflow.execution.storage.block_capture import capture_record_blocks
     finite = []
     routed = runner.e._channels.routing.values()
     for spec in runner.e._output_specs:
-        if spec.mode != 'finite_sealed' or spec.edge_id in runner._emitted_eoi:
+        if (spec.mode != 'finite_sealed'
+                or occurrence is None and spec.edge_id in runner._emitted_eoi
+                or occurrence is not None and not any(edge.edge_id == spec.edge_id
+                    and edge.producer == occurrence for edge in runner.e._graph.edges)):
             continue
         if spec.channel_id not in runner._finite and routed.get(spec.channel_id, 0):
             raise DataflowError('CORRUPT_ARTIFACT', 'Finite output lost its routed original body')
@@ -815,6 +822,27 @@ def capture_finite_outputs(runner, *, capture_limit, captures):
         captures.append(frozen)
         finite.append((spec, frozen))
     return tuple(finite)
+
+
+def save_finite_outputs(handle, finite, states, *, services):
+    """Save immutable original finite prefixes using their existing descriptor."""
+    from ..storage.block_capture import restore_record_blocks
+    from ..storage.segments import RecordBlocks
+    from ..exchange.segments import seal_finite_blocks
+    from .chunk_snapshot import save_owners
+    for spec, frozen in finite:
+        key = identity(['finite-spool', spec.channel_id])
+        if key in states:
+            continue
+        handle.check_deadline()
+        services.check_stop()
+        handle.frame_call(admit_workspace, 2 * frozen.retained_bytes, services.bounds)
+        with save_owners(handle) as owner:
+            blocks = owner.own(2, restore_record_blocks(frozen, services=services,
+                frame_call=handle.frame_call, blocks_type=RecordBlocks))
+            ref, count = seal_finite_blocks(blocks)
+            raw = document(dict(ref=artifact_reference_fields(ref), count=count, bytes=frozen.size))
+            states[key] = _put(services.store, raw, 'application/json')
 
 
 def capture_snapshot(runner, command, *, deadline):
@@ -1175,17 +1203,7 @@ def persist_snapshot(handle):
         states = snapshot_kernel_images(handle.images, store=store, bounds=bounds,
                                         partition_id=handle.work.partition_id)
         handle.saved['states'] = states
-    for spec, frozen in handle.finite_blocks:
-        if identity(['finite-spool', spec.channel_id]) in states:
-            continue
-        handle.check_deadline()
-        handle.frame_call(admit_workspace, 2 * frozen.retained_bytes, bounds)
-        with save_owners(handle) as owner:
-            blocks = owner.own(2, restore_record_blocks(frozen, services=services,
-                frame_call=handle.frame_call, blocks_type=RecordBlocks))
-            ref, count = seal_finite_blocks(blocks)
-            raw = document(dict(ref=artifact_reference_fields(ref), count=count, bytes=frozen.size))
-            states[identity(['finite-spool', spec.channel_id])] = _put(store, raw, 'application/json')
+    save_finite_outputs(handle, handle.finite_blocks, states, services=services)
     sources = handle.saved.get('sources')
     if sources is None:
         from .chunk_snapshot import source_material_limit

@@ -4,7 +4,7 @@ The compiler consumes these values before placement. This module opens no
 source, constructs no business callback and grants no resource. Unsupported
 adapters return no proof, preserving the distinction from an empty state.
 """
-from ..contracts.dataflow import PartitionWork
+from ..contracts.dataflow import ArtifactRef, PartitionWork
 from ..contracts.dataflow_codec import encode_wire
 from ..contracts.dataflow_errors import DataflowError
 from .operator_budget import operator_unit_memory, terminal_snapshot_memory
@@ -52,6 +52,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 raise
             return None
         edge = next(edge for edge in graph.edges if edge.edge_id == exchange.edge_id)
+        if exchange.mode == 'finite_sealed':
+            from ..kernels.operator_image_budget import structural_finite_state
+            if (not structural_finite_state(nodes[edge.consumer].kernel)
+                    or not any(port.name == edge.input_port and port.requirement == 'finite_complete'
+                               for port in nodes[edge.consumer].kernel.inputs)):
+                return None  # Scalar finite readers require their original cursor adapter.
         if by_occurrence[edge.producer].stage_id != by_occurrence[edge.consumer].stage_id:
             # Limits are shared by the occurrence's work instances. Count
             # the largest actual incoming membership, never a sampled flow.
@@ -75,11 +81,17 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     wire_sizes = {}
     for stage in stages:
         sizes = []
+        from ..contracts.record_codec import SEAL_MEDIA_TYPE
+        finite_inputs = sum(exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
+            and edge.consumer in stage.occurrences and edge.producer not in stage.occurrences
+            for edge in graph.edges) for exchange in exchanges)
+        references = tuple(ArtifactRef(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
+            key='\U0010ffff' * 1024, media_type=SEAL_MEDIA_TYPE) for _ in range(finite_inputs))
         for index, partition in enumerate(stage.partitions):
             work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, partition,
                 tuple(split.split_id for occ in stage.occurrences
                       for offset, split in enumerate(split_map.get(occ, ()))
-                      if offset % len(stage.partitions) == index), ())
+                      if offset % len(stage.partitions) == index), references)
             sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
         wire_sizes[stage.stage_id] = max(sizes)
     from ..kernels.operator_image_budget import (operator_scalar_layout, structural_finite_state,
@@ -142,6 +154,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 and edge.consumer not in stage.occurrences for edge in graph.edges))
         segments = output_segments * outgoing
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
+        finite_outputs = sum(exchange.mode == 'finite_sealed' and exchange.edge_id in
+            {edge.edge_id for edge in graph.edges if edge.producer == occurrence} for exchange in exchanges)
         if node.kind == 'source':
             snapshot = source_map[occurrence]
             for split in split_map[occurrence]:
@@ -161,11 +175,22 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 partition_id=max(stage.partitions, key=len), bounds=bounds,
                 record_bytes=frame, record_memory_bytes=body + codec)
             memory = (finite_operator_image_memory(node.kernel, **arguments,
-                input_rows=finite_counts[occurrence]) if structural_finite_state(node.kernel)
+                input_rows=0 if all(any(exchange.mode == 'finite_sealed' and exchange.edge_id == edge.edge_id
+                    for exchange in exchanges) for edge in graph.edges if edge.consumer == occurrence)
+                    else finite_counts[occurrence],
+                borrowed_ports={edge.input_port: len(exchange.producer_partitions)
+                    for edge in graph.edges if edge.consumer == occurrence for exchange in exchanges
+                    if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}) if structural_finite_state(node.kernel)
                 else operator_image_memory(node.kernel, **arguments))
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs
+        if finite_outputs:
+            # Each original unpartitioned producer forest is captured once.
+            # Reuse the conservative terminal forest bound; its extra manifest
+            # room also covers the smaller existing finite-spool descriptor.
+            state_capture += finite_outputs * terminal.capture_bytes
+            state_save = max(state_save, terminal.save_bytes)
         try:
             demand = demands[stage.stage_id]
             if demand is not None:
@@ -182,7 +207,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
-                state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]))
+                state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]),
+                extra_state_refs=finite_outputs)
             if demand is not None:
                 result[occurrence]['control_bytes'] += demand.decoded_resident_bytes
                 if restore_proof:

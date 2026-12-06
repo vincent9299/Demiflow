@@ -106,17 +106,19 @@ class OperatorCheckpointControl:
             return
         specification = self.ledger.physical.operator_checkpoint
         occurrence = candidate['unit']['occurrence_id']
-        value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,
-            unit_spec=None if specification is None else specification['units'][occurrence],
-            node=self.ledger.nodes[occurrence], workspace=workspace,
-            graph=self.ledger.graph, physical=self.ledger.physical, authorize_demand=self.authorize_demand)
+        previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
+        with workspace.holding(previous):
+            value = validate_saved_operator_manifest(reference, store=self.store, bounds=self.bounds,
+                unit_spec=None if specification is None else specification['units'][occurrence],
+                node=self.ledger.nodes[occurrence], workspace=workspace,
+                graph=self.ledger.graph, physical=self.ledger.physical,
+                authorize_demand=self.authorize_demand, previous=previous)
         if value['candidate'] != candidate:
             raise DataflowError('FENCED', 'Saved operator material changed its original candidate')
         if ('demand' in value['state_refs'] or value['completion'] is not None
                 and value['completion']['reason'] == 'demand_satisfied') and self.authorize_demand is None:
             raise DataflowError('FENCED', 'Live demand confirmation lacks its original driver authority')
         with workspace.holding(value):
-            previous = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
             with workspace.holding(previous):
                 validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds,
                     workspace=workspace)

@@ -1062,7 +1062,7 @@ class DataflowExecution:
 
     def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None, lease=None):
         if self._operator_checkpoint is not None:
-            if self._durable_residency is not None:
+            if self._durable_residency is not None or work.input_refs:
                 from .operator_execution import prepare_phase_work
                 return prepare_phase_work(self, work, lease=lease)
             return self._work_restore_refs.get(work.work_id)
@@ -1150,7 +1150,13 @@ class DataflowExecution:
             # No work epoch or send exists yet. Leave the same queue member
             # pending so existing completions, cuts and stop controls can run.
             return False
-        restore_ref = self._prepare_work_restore(work, stage, lease=lease)
+        try:
+            restore_ref = self._prepare_work_restore(work, stage, lease=lease)
+        except DataflowError as error:
+            if (error.code == 'CAPACITY_PENDING' and error.retryable
+                    and error.context.get('operator_dispatch_capacity_pending')):
+                return False  # Same ready work; no work epoch or restore selection exists yet.
+            raise
         if restore_ref is not None and self._operator_checkpoint is None:
             from .restore_index import validate_work
             validate_work(self, endpoint, work, restore_ref)
@@ -2140,7 +2146,10 @@ class DataflowExecution:
         if self._control_residency is not None:
             self._control_residency.reserve_retained((work, refs), copies=3)
         if self._operator_checkpoint is not None:
-            if refs:
+            finite = {self._exchange.finite_seals[spec.channel_id] for spec in self._physical.exchanges
+                if spec.mode == 'finite_sealed' and partition in spec.consumer_partitions
+                and spec.channel_id in self._exchange.finite_seals}
+            if any(ref not in finite for ref in refs):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent work requires its original remote input adapter')
             return replace(work, input_refs=refs)
         return self._checkpoint.validate_whole_work_inputs(replace(work, input_refs=refs))

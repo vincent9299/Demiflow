@@ -162,3 +162,30 @@ class OperatorInputProgress:
             result.append(dict(stream=stream, input_port=port, represented=represented,
                                completed=completed, pending=waiting))
         return decode_operator_inputs(result, unit=self.unit, bounds=self.bounds)
+
+    def absorb_finite(self, stream, input_port, count):
+        """Record a whole original borrowed port already installed in state.
+
+        A finite owner retains the authenticated immutable input in its image;
+        its algorithm need not have emitted all outputs yet. No row enumeration
+        or remote acknowledgement is needed. The caller owns the local lock.
+        """
+        if not self.safe:
+            raise DataflowError('FENCED', 'Finite absorption requires its original safe input boundary')
+        if type(count) is not int or not 0 <= count < 2**63:
+            raise DataflowError('INVALID_CONTRACT', 'Finite absorption requires its exact input row count')
+        key = operator_stream_id(stream)
+        previous = self._streams.get(key)
+        ranges = () if not count else ((0, count),)
+        if previous is not None:
+            if previous != (stream, input_port, ranges):
+                raise DataflowError('FENCED', 'Finite absorption changed its already represented original port')
+            return
+        if not count:
+            return
+        if len(self._streams) >= self.max_streams or self._ranges >= self.max_ranges:
+            raise DataflowError('BUDGET_EXCEEDED', 'Finite input exceeds this original progress window')
+        value, = decode_operator_inputs([dict(stream=thaw_json(stream), input_port=input_port,
+            represented=ranges, completed=ranges, pending=())], unit=self.unit, bounds=self.bounds)
+        self._streams[key] = value['stream'], input_port, value['represented']
+        self._ranges += 1
