@@ -141,7 +141,8 @@ def test_pending_rpc_and_unread_reply_prevent_release_and_late_rpc_cannot_reopen
         store.release_closure(ref, owner=owner)
         command = ArtifactCommand(identity(['queued-cleanup']), 'inspect', ref, 'original-pin', 0)
         event = client._event('artifact', command.operation_id,
-            {name: value for name, value in asdict(command).items() if name != 'kernel_scope'})
+            {name: value for name, value in asdict(command).items()
+             if name not in ('kernel_scope', 'operator_candidate_id')})
         original = service.dispatch
         running = Event()
         complete = Event()
@@ -302,7 +303,8 @@ def test_submit_cannot_admit_old_rpc_concurrently_with_revoking_work(tmp_path, m
         store.release_closure(ref, owner=owner)
         command = ArtifactCommand(identity(['late-racing-inspect']), 'inspect', ref, 'first-pin', 0)
         event = client._event('artifact', command.operation_id,
-            {name: value for name, value in asdict(command).items() if name != 'kernel_scope'})
+            {name: value for name, value in asdict(command).items()
+             if name not in ('kernel_scope', 'operator_candidate_id')})
         releasing, allow_release, submit_at_lock, authorized = (Event() for _ in range(4))
         original_release = service._journal.release_work_binding
         original_auth = service._authorize_worker_rpc
@@ -362,9 +364,9 @@ def test_actual_worker_releases_handoff_without_retiring_its_physical_instance(t
             bound[lease.allocation_id] = (service, lease, occurrences, options['work'], options['assignment_epoch'])
         return result
 
-    def push(runner, occurrence, input_port, record, graph_owner):
+    def push(runner, occurrence, input_port, record, graph_owner, *, input_position=None):
         if done or runner.e._node_specs[occurrence].kind != 'transform':
-            return original_push(runner, occurrence, input_port, record, graph_owner)
+            return original_push(runner, occurrence, input_port, record, graph_owner, input_position=input_position)
         worker = runner.services.journal
         service, lease, occurrences, work, epoch = bound[worker._lease.allocation_id]
         store = runner.services.store
