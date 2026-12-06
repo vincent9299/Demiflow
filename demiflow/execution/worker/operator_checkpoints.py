@@ -41,7 +41,7 @@ class OperatorCheckpointSlot:
     """
 
     def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
-                 capture_bytes, confirmed_version=0):
+                 capture_bytes, confirmed_version=0, accept_capture=None):
         self.unit = decode_operator_unit(unit, bounds=bounds)
         self.unit_id = operator_unit_id(self.unit, bounds=bounds)
         self.bounds, self.origin = bounds, dict(origin)
@@ -50,6 +50,7 @@ class OperatorCheckpointSlot:
             raise DataflowError('INVALID_CONTRACT', 'Unit capture requires its sealed finite workspace/version')
         self.capture_bytes = capture_bytes
         self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
+        self.accept_capture = accept_capture
         self.version = self.issued = confirmed_version
         self.generation = 0
         self.dirty = False
@@ -141,6 +142,7 @@ class OperatorCheckpoints:
                 candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
                 task = _Save(slot, candidate, candidate_id, slot.generation, self.deadline)
                 slot.current = task
+                transferred = False
                 try:
                     # Snapshot uses the saver workspace while its physical I/O
                     # slot is idle. The business thread retains its own peak.
@@ -157,17 +159,24 @@ class OperatorCheckpoints:
                     # Immutable capture ownership is now explicit. No physical
                     # writer exists yet; the capture's transient codec exited.
                     self.workspace.release_save_roots(candidate_id)
+                    if slot.accept_capture is not None:
+                        # Only admitted immutable material may replace live
+                        # delta ownership. Once transfer begins, a failure is
+                        # fatal to this attempt, even if labelled capacity.
+                        transferred = True
+                        slot.accept_capture(task.handle)
                     self.saver.submit(task, operation=self._persist)
                 except BaseException as error:
                     from .snapshot import _clear_error_stacks
                     _clear_error_stacks(error)
+                    slot.failed |= transferred
                     if task.handle is not None:
                         slot.close_capture(task.handle)
                         task.handle = None
                     self.workspace.release_capture(candidate_id)
                     self.workspace.release_save_roots(candidate_id)
                     slot.current = None
-                    if isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
+                    if not transferred and isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING':
                         continue
                     raise
                 slot.issued = candidate['version']
@@ -206,6 +215,7 @@ class OperatorCheckpoints:
             task.result, task.error = result, error
             task.state = 'failed' if error is not None else 'saved'
             if error is not None:
+                task.slot.failed = True
                 raise error
         for slot in self.slots.values():
             task = slot.current

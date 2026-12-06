@@ -1,5 +1,5 @@
 """Bounded original record reads for independently saved operator segments."""
-from .segments import segment_refs, inspect_record_index
+from .segments import segment_refs, inspect_record_index, RecordBlocks, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
 from .streams import frame_stream
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import (
@@ -40,7 +40,7 @@ class OperatorRecords:
             on_retained=lambda size: setattr(self, '_index_bytes', size))
         try:
             for ref in refs:
-                if ref.media_type != RECORD_FRAMES_MEDIA_TYPE:
+                if ref.media_type not in (RECORD_FRAMES_MEDIA_TYPE, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Operator output requires original typed Record frames')
                 self._call(admit_workspace, read_chunk_bytes(self.bounds), self.bounds)
                 chunks = self.store.read(ref, max_bytes=max(1, ref.size_bytes), chunk_bytes=read_chunk_bytes(self.bounds))
@@ -106,3 +106,92 @@ class OperatorRecords:
             self._iterator.close()
             self._index_bytes = self._reader_bytes = 0
             self._closed = True
+
+
+class OperatorRecordWriter:
+    """Save one independent output segment through original RecordBlocks.
+
+    The Worker's existing saver owns this writer until ``close`` succeeds.
+    Each instance contains only a new delta; its index never references an
+    earlier segment. Ordinals are logical output positions, independent of
+    the original Record.sequence and Record identity preserved in every frame.
+    """
+
+    def __init__(self, store, *, bounds, partition_id, check_stop, frame_call=None, assignment=None):
+        self.store, self.bounds, self.frame_call = store, bounds, frame_call
+        self.positions = []
+        self.blocks = RecordBlocks(store, bounds, partition_id, check_stop=check_stop,
+            partitioned=False, frame_call=self._call, assignment=assignment, reconcile_tail=True)
+        self.result = None
+        self.segment = None
+        self.producer = None
+        self.failed = False
+        self.closed = False
+
+    def _call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
+        retained += _frame_retained + 256 + 64 * len(self.positions)
+        if self.frame_call is not None:
+            return self.frame_call(function, *args, retained=retained, **kwargs)
+        kwargs.setdefault('resident_bytes', self.bounds.max_resident_bytes)
+        return function(*args, retained=retained, **kwargs)
+
+    @property
+    def retained_bytes(self):
+        """Actual writer metadata and original scratch/native holders."""
+        return self.blocks.retained_bytes + 256 + 64 * len(self.positions)
+
+    def append(self, ordinal, record):
+        """Encode the original Record under the caller's asynchronous save scope."""
+        if self.closed or self.producer is not None or self.failed:
+            raise DataflowError('FENCED', 'Output segment writer is already sealed or closed')
+        if (type(ordinal) is not int or not 0 <= ordinal < 2**63 - 1
+                or self.positions and ordinal <= self.positions[-1]):
+            raise DataflowError('INVALID_CONTRACT', 'Output segment positions must strictly advance')
+        if len(self.positions) >= self.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Output segment exceeds its bounded position map')
+        from ..contracts.record_codec import frame_parts
+        self._call(admit_workspace, 64, self.bounds)
+        size, parts = self._call(frame_parts, record, self.bounds)
+        try:
+            self.blocks.append_parts(record, parts, size=size)
+        except BaseException:
+            self.failed = True
+            raise
+        self.positions.append(ordinal)
+
+    def seal(self, *, unit_id, output_port):
+        """Persist one typed segment; this reference grants no confirmation."""
+        if self.closed or self.failed or not self.positions:
+            raise DataflowError('FENCED', 'Output segment requires an open nonempty original writer')
+        if self.result is not None:
+            if (unit_id, output_port) != self.result[:2]:
+                raise DataflowError('FENCED', 'Sealed output segment cannot change its original producer')
+            return self.result[2]
+        from dataclasses import asdict
+        from ..contracts.operator_checkpoint import SEGMENT_SCHEMA, SEGMENT_MEDIA, decode_operator_segment
+        from ..contracts.recovery_contract import document
+        from ..contracts.local_boundary import _digest, _id
+        _digest(unit_id); _id(output_port)
+        if self.producer is not None and self.producer != (unit_id, output_port):
+            raise DataflowError('FENCED', 'Output segment cannot change its original producer during save')
+        self.producer = unit_id, output_port
+        keys = self.blocks.prepare_blocks()
+        if len(keys) != 1:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Independent output segment has multiple physical partitions')
+        _, reference, rows, _ = self.blocks.seal_block(keys[0])
+        if rows != len(self.positions):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output positions differ from original Record frames')
+        body = dict(schema=SEGMENT_SCHEMA, producer_unit_id=unit_id, output_port=output_port,
+                    positions=self.positions, records_ref=asdict(reference))
+        self._call(admit_workspace, 3 * metadata_bytes(body), self.bounds)
+        self.segment = decode_operator_segment(body, bounds=self.bounds)
+        raw = document(body, self.bounds.max_control_bytes)
+        reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=SEGMENT_MEDIA)
+        self.result = unit_id, output_port, reference
+        return reference
+
+    def close(self):
+        """Close actual scratch owners before allowing their workspace refund."""
+        if not self.closed:
+            self.blocks.close()
+            self.closed = True
