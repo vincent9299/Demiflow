@@ -483,6 +483,15 @@ class _SourceContinuation(SuspendedRecords):
         self.poll = self.record = None
         self.done = self.closed = False
         self.iterator = self._iterate()
+        self.operator_unit = (getattr(runner, '_operator_units', None) or {}).get(source)
+        self.operator_complete = False
+        if self.operator_unit is not None:
+            unit = self.operator_unit
+            if (unit.slot.unit['scope_kind'] != 'source' or unit.slot.unit['scope_id'] != split_id
+                    or unit.kernel is not None):
+                raise DataflowError('FENCED', 'Source continuation changed its original split checkpoint unit')
+            with unit.slot.mutation():
+                unit.begin_activity(self)
 
     @property
     def retained_bytes(self):
@@ -494,24 +503,41 @@ class _SourceContinuation(SuspendedRecords):
         from demiflow.execution.pipeline.run_context import source_run_scope
         from .checkpoint_window import growth_scope
         runner = self.runner
-        with source_run_scope(runner.e._source_run):
-            self.poll = self.reader.next_record()
+        if self.operator_unit is None:
+            with source_run_scope(runner.e._source_run):
+                self.poll = self.reader.next_record()
+        else:
+            with self.operator_unit.slot.mutation(), source_run_scope(runner.e._source_run):
+                self.poll = self.reader.next_record()
         if self.poll.status == 'record':
             self.record = self.poll.record
             runner._after_source_accept(self.record)
             with growth_scope(self.reservation):
-                yield from runner._output_steps(self.source, self.record)
+                yield from runner._output_steps(self.source, self.record,
+                    after_route=self._operator_routed if self.operator_unit is not None else None)
             runner._source_rows_since_cut += 1
             if self.reader.input_exhausted:
                 runner._finish_source_split(self.split_id, self.source)
-            if not runner._source_overlap and runner._source_rows_since_cut >= runner._source_quantum:
+            if (self.operator_unit is None and not runner._source_overlap
+                    and runner._source_rows_since_cut >= runner._source_quantum):
                 runner._source_checkpoint_paused = runner._paused = True
                 runner._flush_metrics()
             return 1
         if self.poll.status == 'eoi':
+            if self.operator_unit is not None:
+                self._operator_routed()
             runner._finish_source_split(self.split_id, self.source)
             return 1
         return 0
+
+    def _operator_routed(self):
+        # The same original cursor and output buffer now describe this row.
+        # Release only this source's activity before a queued slow consumer
+        # starts; downstream absorption is deliberately a separate fact.
+        with self.operator_unit.slot.mutation():
+            self.reader.acknowledge_output()
+            self.operator_unit.finish_activity(self, completed=True)
+            self.operator_complete = True
 
     def close(self):
         if self.closed:
@@ -526,6 +552,11 @@ class _SourceContinuation(SuspendedRecords):
                 self.runner._checkpoint_window.undo_empty(self.reservation)
             else:
                 self.reservation.release()
+        if self.operator_unit is not None:
+            if not self.operator_complete:
+                with self.operator_unit.slot.lock:
+                    self.operator_unit.finish_activity(self, completed=self.done)
+            self.operator_unit = None
         self.reservation = self.context = self.runner = self.reader = self.poll = self.record = None
         self.closed = True
 
@@ -2876,9 +2907,12 @@ class WorkerGraphRunner:
         for _ in self._output_steps(occurrence, record):
             pass
 
-    def _output_steps(self, occurrence, record):
-        yield from self._graph_steps(record, lambda owner: self._route_output_steps(occurrence, record, owner),
-                                    occurrence=occurrence)
+    def _output_steps(self, occurrence, record, *, after_route=None):
+        def initial(owner):
+            yield from self._route_output_steps(occurrence, record, owner)
+            if after_route is not None:
+                after_route()
+        yield from self._graph_steps(record, initial, occurrence=occurrence)
 
     def bind_operator_units(self, units, *, rows_per_edge):
         """Bind admitted unit owners before their first original graph input.

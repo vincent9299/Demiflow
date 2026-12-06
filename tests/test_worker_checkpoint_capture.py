@@ -69,6 +69,38 @@ def test_source_capture_never_writes_and_saved_cursor_ignores_later_reader_progr
     reader.close()
 
 
+def test_output_handoff_keeps_restored_source_rows_that_have_not_replayed(tmp_path):
+    from dataclasses import replace
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    store = Files(tmp_path)
+    reader, snapshot, split, services = range_reader(store, bounds)
+    pending = []
+    try:
+        for _ in range(3):
+            reader.next_record()
+            capture = capture_source_state(reader, bounds=bounds)
+            try:
+                cursor, _, _ = persist_source_state(capture, store=store, bounds=bounds)
+                pending.extend(cursor.pending_refs)
+            finally:
+                capture.close()
+    finally:
+        reader.close()
+    restored = RangeReader(snapshot, services=services)
+    restored.open(split, replace(cursor, pending_refs=tuple(pending)))
+    try:
+        assert restored.next_record().record.inline['id'] == 0
+        restored.acknowledge_output()
+        capture = capture_source_state(restored, bounds=bounds)
+        try:
+            assert capture.pending_records == () and capture.cursor.pending_refs == tuple(pending[1:])
+        finally:
+            capture.close()
+        assert [restored.next_record().record.inline['id'] for _ in range(3)] == [1, 2, 3]
+    finally:
+        restored.close()
+
+
 def test_source_capture_keeps_no_reader_and_survives_its_real_close(tmp_path):
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     store = Files(tmp_path)

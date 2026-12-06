@@ -985,10 +985,12 @@ class _BaseReader:
         return _encoded_size(row, max_bytes=self._services.bounds.max_row_bytes)
 
     def acknowledge_output(self) -> None:
-        """A quiescent cut has captured every already-published record downstream.
+        """Release pending rows after the original execution owner takes them.
 
-        Cursor admission may precede publication. Pending transfer documents are
-        retained until this acknowledgement.
+        The caller has either captured the legacy downstream boundary or
+        retained all routed rows in this source unit's independent output
+        owner. This local ownership handoff is not a durable checkpoint ACK.
+        Restored rows still awaiting replay remain part of the source cursor.
         """
         self._check_open()
         self._pending_record = None
@@ -996,7 +998,7 @@ class _BaseReader:
             self._native_pending = None
             self._native_released()
         self._pending = tuple(ref for ref in self._pending
-            if ref.media_type != "application/vnd.demiflow.source-pending.v3")
+            if ref.media_type != "application/vnd.demiflow.source-pending.v3" or ref in self._replay_pending)
         self._native_sync()
 
     def snapshot(self) -> SourceCursor:

@@ -26,9 +26,9 @@ def controller(*, saved=None, size=65536, register=None, bounds=None):
     return units, workspace, wake, received
 
 
-def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_version=0, issued_version=None, bounds=None):
+def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_version=0, issued_version=None, bounds=None, unit_value=None):
     origin = dict(attempt=1, fence='fence', work_id='b'*64, allocation_id='allocation', boot_id='boot', assignment_epoch=1)
-    return OperatorCheckpointSlot(unit(name), bounds=bounds or make_bounds(), origin=origin,
+    return OperatorCheckpointSlot(unit(name) if unit_value is None else unit_value, bounds=bounds or make_bounds(), origin=origin,
         capture=capture or (lambda candidate: SimpleNamespace(value=name)),
         persist=persist or (lambda handle, **kwargs: handle.value),
         close_capture=close or (lambda handle: None), safe=safe or (lambda: True), capture_bytes=1024,

@@ -14,13 +14,18 @@ from test_operator_checkpoint_worker import controller, slot, receive
 from test_runtime_v3_k import rec
 
 
-def bind(runner, kernels, *, rows=2):
+def bind(runner, kernels, *, rows=2, sources=None):
     controls, workspace, wake, received = controller(size=runner.bounds.max_resident_bytes, bounds=runner.bounds)
     units = {}
     def admit(size):
         assert workspace.hold_queue(size)
     for name, kernel in kernels.items():
-        local = slot(name, bounds=runner.bounds)
+        source = (sources or {}).get(name)
+        key = None
+        if source is not None:
+            from test_operator_checkpoint_contract import unit
+            key = dict(unit(name), scope_kind='source', scope_id=source[1].split_id)
+        local = slot(name, bounds=runner.bounds, unit_value=key)
         local.capture_bytes = 64 << 10
         progress = OperatorInputProgress(local.unit, bounds=runner.bounds, max_streams=2, max_ranges=16,
             max_pending=4, admit=admit)
@@ -28,10 +33,17 @@ def bind(runner, kernels, *, rows=2):
             memory_bytes=runner.bounds.max_resident_bytes, max_rows=32,
             frame_call=runner._frame_call, workspace=workspace)
         binding = units[name] = OperatorUnitBinding(slot=local, inputs=progress, outputs=outputs, kernel=kernel)
-        local.capture = lambda candidate, unit=binding: SimpleNamespace(value=(
-            unit.capture_inputs(), state_codec.loads(unit.kernel.snapshot(), max_bytes=runner.bounds.max_state_bytes)))
+        if source is None:
+            local.capture = lambda candidate, unit=binding: SimpleNamespace(value=(
+                unit.capture_inputs(), state_codec.loads(unit.kernel.snapshot(), max_bytes=runner.bounds.max_state_bytes)))
+        else:
+            from demiflow.execution.sources.source_readers import capture_source_state
+            local.capture = lambda candidate, reader=source[0]: capture_source_state(reader, bounds=runner.bounds)
+            local.persist = lambda handle, **kwargs: (handle.cursor, handle.pending_records)
+            local.close_capture = lambda handle: handle.close()
         controls.add(local)
-        kernel.start()
+        if kernel is not None:
+            kernel.start()
     runner.bind_operator_units(units, rows_per_edge=rows)
     return controls, workspace, wake, received, units
 
@@ -43,7 +55,8 @@ def incoming():
 def cleanup(controls, workspace, units):
     controls.stop(deadline=controls.deadline)
     for unit in units.values():
-        unit.kernel.close()
+        if unit.kernel is not None:
+            unit.kernel.close()
         unit.outputs.close()
         workspace.release_queue(unit.inputs.reserved_bytes)
     assert workspace.query() == workspace.limit
@@ -181,4 +194,65 @@ def test_actual_final_batch_keeps_pending_membership_until_original_finish_itera
     finally:
         if owner is not None:
             owner.close()
+        cleanup(controls, workspace, units)
+
+
+def test_real_source_cursor_and_output_are_capturable_before_slow_downstream_finishes(tmp_path):
+    from demiflow.data.sources import RangeSource
+    from demiflow.execution.contracts.dataflow import SourceSnapshot, SourceSplit
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.sources.source_readers import RangeReader
+    from demiflow.execution.worker.dataflow_graph_runner import _SourceContinuation
+    from test_worker_checkpoint_capture import Files
+    entered, release = threading.Event(), threading.Event()
+    def slow(row):
+        entered.set()
+        assert release.wait(4)
+        return iter(())
+    runner, (source, _), kernels = runner_for(lambda row: iter((row,)), slow, start=False)
+    kernels[source].close()
+    kernels[source] = None
+    del runner.e._kernels[(source, 'p0')]
+    runner.e._node_specs[source].kind = 'source'
+    runner.e._source_run = None
+    runner._work_binding = None
+    runner._source_rows_since_cut = 0
+    runner._after_source_accept = lambda record: None
+    services = SimpleNamespace(store=Files(tmp_path), bounds=runner.bounds, assignment=None,
+        check_stop=lambda: None, programs={source: SimpleNamespace(value=RangeSource(5))})
+    snapshot = SourceSnapshot(source, 'RangeSource', {'count': 5}, True, 'seek', None)
+    locator = {'start': 0, 'end': 5}
+    split = SourceSplit(identity([source, locator]), source, locator, {'next': 0}, None, 'local')
+    reader = RangeReader(snapshot, services=services)
+    reader.open(split, None)
+    controls, workspace, wake, received, units = bind(runner, kernels, sources={source: (reader, split)})
+    owner = _SourceContinuation(runner, source, split.split_id, reader, None)
+    errors = []
+    def execute():
+        try:
+            list(owner.iterator)
+            owner.done = True
+            owner.close()
+        except BaseException as error:
+            errors.append(error)
+    business = threading.Thread(target=execute)
+    business.start()
+    try:
+        assert entered.wait(2)
+        assert units[source].safe() and reader.pending_record is None
+        assert controls.schedule()
+        receive(controls, wake)
+        candidate, (cursor, pending) = received[0]
+        assert cursor.next_sequence == 1 and cursor.offset['next'] == 1
+        assert pending == () and cursor.pending_refs == ()
+        assert units[source].outputs.rows[0][2].inline == {'id': 0}
+        controls.confirm(candidate)
+        release.set()
+        business.join(3)
+        assert not business.is_alive() and not errors
+    finally:
+        release.set()
+        business.join(3)
+        owner.close()
+        reader.close()
         cleanup(controls, workspace, units)
