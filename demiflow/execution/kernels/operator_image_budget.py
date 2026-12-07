@@ -28,12 +28,12 @@ def drained_stateless_calls(spec):
     row = (facts.get('batch_membership') == 'row'
         and facts.get('output_cardinality') in ('one', 'at_most_one'))
     fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
-        and type(config.get('batch_size')) is int and config['batch_size'] > 0
-        and not config.get('flush_interval'))
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0)
     return (spec.state == 'none' and spec.effect == 'pure'
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and (row or fixed) and facts.get('instance_scope') == 'work'
-        and type(config.get('concurrency')) is int and 1 < config['concurrency'] <= 65536
+        and type(config.get('concurrency')) is int and 1 <= config['concurrency'] <= 65536
+        and (config['concurrency'] > 1 or fixed and config.get('flush_interval') is not None)
         and config.get('callable_scope') != 'worker'
         and not config.get('task_batch_rows') and not config.get('shared_binding')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
@@ -56,8 +56,7 @@ def measured_operator_state(spec):
     # the same bounded output-only spool as the stateless batch path;
     # it cannot snapshot an active Python iterator or regroup the inputs.
     fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
-        and type(config.get('batch_size')) is int and config['batch_size'] > 0
-        and not config.get('flush_interval'))
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0)
     return (spec.state in ('auto_json', 'adapter')
         and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
@@ -234,6 +233,10 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         image = _fixed_batch_image_template()
         image['call_slots'] = list(range(calls))
         image['operator_inputs'] = dict(version=1, batch=[token for _ in range(members)])
+        if spec.configuration.get('flush_interval') is not None:
+            # The original full image restores a relative wait, never an
+            # old process's monotonic timestamp or new grouping policy.
+            image['batch_remaining_ms'] = maximum
     elif pure_fixed_batch_image(spec) or write is not None:
         members = spec.configuration['batch_size'] if write is None else write['input_rows']
         if members > bounds.max_pending_events:

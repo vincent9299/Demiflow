@@ -103,11 +103,12 @@ def test_plain_image_budget_covers_original_codec_and_detached_copy():
         assert state_codec.loads(raw, max_bytes=limit)['state']['value']['fields'] == fields
 
 
-@pytest.mark.parametrize(('mode', 'cut', 'actor'), [
-    ('thread', 'pending', BatchTotal), ('process', 'completed', BatchTotal),
-    ('thread', 'completed', SilentFirstBatchTotal), ('thread', 'completed', ConcurrentBatchTotal)])
+@pytest.mark.parametrize(('mode', 'cut', 'actor', 'flush'), [
+    ('thread', 'pending', BatchTotal, None), ('process', 'completed', BatchTotal, None),
+    ('thread', 'completed', SilentFirstBatchTotal, None), ('thread', 'completed', ConcurrentBatchTotal, None),
+    ('thread', 'pending', BatchTotal, 60)])
 def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
-        tmp_path, monkeypatch, operator_store_capability, mode, cut, actor):
+        tmp_path, monkeypatch, operator_store_capability, mode, cut, actor, flush):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -130,7 +131,7 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
     def pipeline():
         concurrency = 3 if actor is ConcurrentBatchTotal else 1
         return data.range(count).map_batches(actor, batch_size=3, batch_format='rows',
-            concurrency=concurrency, node_concurrency=concurrency)
+            concurrency=concurrency, node_concurrency=concurrency, flush_interval=flush)
     count = 35 if actor is ConcurrentBatchTotal else 11
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)

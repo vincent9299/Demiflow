@@ -72,9 +72,10 @@ def test_restored_batch_call_preserves_duplicate_members_and_positions():
         queue.close(timeout=2)
 
 
-def batch_kernel(svc=None):
+def batch_kernel(svc=None, *, flush_interval=None):
     svc = svc or bound_services(programs={'fn': program(lambda rows: [{'members': [r['v'] for r in rows]}])})
-    declaration = spec('MapBatchesOp', {'program': 'fn', 'batch_size': 3, 'batch_format': 'rows'},
+    declaration = spec('MapBatchesOp', {'program': 'fn', 'batch_size': 3, 'batch_format': 'rows',
+                       'concurrency': 1, 'flush_interval': flush_interval},
                        inputs=[InputPort('input', 'incremental')])
     kernel = OperatorKernel(declaration, services=svc, partition_id='p0')
     kernel.bind_operator_inputs()
@@ -100,6 +101,44 @@ def kernel_head(kernel, raw, *, pending=((0, 2),), withdrawn=False):
         completion=dict(reason='demand_satisfied', evidence_refs=[asdict(ref)]) if withdrawn else None)
     kernel._bind_operator_restore(ref, unit=unit, manifest=manifest)
     return ref
+
+
+def test_timed_partial_batch_keeps_exact_members_and_relative_deadline_on_restore():
+    from dataclasses import replace
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    svc = bound_services(programs={'fn': program(lambda rows: [{'members': [r['v'] for r in rows]}])})
+    svc.bounds = replace(svc.bounds, max_row_bytes=4096, max_resident_bytes=64 << 20)
+    clock = [100]
+    svc.clock_ms = lambda: clock[0]
+    source, target = batch_kernel(svc, flush_interval=1), batch_kernel(svc, flush_interval=1)
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    frame, body, codec, _ = _closed_row_sizes(bounds=svc.bounds, policy=policy)
+    memory = operator_image_memory(source.spec, occurrence_id=source._occurrence, partition_id='p0',
+        bounds=svc.bounds, record_bytes=frame, record_memory_bytes=body + codec)
+    assert memory is not None
+    source.start()
+    key = operator_stream_id(stream())
+    try:
+        for position in (0, 1):
+            assert list(source.push('input', rec({'v': position}), input_token=(key, position))) == []
+        clock[0] = 400
+        raw = source.snapshot(capture_bytes=memory.image_bytes, capture_workspace=memory.workspace_bytes)
+        assert state_codec.loads(raw, max_bytes=svc.bounds.max_state_bytes)['batch_remaining_ms'] == 700
+        clock[0] = 5000
+        target.restore(kernel_head(target, raw))
+        target.start()
+        clock[0] = 5699
+        assert list(target.poll()) == []
+        assert target.pending_input_tokens() == ((key, 0), (key, 1))
+        clock[0] = 5700
+        output = list(target.poll())
+        assert len(output) == 1 and list(output[0].inline['members']) == [0, 1]
+        assert target.pending_input_tokens() == ()
+    finally:
+        source.close()
+        target.close()
 
 
 def test_partial_batch_restore_uses_exact_duplicate_positions_then_finishes_full_batch():
