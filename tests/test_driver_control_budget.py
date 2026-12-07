@@ -11,6 +11,34 @@ from demiflow.execution.scheduler.control_budget import ControlBudget
 from test_runtime_v3_journal_wakeup import service_env, event, wait_dispatched, authenticate
 
 
+def test_competing_completion_cohorts_never_keep_partial_room():
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    budget = ControlBudget(capacity_bytes=4096, completion_bytes=2048)
+    ready = Barrier(2)
+    def reserve(action):
+        ready.wait(2)
+        return budget.acquire_completions(tuple(
+            (('whole-completion', action, str(work)), 1024) for work in range(2)))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(reserve, action) for action in ('a', 'b')]
+        results = [attempt.result(2) for attempt in attempts]
+    assert sum(value is not None for value in results) == 1
+    holds = next(value for value in results if value is not None)
+    assert len(holds) == 2 and budget.usage()['completion'] == 2048
+    assert budget.acquire_completions(tuple((hold.key, hold.size) for hold in holds)) == holds
+    with pytest.raises(DataflowError, match='FENCED'):
+        budget.acquire_completions(((holds[0].key, 512),))
+    holds[0].release()
+    assert budget.acquire_completions(((('c', '1'), 1024), (('c', '2'), 1024))) is None
+    assert budget.usage()['completion'] == 1024
+    holds[1].release()
+    last = budget.acquire_completions(((('c', '1'), 1024), (('c', '2'), 1024)))
+    for hold in last:
+        hold.release()
+    assert not any(budget.usage().values())
+
+
 def budget_for(request, *, optional=65536):
     demand = journal_request_memory(request, maximum=64 << 20)
     peak = demand.peak_bytes

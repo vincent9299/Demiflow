@@ -329,8 +329,7 @@ class DriverControlResidency:
             (values, cursor_fields, completions, tuple(value.control_state() for value in rounds if value is not None)),
             maximum=self.budget.capacity_bytes - cursor_shell, unique=True)
 
-    def reserve_completion(self, work, lease, *, graph, physical, stage):
-        """Before dispatch, hold the full same-plan completion peak."""
+    def _completion_proof(self, work, *, graph, physical, stage):
         if work.chunk is not None:
             from ..worker.checkpoint_budget import chunk_completion_bound
             proof = chunk_completion_bound(graph, physical, stage=stage)
@@ -341,8 +340,53 @@ class DriverControlResidency:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Whole completion has no full original format proof')
         if proof.encoded_bytes > min(physical.bounds.max_control_bytes, physical.bounds.max_state_bytes):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Whole completion exceeds its original encoded bounds')
+        return proof
+
+    def reserve_cohort_completions(self, works, *, graph, physical, stages):
+        """Reserve existing work peaks before any member can be dispatched."""
+        new = []
+        for work in works:
+            original = self._completion_reservations.get(work.work_id)
+            if original is not None:
+                if original['work'] != work:
+                    raise DataflowError('FENCED', 'Completion cohort changed its original work')
+                continue
+            proof = self._completion_proof(work, graph=graph, physical=physical, stage=stages[work.stage_id])
+            new.append((work, proof))
+        if not new:
+            return True
+        holds = self.budget.acquire_completions(tuple(
+            (('whole-completion', self.action_id, work.work_id), proof.peak_bytes) for work, proof in new))
+        if holds is None:
+            return False
+        try:
+            # Include the future physical birth without binding one early.
+            # 07 still selects the actual allocation and epoch at dispatch.
+            self.reserve_retained(tuple((work.work_id, work, ('x' * 256, 'x' * 256),
+                proof.encoded_bytes, proof.peak_bytes,
+                min(proof.peak_bytes, proof.decoded_resident_bytes + 2 * SMALL_REPLY_BYTES))
+                for work, proof in new), copies=2)
+        except BaseException:
+            for hold in holds:
+                hold.release()
+            raise
+        for (work, proof), hold in zip(new, holds):
+            self._completion_reservations[work.work_id] = dict(work=work, owner=None, epoch=None,
+                encoded=proof.encoded_bytes, peak=proof.peak_bytes,
+                retained_peak=min(proof.peak_bytes, proof.decoded_resident_bytes + 2 * SMALL_REPLY_BYTES),
+                hold=hold, adopted=False, cohort=True)
+        return True
+
+    def reserve_completion(self, work, lease, *, graph, physical, stage):
+        """Before dispatch, hold the full same-plan completion peak."""
         original = self._completion_reservations.get(work.work_id)
         birth = lease.allocation_id, lease.boot_id
+        if original is not None and original.get('cohort'):
+            if original['work'] != work or original['owner'] not in (None, birth):
+                raise DataflowError('FENCED', 'Whole completion changed its original work or birth')
+            original['owner'] = birth
+            return
+        proof = self._completion_proof(work, graph=graph, physical=physical, stage=stage)
         if original is not None:
             if (original['work'], original['owner'], original['encoded'], original['peak']) != (
                     work, birth, proof.encoded_bytes, proof.peak_bytes):
@@ -366,6 +410,16 @@ class DriverControlResidency:
             retained_peak=min(proof.peak_bytes, proof.decoded_resident_bytes + 2 * SMALL_REPLY_BYTES),
             hold=hold, adopted=False)
 
+    def defer_completion(self, work_id):
+        """An unstarted retry keeps cohort room, without claiming a birth."""
+        item = self._completion_reservations[work_id]
+        if item['epoch'] is not None or item['adopted']:
+            raise DataflowError('FENCED', 'Started completion cannot become an unbound reservation')
+        if item.get('cohort'):
+            item['owner'] = None
+        else:
+            self.retire_completion(work_id)
+
     def bind_completion(self, work, *, owner):
         """Bind the original dispatch epoch without replacing its reserved hold."""
         item = self._completion_reservations[work.work_id]
@@ -376,7 +430,8 @@ class DriverControlResidency:
     def check_completion(self, work, *, owner, encoded_bytes):
         """Validate identity/encoded size before reading on the prepaid peak."""
         item = self._completion_reservations.get(work.work_id)
-        if item is None or (item['work'], (*item['owner'], item['epoch'])) != (work, owner):
+        if (item is None or item['owner'] is None
+                or (item['work'], (*item['owner'], item['epoch'])) != (work, owner)):
             raise DataflowError('FENCED', 'Completion lacks its original dispatch reservation')
         if encoded_bytes > item['encoded']:
             raise DataflowError('BUDGET_EXCEEDED', 'Completion exceeds its original whole format proof')
@@ -461,7 +516,8 @@ class DriverControlResidency:
         item = self._completion_reservations.get(event.work_id)
         if item is None:
             return None
-        if (event.allocation_id, event.boot_id, event.assignment_epoch) != (*item['owner'], item['epoch']):
+        if (item['owner'] is None
+                or (event.allocation_id, event.boot_id, event.assignment_epoch) != (*item['owner'], item['epoch'])):
             raise DataflowError('FENCED', 'Completion receipt changed its prepaid original work owner')
         existing = self._completion_events.get(event.work_id)
         if existing is not None:
@@ -487,7 +543,8 @@ class DriverControlResidency:
             item = self._completion_reservations.get(event.work_id)
             if item is None:
                 return None
-            if (event.allocation_id, event.boot_id, event.assignment_epoch) != (*item['owner'], item['epoch']):
+            if (item['owner'] is None
+                    or (event.allocation_id, event.boot_id, event.assignment_epoch) != (*item['owner'], item['epoch'])):
                 raise DataflowError('FENCED', 'Return changed its prepaid original work owner')
             if id(event) in self._prepaid_returns:
                 return True

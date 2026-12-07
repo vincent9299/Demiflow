@@ -97,6 +97,45 @@ class ControlBudget:
             self._used[lane] += size
             return hold
 
+    def acquire_completions(self, demands):
+        """Admit a ready cohort's original completion holds all or none.
+
+        Partial admission can strand two actions holding each other's room
+        while their memory consumers cannot start. These are the same work
+        holds used by acquire, not another account or a scheduling authority.
+        """
+        if (type(demands) is not tuple or not demands
+                or any(type(key) is not tuple or not key or len(key) > 8
+                    or any(type(v) not in (str, int)
+                        or type(v) is str and not 0 < len(v) <= 256
+                        or type(v) is int and not 0 <= v < 2**63 for v in key)
+                    or type(size) is not int or not 0 < size < 2**63
+                    for key, size in demands)
+                or len({key for key, _ in demands}) != len(demands)):
+            raise ValueError('Completion cohort needs distinct finite original demands')
+        if sum(size for _, size in demands) > self.capacities['completion']:
+            raise DataflowError('BUDGET_EXCEEDED', 'Completion cohort exceeds its original resident lane')
+        with self._lock:
+            additional = 0
+            for key, size in demands:
+                previous = self._holds.get(key)
+                if previous is not None:
+                    if (previous.lane, previous.size) != ('completion', size):
+                        raise DataflowError('FENCED', 'Original completion hold changed its byte demand')
+                else:
+                    additional += size
+            if self._used['completion'] + additional > self.capacities['completion']:
+                return None
+            holds = []
+            for key, size in demands:
+                hold = self._holds.get(key)
+                if hold is None:
+                    hold = ControlHold(self, key, 'completion', size)
+                    self._holds[key] = hold
+                    self._used['completion'] += size
+                holds.append(hold)
+            return tuple(holds)
+
     def transfer(self, hold, *, lane, size, coexisting=()):
         """Move an existing receive hold to its actual retained consumer."""
         if (type(hold) is not ControlHold or hold._budget is not self
@@ -166,6 +205,12 @@ class ControlBudget:
             optional_bytes=optional_bytes, failure_bytes=failure_bytes, ingress_bytes=ingress_bytes,
             operation_bytes=operation_bytes)
         with self._lock:
+            if (self.capacity_bytes == replacement.capacity_bytes
+                    and self.capacities == replacement.capacities):
+                # A second action may borrow the same exact run envelope.
+                # This changes no lane, hold or available byte; its actual
+                # admissions still compete in this one original account.
+                return
             if any(value for lane, value in self._used.items() if lane != 'optional'):
                 raise DataflowError('CAPACITY_PENDING', 'Previous control consumers have not actually retired')
             if self.capacities['optional'] != optional_bytes:

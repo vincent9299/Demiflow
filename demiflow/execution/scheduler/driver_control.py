@@ -78,8 +78,9 @@ def prepare_control_budget(existing, *, capacity_bytes, raw_window_bytes,
                            control_retained_bytes=0) -> ControlBudget:
     """Create or rebind the run's sole account using the same pure layout.
 
-    Live nonoptional holds prevent rebinding; optional owners retain their
-    original bytes until actual release. The caller owns lifecycle locking.
+    Identical layouts reuse the same live account. Live nonoptional holds
+    prevent changing its layout; optional owners retain their original bytes
+    until actual release. The caller owns lifecycle locking.
     """
     arguments = control_budget_layout(capacity_bytes=capacity_bytes,
         raw_window_bytes=raw_window_bytes, operation_bytes=operation_bytes,

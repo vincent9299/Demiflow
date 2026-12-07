@@ -1187,9 +1187,10 @@ class DataflowExecution:
             if (error.code == 'CAPACITY_PENDING' and error.retryable
                     and error.context.get('operator_dispatch_capacity_pending')):
                 # No epoch or send exists. The scheduler may choose another
-                # free physical birth on retry; this unused promise must not
-                # retain the previous birth or consume its completion lane.
-                residency.retire_completion(work.work_id)
+                # free physical birth on retry. Drop that unused binding;
+                # a cohort keeps its original indivisible room so competing
+                # actions cannot each strand half of their memory routes.
+                residency.defer_completion(work.work_id)
                 return False  # Same ready work; no work epoch or restore selection exists yet.
             raise
         if restore_ref is not None and self._operator_checkpoint is None:
@@ -2211,6 +2212,10 @@ class DataflowExecution:
             self.request_checkpoint()
             return
         stages = {stage.stage_id: stage for stage in self._physical.stages}
+        if (len(pending) > 1 and not self._chunk_domains
+                and not self._control_residency.reserve_cohort_completions(
+                    tuple(pending.values()), graph=self._graph, physical=self._physical, stages=stages)):
+            return
         deadline = (startup_deadline if startup_deadline is not None
                     else _startup_deadline(self._policy.control_timeout_ms))
         started = []
@@ -4361,7 +4366,7 @@ class DataflowExecution:
         if (self._stopping or self._cancelled or self._publication_stopping
                 or self._storage_pause_round is not None or self._state != 'running'):
             return
-        workers = self._current_work_endpoints()
+        workers = self._resume_ready_endpoints()
         finished = self._completed_allocations(workers)
         sources = {key: endpoint for key, endpoint in workers.items()
                    if self._has_source_work(endpoint) and key not in finished and key not in self._source_done}
@@ -4400,13 +4405,29 @@ class DataflowExecution:
                 self._resume_endpoint(endpoint, publishing=self._publication_future is not None,
                     source_credit=credit)
 
+    def _resume_ready_endpoints(self):
+        """A live memory producer must have its original consumer bound."""
+        workers = self._current_work_endpoints()
+        if not self._whole_pending:
+            return workers
+        from ..exchange.streams import exchange_stream_targets
+        blocked = set()
+        for spec in self._physical.exchanges:
+            if spec.mode != 'memory_incremental' or spec.chunk_domain_id is not None:
+                continue
+            for producer in spec.producer_partitions:
+                if any(part in self._whole_pending for part in exchange_stream_targets(spec, producer)):
+                    blocked.add(producer)
+        return {key: endpoint for key, endpoint in workers.items()
+            if self._works[endpoint.logical_worker_identity[1][0]].partition_id not in blocked}
+
     def _resume_workers(self, *, publishing=False):
         if self._stopping or self._cancelled or self._publication_stopping:
             return
         if not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
             return
-        workers = self._current_work_endpoints()
+        workers = self._resume_ready_endpoints()
         finished = self._completed_allocations(workers)
         sources = {key for key, endpoint in workers.items() if self._has_source_work(endpoint)
                    and key not in finished and key not in self._source_done}

@@ -106,8 +106,11 @@ def test_completion_peak_rebind_keeps_cleanup_account_and_actual_holds(tmp_path)
         assert budget.capacities['completion'] == control_budget_layout(**options)['completion_bytes'] == (12 << 20) + 2*(64<<10)
         assert budget.capacities['control'] >= 8 << 20 and not optional.released
         hold = budget.acquire(('completion',), 12 << 20, lane='completion')
+        before = budget.available('completion')
+        assert bind_run_control(run, **options) is budget
+        assert budget.available('completion') == before and not hold.released
         with pytest.raises(DataflowError, match='not actually retired'):
-            bind_run_control(run, **options)
+            bind_run_control(run, **{**options, 'completion_peak_bytes': 13 << 20})
         assert not hold.released and run._driver_control_budget is budget
         hold.release()
         assert bind_run_control(run, **options) is budget

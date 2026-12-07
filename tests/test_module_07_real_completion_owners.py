@@ -66,8 +66,7 @@ def test_original_32mib_candidate_retains_one_real_dispatch_hold_through_pending
     execution._pending_completions[work.work_id] = {}
     with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
         owner.retire_completion(work.work_id)
-    with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-        prepare_control_budget(budget, **args)
+    assert prepare_control_budget(budget, **args) is budget
     assert budget.usage()['completion'] == proof.peak_bytes
     del execution._pending_completions[work.work_id]
     owner.retire_completion(work.work_id)
@@ -76,3 +75,29 @@ def test_original_32mib_candidate_retains_one_real_dispatch_hold_through_pending
     owner.close()
     assert not any(budget.usage().values())
     assert prepare_control_budget(budget, **args) is budget
+
+
+def test_ready_cohort_keeps_its_original_room_across_unstarted_restore_retries():
+    graph, physical, stage, work, proof, budget, owner, execution, args = actual_completion_owners()
+    try:
+        assert owner.reserve_cohort_completions((work,), graph=graph, physical=physical,
+            stages={stage.stage_id: stage})
+        held = owner._completion_reservations[work.work_id]['hold']
+        with pytest.raises(DataflowError, match='FENCED'):
+            owner.check_completion(work, owner=('allocation', 'unstarted', 1), encoded_bytes=1)
+        for birth in ('first', 'second'):
+            owner.reserve_completion(work, NS(allocation_id='allocation', boot_id=birth),
+                graph=graph, physical=physical, stage=stage)
+            owner.defer_completion(work.work_id)
+            assert owner._completion_reservations[work.work_id]['owner'] is None
+            assert owner._completion_reservations[work.work_id]['hold'] is held
+            assert budget.usage()['completion'] == proof.peak_bytes
+        owner.reserve_completion(work, NS(allocation_id='allocation', boot_id='actual'),
+            graph=graph, physical=physical, stage=stage)
+        owner.bind_completion(work, owner=('allocation', 'actual', 1))
+        owner.check_completion(work, owner=('allocation', 'actual', 1), encoded_bytes=proof.encoded_bytes)
+        with pytest.raises(DataflowError, match='FENCED'):
+            owner.defer_completion(work.work_id)
+    finally:
+        owner.close()
+    assert not any(budget.usage().values())
