@@ -358,7 +358,8 @@ class _TraceBudget(UnprovenGC):
 def artifact_object_version(journal, bounds, ref):
     """Observe the original immutable physical version, never infer retention."""
     from .lease import shared_access
-    with closing(readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)) as store:
+    with closing(readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds,
+                                   journal=journal)) as store:
         with store.file_slots(store.READ_FILES), shared_access(
                 store.root, store._lease_identity, require_protocol=store._protocol_required) as root:
             with store._object_access(ref, root_lease=root) as lease:
@@ -390,7 +391,7 @@ def hold_artifact_versions(journal, bounds, expected, *, deadline):
             if len(seen) >= journal.recovery_identity()['limits']['max_artifacts']:
                 raise _TraceBudget('Closure version proofs exceed original artifact bound')
             store = held.enter_context(closing(readonly_run_store(
-                journal.directory, store_id=ref.store_id, bounds=bounds)))
+                journal.directory, store_id=ref.store_id, bounds=bounds, journal=journal)))
             held.enter_context(store.file_slots(store.READ_FILES))
             root = held.enter_context(shared_access(store.root, store._lease_identity,
                                                     require_protocol=store._protocol_required))
@@ -670,7 +671,8 @@ class _Trace:
         if len(self.refs) + len(self._external_contents) + self._reused_members >= self.maximum:
             raise _TraceBudget('External closure exceeds its original member bound')
         self.check(reference.size_bytes)
-        with closing(readonly_run_store(self.journal.directory, store_id=store_id, bounds=self.bounds)) as store:
+        with closing(readonly_run_store(self.journal.directory, store_id=store_id, bounds=self.bounds,
+                                       journal=self.journal)) as store:
             version = inspect_external_content(self.journal, reference, store=store,
                 bounds=self.bounds, deadline=self.deadline, check=self.check)
         fact = MappingProxyType(dict(reference=reference, physical_version=version, role='material'))
@@ -1108,7 +1110,8 @@ class _Trace:
             if reuse_verified is not None and self._reuse(ref, role, reuse_verified):
                 continue
             self._active_key = key
-            store = readonly_run_store(self.journal.directory, store_id=ref.store_id, bounds=self.bounds)
+            store = readonly_run_store(self.journal.directory, store_id=ref.store_id, bounds=self.bounds,
+                                       journal=self.journal)
             try:
                 media = ref.media_type
                 from demiflow.execution.contracts.state_codec import PACK_MEDIA

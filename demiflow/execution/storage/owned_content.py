@@ -994,7 +994,8 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
     bounds = sealed['physical']['bounds']
     store_id = binding['artifact_store_id']
     del sealed, initial, binding
-    with closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds)) as store:
+    with closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds,
+                                   journal=journal)) as store:
         check()
         # This is the original publication lock, with the original remaining
         # deadline. 15 prepare/confirm/finish authenticate the supplied fence.
@@ -1292,7 +1293,8 @@ def hold_external_versions(journal, bounds, dependencies, *, store_id, deadline)
                     raise DataflowError('FENCED', 'External holds disagree on the original physical version')
                 continue
             if store is None:
-                store = held.enter_context(closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds)))
+                store = held.enter_context(closing(readonly_run_store(journal.directory, store_id=store_id,
+                                                                    bounds=bounds, journal=journal)))
             handle = held.enter_context(_hold_external_version(journal, reference, version,
                 store=store, bounds=bounds, deadline=deadline, _retained=retained))
             retained += handle.retained_bytes

@@ -22,6 +22,34 @@ def put(store, raw, media='application/octet-stream'):
     return store.put(iter([raw]), max_bytes=max(1, len(raw)), media_type=media)
 
 
+def test_readonly_trace_borrows_same_journal_without_new_connections_or_writer(tmp_path, monkeypatch):
+    from contextlib import closing
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.execution.storage.objects import readonly_run_store
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with store_fixture(tmp_path) as (run, store, _):
+        root = put(store, b'original immutable bytes')
+        original_protocol = run.journal.dataflow_gc_protocol()
+        def forbidden(*args, **kwargs):
+            pytest.fail('Existing run reader created a separate journal/connection')
+        with monkeypatch.context() as patch:
+            patch.setattr(RunJournal, '__init__', forbidden)
+            patch.setattr(RunJournal, '_open_reader', forbidden)
+            with closing(readonly_run_store(run.directory, store_id=root.store_id,
+                    bounds=store._bounds, journal=run.journal)) as reader:
+                assert reader._readonly and reader._journal is None
+                assert b''.join(reader.read(root, max_bytes=root.size_bytes)) == b'original immutable bytes'
+                with pytest.raises(DataflowError):
+                    reader.put(iter((b'new',)), max_bytes=3, media_type='application/octet-stream')
+            trace = _Trace(run.journal, store._bounds, typed_roots=True)
+            assert trace.walk(roots=(root,)) == {(root.store_id, root.digest)}
+            with pytest.raises(DataflowError, match='same original run journal'):
+                readonly_run_store(tmp_path/'another-run', store_id=root.store_id,
+                                   bounds=store._bounds, journal=run.journal)
+        assert run.journal.dataflow_gc_protocol() == original_protocol
+        store.close()
+
+
 def test_evidence_authenticates_bytes_without_promoting_audit_references(tmp_path):
     with store_fixture(tmp_path) as (run, store, _):
         child = put(store, b'audit-only')

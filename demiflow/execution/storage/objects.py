@@ -1154,13 +1154,15 @@ def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None
     return digest.hexdigest()
 
 
-def readonly_run_store(directory, *, store_id, bounds):
+def readonly_run_store(directory, *, store_id, bounds, journal=None):
     """Single adjustable v3 read point (W007/W008).
 
     Builds the run-rooted artifact store and read bounds used to load a v3 sealed
     dataflow. The root is the writer's .dataflow-store directory and the domain
     comes from its authenticated artifact reference. Reading history creates no
     directories, reservations or journal writes.
+    A caller already holding the same run journal may borrow its scoped read
+    connection. The store still receives no writer authority or journal owner.
     """
     from demiflow.execution.journal.run_journal import RunJournal
     from demiflow.execution.contracts.record_codec import admit_workspace, decode_metadata, metadata_bytes
@@ -1180,7 +1182,10 @@ def readonly_run_store(directory, *, store_id, bounds):
             admit_workspace(3 * metadata_bytes(value) + 6 * self.raw_size + 4096, bounds)
             return value
 
-    journal = RunJournal(directory)
+    if journal is None:
+        journal = RunJournal(directory)
+    elif type(journal) is not RunJournal or journal.directory.absolute() != Path(directory).absolute():
+        raise DataflowError('FENCED', 'Historical store reader requires the same original run journal')
     protocol = journal.dataflow_gc_protocol()
     binding = validate_reclamation_binding(journal.source_binding(
         identity(['artifact-reclamation-binding-v1', store_id]), memory_admission=BindingRead()), store_id=store_id)

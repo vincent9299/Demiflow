@@ -311,7 +311,8 @@ def _chunk_context(journal, ref, allocation_scope_id, bounds, *, worker):
     name = {WORK_CHUNK_MEDIA: 'WorkChunk', WORK_COMPLETION_MEDIA: 'WorkCompletion'}.get(ref.media_type)
     if name is None or ref.size_bytes > min(bounds.max_control_bytes, bounds.max_resident_bytes // 32):
         raise DataflowError('INVALID_CONTRACT', 'Scope root is not a bounded typed chunk descriptor')
-    with closing(readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds)) as view:
+    with closing(readonly_run_store(journal.directory, store_id=ref.store_id, bounds=bounds,
+                                   journal=journal)) as view:
         root = decode_wire(b''.join(view.read(ref, max_bytes=bounds.max_control_bytes)), type_name=name, bounds=bounds)
         chunk = root if name == 'WorkChunk' else root.chunk
         if allocation_scope_id is None:
