@@ -687,7 +687,7 @@ class _NativeBatchHold:
 class RecordBlocks:
     """At most one scratch FD is open; block switches seal only new tail bytes."""
     def __init__(self, store, bounds, partition_id, *, assignment=None, check_stop, partitioned=True, budget=None, frame_call=None,
-                 coalesce_allowed=None, metadata_accounted=False, reconcile_tail=False):
+                 coalesce_allowed=None, metadata_accounted=False, reconcile_tail=False, promote_tail=False):
         self.store, self.bounds = store, bounds
         self.assignment, self.check_stop = assignment, check_stop
         self.partition_id, self.partitioned = partition_id, partitioned
@@ -695,9 +695,10 @@ class RecordBlocks:
         self._workspace_limit = None
         self._frame_call = frame_call
         self._coalesce_allowed = coalesce_allowed
-        if type(metadata_accounted) is not bool or type(reconcile_tail) is not bool:
+        if any(type(value) is not bool for value in (metadata_accounted, reconcile_tail, promote_tail)):
             raise DataflowError('INVALID_CONTRACT', 'Block workspace and tail ownership must be explicit booleans')
         self._metadata_accounted, self._reconcile_tail = metadata_accounted, reconcile_tail
+        self._promote_tail = promote_tail
         self._pending_resident = 0
         self._metadata_owners = []
         self._native_pending = []
@@ -1332,12 +1333,19 @@ class RecordBlocks:
                 del chunk
         self._check_workspace(metadata=self.retained_bytes + 2048)
         media = MATERIAL_RECORDS_MEDIA if self._tail_materials else RECORDS_MEDIA
-        options = {}
-        if getattr(self.store, '_kernel_scope', None) is not None:
-            if self._tail_put_operation is None:
-                self._tail_put_operation = self.store._staging_operation()
-            options['operation_id'] = self._tail_put_operation
-        ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media, **options)
+        if self._promote_tail and isinstance(stream, ScratchStream):
+            try:
+                ref = stream.promote(media_type=media, chunk_bytes=chunk_bytes)
+            except BaseException:
+                self._append_failed = True
+                raise
+        else:
+            options = {}
+            if getattr(self.store, '_kernel_scope', None) is not None:
+                if self._tail_put_operation is None:
+                    self._tail_put_operation = self.store._staging_operation()
+                options['operation_id'] = self._tail_put_operation
+            ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media, **options)
         self._metadata_revision += 1
         self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows, coalesce=self._coalesce_indices)
         self._tail_appended = True

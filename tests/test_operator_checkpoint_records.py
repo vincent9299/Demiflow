@@ -67,11 +67,11 @@ def test_single_block_keeps_exact_positions_without_a_separate_index_publication
     from demiflow.execution.storage.segments import SEGMENTS_MEDIA
     with prepared(tmp_path, data.range(2)) as (execution, _):
         store, bounds = execution._store, execution._bounds
-        original, writes = store.put, []
-        def observed(chunks, **kwargs):
-            writes.append(kwargs['media_type'])
-            return original(chunks, **kwargs)
-        monkeypatch.setattr(store, 'put', observed)
+        original, writes = store._publish_staged, []
+        def observed(operation, staging, ref, **kwargs):
+            writes.append(ref.media_type)
+            return original(operation, staging, ref, **kwargs)
+        monkeypatch.setattr(store, '_publish_staged', observed)
         writer = OperatorRecordWriter(store, bounds=bounds, partition_id='p', check_stop=lambda: None)
         try:
             for position in (10, 15):

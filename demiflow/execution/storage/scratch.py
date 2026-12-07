@@ -184,27 +184,38 @@ class KernelScratch:
         return start
 
     @scratch_operation
-    def promote(self, *, digest, media_type):
-        """Hand the exact staged inode to the existing immutable publication path."""
+    def promote(self, *, media_type, digest=None, chunk_bytes=None):
+        """Publish this exact staged inode, verifying or computing its digest.
+
+        Hashing uses at most the original scratch I/O window. A failed or lost
+        publication keeps its original journal charge for reconciliation;
+        physical ownership ends before this method returns or propagates it.
+        """
         self.store._check_writer_open()
         self._check(0, 0)
+        if chunk_bytes is not None and (type(chunk_bytes) is not int or chunk_bytes <= 0):
+            raise DataflowError('INVALID_CONTRACT', 'Scratch promotion requires a positive chunk window')
+        window = self.max_io_bytes if chunk_bytes is None else min(chunk_bytes, self.max_io_bytes)
         os.fsync(self.fd)
-        ref = ArtifactRef(digest, self.size, self.store.store_id, digest, media_type)
-        if _file_digest(self.path, max_bytes=self.size) != digest:
-            raise DataflowError('CORRUPT_ARTIFACT', 'Staged bytes differ from the verified response')
-        self.store.require_file_slots(self.store.READ_FILES)
-        os.close(self.fd)
-        self.fd = None
-        self._promoting = True
-        try:
-            self.store._publish_staged(self.operation, self.path, ref)
-            self.lease.remove()
-            self.store._io_gate.remove_scratch(self)
-            return ref
-        finally:
-            self.lease.close()
-            self.lease = None
-            self._release_file_slots()
+        with self.store.file_slots(self.store.READ_FILES):
+            actual = _file_digest(self.path, max_bytes=self.size, chunk_bytes=window)
+            if digest is not None and actual != digest:
+                raise DataflowError('CORRUPT_ARTIFACT', 'Staged bytes differ from the verified response')
+            ref = ArtifactRef(actual, self.size, self.store.store_id, actual, media_type)
+            os.close(self.fd)
+            self.fd = None
+            self._promoting = True
+            try:
+                self.store._publish_staged(self.operation, self.path, ref, chunk_bytes=window)
+                self.lease.remove()
+                return ref
+            finally:
+                try:
+                    self.lease.close()
+                    self.lease = None
+                finally:
+                    self._release_file_slots()
+                    self.store._io_gate.remove_scratch(self)
 
     @scratch_operation
     def close_local(self):
@@ -298,6 +309,22 @@ class _ScratchRetention:
         self._readers = 0
         self._stream_closed = self._closing = self._closed = False
         self._reconcile = False
+
+    def promote(self, *, media_type, chunk_bytes):
+        with self._lock:
+            if (self._closed or self._closing or self._stream_closed
+                    or self._prefixes or self._readers):
+                raise DataflowError('FENCED', 'Scratch promotion requires exclusive original ownership')
+            self._closing = self._stream_closed = True
+        try:
+            return self.file.promote(media_type=media_type, chunk_bytes=chunk_bytes)
+        finally:
+            with self._lock:
+                self._closing = False
+                # A publication attempt has relinquished its FD and lease.
+                # Its unresolved disk charge belongs to the original journal.
+                # Earlier hashing failures still need ordinary physical close.
+                self._closed = self.file._promoting
 
     def retain(self, size):
         with self._lock:
@@ -503,6 +530,23 @@ class ScratchStream:
 
     def flush(self):
         self._check()
+
+    def promote(self, *, media_type, chunk_bytes):
+        """Publish an exclusive complete tail without copying its bytes.
+
+        Captured prefixes and active readers prevent this transfer. On an I/O
+        failure the original owner remains reachable for close/reconciliation;
+        the tail cannot resume writes or claim a successful publication.
+        """
+        self._check()
+        if self._retention is None:
+            raise DataflowError('FENCED', 'Scratch promotion requires its original nonempty file')
+        with self._store._io_gate.operation():
+            try:
+                return self._retention.promote(media_type=media_type, chunk_bytes=chunk_bytes)
+            finally:
+                # A shared-prefix rejection leaves the original stream usable.
+                self.closed = self._retention._stream_closed
 
     def retain_prefix(self, size):
         """Called at the original completed-write boundary; performs no I/O."""

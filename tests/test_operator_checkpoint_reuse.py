@@ -61,11 +61,11 @@ def test_borrowed_frames_replay_original_rows_and_fanout_without_payload_rewrite
             assert not live.reuse_delivery(ref, records[start:end], stream=routes[1], first=start)
             borrowed.append(ref)
         frozen = live.capture(); live.accept(frozen)
-        original, writes = store.put, []
-        def observe(chunks, **kwargs):
-            writes.append(kwargs['media_type'])
-            return original(chunks, **kwargs)
-        monkeypatch.setattr(store, 'put', observe)
+        original, writes = store._publish_staged, []
+        def observe(operation, staging, ref, **kwargs):
+            writes.append(ref.media_type)
+            return original(operation, staging, ref, **kwargs)
+        monkeypatch.setattr(store, '_publish_staged', observe)
         try:
             outputs = save(frozen, store, bounds)
             assert len(outputs) == 2

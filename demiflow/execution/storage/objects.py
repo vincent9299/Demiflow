@@ -826,7 +826,7 @@ class RunArtifactStore:
             finally:
                 lease.close()
 
-    def _publish_staged(self, operation_id, staging, ref):
+    def _publish_staged(self, operation_id, staging, ref, *, chunk_bytes=None):
         """Publish the already fsynced, admitted staged inode through the original authority."""
         from .staging import staging_paths
         if staging != staging_paths(self._root, self.store_id, operation_id)[1]:
@@ -839,7 +839,7 @@ class RunArtifactStore:
         except FileExistsError:
             _no_symlink(target)
             if (target.stat().st_size != ref.size_bytes
-                    or _file_digest(target, max_bytes=ref.size_bytes) != ref.digest):
+                    or _file_digest(target, max_bytes=ref.size_bytes, chunk_bytes=chunk_bytes) != ref.digest):
                 raise DataflowError('INVALID_CONTRACT', 'content digest collision on publish')
         _sync_directory(self._objects)
         staging.unlink()
@@ -1119,9 +1119,12 @@ def _pin_identity(ref: ArtifactRef, owner: str) -> str:
     return identity({"digest": ref.digest, "store_id": ref.store_id, "key": ref.key, "owner": owner})
 
 
-def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None) -> str:
+def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None, chunk_bytes=None) -> str:
     from .lease import ObjectFileLease
     import time
+    if chunk_bytes is not None and (type(chunk_bytes) is not int or chunk_bytes <= 0):
+        raise DataflowError('INVALID_CONTRACT', 'Artifact hashing requires a positive chunk window')
+    window = min(65536 if deadline is not None else _MAX_CHUNK_BYTES, chunk_bytes or _MAX_CHUNK_BYTES)
     digest, total = hashlib.sha256(), 0
     own = object_lease is None
     if own:
@@ -1130,11 +1133,11 @@ def _file_digest(path: Path, *, max_bytes: int, object_lease=None, deadline=None
         object_lease.check(path=path)
         fd = object_lease.fd
         os.lseek(fd, 0, os.SEEK_SET)
-        with os.fdopen(fd, 'rb', closefd=False) as stream:
+        with os.fdopen(fd, 'rb', buffering=0, closefd=False) as stream:
             while True:
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
-                chunk = stream.read(min(65536 if deadline is not None else _MAX_CHUNK_BYTES, max_bytes - total + 1))
+                chunk = stream.read(min(window, max_bytes - total + 1))
                 if deadline is not None and time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Artifact inspection exceeded its original maintenance deadline')
                 if not chunk:

@@ -132,7 +132,7 @@ class OperatorRecordWriter:
         self.store, self.bounds, self.frame_call = store, bounds, frame_call
         self.positions = []
         self.blocks = RecordBlocks(store, bounds, partition_id, check_stop=check_stop,
-            partitioned=False, frame_call=self._call, assignment=assignment, reconcile_tail=True)
+            partitioned=False, frame_call=self._call, assignment=assignment, reconcile_tail=True, promote_tail=True)
         self.result = None
         self.segment = None
         self.producer = None
