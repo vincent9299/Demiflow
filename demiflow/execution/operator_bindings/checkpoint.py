@@ -6,6 +6,18 @@ replay authority. A live semantic owner must separately report snapshot_ready.
 from collections.abc import Mapping
 
 
+def _document_reader(declaration):
+    from sys import modules
+    from demiflow.data.plan import CallableSpec, actor_owner
+    reading = modules.get('demiflow.collect.reading')
+    receipts = modules.get('demiflow.collect.document_receipts')
+    if type(declaration) is not CallableSpec:
+        return False
+    owner = actor_owner(declaration.target)
+    return (reading is not None and type(owner) is reading.ReadDocuments
+        or receipts is not None and type(owner) is receipts.ReadDocumentReceipt)
+
+
 def business_wait_declaration(declaration, spec):
     """Declare original uninterruptible work without constructing a factory.
 
@@ -19,7 +31,8 @@ def business_wait_declaration(declaration, spec):
             and all(port.requirement == 'finite_complete' for port in spec.inputs)):
         return 'finite_finish'
     if (type(declaration) is CallableSpec
-            and any(declaration.target is target for target in (PromptFactory, EmbeddingFactory, FetchFactory))
+            and (any(declaration.target is target for target in (PromptFactory, EmbeddingFactory, FetchFactory))
+                 or spec.state == 'none' and _document_reader(declaration))
             and spec.inputs and all(port.requirement == 'incremental' for port in spec.inputs)):
         return 'work_retirement'
     return None
@@ -63,6 +76,8 @@ def pending_image_declaration(declaration, spec):
             return None
         # The original transport, scratch writer and transfer quota must exit
         # before capture. Only their completed material-bearing row is saved.
+        members, snapshot_pending = 1, False
+    elif spec.kind == 'MapOp' and spec.state == 'none' and _document_reader(declaration):
         members, snapshot_pending = 1, False
     else:
         return None

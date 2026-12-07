@@ -99,7 +99,7 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
     from sys import modules
     receipts = modules.get('demiflow.collect.document_receipts')
     if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
-        return DomainVariant('verified_read', {'material_output': True}, 'adapter')
+        return DomainVariant('verified_read', {'material_output': True}, 'none')
     reading = modules.get('demiflow.collect.reading')
     if reading is not None and type(actor) is reading.ReadDocuments:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
@@ -110,7 +110,11 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
                                'reuse_workers exceeds the admitted map document concurrency')
         unproven = (predicate_policy(actor.when)[1] == 'nonrecoverable'
                     or predicate_policy(actor.context.build_inputs)[1] != 'none')
-        return DomainVariant('verified_read', {}, 'nonrecoverable' if unproven else 'adapter')
+        # Without a predicate, the verified reader retains only reconstructible
+        # services. Its own snapshot_state returns an empty mapping. A mutable
+        # predicate remains with the original semantic state adapter.
+        state = 'nonrecoverable' if unproven else 'none' if actor.when is None else 'adapter'
+        return DomainVariant('verified_read', {}, state)
     if declaration is None:
         return None
     name, configuration, state = None, {}, None

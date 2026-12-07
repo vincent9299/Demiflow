@@ -55,16 +55,19 @@ def test_passive_common_map_keeps_read_effect_and_actual_pool_bound():
     operation = data.from_items([]).map(actor(reuse_workers=2), concurrency=1)._plan.operations[-1]
     facts = describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant']
     assert type(operation).__name__ == 'MapOp'
-    assert facts.name == 'verified_read' and facts.state == 'adapter'
+    assert facts.name == 'verified_read' and facts.state == 'none'
     from demiflow.planning.dataflow_compile import compile_kernel_spec
     spec = compile_kernel_spec(operation, program_ref=None, bounds=resolve_runtime_policy({}, {}, provider='local')[1])
     assert spec.effect == 'replayable_external' and spec.resource_role == 'io'
-    assert spec.configuration['execution_contract']['snapshot_mode'] == 'quiescent'
+    assert spec.configuration['execution_contract']['snapshot_mode'] == 'none'
+    assert spec.configuration['execution_contract']['pending_image']['snapshot_pending'] is False
     operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=1)._plan.operations[-1]
     with pytest.raises(DataflowError, match='map document concurrency'):
         describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant']
     operation = data.from_items([]).map(actor(reuse_workers=3), concurrency=2)._plan.operations[-1]
-    assert describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant'].state == 'adapter'
+    assert describe_operator(operation, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant'].state == 'none'
+    stateful = data.from_items([]).map(actor(when=_Counter()), concurrency=1)._plan.operations[-1]
+    assert describe_operator(stateful, bounds=resolve_runtime_policy({}, {}, provider='local')[1])['variant'].state == 'adapter'
     assert not hasattr(data.Dataset, 'read_documents')
     assert not {'ReadDocumentsOp', 'read_documents'} & set(operator_registry())
 
