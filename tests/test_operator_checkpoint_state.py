@@ -72,8 +72,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
             raise RuntimeError('interrupt after independent semantic state')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-    release_source = (hold_source_after(monkeypatch, 2)
-        if not phases and actor is not ConcurrentHookTotal else lambda: None)
+    release_source = hold_source_after(monkeypatch, 2) if not phases else lambda: None
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     # A small, already sealed phase can finish within the local coalescing
     # delay. Exceed the maximum original output window to force a real

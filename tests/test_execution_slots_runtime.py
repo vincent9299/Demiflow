@@ -122,6 +122,58 @@ def test_disabled_active_grant_still_reduces_the_next_physical_request():
     owner.finish(second)
 
 
+def test_full_reusable_grant_keeps_local_callbacks_off_the_control_stream():
+    owner, work = slots(shared=True)
+    owner.try_begin(OCCURRENCE)
+    original = grant(owner, request(owner))
+    for _ in range(100):
+        owner.set_demand(OCCURRENCE, reason='ready', desired=1)
+        permit = owner.try_begin(OCCURRENCE)
+        assert permit is not None
+        owner.finish(permit)
+        owner.set_demand(OCCURRENCE, reason='input_wait', desired=0)
+        assert owner.next_control() is None
+    owner.set_demand(OCCURRENCE, reason='output_blocked', desired=0)
+    pending = owner.next_control()
+    assert pending[0] == 'execution_demand' and pending[2].reason == 'output_blocked'
+    owner.accept_reply(pending, None)
+    assert owner.try_begin(OCCURRENCE) is None
+    owner.set_demand(OCCURRENCE, reason='ready', desired=1)
+    pending = owner.next_control()
+    assert pending[0] == 'execution_demand' and pending[2].reason == 'ready'
+    owner.accept_reply(pending, None)
+    permit = owner.try_begin(OCCURRENCE)
+    owner.receive_reclaim(ExecutionShareReclaim(3, original.grant_id),
+        work_key=(work.work_id, 11), occurrence_id=OCCURRENCE)
+    assert owner.next_control() is None  # The callback still owns the whole grant.
+    owner.finish(permit)
+    returned = owner.next_control()
+    assert returned[0] == 'execution_share_return' and returned[2].idle_slots == 1
+    owner.accept_reply(returned, None)
+
+
+def test_local_demand_coalescing_preserves_an_already_sent_transition():
+    owner, _ = slots(shared=True, replica=2)
+    owner.try_begin(OCCURRENCE)
+    grant(owner, request(owner), count=1)  # A partial grant still reports demand.
+    owner.set_demand(OCCURRENCE, reason='ready', desired=2)
+    first = owner.next_control()
+    owner.accept_reply(first, None)
+    owner.set_demand(OCCURRENCE, reason='input_wait', desired=0)
+    owner.set_demand(OCCURRENCE, reason='ready', desired=2)
+    assert owner.next_control()[0] == 'execution_share_request'  # No redundant ready message.
+    owner.accept_reply(owner._pending, ShareWait('capacity'))
+    owner.set_demand(OCCURRENCE, reason='input_wait', desired=0)
+    sent = owner.next_control()
+    assert sent[0] == 'execution_demand' and sent[2].reason == 'input_wait'
+    owner.set_demand(OCCURRENCE, reason='ready', desired=2)
+    owner.accept_reply(sent, None)
+    latest = owner.next_control()
+    assert latest[0] == 'execution_demand' and latest[2].reason == 'ready'
+    assert latest[2].revision > sent[2].revision
+    owner.accept_reply(latest, None)
+
+
 def test_share_wait_needs_exact_original_wakeup_and_a_new_control_sequence():
     owner, work = slots(shared=True)
     owner.try_begin(OCCURRENCE)
@@ -209,10 +261,10 @@ def test_scalar_returns_permit_before_the_original_output_queue_drains():
         queue.close(timeout=2)
 
 
-def test_finished_scalar_publishes_idle_demand_without_business_poll():
-    owner, _ = slots(shared=True)
+def test_finished_scalar_reuses_local_idle_and_reclaims_without_business_poll():
+    owner, work = slots(shared=True)
     owner.try_begin(OCCURRENCE)
-    grant(owner, request(owner))
+    original = grant(owner, request(owner))
     queue = calls(owner)
     entered, release, returned = threading.Event(), threading.Event(), threading.Event()
     def callback(_):
@@ -232,8 +284,11 @@ def test_finished_scalar_publishes_idle_demand_without_business_poll():
         # No poll/finish: the same business thread could be blocked in C while
         # B's unconsumed scalar result remains in its original bounded queue.
         assert queue.pending and owner._demand[OCCURRENCE].desired == 0
+        assert owner.next_control() is None
+        owner.receive_reclaim(ExecutionShareReclaim(3, original.grant_id),
+            work_key=(work.work_id, 11), occurrence_id=OCCURRENCE)
         pending = owner.next_control()
-        assert pending[0] == 'execution_demand' and pending[2].desired == 0
+        assert pending[0] == 'execution_share_return' and pending[2].idle_slots == 1
         owner.accept_reply(pending, None)
     finally:
         release.set()

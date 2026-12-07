@@ -183,9 +183,23 @@ class _ExecutionSlots:
             if self._binding is None:
                 return None
             for occurrence, demand in self._demand.items():
-                if self._published.get(occurrence) != demand.revision:
-                    self._pending = ('execution_demand', occurrence, demand, self._binding)
-                    return self._pending
+                published = self._published.get(occurrence)
+                if published == (demand.reason, demand.desired):
+                    continue  # Intermediate local revisions never left this owner.
+                if (published is not None and published[0] in ('ready', 'share_wait')
+                        and demand.reason in ('ready', 'share_wait', 'input_wait')
+                        and sum(grant.remaining for grant in self._grants.values()
+                            if grant.original.declaration_id == demand.declaration_id and not grant.disabled)
+                        >= self._limits[occurrence].replica):
+                    # This replica already owns every slot it could request.
+                    # Local callback/idle changes cannot change allocation.
+                    # Competing requests reclaim these original grants without
+                    # needing an idle report; returns above keep real active
+                    # calls charged. Output backpressure is still published
+                    # because it can prioritize the necessary consumer.
+                    continue
+                self._pending = ('execution_demand', occurrence, demand, self._binding)
+                return self._pending
             for occurrence in sorted(self._needs):
                 wait = self._waits.get(occurrence)
                 if wait is not None and (wait[2] is None or time.monotonic() < wait[2]):
@@ -241,7 +255,7 @@ class _ExecutionSlots:
                 if result is not None:
                     raise DataflowError('INVALID_CONTRACT', 'Execution demand expects an empty reply')
                 if binding == self._binding:
-                    self._published[occurrence] = command.revision
+                    self._published[occurrence] = (command.reason, command.desired)
             self._pending = self._pending_wakeup = None
         self._wake()
 

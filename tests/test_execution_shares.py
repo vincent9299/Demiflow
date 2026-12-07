@@ -79,6 +79,50 @@ def test_same_canonical_node_is_one_capacity_across_actions():
         authority.register_action('forged-action', graph, physical)
 
 
+def test_local_idle_without_demand_rpc_still_yields_to_a_real_competitor():
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.execution_shares import ExecutionLimits
+    from demiflow.execution.worker.execution_slots import _ExecutionSlots
+    authority = state()
+    register(authority, declarations=(('node', 2, 2, None),))
+    register(authority, 'other', declarations=(('node', 2, 2, None),))
+    a, b = binding(authority), binding(authority, 'other', 'b')
+    occurrence = a.occurrences[0]
+    worker = _ExecutionSlots(limits={occurrence: ExecutionLimits(2, 2)},
+        declaration_ids={occurrence: 'node'}, bounds=authority._bounds,
+        holder=(a.allocation_id, a.boot_id), quota_epoch=1, wake=lambda: None)
+    worker.bind_work(SimpleNamespace(work_id=a.work_id), assignment_epoch=a.assignment_epoch)
+    def exchange():
+        pending = worker.next_control()
+        assert pending is not None
+        kind, occurrence_id, command, _ = pending
+        result = authority.dispatch_authenticated(a, occurrence_id, command)
+        worker.accept_reply(pending, result)
+        return kind, command
+    assert worker.try_begin(occurrence) is None
+    assert exchange()[0] == 'execution_demand'
+    assert exchange()[0] == 'execution_share_request'
+    active = worker.try_begin(occurrence)
+    finished = worker.try_begin(occurrence)
+    worker.finish(finished)
+    worker.set_demand(occurrence, reason='input_wait', desired=0)
+    assert worker.next_control() is None
+    assert request(authority, b, 1, 2) == ShareWait('capacity')
+    for owner, occurrence_id, notice in authority.take_notices(action_id='action', max_notices=32):
+        if type(notice) is ExecutionShareReclaim:
+            worker.receive_reclaim(notice, work_key=(owner.work_id, owner.assignment_epoch),
+                occurrence_id=occurrence_id)
+    kind, returned = exchange()
+    assert kind == 'execution_share_return' and returned.idle_slots == 1
+    assert sum(held.remaining for held in authority._grants.values()) == 1
+    assert request(authority, b, 2, 2).slots == 1
+    assert sum(held.remaining for held in authority._grants.values()) == 2
+    worker.finish(active)
+    assert exchange()[0] == 'execution_share_return'
+    assert request(authority, b, 3).slots == 1
+    assert sum(held.remaining for held in authority._grants.values()) == 2
+
+
 def test_concurrent_grants_jointly_respect_node_and_group_without_partial_debit():
     authority = state(groups={'group': 3})
     register(authority, declarations=(('one', 4, 2, 'group'), ('two', 4, 2, 'group')))
