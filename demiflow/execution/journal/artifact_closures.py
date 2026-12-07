@@ -342,7 +342,11 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         raise DataflowError('FENCED', 'Worker cannot choose recovery or pending-cut roles')
     reply = ArtifactReply(operation_id, True, 0)
     raw = document(asdict(ref), bounds.max_control_bytes).decode()
-    with journal.execution_guard(fence) as db:
+    # Receipt lookup and producer authentication have no mutation. A new
+    # registration rechecks the original fence/birth under its write guard;
+    # only associating an existing cut intent needs a write transaction here.
+    guard = journal.execution_guard if pending_commit_id is not None else journal._execution_read
+    with guard(fence) as db:
         origin = journal._artifact_worker_origin(db, binding)
         if pending_commit_id is not None:
             associate(journal, db, ref, owner=owner, operation_id=operation_id,

@@ -335,6 +335,9 @@ def test_incomplete_producer_custody_retires_only_after_actual_original_process_
             reconcile(manager, run)
             assert manager.get('scope-1')['allocations'][0]['phase'] == 'RUNNING'
             chunk, ref, owner = source_ready(ex, binding, scope, proposal, cp)
+            # Keep the interrupted multi-transaction case through a real
+            # inherited closure; fresh small closures have no partial commit.
+            ex.services.store.retain_closure(ref, owner='original-material')
             original = chunk_custody.complete
             def interrupted(*args, **kwargs):
                 if kwargs.get('seal',True):
@@ -381,3 +384,33 @@ def test_incomplete_producer_custody_retires_only_after_actual_original_process_
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)
+
+
+def test_small_source_custody_failure_rolls_back_registration_without_refunding(tmp_path, monkeypatch):
+    from demiflow.execution.journal import chunk_custody
+    with original_source(tmp_path, monkeypatch) as (ex, binding, scope, proposal, cp):
+        chunk, ref, owner = source_ready(ex, binding, scope, proposal, cp)
+        before = amounts(ex, scope)[0]
+        run = ex._action.context
+        tables = ('runtime_artifact_closures', 'runtime_artifact_closure_members',
+                  'runtime_artifact_scope_producers', 'runtime_artifact_scope_roots', 'artifact_owner')
+        with run.journal._connection() as db:
+            original = {table: db.execute('SELECT * FROM '+table+' WHERE owner=?', (owner,)).fetchall()
+                        for table in tables}
+        complete = chunk_custody.complete
+        with monkeypatch.context() as fault:
+            def interrupted(*args, **kwargs):
+                if kwargs.get('seal', True):
+                    raise OSError('atomic source completion failed')
+                return complete(*args, **kwargs)
+            fault.setattr(chunk_custody, 'complete', interrupted)
+            with pytest.raises(DataflowError, match='typed closure'):
+                command(ex, binding, scope, 'retain_closure', ref, owner)
+        with run.journal._connection() as db:
+            for table in tables:
+                assert db.execute('SELECT * FROM '+table+' WHERE owner=?', (owner,)).fetchall() == original[table]
+        assert amounts(ex, scope)[0] == before
+        assert amounts(ex, scope)[1][2] == 'building'
+        assert command(ex, binding, scope, 'retain_closure', ref, owner)[0].present
+        assert amounts(ex, scope)[0] == before
+        assert amounts(ex, scope)[1][2] == 'sealed'

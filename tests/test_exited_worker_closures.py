@@ -34,16 +34,24 @@ def test_original_exit_retires_whole_producer_without_refund_or_receiver_release
             assert manager.get('scope-1')['allocations'][0]['phase'] == 'RUNNING'
             complete = chunk_custody.complete
             def interrupted(*args, **kwargs):
-                if kwargs.get('seal', True):
+                if kwargs.get('seal', True) and kwargs.get('origin') is not None:
                     raise OSError('interrupted producer registration')
                 return complete(*args, **kwargs)
             if incomplete:
                 with monkeypatch.context() as fault:
+                    retain = store.retain_closure
+                    def inherited(ref, **options):
+                        # Exercise interrupted paged custody. A fresh small
+                        # local closure now commits or rolls back as a whole.
+                        root.retain_closure(ref, owner='original-material')
+                        return retain(ref, **options)
+                    fault.setattr(store, 'retain_closure', inherited)
                     fault.setattr(chunk_custody, 'complete', interrupted)
                     with pytest.raises(DataflowError, match='typed closure'):
                         _completion_ref(store, service, lease, work, 3)
                 with run.journal._connection() as db:
-                    raw, owner = db.execute('SELECT root_document,owner FROM runtime_artifact_closures').fetchone()
+                    raw, owner = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
+                        'WHERE worker_origin IS NOT NULL').fetchone()
                 ref = ArtifactRef(**json.loads(raw))
             else:
                 ref, owner = _completion_ref(store, service, lease, work, 3)
