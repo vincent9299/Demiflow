@@ -3,7 +3,7 @@ from ..contracts.dataflow import ArtifactRef, thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
     decode_operator_segment, operator_ranges_difference, operator_ranges_contain,
-    operator_segment_id, validate_operator_segment_selection, decode_operator_ranges,
+    operator_segment_id, operator_segment_media, validate_operator_segment_selection, decode_operator_ranges,
 )
 from ..storage.operator_records import OperatorRecords
 from ..storage.streams import read_document
@@ -58,7 +58,8 @@ class OperatorReplay:
         from ..contracts.record_codec import metadata_bytes, admit_workspace
         value = decode_operator_segment(read_document(ArtifactRef(**self.descriptor['material']), self.store,
             self.bounds, retained=self._metadata), bounds=self.bounds)
-        if (operator_segment_id(value, bounds=self.bounds) != self.descriptor['segment_id']
+        if (operator_segment_media(value) != self.descriptor['material']['media_type']
+                or operator_segment_id(value, bounds=self.bounds) != self.descriptor['segment_id']
                 or value['producer_unit_id'] != self.stream['producer_unit_id']
                 or value['output_port'] != self.stream['output_port']):
             raise DataflowError('CORRUPT_ARTIFACT', 'Replay segment differs from its original stream')
@@ -69,7 +70,7 @@ class OperatorReplay:
         if any(end > len(positions) for _, end in self.descriptor['selection']):
             raise DataflowError('CORRUPT_ARTIFACT', 'Replay selection exceeds its original segment')
         self._reader = OperatorRecords(self.store, ArtifactRef(**value['records_ref']),
-            bounds=self.bounds, frame_call=self._call)
+            bounds=self.bounds, frame_call=self._call, expected_rows=len(positions))
         index = selected = needed = 0
         dense_position = self.descriptor.get('route_start')
         try:

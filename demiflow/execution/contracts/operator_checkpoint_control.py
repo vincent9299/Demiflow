@@ -6,10 +6,11 @@ Worker's Saver. A reply is a fact about this exact candidate, not a global cut.
 """
 from demiflow.resources.contracts import is_plain_mapping
 
-from .dataflow import ArtifactRef
+from .dataflow import ArtifactRef, thaw_json
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _digest, _freeze, _uint
-from .operator_checkpoint import MANIFEST_MEDIA_TYPES, decode_operator_candidate, operator_candidate_id
+from .operator_checkpoint import MANIFEST_MEDIA_TYPES, _candidate
+from .recovery_contract import identity as document_identity
 
 
 CONTROL_SCHEMA = 'demiflow.operator_checkpoint_control.v1'
@@ -85,7 +86,10 @@ def decode_operator_checkpoint_control(value, *, bounds, identity=None):
     """Detach a bounded request; do not grant work, memory, storage or commit."""
     value = _Budget(bounds, durable=False).copy(value)
     validate_operator_checkpoint_control(value, identity=identity)
-    candidate = decode_operator_candidate(value['candidate'], bounds=bounds)
+    # The complete request was already detached and byte/shape-admitted.
+    # Validate its private nested candidate in place; another full copy adds
+    # no protection against mutation or a different runtime bound.
+    candidate = _candidate(value['candidate'])
     if value['phase'] == 'register':
         from .dataflow_codec import decode_wire
         work = decode_wire(value['work_wire'].encode(), type_name='PartitionWork', bounds=bounds)
@@ -103,7 +107,7 @@ def operator_checkpoint_reply(request, status, *, bounds):
     if type(status) is not str or status not in allowed[request['phase']]:
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
     return dict(schema=CONTROL_SCHEMA, operation_id=request['operation_id'],
-                candidate_id=operator_candidate_id(request['candidate'], bounds=bounds), status=status)
+                candidate_id=document_identity(thaw_json(request['candidate'])), status=status)
 
 
 def decode_operator_checkpoint_reply(value, request, *, bounds):

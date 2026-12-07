@@ -7,7 +7,8 @@ never logical confirmation, can return unused bytes to the existing plan P.
 import json
 
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.operator_checkpoint import decode_operator_candidate, operator_candidate_id
+from ..contracts.operator_checkpoint import decode_operator_candidate
+from ..contracts.dataflow import thaw_json
 from ..contracts.recovery_contract import identity
 
 
@@ -116,7 +117,7 @@ def authority(journal, db, fence, binding, checkpoint, *, cleanup=False):
     if (row[2] != checkpoint['action_id'] or row[1] != 'capturing' and not cleanup
             or (original['attempt'], original['fence']) != (attempt, fence) or fence != current_fence
             or tuple(original[key] for key in ('allocation_id', 'boot_id', 'work_id', 'assignment_epoch')) != binding[:4]
-            or operator_candidate_id(candidate, bounds=checkpoint['bounds']) != checkpoint['operator_candidate_id']):
+            or identity(thaw_json(candidate)) != checkpoint['operator_candidate_id']):
         raise DataflowError('FENCED', 'Operator save changed its original candidate or execution owner')
     return origin
 

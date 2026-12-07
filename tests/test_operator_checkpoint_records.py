@@ -60,3 +60,45 @@ def test_output_writer_failure_keeps_physical_close_retryable(tmp_path, monkeypa
             assert not writer.closed and writer.blocks.has_open_tail
         writer.close()
         assert writer.closed and not writer.blocks.has_open_tail
+
+
+def test_single_block_keeps_exact_positions_without_a_separate_index_publication(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.operator_checkpoint import DIRECT_SEGMENT_MEDIA
+    from demiflow.execution.storage.segments import SEGMENTS_MEDIA
+    with prepared(tmp_path, data.range(2)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        original, writes = store.put, []
+        def observed(chunks, **kwargs):
+            writes.append(kwargs['media_type'])
+            return original(chunks, **kwargs)
+        monkeypatch.setattr(store, 'put', observed)
+        writer = OperatorRecordWriter(store, bounds=bounds, partition_id='p', check_stop=lambda: None)
+        try:
+            for position in (10, 15):
+                writer.append(position, make_record(41, {'answer': str(position)}, bounds))
+            reference = writer.seal(unit_id='a'*64, output_port='out')
+            segment = read_segment(store, reference, bounds)
+            assert reference.media_type == DIRECT_SEGMENT_MEDIA
+            assert segment['positions'] == (10, 15)
+            assert SEGMENTS_MEDIA not in writes
+            assert len(writes) == 2
+        finally:
+            writer.close()
+
+
+@pytest.mark.parametrize('expected', [1, 3])
+def test_direct_block_checks_the_whole_original_count_before_exposing_replay(tmp_path, expected):
+    with prepared(tmp_path, data.range(2)) as (execution, _):
+        store, bounds = execution._store, execution._bounds
+        writer = OperatorRecordWriter(store, bounds=bounds, partition_id='p', check_stop=lambda: None)
+        try:
+            for position in range(2):
+                writer.append(position, make_record(41, {'answer': str(position)}, bounds))
+            segment = read_segment(store, writer.seal(unit_id='a'*64, output_port='out'), bounds)
+            records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds,
+                                      expected_rows=expected)
+            with pytest.raises(DataflowError, match='exceeds|shorter'):
+                next(records)
+            assert records.retained_bytes == 0
+        finally:
+            writer.close()

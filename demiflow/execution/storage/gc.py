@@ -1164,12 +1164,13 @@ class _Trace:
                         self.add(dependency)
                 elif media in ('application/vnd.demiflow.operator_checkpoint_manifest.v1',
                                'application/vnd.demiflow.operator_checkpoint_manifest.v2',
-                               'application/vnd.demiflow.operator_output_segment.v1'):
+                               'application/vnd.demiflow.operator_output_segment.v1',
+                               'application/vnd.demiflow.operator_output_segment.v2'):
                     from ..contracts.operator_checkpoint import (MANIFEST_MEDIA_TYPES,
                         operator_manifest_roots, operator_segment_roots)
                     project = operator_manifest_roots if media in MANIFEST_MEDIA_TYPES else operator_segment_roots
                     raw = self.read_control_material(store, ref)
-                    options = dict(media_type=media) if media in MANIFEST_MEDIA_TYPES else {}
+                    options = dict(media_type=media)
                     for dependency in project(raw, bounds=self.bounds, **options):
                         self.add(dependency)
                 elif media in ('application/vnd.demiflow.operator_work_restore.v1',

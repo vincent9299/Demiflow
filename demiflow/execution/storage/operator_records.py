@@ -1,5 +1,5 @@
 """Bounded original record reads for independently saved operator segments."""
-from .segments import segment_refs, inspect_record_index, RecordBlocks, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
+from .segments import segment_refs, inspect_record_index, RecordBlocks, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, SEGMENTS_MEDIA
 from .streams import frame_stream
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import (
@@ -17,9 +17,15 @@ class OperatorRecords:
     Records retain their original IDs, sequence, partition tag and payload refs.
     """
 
-    def __init__(self, store, reference, *, bounds, frame_call=None, verify=True):
+    def __init__(self, store, reference, *, bounds, frame_call=None, verify=True, expected_rows=None):
         self.store, self.reference, self.bounds = store, reference, bounds
         self.frame_call, self.verify = frame_call, verify
+        if expected_rows is not None and (type(expected_rows) is not int
+                or not 0 < expected_rows <= bounds.max_pending_events):
+            raise DataflowError('INVALID_CONTRACT', 'Output reader requires a bounded original row count')
+        if reference.media_type != SEGMENTS_MEDIA and expected_rows is None and not verify:
+            raise DataflowError('INVALID_CONTRACT', 'Unverified direct output requires its original position count')
+        self.expected_rows = expected_rows
         self._index_bytes = self._reader_bytes = 0
         self._closed = False
         self._iterator = self._iterate()
@@ -70,21 +76,26 @@ class OperatorRecords:
             self._index_bytes = 0
 
     def _iterate(self):
-        expected = inspect_record_index(self.store, self.reference, bounds=self.bounds)
-        if expected > self.bounds.max_pending_events:
+        expected = (inspect_record_index(self.store, self.reference, bounds=self.bounds)
+                    if self.reference.media_type == SEGMENTS_MEDIA else self.expected_rows)
+        if expected is not None and expected > self.bounds.max_pending_events:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its bounded position map')
+        if self.expected_rows is not None and expected != self.expected_rows:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output index differs from its original position count')
         for expose in ((False, True) if self.verify else (True,)):
             scan, count = self._scan(), 0
             try:
                 for record in scan:
                     count += 1
-                    if count > expected:
+                    if count > (self.bounds.max_pending_events if expected is None else expected):
                         raise DataflowError('CORRUPT_ARTIFACT', 'Operator body exceeds its original index count')
                     if expose:
                         yield record
                     del record
             finally:
                 scan.close()
+            if expected is None:
+                expected = count
             if count != expected:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Operator body is shorter than its original index count')
 
@@ -168,7 +179,8 @@ class OperatorRecordWriter:
                 raise DataflowError('FENCED', 'Sealed output segment cannot change its original producer')
             return self.result[2]
         from dataclasses import asdict
-        from ..contracts.operator_checkpoint import SEGMENT_SCHEMA, SEGMENT_MEDIA, decode_operator_segment
+        from ..contracts.operator_checkpoint import (SEGMENT_SCHEMA, DIRECT_SEGMENT_SCHEMA,
+            operator_segment_media, decode_operator_segment)
         from ..contracts.recovery_contract import document
         from ..contracts.local_boundary import _digest, _id
         _digest(unit_id); _id(output_port)
@@ -178,15 +190,16 @@ class OperatorRecordWriter:
         keys = self.blocks.prepare_blocks()
         if len(keys) != 1:
             raise DataflowError('CORRUPT_ARTIFACT', 'Independent output segment has multiple physical partitions')
-        _, reference, rows, _ = self.blocks.seal_block(keys[0])
+        _, reference, rows, _ = self.blocks.seal_block(keys[0], allow_leaf=True)
         if rows != len(self.positions):
             raise DataflowError('CORRUPT_ARTIFACT', 'Output positions differ from original Record frames')
-        body = dict(schema=SEGMENT_SCHEMA, producer_unit_id=unit_id, output_port=output_port,
+        body = dict(schema=SEGMENT_SCHEMA if reference.media_type == SEGMENTS_MEDIA else DIRECT_SEGMENT_SCHEMA,
+                    producer_unit_id=unit_id, output_port=output_port,
                     positions=self.positions, records_ref=asdict(reference))
         self._call(admit_workspace, 3 * metadata_bytes(body), self.bounds)
         self.segment = decode_operator_segment(body, bounds=self.bounds)
         raw = document(body, self.bounds.max_control_bytes)
-        reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=SEGMENT_MEDIA)
+        reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=operator_segment_media(self.segment))
         self.result = unit_id, output_port, reference
         return reference
 

@@ -75,12 +75,14 @@ class OperatorCheckpointControl:
                 self._seal_source_usage(candidate, uses, confirmed=False, source_done=request['source_done'])
                 status = 'captured'
             else:
+                confirmed = None
                 if request['phase'] == 'saved':
-                    self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']), workspace=verification)
+                    confirmed = self._saved(candidate, candidate_id, ArtifactRef(**request['manifest_ref']), workspace=verification)
                 # Verifying already saved bytes and confirming ready direct
                 # dependencies share this original operation lane. Only an
                 # actual dependency gap needs another asynchronous request.
-                confirmed = self.ledger.confirm(candidate_id)
+                if confirmed is None:
+                    confirmed = self.ledger.confirm(candidate_id)
                 if confirmed:
                     if candidate['unit']['scope_kind'] == 'source':
                         head = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
@@ -122,7 +124,7 @@ class OperatorCheckpointControl:
             with workspace.holding(previous):
                 validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds,
                     workspace=workspace)
-            self._accept_saved(value, candidate_id, reference, workspace=workspace)
+            return self._accept_saved(value, candidate_id, reference, workspace=workspace)
 
     def _accept_saved(self, value, candidate_id, reference, *, workspace):
         # The head owns state, while these independent roots own only the new
@@ -142,7 +144,7 @@ class OperatorCheckpointControl:
                 closures[raw] = operation
             with workspace.holding(closures):
                 self._source_usage(value, confirmed=False, workspace=workspace)
-                self.ledger.saved(value, reference=reference, closures=closures)
+                return self.ledger.saved(value, reference=reference, closures=closures, confirm=True)
 
     def _source_usage(self, manifest, *, confirmed, workspace):
         uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds, workspace=workspace)

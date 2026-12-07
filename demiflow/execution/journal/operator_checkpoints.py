@@ -315,13 +315,17 @@ class OperatorCheckpointJournal:
             if row != (candidate_id, root, 'material', 'complete') or not complete(db, operation):
                 _fail('saved material has no complete original owner')
 
-    def saved(self, manifest, *, reference, closures):
+    def saved(self, manifest, *, reference, closures, confirm=False):
         """Record a physically finished save whose material is already retained.
 
         13 authenticates the bytes and positions before calling. This transaction
         binds that exact content digest and checks every original complete pin.
         Dependency waiting starts after physical I/O, leaving the saver free.
+        With ``confirm=True``, reuse this transaction to attempt confirmation
+        and return its boolean result; otherwise only record the save.
         """
+        if type(confirm) is not bool:
+            _fail('save confirmation mode must be explicit', 'INVALID_CONTRACT')
         manifest = decode_operator_manifest(manifest, bounds=self.bounds)
         import hashlib
         encoded = encode_operator_manifest(manifest, bounds=self.bounds)
@@ -342,7 +346,7 @@ class OperatorCheckpointJournal:
             if row['status'] in ('saved', 'confirmed'):
                 if (row['saved'], row['saved_ref'], row['closures']) != (raw, ref_raw, closure_raw):
                     _fail('saved retry changed original material')
-                return
+                return self._confirm(db, candidate_id) if confirm else None
             self._origin(db, candidate, row['stage_id'], require_business=False)
             if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE operator_candidate_id=? '
                 'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
@@ -356,6 +360,7 @@ class OperatorCheckpointJournal:
             self._charge(db, size=size)
             db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
                 'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
+            return self._confirm(db, candidate_id, validated=(candidate_id, manifest)) if confirm else None
 
     def saved_receipt(self, candidate, *, reference):
         """Authenticate a save before any fallible material read or new pin.
@@ -433,50 +438,53 @@ class OperatorCheckpointJournal:
         """
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
-                          (self.action_id,)).fetchone()[0] is not None:
-                _fail('recovery selection still holds the original heads', 'CAPACITY_PENDING')
-            if not (self.physical.operator_checkpoint or {}).get('groups'):
-                return self._confirm_one(db, candidate_id)
-            found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
-                'AND action_id=?', (candidate_id, self.action_id)).fetchone()
-            row = None if found is None else _row(db, found[0])
-            if row is None or row['status'] == 'confirmed':
-                return self._confirm_one(db, candidate_id)
-            candidate = decode_operator_candidate(row['candidate'].encode(), bounds=self.bounds)
-            members = self._shared_members(candidate['unit'])
-            if not members:
-                return self._confirm_one(db, candidate_id)
-            # All registrations and saves bind the same original version and
-            # work epoch. No partial member can publish a shared owner image.
-            ids = []
-            for occurrence in members:
-                unit = {**thaw_json(candidate['unit']), 'occurrence_id': occurrence}
-                member = _row(db, operator_unit_id(unit, bounds=self.bounds))
-                if member is None or member['status'] != 'saved':
+            return self._confirm(db, candidate_id)
+
+    def _confirm(self, db, candidate_id, *, validated=None):
+        if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                      (self.action_id,)).fetchone()[0] is not None:
+            _fail('recovery selection still holds the original heads', 'CAPACITY_PENDING')
+        if not (self.physical.operator_checkpoint or {}).get('groups'):
+            return self._confirm_one(db, candidate_id, validated=validated)
+        found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
+            'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+        row = None if found is None else _row(db, found[0])
+        if row is None or row['status'] == 'confirmed':
+            return self._confirm_one(db, candidate_id, validated=validated)
+        candidate = decode_operator_candidate(row['candidate'].encode(), bounds=self.bounds)
+        members = self._shared_members(candidate['unit'])
+        if not members:
+            return self._confirm_one(db, candidate_id, validated=validated)
+        # All registrations and saves bind the same original version and
+        # work epoch. No partial member can publish a shared owner image.
+        ids = []
+        for occurrence in members:
+            unit = {**thaw_json(candidate['unit']), 'occurrence_id': occurrence}
+            member = _row(db, operator_unit_id(unit, bounds=self.bounds))
+            if member is None or member['status'] != 'saved':
+                return False
+            other = decode_operator_candidate(member['candidate'].encode(), bounds=self.bounds)
+            if any(other[key] != candidate[key] for key in ('version', 'expected_version', 'origin')):
+                _fail('shared owner candidates disagree on their atomic boundary')
+            ids.append(member['candidate_id'])
+        # Topological members see preceding outputs in this transaction.
+        # If an external dependency waits, roll back every tentative head,
+        # segment and accounting change before returning to the driver.
+        db.execute('SAVEPOINT operator_shared_confirm')
+        try:
+            for member_id in ids:
+                if not self._confirm_one(db, member_id, validated=validated):
+                    db.execute('ROLLBACK TO operator_shared_confirm')
                     return False
-                other = decode_operator_candidate(member['candidate'].encode(), bounds=self.bounds)
-                if any(other[key] != candidate[key] for key in ('version', 'expected_version', 'origin')):
-                    _fail('shared owner candidates disagree on their atomic boundary')
-                ids.append(member['candidate_id'])
-            # Topological members see preceding outputs in this transaction.
-            # If an external dependency waits, roll back every tentative head,
-            # segment and accounting change before returning to the driver.
-            db.execute('SAVEPOINT operator_shared_confirm')
-            try:
-                for member_id in ids:
-                    if not self._confirm_one(db, member_id):
-                        db.execute('ROLLBACK TO operator_shared_confirm')
-                        return False
-                return True
-            finally:
-                db.execute('RELEASE operator_shared_confirm')
+            return True
+        finally:
+            db.execute('RELEASE operator_shared_confirm')
 
     def _shared_members(self, unit):
         spec = self.physical.operator_checkpoint or {}
         return next((group for group in spec.get('groups', ()) if unit['occurrence_id'] in group), ())
 
-    def _confirm_one(self, db, candidate_id):
+    def _confirm_one(self, db, candidate_id, *, validated=None):
         found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
                            'AND action_id=?', (candidate_id, self.action_id)).fetchone()
         if found is None:
@@ -489,7 +497,8 @@ class OperatorCheckpointJournal:
             return True
         if row['status'] != 'saved':
             _fail('candidate has not physically finished saving')
-        manifest = decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
+        current = validated is not None and validated[0] == candidate_id
+        manifest = validated[1] if current else decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
         candidate = manifest['candidate']
         if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
             _fail('confirmation lost its original fence or predecessor')
@@ -502,7 +511,8 @@ class OperatorCheckpointJournal:
                 return False
         # Readiness and custody share this transaction. Unchanged dependency
         # gaps need no repeated material traversal; success still verifies it.
-        self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
+        if not current:
+            self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
         added, count = 0, 0
         for item in manifest['outputs']:
             stream_id = operator_stream_id(item['stream'])
@@ -862,59 +872,62 @@ class OperatorCheckpointJournal:
         consumer is proven. Recovery selection serializes only this retirement,
         not ordinary business computation or independent physical saves.
         """
-        from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges, UNIT_SCHEMA
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
-                          (self.action_id,)).fetchone()[0] is not None:
-                return False
-            segment = db.execute('SELECT document,closure_id,metadata_bytes FROM runtime_operator_segments '
-                'WHERE stream_id=? AND segment_id=? AND action_id=?', (stream_id, segment_id, self.action_id)).fetchone()
-            if segment is None:
-                return False  # Absence alone is never a retirement receipt.
-            row = db.execute('SELECT document,metadata_bytes,unit_id FROM runtime_operator_outputs WHERE stream_id=? '
-                             'AND action_id=?', (stream_id, self.action_id)).fetchone()
-            if row is None:
-                _fail('live segment lost its original stream', 'CORRUPT_ARTIFACT')
-            output, selected = json.loads(row[0]), json.loads(segment[0])
-            stream = output['stream']
-            edge = self.edges[stream['edge_id']]
-            # Chunk consumers use their original work coordinates. They cannot
-            # be replaced by a fabricated partition head or a row-count maximum.
-            if any(edge.consumer in policy.occurrences for policy in self.physical.chunk_policies.values()):
-                return False
-            consumer = dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'], action_id=self.action_id,
-                plan_revision=self.physical.plan_revision, occurrence_id=edge.consumer,
-                partition_id=stream['target_partition'], scope_kind='partition', scope_id=stream['target_partition'])
-            consumed = _row(db, operator_unit_id(consumer, bounds=self.bounds))
-            if consumed is None or consumed['head'] is None:
-                return False
-            head = decode_operator_manifest(consumed['head'].encode(), bounds=self.bounds)
-            progress = next((item for item in head['inputs'] if operator_stream_id(item['stream']) == stream_id
-                             and item['input_port'] == edge.input_port), None)
-            withdrawn = head['completion'] is not None and head['completion']['reason'] == 'demand_satisfied'
-            if not withdrawn and (progress is None or not operator_ranges_contain(
-                    progress['represented'], selected['coverage'], bounds=self.bounds)):
-                return False
-            output['retired'] = thaw_json(merge_operator_ranges(output['retired'] + selected['coverage'], bounds=self.bounds))
-            raw = document(output).decode()
-            added = _size(raw) - row[1] - segment[2]
-            db.execute('UPDATE runtime_operator_outputs SET document=?,metadata_bytes=? WHERE stream_id=?',
-                       (raw, _size(raw), stream_id))
-            db.execute('DELETE FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?', (stream_id, segment_id))
-            db.execute('DELETE FROM runtime_operator_segment_ranges WHERE stream_id=? AND segment_id=?',
-                       (stream_id, segment_id))
-            operation = segment[1]
-            if not db.execute('SELECT 1 FROM runtime_operator_segments WHERE closure_id=? LIMIT 1', (operation,)).fetchone():
-                owner = db.execute('SELECT root_document,owner,status FROM runtime_artifact_closures WHERE operation_id=?',
-                                   (operation,)).fetchone()
-                if owner is None or owner[2] != 'complete':
-                    _fail('output segment lost its original custody', 'CORRUPT_ARTIFACT')
-                db.execute('INSERT INTO runtime_operator_retirements VALUES (?,?,?,?)',
-                           (operation, self.action_id, owner[0], owner[1]))
-                added += _size(owner[0], owner[1], operation)
-            self._charge(db, size=added, segments=-1)
-            return True
+            return self._retire_output(db, stream_id, segment_id)
+
+    def _retire_output(self, db, stream_id, segment_id):
+        from demiflow.execution.contracts.operator_checkpoint import merge_operator_ranges, UNIT_SCHEMA
+        if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
+                      (self.action_id,)).fetchone()[0] is not None:
+            return False
+        segment = db.execute('SELECT document,closure_id,metadata_bytes FROM runtime_operator_segments '
+            'WHERE stream_id=? AND segment_id=? AND action_id=?', (stream_id, segment_id, self.action_id)).fetchone()
+        if segment is None:
+            return False  # Absence alone is never a retirement receipt.
+        row = db.execute('SELECT document,metadata_bytes,unit_id FROM runtime_operator_outputs WHERE stream_id=? '
+                         'AND action_id=?', (stream_id, self.action_id)).fetchone()
+        if row is None:
+            _fail('live segment lost its original stream', 'CORRUPT_ARTIFACT')
+        output, selected = json.loads(row[0]), json.loads(segment[0])
+        stream = output['stream']
+        edge = self.edges[stream['edge_id']]
+        # Chunk consumers use their original work coordinates. They cannot
+        # be replaced by a fabricated partition head or a row-count maximum.
+        if any(edge.consumer in policy.occurrences for policy in self.physical.chunk_policies.values()):
+            return False
+        consumer = dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'], action_id=self.action_id,
+            plan_revision=self.physical.plan_revision, occurrence_id=edge.consumer,
+            partition_id=stream['target_partition'], scope_kind='partition', scope_id=stream['target_partition'])
+        consumed = _row(db, operator_unit_id(consumer, bounds=self.bounds))
+        if consumed is None or consumed['head'] is None:
+            return False
+        head = decode_operator_manifest(consumed['head'].encode(), bounds=self.bounds)
+        progress = next((item for item in head['inputs'] if operator_stream_id(item['stream']) == stream_id
+                         and item['input_port'] == edge.input_port), None)
+        withdrawn = head['completion'] is not None and head['completion']['reason'] == 'demand_satisfied'
+        if not withdrawn and (progress is None or not operator_ranges_contain(
+                progress['represented'], selected['coverage'], bounds=self.bounds)):
+            return False
+        output['retired'] = thaw_json(merge_operator_ranges(output['retired'] + selected['coverage'], bounds=self.bounds))
+        raw = document(output).decode()
+        added = _size(raw) - row[1] - segment[2]
+        db.execute('UPDATE runtime_operator_outputs SET document=?,metadata_bytes=? WHERE stream_id=?',
+                   (raw, _size(raw), stream_id))
+        db.execute('DELETE FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?', (stream_id, segment_id))
+        db.execute('DELETE FROM runtime_operator_segment_ranges WHERE stream_id=? AND segment_id=?',
+                   (stream_id, segment_id))
+        operation = segment[1]
+        if not db.execute('SELECT 1 FROM runtime_operator_segments WHERE closure_id=? LIMIT 1', (operation,)).fetchone():
+            owner = db.execute('SELECT root_document,owner,status FROM runtime_artifact_closures WHERE operation_id=?',
+                               (operation,)).fetchone()
+            if owner is None or owner[2] != 'complete':
+                _fail('output segment lost its original custody', 'CORRUPT_ARTIFACT')
+            db.execute('INSERT INTO runtime_operator_retirements VALUES (?,?,?,?)',
+                       (operation, self.action_id, owner[0], owner[1]))
+            added += _size(owner[0], owner[1], operation)
+        self._charge(db, size=added, segments=-1)
+        return True
 
     def retire_consumed_outputs(self, *, deadline, limit=4):
         """Visit one finite fair page using only confirmed consumer membership.
@@ -927,21 +940,21 @@ class OperatorCheckpointJournal:
         if type(limit) is not int or not 1 <= limit <= 64:
             _fail('consumed-output page exceeds its original window', 'INVALID_CONTRACT')
         after = getattr(self, '_retirement_cursor', ('', ''))
-        complete = False
-        for _ in range(limit):
-            if time.monotonic() >= deadline:
-                _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
-            with self.journal._execution_read(self.fence) as db:
-                self._check(db)
-                row = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
-                    'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
-                    'ORDER BY stream_id,segment_id LIMIT 1', (self.action_id, *after)).fetchone()
-            if row is None:
-                self._retirement_cursor = ('', '')
-                complete = True
-                break
-            self.retire_output(*row)
-            after = self._retirement_cursor = row
+        if time.monotonic() >= deadline:
+            _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+        # One bounded page shares the same fence, consumer heads and commit.
+        # Advance the local scan cursor only after the transaction succeeds.
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            rows = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
+                'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
+                'ORDER BY stream_id,segment_id LIMIT ?', (self.action_id, *after, limit)).fetchall()
+            for row in rows:
+                if time.monotonic() >= deadline:
+                    _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+                self._retire_output(db, *row)
+        complete = len(rows) < limit
+        self._retirement_cursor = ('', '') if complete else rows[-1]
         self.drain_retirements(limit=limit)
         return complete
 

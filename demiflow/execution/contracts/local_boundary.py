@@ -100,75 +100,16 @@ class _Budget:
         # Admit the entire original graph before allocating its copied tree.
         # Exact encoded size preserves the original local-document ceiling;
         # the wire DTO's separate conservative estimate is not this format.
-        from dataclasses import replace
-        from .dataflow_codec import _Projection
-        projection = _Projection(replace(self.bounds, max_control_bytes=self.limit),
-                                 emit=False, exact_only=True)
-        measuring = set()
-
-        def measure(item, depth):
-            if type(item) not in (dict, MappingProxyType, list, tuple):
-                return projection.json(item, depth)
-            if id(item) in measuring:
-                _fail('cyclic document')
-            measuring.add(id(item))
-            try:
-                if type(item) in (dict, MappingProxyType):
-                    return projection.plain_map(item, measure, depth)
-                return projection.sequence(item, measure, depth)
-            finally:
-                measuring.remove(id(item))
-
+        options = dict(frozen=True, max_depth=min(self.bounds.max_depth, 32), durable=self.durable)
         try:
-            measure(value, 0)
-        finally:
-            measuring.clear()
-            measure = None
-        nodes, active = 0, set()
-
-        def visit(item, depth):
-            nonlocal nodes
-            nodes += 1
-            if depth > min(self.bounds.max_depth, 32) or nodes > 65536:
-                _fail('document exceeds structural budget', 'BUDGET_EXCEEDED')
-            if type(item) in (dict, MappingProxyType, list, tuple):
-                if id(item) in active:
-                    _fail('cyclic document')
-                if len(item) > 16384:
-                    _fail('collection exceeds structural budget', 'BUDGET_EXCEEDED')
-                active.add(id(item))
-                try:
-                    if type(item) in (dict, MappingProxyType):
-                        if any(type(key) is not str for key in item):
-                            _fail('document keys must be strings')
-                        if self.durable and item.get('schema') in ('demiflow.peer.v1', 'demiflow.peer.v2'):
-                            _fail('durable boundary cannot contain a live peer')
-                        return {key: visit(child, depth + 1) for key, child in item.items()}
-                    return [visit(child, depth + 1) for child in item]
-                finally:
-                    active.remove(id(item))
-            if type(item) is int and item.bit_length() > self.limit * 4:
-                _fail('integer encoding exceeds byte budget', 'BUDGET_EXCEEDED')
-            if type(item) is str and len(item) > self.limit:
-                _fail('text exceeds byte budget', 'BUDGET_EXCEEDED')
-            if type(item) not in (str, int, bool, float, type(None)):
-                _fail('only immutable JSON descriptions are accepted')
-            return item
-
-        try:
-            result = visit(value, 0)
-        finally:
-            active.clear()
-            visit = None
-        # The detached tree is private and contains only closed JSON values.
-        # Check its final exact size without allocating a serialized copy that
-        # no caller consumes. Actual encoding remains in raw()/document().
-        try:
-            _document_size(result, self.limit)
+            _document_size(value, self.limit, **options)
+            # Recheck exact bytes and shape while making the private copy.
+            # Scalar/container allocation follows its admission; caller growth
+            # after the first pass cannot enlarge this tree without a check.
+            return _document_size(value, self.limit, detach=True, **options)
         except (RecoveryContractError, ValueError) as error:
             code = 'BUDGET_EXCEEDED' if 'budget' in str(error) else 'INVALID_CONTRACT'
             _fail(str(error), code)
-        return result
 
     def raw(self, value):
         try:

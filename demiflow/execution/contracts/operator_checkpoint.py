@@ -22,6 +22,9 @@ INLINE_MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v
 MANIFEST_MEDIA_TYPES = (MANIFEST_MEDIA, INLINE_MANIFEST_MEDIA)
 SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v1'
 SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v1'
+DIRECT_SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v2'
+DIRECT_SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v2'
+SEGMENT_MEDIA_TYPES = (SEGMENT_MEDIA, DIRECT_SEGMENT_MEDIA)
 
 
 def _fail(message, code='INVALID_CONTRACT'):
@@ -257,7 +260,7 @@ def _segment(value, budget):
         if coverage != [[start, start + count]] or start + count >= 2**63:
             _fail('dense route must retain its exact consecutive selected rows')
     value['material'] = _ref(value['material'])
-    if value['material']['media_type'] != SEGMENT_MEDIA:
+    if value['material']['media_type'] not in SEGMENT_MEDIA_TYPES:
         _fail('output requires an original typed segment')
     return value
 
@@ -461,7 +464,7 @@ def decode_operator_segment(value, *, bounds):
     budget = _Budget(bounds)
     value = budget.copy(value)
     _fields(value, ('schema', 'producer_unit_id', 'output_port', 'positions', 'records_ref'))
-    if value['schema'] != SEGMENT_SCHEMA:
+    if value['schema'] not in (SEGMENT_SCHEMA, DIRECT_SEGMENT_SCHEMA):
         _fail('unsupported output segment version', 'INCOMPATIBLE_HISTORY')
     _digest(value['producer_unit_id']); _id(value['output_port'])
     previous = -1
@@ -475,7 +478,11 @@ def decode_operator_segment(value, *, bounds):
     value['records_ref'] = _ref(value['records_ref'])
     # Records, their nested payloads and sidecars are validated by 14's
     # original typed traversal; arbitrary JSON is not a RecordBlocks body.
-    if value['records_ref']['media_type'] != 'application/x-demiflow-terminal-segments.v1':
+    from .record_codec import RECORD_FRAMES_MEDIA_TYPE
+    allowed = (('application/x-demiflow-records-v3', 'application/x-demiflow-material-records.v1',
+                RECORD_FRAMES_MEDIA_TYPE) if value['schema'] == DIRECT_SEGMENT_SCHEMA else
+               ('application/x-demiflow-terminal-segments.v1',))
+    if value['records_ref']['media_type'] not in allowed:
         _fail('segment requires its original RecordBlocks index')
     return _freeze(value)
 
@@ -485,11 +492,22 @@ def operator_segment_id(value, *, bounds):
     return identity(thaw_json(decode_operator_segment(value, bounds=bounds)))
 
 
-def operator_segment_roots(value, *, bounds):
-    """Return the sole original record index; nested payloads remain typed."""
+def operator_segment_roots(value, *, bounds, media_type=None):
+    """Return the original index or single leaf; nested payloads remain typed."""
     from .dataflow_codec import artifact_reference_from_fields
     value = decode_operator_segment(value, bounds=bounds)
+    if media_type is not None and media_type != operator_segment_media(value):
+        _fail('segment storage type differs from its format')
     return (artifact_reference_from_fields(dict(value['records_ref'])),)
+
+
+def operator_segment_media(value):
+    """Return the exact storage type for a decoded output segment version."""
+    if value['schema'] == SEGMENT_SCHEMA:
+        return SEGMENT_MEDIA
+    if value['schema'] == DIRECT_SEGMENT_SCHEMA:
+        return DIRECT_SEGMENT_MEDIA
+    _fail('unsupported output segment version', 'INCOMPATIBLE_HISTORY')
 
 
 def validate_operator_segment_selection(segment, descriptor, *, bounds):

@@ -405,6 +405,9 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
             version = None  # A legacy descendant cannot become a reusable proof.
         plan = document([dict(p, root=asdict(p['root'])) for p in proofs], bounds.max_control_bytes).decode()
         document([entries, proof_document, external], min(bounds.max_control_bytes, bounds.max_state_bytes))
+        from demiflow.execution.storage.objects import RunArtifactStore
+        page_size = min(PAGE, max(1, (bounds.max_open_files - RunArtifactStore.READ_FILES) // RunArtifactStore.READ_FILES))
+        physical = {(value.store_id, value.digest, value.key): value for value in trace.refs.values()}
         with journal.execution_guard(fence) as db:
             journal._artifact_worker_origin(db, binding)
             complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
@@ -430,6 +433,25 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                      len(external), external_raw))
             if external:
                 _index_bound(db, maximum)
+        # A fresh local closure that fits one existing file page can install
+        # its membership and complete atomically. Its durable registering row
+        # above still provides exact retry/cleanup authority on any failure.
+        # Keep the original paged path for inherited or external dependencies.
+        if not proofs and not external and version is not None and len(entries) <= page_size:
+            versions = tuple((part, trace.object_versions[(part.store_id, part.key, part.media_type)])
+                             for part in physical.values())
+            with hold_artifact_versions(journal, bounds, versions, deadline=deadline):
+                with journal.execution_guard(fence) as db:
+                    journal._artifact_worker_origin(db, binding)
+                    _registering(db, operation_id)
+                    _install_members(journal, db, entries, operation_id=operation_id, owner=owner, maximum=maximum)
+                    db.execute("UPDATE runtime_artifact_closures SET closure_state='live' WHERE operation_id=?", (operation_id,))
+                    if not complete(db, operation_id):
+                        raise DataflowError('UNKNOWN_EFFECT', 'Artifact closure has not completed its original membership')
+                    complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
+                                   owner=owner, ref=ref, operation_id=operation_id)
+                    db.execute("UPDATE runtime_artifact_closures SET status='complete' WHERE operation_id=?", (operation_id,))
+            return reply
         # Root guards are finite and outside SQL. A dependency hold established
         # here protects its immutable subtree while the remaining pages finish.
         for proof in proofs:
@@ -447,9 +469,6 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                     db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_dependencies VALUES (?,?,?)',
                                (operation_id, proof['closure_id'], proof['revision']))
                     _index_bound(db, maximum)
-        from demiflow.execution.storage.objects import RunArtifactStore
-        page_size = min(PAGE, max(1, (bounds.max_open_files - RunArtifactStore.READ_FILES) // RunArtifactStore.READ_FILES))
-        physical = {(value.store_id, value.digest, value.key): value for value in trace.refs.values()}
         for offset in range(0, len(entries), page_size):
             expected_versions = []
             for store, digest, key, _ in entries[offset:offset + page_size]:
@@ -461,15 +480,8 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                 with journal.execution_guard(fence) as db:
                     journal._artifact_worker_origin(db, binding)
                     _registering(db, operation_id)
-                    for store, digest, key, size in entries[offset:offset + page_size]:
-                        journal._require_artifact_not_reclaiming(db, store, digest)
-                        if db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
-                                      (store, digest)).fetchone() != (size,):
-                            raise DataflowError('CORRUPT_ARTIFACT', 'Closure member lacks its original physical charge')
-                        db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_members VALUES (?,?,?,?,?)',
-                                   (operation_id, store, digest, key, owner))
-                        journal._closure_owner(db, store, digest, key, owner)
-                    _index_bound(db, maximum)
+                    _install_members(journal, db, entries[offset:offset + page_size],
+                                     operation_id=operation_id, owner=owner, maximum=maximum)
         from contextlib import ExitStack
         from demiflow.execution.contracts.record_codec import metadata_bytes
         external_all, external_physical = _external_physical_dependencies(journal, bounds, proofs, external,
@@ -500,6 +512,18 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         raise DataflowError(exc.code, str(exc)) from exc
     except (UnprovenGC, OSError, ValueError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original typed closure') from exc
+
+
+def _install_members(journal, db, entries, *, operation_id, owner, maximum):
+    for store, digest, key, size in entries:
+        journal._require_artifact_not_reclaiming(db, store, digest)
+        if db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                      (store, digest)).fetchone() != (size,):
+            raise DataflowError('CORRUPT_ARTIFACT', 'Closure member lacks its original physical charge')
+        db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_members VALUES (?,?,?,?,?)',
+                   (operation_id, store, digest, key, owner))
+        journal._closure_owner(db, store, digest, key, owner)
+    _index_bound(db, maximum)
 
 
 def _registering(db, operation_id):

@@ -65,7 +65,11 @@ def test_cycles_and_node_limit_are_still_bounded_before_encoding():
         document([[None] * 16384 for _ in range(5)])
 
 
-def test_unpaired_surrogate_keeps_original_encoding_failure():
-    for encode in (original_bytes, document):
-        with pytest.raises(UnicodeEncodeError):
-            encode({'value': '\ud800'})
+def test_unpaired_surrogate_is_rejected_before_allocating_the_encoding(monkeypatch):
+    with pytest.raises(UnicodeEncodeError):
+        original_bytes({'value': '\ud800'})
+    def forbidden(*args, **kwargs):
+        pytest.fail('Invalid Unicode reached the allocating encoder')
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    with pytest.raises(RecoveryContractError, match='invalid Unicode'):
+        document({'value': '\ud800'})

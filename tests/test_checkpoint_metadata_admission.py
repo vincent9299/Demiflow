@@ -1,0 +1,51 @@
+"""Detachment preserves preallocation bounds and never invokes mapping hooks."""
+from dataclasses import replace
+from types import MappingProxyType
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.local_boundary import _Budget
+from test_runtime_v3_x import make_bounds
+
+
+def test_caller_growth_between_admission_and_copy_still_obeys_original_limit(monkeypatch):
+    from demiflow.execution.contracts import local_boundary
+    original = {'rows': ['small']}
+    measure = local_boundary._document_size
+    def growing(*args, **kwargs):
+        if kwargs.get('detach'):
+            original['rows'].append('x' * 4096)
+        return measure(*args, **kwargs)
+    monkeypatch.setattr(local_boundary, '_document_size', growing)
+    bounds = replace(make_bounds(), max_control_bytes=2048, max_state_bytes=2048)
+    with pytest.raises(DataflowError) as failure:
+        _Budget(bounds).copy(original)
+    assert failure.value.code == 'BUDGET_EXCEEDED'
+
+
+def test_foreign_proxy_is_rejected_without_business_callbacks():
+    class Foreign(dict):
+        def __len__(self):
+            raise AssertionError('foreign length')
+        def __getitem__(self, key):
+            raise AssertionError('foreign lookup')
+        def get(self, key, default=None):
+            raise AssertionError('foreign get')
+        def items(self):
+            raise AssertionError('foreign items')
+    with pytest.raises(DataflowError, match='builtin mapping'):
+        _Budget(make_bounds()).copy(MappingProxyType(Foreign()))
+
+
+def test_nested_proxy_detaches_and_cycles_and_live_peers_still_fail():
+    original = {'rows': [{'text': '雪\n"\\'}]}
+    copied = _Budget(make_bounds()).copy(MappingProxyType(original))
+    original['rows'][0]['text'] = 'changed'
+    assert copied == {'rows': [{'text': '雪\n"\\'}]}
+    cyclic = {}
+    cyclic['self'] = MappingProxyType(cyclic)
+    with pytest.raises(DataflowError, match='[Cc]yclic'):
+        _Budget(make_bounds()).copy(cyclic)
+    with pytest.raises(DataflowError, match='live peer'):
+        _Budget(make_bounds()).copy({'nested': {'schema': 'demiflow.peer.v2'}})

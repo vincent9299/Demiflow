@@ -39,11 +39,17 @@ def identifier(value):
     return value
 
 
-def _document_size(value, maximum):
-    """Measure the original canonical JSON before allocating encoded fragments."""
+def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, durable=False):
+    """Measure canonical JSON, optionally detaching the same admitted tree.
+
+    Frozen input is restricted to builtin containers and builtin dict proxies.
+    The local-boundary caller first measures without copying, then detaches
+    with the same checks to protect against changes between those two passes.
+    """
     if type(maximum) is not int or maximum <= 0:
         raise RecoveryContractError("Execution metadata requires a positive byte budget")
     size = nodes = 0
+    active = set() if frozen or detach else None
 
     def add(amount):
         nonlocal size
@@ -70,24 +76,44 @@ def _document_size(value, maximum):
     def walk(item, depth):
         nonlocal nodes
         nodes += 1
-        if nodes > 65536 or depth > 32:
+        if nodes > 65536 or depth > max_depth:
             raise RecoveryContractError("Execution metadata exceeds structural budget")
         kind = type(item)
+        if frozen and kind is types.MappingProxyType:
+            from demiflow.resources.contracts import _plain_mapping
+            item = _plain_mapping(item)
+            if item is None:
+                raise RecoveryContractError("Execution metadata requires a builtin mapping backing")
+            kind = dict
+        container = kind in (dict, list, tuple)
+        if container and active is not None:
+            if id(item) in active:
+                raise RecoveryContractError("cyclic execution metadata")
+            active.add(id(item))
+        result = item
         if kind is dict:
             if len(item) > 16384:
                 raise RecoveryContractError("Invalid execution metadata keys")
             add(2 + max(0, len(item) - 1) + len(item))
+            result = {} if detach else None
             for key, child in item.items():
                 if type(key) is not str:
                     raise RecoveryContractError("Invalid execution metadata keys")
                 string(key)
-                walk(child, depth + 1)
+                copied = walk(child, depth + 1)
+                if durable and key == 'schema' and type(child) is str and child in ('demiflow.peer.v1', 'demiflow.peer.v2'):
+                    raise RecoveryContractError("Durable boundary cannot contain a live peer")
+                if detach:
+                    result[key] = copied
         elif kind in (list, tuple):
             if len(item) > 16384:
                 raise RecoveryContractError("Execution metadata collection exceeds budget")
             add(2 + max(0, len(item) - 1))
+            result = [] if detach else None
             for child in item:
-                walk(child, depth + 1)
+                copied = walk(child, depth + 1)
+                if detach:
+                    result.append(copied)
         elif kind is str:
             string(item)
         elif kind is int:
@@ -107,12 +133,17 @@ def _document_size(value, maximum):
             add(4)
         else:
             raise RecoveryContractError("Execution metadata must be strict JSON")
+        if container and active is not None:
+            active.remove(id(item))
+        return result
 
     try:
-        walk(value, 0)
-        return size
+        result = walk(value, 0)
+        return result if detach else size
     finally:
         walk = None
+        if active is not None:
+            active.clear()
 
 
 def document(value, maximum=MAX_DOCUMENT_BYTES):

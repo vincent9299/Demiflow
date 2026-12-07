@@ -587,7 +587,7 @@ class SegmentForest:
         self._sealed = None
         self._revision += 1
 
-    def seal(self):
+    def seal(self, *, allow_leaf=False):
         if any(type(v) is not int or not 0 <= v < 2**63 for v in (self.rows, self.bytes)):
             raise DataflowError('INVALID_CONTRACT', 'terminal forest counters exceed int63')
         if self._sealed is not None:
@@ -596,6 +596,8 @@ class SegmentForest:
             ref = self.store.put(iter(()), max_bytes=1, media_type=RECORDS_MEDIA,
                 **_publication_operation(self.store, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', RECORDS_MEDIA))
             self._sealed = ref
+        elif allow_leaf and len(self.roots) == 1 and self.roots[0]['height'] == 0:
+            self._sealed = _ref(self.roots[0])
         else:
             self._sealed = _ref(self._put(self.roots))
         self._revision += 1
@@ -1583,11 +1585,11 @@ class RecordBlocks:
         return sorted(self.blocks)
 
     @_resident_mutation
-    def seal_block(self, key):
+    def seal_block(self, key, *, allow_leaf=False):
         tag, forest = self.blocks[key]
         if forest._sealed is None:
             self._metadata_revision += 1
-        ref = forest.seal()
+        ref = forest.seal(allow_leaf=allow_leaf)
         if any(type(v) is not int or not 0 <= v < 2**63 for v in (forest.rows, forest.bytes)):
             _fail('sealed terminal counters exceed int63')
         self._check_workspace(2048)
