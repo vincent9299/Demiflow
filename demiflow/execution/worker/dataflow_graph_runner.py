@@ -3640,7 +3640,10 @@ class WorkerGraphRunner:
                 raise DataflowError('BUDGET_EXCEEDED', 'finite producer exceeds reserved storage')
             stream.append_parts(record, chunks, size=size)
             return
-        if spec is not None:
+        if spec is not None or getattr(self, '_operator_units', None) is not None:
+            # The independent terminal already owns its original durable
+            # results. Use the same bounded ordinary transport buffer for
+            # live delivery, including its existing 10 ms/EOI/full flushes.
             self._delivery_blocks.append(record, edge=edge, spec=spec, target=target,
                 delivery=delivery, sequence=route_sequence, release=output_release)
             return

@@ -32,7 +32,8 @@ class DeliveryBlocks:
         metadata = sys.getsizeof(self.pending)
         for value in values:
             metadata += sys.getsizeof(value) + sys.getsizeof(value['items'])
-            metadata += metadata_bytes((value['edge'].edge_id, value['spec'].route_epoch,
+            metadata += metadata_bytes((None if value['edge'] is None else value['edge'].edge_id,
+                                        None if value['spec'] is None else value['spec'].route_epoch,
                                         value['target'], value['opened']))
             for record, delivery, sequence, release in value['items']:
                 metadata += 80 + metadata_bytes((delivery, sequence))
@@ -42,13 +43,15 @@ class DeliveryBlocks:
 
     def append(self, record, *, edge, spec, target, delivery, sequence, release):
         runner = self.runner
-        key = edge.edge_id, target, spec.route_epoch
+        key = (None, None, None) if spec is None else (edge.edge_id, target, spec.route_epoch)
         if sum(len(value['items']) for value in self.pending.values()) >= runner.bounds.max_pending_events:
             self.flush(reason='full')
         value = self.pending.get(key)
-        row_limit = min(spec.credit_rows, runner.bounds.max_pending_events,
-                        self.row_limits.get(edge.consumer, runner.bounds.max_pending_events))
-        logical_limit = min(spec.credit_bytes, runner.bounds.max_batch_bytes)
+        row_limit = (runner.bounds.max_pending_events if spec is None else
+            min(spec.credit_rows, runner.bounds.max_pending_events,
+                self.row_limits.get(edge.consumer, runner.bounds.max_pending_events)))
+        logical_limit = (runner.bounds.max_batch_bytes if spec is None else
+                         min(spec.credit_bytes, runner.bounds.max_batch_bytes))
         if value is not None and (len(value['items']) >= row_limit
                 or sum(item[0].encoded_bytes for item in value['items']) + record.encoded_bytes > logical_limit):
             self.flush_key(key)
@@ -100,20 +103,25 @@ class DeliveryBlocks:
             while value['items']:
                 items = value['items']
                 count = len(items)
-                credit = self.runner.e._channels.reader_credit(value['spec'].channel_id, value['target'])
-                admitted, payload = 0, 0
-                for record, _, _, _ in items:
-                    if admitted >= credit['rows_left'] or payload + record.encoded_bytes > credit['bytes_left']:
-                        break
-                    admitted += 1
-                    payload += record.encoded_bytes
-                # If no whole first record fits, the existing publish wait
-                # services control/consumers. Otherwise seal the actual room.
-                count = admitted or 1
+                record = None
+                if value['spec'] is not None:
+                    credit = self.runner.e._channels.reader_credit(value['spec'].channel_id, value['target'])
+                    admitted, payload = 0, 0
+                    for record, _, _, _ in items:
+                        if admitted >= credit['rows_left'] or payload + record.encoded_bytes > credit['bytes_left']:
+                            break
+                        admitted += 1
+                        payload += record.encoded_bytes
+                    # If no whole first record fits, the existing publish wait
+                    # services control/consumers. Otherwise seal the actual room.
+                    count = admitted or 1
                 while True:
                     members = items[:count]
-                    delivery = (members[0][1] if count == 1 else identity([
-                        'producer-block-v1', [member[1] for member in members]]))
+                    # Terminals acquire one original delivery identity and
+                    # consecutive route range when the block is published.
+                    # They have no per-row edge identity or channel credit.
+                    delivery = (None if value['spec'] is None else members[0][1] if count == 1 else
+                        identity(['producer-block-v1', [member[1] for member in members]]))
                     try:
                         self.runner._publish_records(tuple(member[0] for member in members),
                             edge=value['edge'], spec=value['spec'], target=value['target'],

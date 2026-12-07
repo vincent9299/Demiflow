@@ -1,6 +1,7 @@
 """Real original Worker routes aggregate and consume whole ordinary blocks."""
 from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.transport import validate_transfer_payload
+from demiflow.execution.contracts.execution_shares import SourceWindowGrant, encode_source_window_grant
 from test_runtime_v3_b import worker_env, _events, _start, _send
 
 
@@ -11,13 +12,17 @@ def test_ordinary_four_rows_form_one_original_transfer_and_credit(tmp_path, monk
         _start(producer.worker)
         _start(consumer.worker)
         limits = env.execution._action.context.limits
-        _send(producer.worker, {'kind': 'resume', 'source_credit': {
-            'rows': 4, 'bytes': limits['checkpoint_unconfirmed_bytes']}})
+        _send(producer.worker, {'kind': 'resume', 'source_credit': encode_source_window_grant(
+            SourceWindowGrant('1', 4, limits['checkpoint_unconfirmed_bytes']),
+            bounds=producer.worker.assignment.bounds)})
         runner = producer.worker._runner
-        for _ in range(4):
+        commands = []
+        for _ in range(64):
             producer.worker.step(max_records=1, deadline_ms=50)
-        commands = [dict(thaw_record_value(event.payload), kind='data')
-                    for event in _events(producer) if event.kind == 'data']
+            commands.extend(dict(thaw_record_value(event.payload), kind='data')
+                            for event in _events(producer) if event.kind == 'data')
+            if sum(command['block']['row_count'] for command in commands) == 4:
+                break
         assert sum(command['block']['row_count'] for command in commands) == 4
         assert any(command['block']['row_count'] > 1 for command in commands)
         assert len(runner._credits) == len(commands)
@@ -28,8 +33,13 @@ def test_ordinary_four_rows_form_one_original_transfer_and_credit(tmp_path, monk
             _send(consumer.worker, command)
         received = _events(consumer)
         assert len(runner._credits) == len(commands)  # Queue receipts are not business credit.
-        while consumer.worker._runner._queue:
+        for _ in range(64):
             consumer.worker.step(max_records=1, deadline_ms=50)
+            received += _events(consumer)
+            final = {event.payload['delivery_id']: event.payload for event in received
+                if event.kind == 'ack' and event.payload.get('phase') == 'consumer'}
+            if sum(value['consumed_rows'] for value in final.values()) == 4:
+                break
         consumer.worker._runner._flush_delivery_blocks(reason='full')
         received += _events(consumer)
         acknowledgements = [event.payload for event in received
@@ -48,12 +58,20 @@ def test_partial_block_deadline_is_original_first_row_not_last_append(tmp_path, 
         producer = env.make()
         _start(producer.worker)
         limits = env.execution._action.context.limits
-        _send(producer.worker, {'kind': 'resume', 'source_credit': {
-            'rows': 4, 'bytes': limits['checkpoint_unconfirmed_bytes']}})
-        producer.worker.step(max_records=1, deadline_ms=50)
+        _send(producer.worker, {'kind': 'resume', 'source_credit': encode_source_window_grant(
+            SourceWindowGrant('1', 4, limits['checkpoint_unconfirmed_bytes']),
+            bounds=producer.worker.assignment.bounds)})
+        def produce(count):
+            for _ in range(64):
+                producer.worker.step(max_records=1, deadline_ms=50)
+                pending = producer.worker._runner._delivery_blocks.pending
+                if sum(len(value['items']) for value in pending.values()) == count:
+                    return
+            raise AssertionError('Original source did not retain its expected partial block')
+        produce(1)
         assert not [event for event in _events(producer) if event.kind == 'data']
         now[0] = .009
-        producer.worker.step(max_records=1, deadline_ms=50)
+        produce(2)
         assert not [event for event in _events(producer) if event.kind == 'data']
         now[0] = .010
         producer.worker._runner._flush_delivery_blocks(reason='latency')
