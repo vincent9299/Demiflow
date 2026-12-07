@@ -179,7 +179,7 @@ def test_nested_dependencies_retire_only_after_last_parent(tmp_path):
             assert db.execute('SELECT count(*) FROM runtime_artifact_closure_dependencies').fetchone() == (0,)
 
 
-def test_retirement_interruption_replays_bounded_pages_without_refund(tmp_path, monkeypatch):
+def test_retirement_interruption_rolls_back_bounded_batch_without_refund(tmp_path, monkeypatch):
     with stored(tmp_path) as (journal, store, bounds):
         root = record_leaf(store, 'leaf')
         for index in range(64):
@@ -187,6 +187,10 @@ def test_retirement_interruption_replays_bounded_pages_without_refund(tmp_path, 
         op = hold(journal, root, bounds, 'source')
         original, calls = closures.retirement_page, []
         with monkeypatch.context() as patch:
+            # Keep both pages in the same original bounded transaction,
+            # independent of filesystem speed or the live 10ms time quantum.
+            now = time.monotonic()
+            patch.setattr(closures, 'time', SimpleNamespace(monotonic=lambda: now))
             def interrupted(*args):
                 calls.append(1)
                 if len(calls) == 2:
@@ -196,7 +200,8 @@ def test_retirement_interruption_replays_bounded_pages_without_refund(tmp_path, 
             with pytest.raises(RuntimeError, match='between original'):
                 release(journal, root, 'source')
         with journal._connection() as db:
-            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?', (op,)).fetchone() == (1,)
+            assert len(calls) == 2
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members WHERE operation_id=?', (op,)).fetchone() == (65,)
             assert db.execute('SELECT count(*) FROM runtime_dataflow_objects').fetchone() == (65,)
         release(journal, root, 'source')
         with journal._connection() as db:
