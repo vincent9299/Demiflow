@@ -2890,6 +2890,11 @@ class WorkerGraphRunner:
                            and not any(k.pending_calls for k in self.e._kernels.values()))
             notify_idle = quiet and (self._paused or done) and not self._idle_sent
             operator = getattr(self.e, '_operator_checkpoint_work', None)
+            # Independent idle must still hand off output custody while the
+            # original completion is pending. Its completion hint distinguishes
+            # that path from a finished consumer whose upstream still needs a
+            # Worker to drain; final local heads alone cannot distinguish them.
+            idle_done = done if operator is None else done and self._closed_inputs_drained()
             idle_heads = None
             source_can_advance = False
             if notify_idle and operator is not None and self._park_mode:
@@ -2932,7 +2937,7 @@ class WorkerGraphRunner:
                     if s.split_id in self._finished_splits and not self._source_readers[s.split_id].end_of_input]})
         if notify_idle:
             self._flush_metrics()
-            self._send('idle', {'done': done, 'activity_generation': idle_generation,
+            self._send('idle', {'done': idle_done, 'activity_generation': idle_generation,
                 'source_done': set(self._source_readers) <= self._finished_splits,
                 **({} if idle_heads is None else {'operator_heads': idle_heads,
                                                 'source_can_advance': source_can_advance})})

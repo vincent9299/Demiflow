@@ -104,3 +104,4 @@ def resume_quiet_source(driver, endpoint, *, payload, work):
                                 source_credit=credit)
         driver._idle.discard(allocation)
         driver._operator_parks.pop(allocation, None)
+        driver._operator_finishing.pop(allocation, None)

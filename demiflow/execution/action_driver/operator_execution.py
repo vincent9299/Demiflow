@@ -62,6 +62,7 @@ def advance(execution):
                 or endpoint.worker_identity != (allocation, origin['boot_id'])
                 or endpoint.execution_view().activity_generation != receipt['activity_generation']):
             del execution._operator_parks[allocation]
+            execution._operator_finishing.pop(allocation, None)
     if execution._publication_future is not None:
         poll_publication(execution)
         return
@@ -145,8 +146,13 @@ def observe_quiet_work(execution, *, endpoint, event, work):
                 activity_generation=generation, heads=payload['operator_heads'], workspace=memory)
             if not current():
                 raise DataflowError('FENCED', 'Independent work changed during idle verification')
-            execution._control_residency.reserve_retained((event.allocation_id, receipt.value))
+            execution._control_residency.reserve_retained((event.allocation_id, receipt.value,
+                {event.allocation_id: generation} if payload['done'] else {}))
             execution._operator_parks[event.allocation_id] = receipt.value
+            if payload['done']:
+                execution._operator_finishing[event.allocation_id] = generation
+            else:
+                execution._operator_finishing.pop(event.allocation_id, None)
     finally:
         hold.release()
 

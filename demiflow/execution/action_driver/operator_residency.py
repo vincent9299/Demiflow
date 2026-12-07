@@ -28,7 +28,7 @@ def advance_phase(execution):
     from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
     from ..checkpoint.operator_park import operator_phase_inputs, verify_operator_delivery_custody
     from ..scheduler.residency import choose_durable_phase
-    parks, next_index = {}, None
+    parks, finished_parked, next_index = {}, set(), None
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
                 deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
@@ -42,27 +42,31 @@ def advance_phase(execution):
                     producer.send_business(command)
             if not execution._exchange.independent_phase_drained():
                 return  # Only real producer_handed_off/consumer release retires the bodies.
-            from ..checkpoint.operator_completion import operator_work_finished
-            for key, endpoint in active.items():
-                work = execution._current_work(endpoint)
-                if key in execution._done or operator_work_finished(
-                        ledger=execution._operator_checkpoint, work=work, workspace=memory):
-                    # Final heads do not replace the original completion /
-                    # WorkReleased exchange. Parking this owner first can
-                    # kill its pending release reply and strand the prepaid
-                    # completion hold in the next phase. The ordinary pump
-                    # finishes that exchange and retires the same hold.
+            for key in active:
+                if (execution._operator_finishing.get(key) == parks[key].value['activity_generation']
+                        or execution._current_work(active[key]).work_id in execution._pending_completions):
+                    # Custody may drain while natural completion is pending,
+                    # but do not kill its original release reply by parking.
+                    # This hint is bound to the same current quiet generation.
+                    # An older EOI can precede a later authorized input close;
+                    # _done alone must not pin that consumer in the only slot.
                     return
+            from ..checkpoint.operator_completion import operator_work_finished
+            for endpoint in active.values():
+                work = execution._current_work(endpoint)
+                if operator_work_finished(ledger=execution._operator_checkpoint, work=work, workspace=memory):
+                    finished_parked.add(work.work_id)
             completed = {execution._works[key].partition_id
-                for key in execution._operator_completed_work}
-            if phase.all_partitions <= completed:
+                for key in execution._operator_completed_work | finished_parked}
+            if phase.all_partitions <= completed and not finished_parked:
                 return  # The original final publication path owns this boundary.
-            ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
-            next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
-                completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
-                finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
-                waiting_for=lambda parts: bool(ready.intersection(parts)) or
-                    execution._exchange.parked_work_ready(parts, execution._physical.exchanges))
+            if not phase.all_partitions <= completed:
+                ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
+                next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
+                    completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
+                    finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
+                    waiting_for=lambda parts: bool(ready.intersection(parts)) or
+                        execution._exchange.parked_work_ready(parts, execution._physical.exchanges))
             if next_index == phase.active_index and active:
                 execution._resume_workers()
                 return
@@ -71,6 +75,12 @@ def advance_phase(execution):
     # No new business commands enter the old cohort after its quiet receipt.
     execution._retire_phase_workers(set(), parked_images=parks)
     execution._exchange.retire_independent_phase_receivers()
+    # This is the same finished-head rule as cold isolation: the original
+    # scheduler has now joined the parked physical owner. No completion writer
+    # was pending, so a finished consumer need not reopen its closed terminal
+    # merely to receive an upstream's later drain. That upstream still runs.
+    execution._control_residency.reserve_retained(finished_parked)
+    execution._operator_completed_work.update(finished_parked)
     from .operator_execution import _restore_owner
     for work_id in tuple(execution._phase_work_assignments):
         reference = execution._work_restore_refs.get(work_id)
@@ -91,6 +101,7 @@ def advance_phase(execution):
         execution._terminal_stop_sources.pop(allocation[0], None)
     execution._phase_work_assignments.clear()
     execution._operator_parks.clear()
+    execution._operator_finishing.clear()
     execution._restored_window_frontiers.clear()
     execution._started_works.clear()
     execution._last_released_work.clear()

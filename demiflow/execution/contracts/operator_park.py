@@ -29,7 +29,12 @@ def operator_work_park_bound(*, units):
 
 
 def validate_operator_idle(payload, *, work_id, assignment_epoch):
-    """Check the closed work-bound observation without claiming durable custody."""
+    """Check the closed work-bound observation without claiming durable custody.
+
+    ``done`` hints that local computation and closed-input drain have ended;
+    it prevents parking over the original completion/release exchange. It is
+    not EOI, a completion certificate, or permission to skip physical release.
+    """
     fields = {'done', 'source_done', 'activity_generation', 'operator_heads'}
     if not isinstance(payload, Mapping) or set(payload) not in (fields, fields | {'source_can_advance'}):
         raise DataflowError('INVALID_CONTRACT', 'Independent idle requires its closed local head observation')

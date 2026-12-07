@@ -107,6 +107,7 @@ def validate_completion(ex, completion):
 
 def _physical_ports(ex, work, frontier, closed, *, action_take=False):
     """Trace sealed paths; each other branch retains its own input demand."""
+    from ..exchange.streams import exchange_stream_targets
     stage = next(s for s in ex._physical.stages if s.stage_id == work.stage_id)
     occurrences = set(stage.occurrences)
     edges = tuple(ex._graph.edges)
@@ -128,7 +129,8 @@ def _physical_ports(ex, work, frontier, closed, *, action_take=False):
                     pending.append(edge.consumer)
                 else:
                     spec = specs.get(edge.edge_id)
-                    if spec is None or not ex._exchange.consumers_satisfied(edge.edge_id, spec.consumer_partitions):
+                    if spec is None or not ex._exchange.consumers_satisfied(
+                            edge.edge_id, exchange_stream_targets(spec, work.partition_id)):
                         return True
         return False
 

@@ -346,6 +346,7 @@ class DataflowExecution:
         self._terminal_seen = 0
         self._idle = set()
         self._operator_parks = {}
+        self._operator_finishing = {}
         self._done = set()
         self._stopping = False
         self._terminal_stop_deadline = None

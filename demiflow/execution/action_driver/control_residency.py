@@ -240,8 +240,9 @@ def driver_control_retained_bound(graph, physical, *, bounds):
             independent_parks = max((sum(stage_parks[sid] for sid in group)
                 for group in physical.residency.simultaneous_groups), default=0)
         # One fixed SHA owner and one completed work ID per sealed member;
-        # five 512-byte string/container slots include replacement and iteration.
-        independent_ids = members * 5 * 512 if physical.operator_checkpoint is not None else 0
+        # Six 512-byte string/container slots include replacement, iteration,
+        # and one current quiet completion generation per occupied Worker.
+        independent_ids = members * 6 * 512 if physical.operator_checkpoint is not None else 0
         result = (independent_ids + independent_parks + r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
@@ -260,7 +261,7 @@ _RETAINED_FIELDS = (
     '_contributions', '_node_metrics', '_observation_labels', '_graph_finished',
     '_observed_workers', '_current_worker_observations', '_last_checkpoint_outputs',
     '_checkpoint_finite_wait', '_checkpoint_wait_sequence', '_checkpoint_pressure_sequences',
-    '_completed_stages', '_source_done', '_idle', '_done', '_operator_parks',
+    '_completed_stages', '_source_done', '_idle', '_done', '_operator_parks', '_operator_finishing',
     '_publication_ack_summaries', '_publication_frontiers', '_capture_progress_frontiers', '_source_windows',
 )
 

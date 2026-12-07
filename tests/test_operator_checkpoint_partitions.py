@@ -116,8 +116,9 @@ def test_cold_restore_keeps_separate_original_results_from_both_partitions(
         assert [row for row in after if row['id'] == index] == [saved]
 
 
-@pytest.mark.parametrize(('kind', 'workers'), [('take', 1), ('limit', 6)])
-def test_partitioned_early_demand_closes_all_original_work(tmp_path, monkeypatch, operator_store_capability, kind, workers):
+@pytest.mark.parametrize(('kind', 'workers', 'mode'),
+    [('take', 1, 'thread'), ('take', 1, 'process'), ('limit', 6, 'thread')])
+def test_partitioned_early_demand_closes_all_original_work(tmp_path, monkeypatch, operator_store_capability, kind, workers, mode):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
@@ -134,14 +135,17 @@ def test_partitioned_early_demand_closes_all_original_work(tmp_path, monkeypatch
             'max_state_bytes': 1 << 20, 'max_control_bytes': (96 if workers > 1 else 16) << 20,
             'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
             'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
-            execution=ExecutionConfig(workers=workers, partitions=2, worker_mode='thread')) as run:
+            execution=ExecutionConfig(workers=workers, partitions=2, worker_mode=mode)) as run:
         source = data.range(12).select_columns(['id'])
         rows = source.take(2) if kind == 'take' else source.limit(2).take_all(max_rows=3, max_bytes=1048576)
         assert len(rows) == len({row['id'] for row in rows}) == 2
         assert all(0 <= row['id'] < 12 for row in rows)
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         with run.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+            assert len(heads) == sum(len(stage.partitions) for stage in physical.stages)
             assert all(head['completion'] is not None for head in heads)
             assert any(head['completion']['reason'] == 'demand_satisfied' for head in heads)
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
