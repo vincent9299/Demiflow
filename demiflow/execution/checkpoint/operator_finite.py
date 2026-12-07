@@ -22,10 +22,9 @@ def confirmed_finite_input(reference, *, spec, producer_stage, target, action, l
     """
     from ..contracts.operator_routes import route_unit, operator_finite_outputs
     from ..contracts.operator_checkpoint import operator_unit_id
-    from ..contracts.operator_runtime import decode_operator_runtime
     from ..exchange.dataflow_channels import finite_scope_members
     from ..storage.gc import validate_material_closure
-    from .operator_validation import _read_value
+    from .operator_validation import _runtime
     physical, graph, bounds = ledger.physical, ledger.graph, ledger.bounds
     edge = next((edge for edge in graph.edges if edge.edge_id == spec.edge_id), None)
     if (spec.mode != 'finite_sealed' or spec not in physical.exchanges or edge is None
@@ -48,8 +47,8 @@ def confirmed_finite_input(reference, *, spec, producer_stage, target, action, l
                 return False
             del unit
             with workspace.holding(head):
-                runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
-                    bounds=bounds, decoder=decode_operator_runtime, workspace=workspace)
+                runtime = _runtime(head, store=store,
+                    bounds=bounds, workspace=workspace)
                 with workspace.holding(runtime):
                     if spec.edge_id not in runtime['emitted_eoi']:
                         return False

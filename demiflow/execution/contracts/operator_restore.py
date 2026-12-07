@@ -8,7 +8,7 @@ from .dataflow import ArtifactRef, thaw_json
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _fields, _freeze, _id, _digest, _uint
 from .operator_checkpoint import (
-    MANIFEST_MEDIA, decode_operator_unit, decode_operator_output,
+    MANIFEST_MEDIA_TYPES, decode_operator_unit, decode_operator_output,
     decode_operator_ranges, operator_ranges_contain, operator_unit_id,
     operator_stream_id, operator_ranges_difference, merge_operator_ranges,
 )
@@ -87,7 +87,7 @@ def decode_operator_restore(value, *, bounds):
             raise DataflowError('FENCED', 'Independent restore lost its confirmed or issued version')
         if selected['reference'] is not None:
             _validate_payload(selected['reference'], 'ArtifactRef')
-            if selected['reference']['media_type'] != MANIFEST_MEDIA:
+            if selected['reference']['media_type'] not in MANIFEST_MEDIA_TYPES:
                 raise DataflowError('FENCED', 'Independent restore requires its typed original head')
     if type(value['replay']) is not list or len(value['replay']) > bounds.max_pending_events:
         raise DataflowError('BUDGET_EXCEEDED', 'Independent replay exceeds its original selection window')

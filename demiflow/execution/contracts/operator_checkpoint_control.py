@@ -9,7 +9,7 @@ from demiflow.resources.contracts import is_plain_mapping
 from .dataflow import ArtifactRef
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _digest, _freeze, _uint
-from .operator_checkpoint import MANIFEST_MEDIA, decode_operator_candidate, operator_candidate_id
+from .operator_checkpoint import MANIFEST_MEDIA_TYPES, decode_operator_candidate, operator_candidate_id
 
 
 CONTROL_SCHEMA = 'demiflow.operator_checkpoint_control.v1'
@@ -71,7 +71,7 @@ def validate_operator_checkpoint_control(value, *, identity=None):
         ref = value['manifest_ref']
         if (not is_plain_mapping(ref)
                 or set(ref) != {'digest', 'key', 'store_id', 'size_bytes', 'media_type'}
-                or ArtifactRef(**dict(ref)).media_type != MANIFEST_MEDIA):
+                or ArtifactRef(**dict(ref)).media_type not in MANIFEST_MEDIA_TYPES):
             raise DataflowError('INVALID_CONTRACT', 'Saved operator control requires its typed original manifest')
     if phase == 'captured':
         from .execution_shares import _validate_source_window_usage

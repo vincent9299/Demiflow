@@ -8,6 +8,39 @@ _PORTS = ('closed_inputs', 'closed_outputs', 'emitted_eoi', 'finished_ports')
 _PAIRS = ('input_eoi', 'input_drained')
 
 
+def compact_operator_runtime(value, *, finished, bounds):
+    """Project a checked runtime into its same-version manifest.
+
+    The manifest supplies completion and the format version. Empty port
+    memberships have explicit defaults; source grant usage keeps its presence
+    even when empty, since absence would mean an unsupported source owner.
+    """
+    from .dataflow import thaw_json
+    value = decode_operator_runtime(value, bounds=bounds)
+    if type(finished) is not bool or value['finished'] != finished:
+        raise DataflowError('FENCED', 'Inline runtime changed its original completion boundary')
+    result = {name: thaw_json(value[name]) for name in ('output_positions', 'metrics')}
+    result.update((name, thaw_json(value[name])) for name in (*_PORTS, *_PAIRS) if value[name])
+    if 'source_window_usage' in value:
+        result['source_window_usage'] = thaw_json(value['source_window_usage'])
+    return _freeze(result)
+
+
+def expand_operator_runtime(value, *, finished, bounds):
+    """Validate compact facts and restore only schema-defined empty defaults.
+
+    Counts and output positions remain mandatory. Completion comes from the
+    enclosing checked manifest; this projection grants no durable authority.
+    """
+    value = _Budget(bounds).copy(value)
+    required = {'output_positions', 'metrics'}
+    optional = {*_PORTS, *_PAIRS, 'source_window_usage'}
+    if type(value) is not dict or not required <= value.keys() or value.keys() - required - optional:
+        raise DataflowError('INVALID_CONTRACT', 'Inline runtime omits counts or contains unknown fields')
+    return decode_operator_runtime({'schema': SCHEMA, 'finished': finished,
+        **{name: [] for name in (*_PORTS, *_PAIRS)}, **value}, bounds=bounds)
+
+
 def decode_operator_runtime(value, *, bounds):
     """Detach only this unit's counters and exact end-of-input memberships.
 

@@ -69,12 +69,11 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                     heads[unit_id] = head
                     del checked
                     if recover_demand and unit_id in units and 'demand' in head['state_refs']:
-                        from .operator_validation import _read_value
+                        from .operator_validation import _read_value, _runtime
                         from ..contracts.operator_demand import decode_operator_demand
-                        from ..contracts.operator_runtime import decode_operator_runtime
                         with workspace.holding(demands):
-                            runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
-                                bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
+                            runtime = _runtime(head, store=store,
+                                bounds=ledger.bounds, workspace=workspace)
                             with workspace.holding(runtime):
                                 proof = _read_value(ArtifactRef(**head['state_refs']['demand']), store=store,
                                     bounds=ledger.bounds, decoder=decode_operator_demand, workspace=workspace)
@@ -93,10 +92,9 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                 if edge.producer in own_occurrences and edge.consumer not in own_occurrences:
                     head = heads.get(own_keys[edge.producer])
                     if head is not None:
-                        from .operator_validation import _read_value
-                        from ..contracts.operator_runtime import decode_operator_runtime
-                        runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
-                            bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
+                        from .operator_validation import _runtime
+                        runtime = _runtime(head, store=store,
+                            bounds=ledger.bounds, workspace=workspace)
                         if spec.mode == 'finite_sealed' and spec.edge_id in runtime['emitted_eoi']:
                             from .operator_finite import read_finite_spool
                             from ..contracts.recovery_contract import identity

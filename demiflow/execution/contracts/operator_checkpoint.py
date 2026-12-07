@@ -17,6 +17,9 @@ UNIT_SCHEMA = 'demiflow.operator_checkpoint_unit.v1'
 CANDIDATE_SCHEMA = 'demiflow.operator_checkpoint_candidate.v1'
 MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v1'
 MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v1'
+INLINE_MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v2'
+INLINE_MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v2'
+MANIFEST_MEDIA_TYPES = (MANIFEST_MEDIA, INLINE_MANIFEST_MEDIA)
 SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v1'
 SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v1'
 
@@ -344,8 +347,9 @@ def decode_operator_manifest(value, *, bounds):
     budget = _Budget(bounds)
     value = budget.copy(value)
     _fields(value, ('schema', 'candidate', 'inputs', 'outputs', 'state_refs',
-                    'source_cursor', 'completion'))
-    if value['schema'] != MANIFEST_SCHEMA:
+                    'source_cursor', 'completion',
+                    *(('runtime',) if value.get('schema') == INLINE_MANIFEST_SCHEMA else ())))
+    if value['schema'] not in (MANIFEST_SCHEMA, INLINE_MANIFEST_SCHEMA):
         _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
     candidate = _candidate(value['candidate'])
     unit = candidate['unit']
@@ -370,11 +374,40 @@ def decode_operator_manifest(value, *, bounds):
     elif value['source_cursor'] is not None:
         _fail('only a source unit may supply a source cursor')
     completion = _completion(value['completion'], budget)
+    if value['schema'] == INLINE_MANIFEST_SCHEMA:
+        if 'runtime' in states:
+            _fail('runtime cannot be both inline and separately referenced')
+        inline_operator_runtime(value, bounds=bounds)
     if completion is not None and completion['reason'] == 'input_exhausted':
         if any(item['pending'] for item in value['inputs']):
             _fail('completed unit cannot retain an unfinished input')
-    budget.raw(value)
+    # copy() already admitted the exact encoded size. The validators above
+    # only reorder or coalesce existing fields; no serialized copy is needed
+    # until the caller actually encodes a manifest for persistence.
     return _freeze(value)
+
+
+def operator_manifest_media(value):
+    """Return the exact storage type for a checked local manifest version."""
+    if value['schema'] == MANIFEST_SCHEMA:
+        return MANIFEST_MEDIA
+    if value['schema'] == INLINE_MANIFEST_SCHEMA:
+        return INLINE_MANIFEST_MEDIA
+    _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
+
+
+def inline_operator_runtime(value, *, bounds):
+    """Expand same-version runtime facts, or return None for an old reference.
+
+    The caller has validated the containing manifest and owns its temporary
+    workspace. This pure projection performs no storage read or retention.
+    """
+    if value['schema'] == MANIFEST_SCHEMA:
+        return None
+    if value['schema'] != INLINE_MANIFEST_SCHEMA:
+        _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
+    from .operator_runtime import expand_operator_runtime
+    return expand_operator_runtime(value['runtime'], finished=value['completion'] is not None, bounds=bounds)
 
 
 def decode_operator_output(value, *, bounds):
@@ -401,7 +434,7 @@ def encode_operator_manifest(value, *, bounds):
     return _Budget(bounds).raw(thaw_json(decode_operator_manifest(value, bounds=bounds)))
 
 
-def operator_manifest_roots(value, *, bounds):
+def operator_manifest_roots(value, *, bounds, media_type=None):
     """Project strong state roots; replay output roots belong to the live index.
 
     A manifest authenticates output descriptors, but must not pin all previously
@@ -410,6 +443,8 @@ def operator_manifest_roots(value, *, bounds):
     """
     from .dataflow_codec import artifact_reference_from_fields
     value = decode_operator_manifest(value, bounds=bounds)
+    if media_type is not None and operator_manifest_media(value) != media_type:
+        _fail('manifest schema differs from its storage type', 'CORRUPT_ARTIFACT')
     refs = list(value['state_refs'].values())
     if value['source_cursor'] is not None:
         cursor = value['source_cursor']

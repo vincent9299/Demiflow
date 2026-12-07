@@ -6,7 +6,8 @@ and segment selections; it never synthesizes missing material by computation.
 from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import (
-    MANIFEST_MEDIA, decode_operator_manifest, decode_operator_segment,
+    MANIFEST_MEDIA_TYPES, operator_manifest_media, inline_operator_runtime,
+    decode_operator_manifest, decode_operator_segment,
     operator_segment_id, validate_operator_transition, validate_operator_segment_selection,
 )
 from demiflow.execution.storage.streams import read_document
@@ -76,9 +77,11 @@ def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None
     The caller retains the typed material closures before using this result in
     a confirmation transaction. Reading bytes alone cannot confirm progress.
     """
-    if reference.media_type != MANIFEST_MEDIA:
+    if reference.media_type not in MANIFEST_MEDIA_TYPES:
         raise DataflowError('INVALID_CONTRACT', 'Local confirmation requires its typed manifest')
     value = _read_value(reference, store=store, bounds=bounds, decoder=decode_operator_manifest, workspace=workspace)
+    if reference.media_type != operator_manifest_media(value):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Manifest schema differs from its storage type')
     with _hold(workspace, value):
         _validate_saved_operator_material(value, store=store, bounds=bounds, unit_spec=unit_spec,
             node=node, workspace=workspace, graph=graph, physical=physical,
@@ -97,10 +100,12 @@ def validate_selected_operator_manifest(reference, *, selection, unit_spec=None,
     from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id, operator_ranges_contain
     from dataclasses import asdict
     ledger, bounds = selection.ledger, selection.bounds
-    if reference.media_type != MANIFEST_MEDIA or not selection.active:
+    if reference.media_type not in MANIFEST_MEDIA_TYPES or not selection.active:
         raise DataflowError('FENCED', 'Selected material requires its original protected view')
     value = _read_value(reference, store=selection.store, bounds=bounds,
         decoder=decode_operator_manifest, workspace=workspace)
+    if reference.media_type != operator_manifest_media(value):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Manifest schema differs from its storage type')
     candidate = value['candidate']
     selected = ledger.selected_head(operator_unit_id(candidate['unit'], bounds=bounds), owner=selection.owner)
     if (selected is None or selected['reference'] != asdict(reference)
@@ -128,7 +133,8 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
         from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
         validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])
         adapter = unit_spec['state_adapter']
-        required = {'runtime'} | ({adapter} if adapter in ('kernel', 'terminal') else set())
+        required = (set() if 'runtime' in value else {'runtime'}) | (
+            {adapter} if adapter in ('kernel', 'terminal') else set())
         if graph is not None and physical is not None:
             from ..contracts.operator_routes import operator_finite_outputs
             required.update(operator_finite_outputs(physical, graph, value['candidate']['unit']['occurrence_id']))
@@ -209,6 +215,11 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
 
 def _runtime(manifest, *, store, bounds, workspace=None):
     from ..contracts.operator_runtime import MEDIA, decode_operator_runtime
+    if 'runtime' in manifest:
+        if workspace is not None:
+            from ..contracts.record_codec import metadata_bytes
+            workspace.admit(6 * metadata_bytes(manifest['runtime']) + 4096)
+        return inline_operator_runtime(manifest, bounds=bounds)
     raw = manifest['state_refs'].get('runtime')
     if raw is None:
         return None

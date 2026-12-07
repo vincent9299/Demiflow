@@ -11,7 +11,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork, th
 from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import (
-    MANIFEST_MEDIA, decode_operator_candidate, decode_operator_manifest,
+    MANIFEST_MEDIA_TYPES, operator_manifest_media, decode_operator_candidate, decode_operator_manifest,
     decode_operator_unit, decode_operator_origin,
     encode_operator_manifest, operator_candidate_id, operator_ranges_contain,
     operator_stream_id, operator_unit_id, validate_operator_transition,
@@ -323,10 +323,13 @@ class OperatorCheckpointJournal:
         Dependency waiting starts after physical I/O, leaving the saver free.
         """
         manifest = decode_operator_manifest(manifest, bounds=self.bounds)
-        raw = encode_operator_manifest(manifest, bounds=self.bounds).decode()
-        if (type(reference) is not ArtifactRef or reference.media_type != MANIFEST_MEDIA
-                or reference.size_bytes != len(raw.encode()) or reference.digest != identity(thaw_json(manifest))):
+        import hashlib
+        encoded = encode_operator_manifest(manifest, bounds=self.bounds)
+        if (type(reference) is not ArtifactRef or reference.media_type != operator_manifest_media(manifest)
+                or reference.size_bytes != len(encoded) or reference.digest != hashlib.sha256(encoded).hexdigest()):
             _fail('saved bytes differ from their immutable manifest')
+        raw = encoded.decode()
+        del encoded
         candidate = manifest['candidate']
         candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
         unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
@@ -364,7 +367,7 @@ class OperatorCheckpointJournal:
         candidate = decode_operator_candidate(candidate, bounds=self.bounds)
         candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
         unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
-        if type(reference) is not ArtifactRef or reference.media_type != MANIFEST_MEDIA:
+        if type(reference) is not ArtifactRef or reference.media_type not in MANIFEST_MEDIA_TYPES:
             _fail('save receipt requires its original typed manifest')
         raw = document(thaw_json(candidate)).decode()
         ref = document(asdict(reference)).decode()
@@ -490,7 +493,6 @@ class OperatorCheckpointJournal:
         candidate = manifest['candidate']
         if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
             _fail('confirmation lost its original fence or predecessor')
-        self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
         for item in manifest['inputs']:
             stream_id = operator_stream_id(item['stream'])
             upstream = db.execute('SELECT document FROM runtime_operator_outputs WHERE stream_id=? '
@@ -498,6 +500,9 @@ class OperatorCheckpointJournal:
             coverage = () if upstream is None else json.loads(upstream[0])['coverage']
             if not operator_ranges_contain(coverage, item['represented'], bounds=self.bounds):
                 return False
+        # Readiness and custody share this transaction. Unchanged dependency
+        # gaps need no repeated material traversal; success still verifies it.
+        self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
         added, count = 0, 0
         for item in manifest['outputs']:
             stream_id = operator_stream_id(item['stream'])

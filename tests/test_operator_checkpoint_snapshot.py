@@ -91,8 +91,9 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
                 assert part['coverage'] == ((ordinal, ordinal + 1),)
                 replay = list(OperatorReplay(part, stream=stream, represented=[], store=original, bounds=bounds))
                 assert replay == [(record, ordinal)]
-                restored_runtime = decode_operator_runtime(read_document(
-                    ArtifactRef(**value['state_refs']['runtime']), original, bounds), bounds=bounds)
+                from demiflow.execution.contracts.operator_checkpoint import inline_operator_runtime
+                restored_runtime = inline_operator_runtime(value, bounds=bounds)
+                assert 'runtime' not in value['state_refs']
                 assert restored_runtime['output_positions'] == {edge.output_port: ordinal + 1}
                 usage, = restored_runtime['source_window_usage']
                 assert usage['grant']['grant_id'] == str(ordinal + 1)

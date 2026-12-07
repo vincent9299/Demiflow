@@ -96,9 +96,10 @@ def output(execution, candidate, positions, *, payload=lambda position: {'origin
 
 
 def persist(execution, ledger, value):
+    from demiflow.execution.contracts.operator_checkpoint import operator_manifest_media
     bounds, store = execution._bounds, execution._store
     raw = encode_operator_manifest(value, bounds=bounds)
-    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+    ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=operator_manifest_media(value))
     verified = validate_saved_operator_manifest(ref, store=store, bounds=bounds)
     candidate_id = operator_candidate_id(value['candidate'], bounds=bounds)
     references = {document(asdict(ref)).decode(): ref}

@@ -1,5 +1,5 @@
 """Verify natural whole completion against original independent receipts."""
-from ..contracts.dataflow import ArtifactRef, thaw_json
+from ..contracts.dataflow import thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_restore import work_units
 from ..contracts.operator_routes import operator_work_prefix
@@ -20,11 +20,10 @@ def validate_operator_completion(*, ledger, physical, graph, work, frontiers, wo
         if (head is None or head['completion'] is None or head['candidate']['unit'] != unit
                 or head['candidate']['origin']['work_id'] != work.work_id):
             raise DataflowError('CAPACITY_PENDING', 'Whole completion lacks its original final unit receipts')
-        from .operator_validation import _read_value
-        from ..contracts.operator_runtime import decode_operator_runtime
+        from .operator_validation import _runtime
         with workspace.holding(head):
-            runtime = _read_value(ArtifactRef(**head['state_refs']['runtime']), store=store,
-                bounds=ledger.bounds, decoder=decode_operator_runtime, workspace=workspace)
+            runtime = _runtime(head, store=store,
+                bounds=ledger.bounds, workspace=workspace)
         facts[unit['occurrence_id']] = dict(unit=unit, inputs=head['inputs'], outputs=head['outputs'],
             runtime=runtime, completion=head['completion'])
         del head

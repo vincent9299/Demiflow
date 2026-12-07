@@ -111,7 +111,8 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
                 receive(controls, wake)
                 saved_candidate, reference = received[-1]
                 head = validate_saved_operator_manifest(reference, store=original, bounds=bounds, node=node)
-                assert set(head['state_refs']) == {'runtime', 'terminal'}
+                assert set(head['state_refs']) == {'terminal'}
+                assert 'runtime' in head
                 terminal_ref = ArtifactRef(**head['state_refs']['terminal'])
                 terminal = decode_metadata(read_document(terminal_ref, original, bounds), bounds)
                 assert terminal['rows'] == version and head['inputs'][0]['completed'] == ((0, version),)
@@ -157,11 +158,11 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
             with pytest.raises(DataflowError, match='confirmed records|immutable output leaf changed'):
                 validate_saved_operator_runtime_transition(first_head, changed, store=original, bounds=bounds)
             # A new sealed terminal cannot omit the durable terminal state.
-            from demiflow.execution.contracts.operator_checkpoint import encode_operator_manifest, MANIFEST_MEDIA
+            from demiflow.execution.contracts.operator_checkpoint import encode_operator_manifest, operator_manifest_media
             missing = thaw_json(previous)
             del missing['state_refs']['terminal']
             raw = encode_operator_manifest(missing, bounds=bounds)
-            ref = original.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+            ref = original.put(iter((raw,)), max_bytes=len(raw), media_type=operator_manifest_media(missing))
             with pytest.raises(DataflowError, match='sealed state adapter'):
                 validate_saved_operator_manifest(ref, store=original, bounds=bounds,
                     unit_spec=dict(state_adapter='terminal', stage_id=work.stage_id,

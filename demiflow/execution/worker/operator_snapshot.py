@@ -5,7 +5,8 @@ import time
 from ..contracts.dataflow import thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
-    MANIFEST_MEDIA, MANIFEST_SCHEMA, decode_operator_candidate, decode_operator_completion, decode_operator_outputs,
+    MANIFEST_MEDIA, MANIFEST_SCHEMA, INLINE_MANIFEST_MEDIA, INLINE_MANIFEST_SCHEMA,
+    decode_operator_candidate, decode_operator_completion, decode_operator_outputs,
     encode_operator_manifest, merge_operator_ranges, operator_candidate_id, operator_stream_id,
 )
 from ..contracts.operator_runtime import MEDIA as RUNTIME_MEDIA, decode_operator_runtime
@@ -109,9 +110,6 @@ class OperatorSnapshotHandle:
         if self.image is not None:
             states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
                                                     media_type=IMAGE_MEDIA_TYPE))
-        raw = document(thaw_json(self.runtime), min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
-        states['runtime'] = asdict(self.store.put(iter((raw,)), max_bytes=len(raw), media_type=RUNTIME_MEDIA))
-        del raw
         completion = thaw_json(self.completion)
         if self.demand is not None:
             from ..contracts.operator_demand import MEDIA as DEMAND_MEDIA
@@ -140,11 +138,28 @@ class OperatorSnapshotHandle:
             validate_operator_output_limits(outputs, limits=self.limits)
         if _coverage(outputs) != self.coverage:
             raise DataflowError('FENCED', 'Saved output differs from its immutable captured positions')
-        raw = encode_operator_manifest(dict(schema=MANIFEST_SCHEMA, candidate=thaw_json(self.candidate),
+        value = dict(schema=INLINE_MANIFEST_SCHEMA, candidate=thaw_json(self.candidate),
             inputs=thaw_json(self.inputs), outputs=thaw_json(outputs), state_refs=states,
-            source_cursor=cursor, completion=completion), bounds=self.bounds)
+            source_cursor=cursor, completion=completion)
+        from ..contracts.operator_runtime import compact_operator_runtime
+        value['runtime'] = compact_operator_runtime(self.runtime,
+            finished=completion is not None, bounds=self.bounds)
+        media = INLINE_MANIFEST_MEDIA
+        try:
+            raw = encode_operator_manifest(value, bounds=self.bounds)
+        except DataflowError as error:
+            if error.code != 'BUDGET_EXCEEDED':
+                raise
+            # Keep the original separate format when the combined document
+            # cannot fit. Packing must not lower an existing source/state cap.
+            value.pop('runtime')
+            raw = document(thaw_json(self.runtime), min(self.bounds.max_state_bytes, self.bounds.max_control_bytes))
+            states['runtime'] = asdict(self.store.put(iter((raw,)), max_bytes=len(raw), media_type=RUNTIME_MEDIA))
+            del raw
+            value['schema'], media = MANIFEST_SCHEMA, MANIFEST_MEDIA
+            raw = encode_operator_manifest(value, bounds=self.bounds)
         _check_deadline(self.deadline)
-        return self.store.put(iter((raw,)), max_bytes=len(raw), media_type=MANIFEST_MEDIA)
+        return self.store.put(iter((raw,)), max_bytes=len(raw), media_type=media)
 
     def close(self):
         """Release captures only after their real writers/readers have exited."""

@@ -1,7 +1,7 @@
 """Install independently selected state on the original granted Worker work."""
 from ..contracts.dataflow import ArtifactRef, SourceCursor, thaw_json
 from ..contracts.dataflow_errors import DataflowError
-from ..contracts.operator_checkpoint import decode_operator_manifest
+from ..contracts.operator_checkpoint import decode_operator_manifest, inline_operator_runtime
 from ..contracts.operator_restore import validate_operator_restore
 from ..contracts.operator_runtime import decode_operator_runtime, validate_operator_runtime_head
 from ..contracts.record_codec import metadata_bytes, raw_workspace
@@ -39,6 +39,15 @@ def install(executor, reference, *, work):
             raw = b''.join(store.read(ref, max_bytes=min(bounds.max_state_bytes, bounds.max_control_bytes)))
             admit(retained + 6 * raw_workspace(raw, typed=False))
             return decoder(raw)
+
+    def read_runtime(head):
+        if 'runtime' not in head:
+            return read(ArtifactRef(**head['state_refs']['runtime']),
+                lambda raw: decode_operator_runtime(raw, bounds=bounds))
+        with workspace.business_scope():
+            retained = metadata_bytes((carrier, heads, runtimes, cursors, states, upstream, demands))
+            admit(retained + 6 * metadata_bytes(head['runtime']) + 4096)
+            return inline_operator_runtime(head, bounds=bounds)
     carrier = read(reference, lambda raw: validate_operator_restore(raw, assignment=executor.assignment,
         physical=executor._physical, graph=executor._graph, work=work, bounds=bounds))
     from ..contracts.operator_restore import MEDIA_TYPES, SCHEMAS
@@ -56,8 +65,7 @@ def install(executor, reference, *, work):
         if occurrence in heads:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent restore needs its multi-split adapter')
         heads[occurrence] = head
-        runtime = read(ArtifactRef(**head['state_refs']['runtime']),
-            lambda raw: decode_operator_runtime(raw, bounds=bounds))
+        runtime = read_runtime(head)
         validate_operator_runtime_head(runtime, head, bounds=bounds)
         runtimes[occurrence] = runtime
         if 'demand' in head['state_refs']:
@@ -96,8 +104,7 @@ def install(executor, reference, *, work):
             # Keep the foreign head charged beside its runtime decoder; only
             # fixed route facts survive installation, never its kernel image.
             upstream[unit_id] = head
-            runtime = read(ArtifactRef(**head['state_refs']['runtime']),
-                lambda raw: decode_operator_runtime(raw, bounds=bounds))
+            runtime = read_runtime(head)
             del upstream[unit_id]
         for edge in executor._graph.edges:
             exchange = next((value for value in executor._input_specs if value.edge_id == edge.edge_id), None)
