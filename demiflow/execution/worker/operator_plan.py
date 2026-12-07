@@ -20,7 +20,6 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     Source cursors, native backing, rows and kernel images require complete
     original owner proofs; a missing chunk/shared adapter grants nothing.
     """
-    from ..contracts.dataflow import shared_binding
     from ..contracts.relational_region import interpret_region
     from ..kernels.operator_image_budget import operator_image_memory, measured_operator_state, drained_stateless_calls
     from ..sources.chunk_metadata import (
@@ -33,9 +32,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     nodes = {node.occurrence_id: node for node in graph.nodes}
     if (graph.jobs or not stages
             or {occ for stage in stages for occ in stage.occurrences} != set(nodes)
-            or any(interpret_region(graph, stage) is not None for stage in stages)
-            or any(shared_binding(node.kernel.configuration, node.occurrence_id) is not None
-                   for node in graph.nodes)):
+            or any(interpret_region(graph, stage) is not None for stage in stages)):
         return None
     from ..contracts.operator_routes import require_operator_incremental, operator_route_producers, operator_route_targets
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}

@@ -4841,7 +4841,7 @@ class WorkerGraphRunner:
                     owner.frames.remove(frame)
                     return
                 with unit.slot.lock:
-                    if unit.ready_for_input():
+                    if unit.ready_for_input(stream=input_position[0]):
                         with unit.slot.mutation():
                             admission = unit.inputs.begin(input_position[0], port, input_position[1])
                 if admission is None:
@@ -5077,8 +5077,8 @@ class WorkerGraphRunner:
         if edge.producer not in self.e._node_specs:
             raise DataflowError('FENCED', 'closed output is not assigned to this worker')
         unit = (getattr(self, '_operator_units', None) or {}).get(edge.producer)
-        if unit is not None and unit.slot.final and edge_id not in self._closed_outputs:
-            return  # Already confirmed output EOF is not a new state mutation.
+        if unit is not None and unit.slot.final:
+            return  # Natural EOF or an already applied stop is immutable.
         self._flush_delivery_blocks(reason='close', edge_id=edge_id)
         if edge_id not in self._closed_outputs:
             if unit is None:
@@ -5422,6 +5422,14 @@ class WorkerGraphRunner:
             kernel = self.e._kernels.get((occurrence, self.partition))
             calls = getattr(kernel, '_calls', None)
             unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+            if unit is not None and unit.slot.final:
+                # _close_output may have finished a drained node immediately.
+                # Retire only the pending bookkeeping, never stop its calls or
+                # widen its already finalized input/output state a second time.
+                self._stopping_nodes.remove(occurrence)
+                self._frame_metadata_bytes = None
+                processed += 1
+                continue
             if calls is not None:
                 if unit is None:
                     if not calls.stop_output():

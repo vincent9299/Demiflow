@@ -19,14 +19,17 @@ from test_checkpoint_capture_registration import _amounts
 
 
 @contextmanager
-def prepared(tmp_path, dataset, *, admit_plan=True, control_bytes=8 << 20, scratch_bytes=128 << 20):
+def prepared(tmp_path, dataset, *, admit_plan=True, control_bytes=8 << 20, scratch_bytes=128 << 20,
+             memory_bytes=None):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.services import make_driver_services, admitted_worker_host
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     with pytest.raises(PreparationOnly):
-        with RunContext.start(tmp_path / 'run', limits={'max_scratch_bytes': scratch_bytes,
+        with RunContext.start(tmp_path / 'run', limits={
+                **({} if memory_bytes is None else {'memory_bytes': memory_bytes}),
+                'max_scratch_bytes': scratch_bytes,
                 'checkpoint_rows': 2,
                 'max_state_bytes': 1024**2, 'max_control_bytes': control_bytes,
                 'max_row_bytes': 4096, 'max_batch_bytes': 4096}) as run:

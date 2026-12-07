@@ -530,7 +530,13 @@ class DataflowExecution:
         admissions = [lambda: self._services.journal_service.stop_model_admission(reason)]
         if not self._draining_operator_demand():
             admissions.insert(0, self._scheduler.cancel_ready)
-        if self._services.execution_shares is not None and not self._draining_operator_demand():
+        # Both checkpoint protocols must finish already admitted calls and
+        # return their original permits during an authenticated successful
+        # take. Revoking the holder here races those existing control messages;
+        # final physical cleanup still stops this action's share authority.
+        draining_take = (completion == 'terminal_satisfied' and self._limit is not None
+                         and self._terminal_seen == self._limit)
+        if self._services.execution_shares is not None and not draining_take:
             admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
             admissions.append(self._fit.cancel)

@@ -492,7 +492,7 @@ def _transition_error(message):
     _fail('transition: ' + message)
 
 
-def validate_operator_transition(previous, current, *, bounds):
+def validate_operator_transition(previous, current, *, bounds, shared_group=False):
     """Check exact monotonic local progress and newly materialized output ranges.
 
     A missing previous version is valid only for an explicit first candidate.
@@ -513,7 +513,18 @@ def validate_operator_transition(previous, current, *, bounds):
                 or previous['candidate']['version'] != candidate['expected_version']):
             _transition_error('unit or predecessor changed')
         if previous['completion'] is not None:
-            _transition_error('a completed unit cannot advance again')
+            if not shared_group:
+                _transition_error('a completed unit cannot advance again')
+            # New candidate-bound demand material may authenticate the same
+            # finished member; its original business facts remain immutable.
+            if (current['completion'] is None
+                    or previous['completion']['reason'] != current['completion']['reason']
+                    or previous['inputs'] != current['inputs']
+                    or previous['source_cursor'] != current['source_cursor']
+                    or tuple((item['stream'], item['coverage']) for item in previous['outputs'])
+                        != tuple((item['stream'], item['coverage']) for item in current['outputs'])):
+                _transition_error('a finished shared member cannot change its business progress')
+
         old_inputs = {(operator_stream_id(item['stream']), item['input_port']): item
                       for item in previous['inputs']}
         old_outputs = {operator_stream_id(item['stream']): item for item in previous['outputs']}

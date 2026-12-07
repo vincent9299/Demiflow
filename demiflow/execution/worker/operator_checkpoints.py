@@ -40,8 +40,9 @@ class _Save:
 class OperatorCheckpointSlot:
     """One logical unit's mutation lock, dirty flag and in-flight capture.
 
-    The lock covers only this unit's business state, including callback result
-    installation. A slow neighbor does not hold it. The runner must mark an
+    The lock covers this unit's state, including callback result installation.
+    Explicit shared Actor members use one local lock; unrelated units do not.
+    The runner must mark an
     active non-snapshotable iterator via ``safe``; releasing a Python lock does
     not prove a semantic safe point.
     """
@@ -73,6 +74,7 @@ class OperatorCheckpointSlot:
         self.last_confirmed = None
         self.lock = threading.RLock()
         self.mutating = 0
+        self.group = None
         self._wake = None
 
     @contextmanager
@@ -166,108 +168,126 @@ class OperatorCheckpoints:
         slot._wake = self.wake
 
     def schedule(self):
-        """Capture at most one ready unit without waiting for another unit lock."""
-        if self._closed or self.saver.busy or self.workspace.save_occupied or not self._order:
+        """Capture one original state boundary without waiting for a busy lock."""
+        if self._closed or self.saver.busy or not self._order:
             return False
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Operator checkpoint reached its original run deadline')
+        if self.workspace.save_occupied:
+            # Only an already captured group peer can use these held bytes.
+            # Starting another capture still requires the original empty lane.
+            return any(slot.group.submit_pending(self) for slot in self.slots.values()
+                       if slot.group is not None and slot is slot.group.slots[0])
         for _ in self._order:
             unit_id = self._order[self._cursor]
             self._cursor = (self._cursor + 1) % len(self._order)
             slot = self.slots[unit_id]
-            if self.register is not None and not self._admit(slot):
-                continue
-            if not slot.lock.acquire(blocking=False):
-                continue
-            try:
-                if (not slot.dirty or slot.failed or slot.mutating
-                        or slot.current is not None and slot.current.state != 'admitted'):
-                    continue
-                output_only = not slot.safe()
-                if output_only and (slot.output_saver is None or not slot.output_saver.ready()):
-                    continue
-                task = slot.current
-                if task is None:
-                    task = self._new_candidate(slot)
-                if (task.retry_at > time.monotonic() and task.generation == slot.generation
-                        and task.retry_workspace_generation == self.workspace.queue_capacity()[0]):
-                    continue
-                candidate, candidate_id = task.candidate, task.candidate_id
-                if task.generation != slot.generation and task.handle is None:
-                    # A previously untransferred capture is now a different
-                    # legal local boundary. Long business work between them
-                    # must not consume the next encoding/I/O timeout.
-                    task.capture_started = False
-                task.generation = slot.generation
-                owner = task.saving_owner = slot.output_saver if output_only else slot
-                task.output_only = output_only
-                transferred = False
-                if not task.capture_started:
-                    task.deadline = self._operation_deadline()
-                    task.capture_started = True
-                if time.monotonic() >= task.deadline:
-                    raise DataflowError('DEADLINE_EXCEEDED', 'Operator capture exceeded its original operation deadline')
-                try:
-                    # Snapshot uses the saver workspace while its physical I/O
-                    # slot is idle. The business thread retains its own peak.
-                    with self.workspace.save_scope(key=candidate_id,
-                            retained_roots=lambda: task.handle is not None):
-                        try:
-                            self.workspace.claim('save', slot.capture_bytes)
-                            task.handle = owner.capture(candidate)
-                            actual = getattr(task.handle, 'retained_bytes', None)
-                            if actual is not None and (type(actual) is not int or not 0 <= actual <= slot.capture_bytes):
-                                raise DataflowError('BUDGET_EXCEEDED', 'Operator capture exceeds its sealed holding proof')
-                            self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
-                        except BaseException as error:
-                            from .snapshot import _clear_error_stacks
-                            _clear_error_stacks(error)
-                            raise
-                    # Immutable capture ownership is now explicit. No physical
-                    # writer exists yet; the capture's transient codec exited.
-                    self.workspace.release_save_roots(candidate_id)
-                    if owner.accept_capture is not None:
-                        # Only admitted immutable material may replace live
-                        # delta ownership. Once transfer begins, a failure is
-                        # fatal to this attempt, even if labelled capacity.
-                        transferred = True
-                        owner.accept_capture(task.handle)
-                    self.saver.submit(task, operation=self._persist)
-                except BaseException as error:
-                    from .snapshot import _clear_error_stacks
-                    _clear_error_stacks(error)
-                    transient = not transferred and isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING'
-                    slot.failed |= not transient
-                    if task.handle is not None:
-                        try:
-                            owner.close_capture(task.handle)
-                        except BaseException:
-                            slot.failed = True
-                            raise
-                        task.handle = None
-                    self.workspace.release_capture(candidate_id)
-                    self.workspace.release_save_roots(candidate_id)
-                    # A registered candidate cannot be silently discarded on
-                    # temporary capture pressure or replaced by a new version.
-                    if self.register is None:
-                        slot.current = None
-                    if transient:
-                        # Ignore this failed attempt's own release wake. A
-                        # real business/workspace change can retry immediately;
-                        # otherwise the same candidate waits a bounded delay.
-                        task.retry_at = time.monotonic() + .05
-                        task.retry_workspace_generation = self.workspace.queue_capacity()[0]
-                        continue
-                    raise
-                slot.issued = candidate['version']
-                if not output_only:
-                    slot.dirty = False
-                task.state = 'output_saving' if output_only else 'saving'
-                task.retry_at = 0
+            if slot.group is not None:
+                if slot is slot.group.slots[0] and slot.group.schedule(self):
+                    return True
+            elif self._schedule_slot(slot):
                 return True
-            finally:
-                slot.lock.release()
         return False
+
+    def add_group(self, members):
+        """Bind one sealed shared-state boundary before any business mutation."""
+        from .operator_checkpoint_group import OperatorCheckpointGroup
+        slots = tuple(self.slots[member] for member in members)
+        OperatorCheckpointGroup(slots)
+
+    def _schedule_slot(self, slot, *, output_only=None):
+        if self.register is not None and not self._admit(slot):
+            return False
+        if not slot.lock.acquire(blocking=False):
+            return False
+        try:
+            if (not slot.dirty or slot.failed or slot.mutating
+                    or slot.current is not None and slot.current.state != 'admitted'):
+                return False
+            output_only = not slot.safe() if output_only is None else output_only
+            if output_only and (slot.output_saver is None or not slot.output_saver.ready()):
+                return False
+            task = slot.current
+            if task is None:
+                task = self._new_candidate(slot)
+            if (task.retry_at > time.monotonic() and task.generation == slot.generation
+                    and task.retry_workspace_generation == self.workspace.queue_capacity()[0]):
+                return False
+            candidate, candidate_id = task.candidate, task.candidate_id
+            if task.generation != slot.generation and task.handle is None:
+                # A previously untransferred capture is now a different
+                # legal local boundary. Long business work between them
+                # must not consume the next encoding/I/O timeout.
+                task.capture_started = False
+            task.generation = slot.generation
+            owner = task.saving_owner = slot.output_saver if output_only else slot
+            task.output_only = output_only
+            transferred = False
+            if not task.capture_started:
+                task.deadline = self._operation_deadline()
+                task.capture_started = True
+            if time.monotonic() >= task.deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'Operator capture exceeded its original operation deadline')
+            try:
+                # Snapshot uses the saver workspace while its physical I/O
+                # slot is idle. The business thread retains its own peak.
+                with self.workspace.save_scope(key=candidate_id,
+                        retained_roots=lambda: task.handle is not None):
+                    try:
+                        self.workspace.claim('save', slot.capture_bytes)
+                        task.handle = owner.capture(candidate)
+                        actual = getattr(task.handle, 'retained_bytes', None)
+                        if actual is not None and (type(actual) is not int or not 0 <= actual <= slot.capture_bytes):
+                            raise DataflowError('BUDGET_EXCEEDED', 'Operator capture exceeds its sealed holding proof')
+                        self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
+                    except BaseException as error:
+                        from .snapshot import _clear_error_stacks
+                        _clear_error_stacks(error)
+                        raise
+                # Immutable capture ownership is now explicit. No physical
+                # writer exists yet; the capture's transient codec exited.
+                self.workspace.release_save_roots(candidate_id)
+                if owner.accept_capture is not None:
+                    # Only admitted immutable material may replace live
+                    # delta ownership. Once transfer begins, a failure is
+                    # fatal to this attempt, even if labelled capacity.
+                    transferred = True
+                    owner.accept_capture(task.handle)
+                self.saver.submit(task, operation=self._persist)
+            except BaseException as error:
+                from .snapshot import _clear_error_stacks
+                _clear_error_stacks(error)
+                transient = not transferred and isinstance(error, DataflowError) and error.code == 'CAPACITY_PENDING'
+                slot.failed |= not transient
+                if task.handle is not None:
+                    try:
+                        owner.close_capture(task.handle)
+                    except BaseException:
+                        slot.failed = True
+                        raise
+                    task.handle = None
+                self.workspace.release_capture(candidate_id)
+                self.workspace.release_save_roots(candidate_id)
+                # A registered candidate cannot be silently discarded on
+                # temporary capture pressure or replaced by a new version.
+                if self.register is None:
+                    slot.current = None
+                if transient:
+                    # Ignore this failed attempt's own release wake. A
+                    # real business/workspace change can retry immediately;
+                    # otherwise the same candidate waits a bounded delay.
+                    task.retry_at = time.monotonic() + .05
+                    task.retry_workspace_generation = self.workspace.queue_capacity()[0]
+                    return False
+                raise
+            slot.issued = candidate['version']
+            if not output_only:
+                slot.dirty = False
+            task.state = 'output_saving' if output_only else 'saving'
+            task.retry_at = 0
+            return True
+        finally:
+            slot.lock.release()
 
     def next_wakeup(self):
         """Expose capture retry deadlines to the existing Worker control pump."""
@@ -287,9 +307,9 @@ class OperatorCheckpoints:
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         return deadline if self.deadline is None else min(deadline, self.deadline)
 
-    def _new_candidate(self, slot):
+    def _new_candidate(self, slot, *, version=None):
         candidate = decode_operator_candidate(dict(schema=CANDIDATE_SCHEMA, unit=thaw_json(slot.unit),
-            version=slot.issued + 1, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
+            version=slot.issued + 1 if version is None else version, expected_version=slot.version, origin=slot.origin), bounds=self.bounds)
         task = _Save(slot, candidate, operator_candidate_id(candidate, bounds=self.bounds),
                      slot.generation, self._operation_deadline())
         slot.current = task
@@ -340,7 +360,7 @@ class OperatorCheckpoints:
                     return True
                 raise DataflowError('FENCED', 'Registration has no original local candidate')
             if task.candidate != candidate or task.state not in (
-                    'registering', 'admitted', 'saving', 'saved', 'output_saving', 'output_saved'):
+                    'registering', 'admitted', 'captured', 'saving', 'saved', 'output_saving', 'output_saved'):
                 raise DataflowError('FENCED', 'Registration differs from its original candidate')
             if task.state == 'registering':
                 task.state = 'admitted'
@@ -458,7 +478,8 @@ class OperatorCheckpoints:
                 task.saving_owner.close_capture(task.handle)
                 task.handle = None
                 self.workspace.release_capture(task.candidate_id)
-                self.workspace.release_save_roots(task.candidate_id)
+                if self.workspace.owns_save_roots(task.candidate_id):
+                    self.workspace.release_save_roots(task.candidate_id)
             if task is not None and task.output_only:
                 task.result = None
                 self.workspace.release_capture(task.candidate_id)

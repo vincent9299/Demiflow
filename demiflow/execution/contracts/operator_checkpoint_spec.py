@@ -8,6 +8,8 @@ from .local_boundary import _Budget, _fields, _freeze, _id, _uint
 
 LEGACY_SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
 SCHEMA = 'demiflow.operator_checkpoint_spec.v2'
+GROUP_SCHEMA = 'demiflow.operator_checkpoint_spec.v3'
+RESTORE_SCHEMAS = (SCHEMA, GROUP_SCHEMA)
 LEGACY_UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
     'progress_bytes', 'output_bytes', 'handoff_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
@@ -43,15 +45,17 @@ def validate_operator_output_limits(outputs, *, limits):
 def freeze_operator_checkpoint_spec(value, *, stages, bounds):
     """Detach a complete unit inventory and check its workspace arithmetic.
 
-    One physical Saver shares the largest capture/save peak. Live progress,
+    One physical Saver shares the largest capture/save peak; a shared-state
+    group keeps all its frozen member captures simultaneously. Live progress,
     output windows and candidate metadata coexist across every admitted unit;
     these are summed rather than divided among operators. Stage residency is
     checked by 04 against the original business and physical-instance costs.
     """
     budget = _Budget(bounds)
     value = budget.copy(value)
-    _fields(value, ('schema', 'units', 'stages', 'driver_workspace_bytes'))
-    if value['schema'] not in (LEGACY_SCHEMA, SCHEMA):
+    _fields(value, ('schema', 'units', 'stages', 'driver_workspace_bytes',
+            *(('groups',) if value.get('schema') == GROUP_SCHEMA else ())))
+    if value['schema'] not in (LEGACY_SCHEMA, *RESTORE_SCHEMAS):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown operator checkpoint specification')
     _uint(value['driver_workspace_bytes'], positive=True)
     if value['driver_workspace_bytes'] > bounds.max_resident_bytes:
@@ -75,7 +79,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             if edges != sorted(set(edges)):
                 raise DataflowError('INVALID_CONTRACT', 'Operator logical edges must be sorted and unique')
         limits = unit['limits']
-        _fields(limits, UNIT_LIMITS if value['schema'] == SCHEMA else LEGACY_UNIT_LIMITS)
+        _fields(limits, UNIT_LIMITS if value['schema'] in RESTORE_SCHEMAS else LEGACY_UNIT_LIMITS)
         for name, count in limits.items():
             _uint(count)
             maximum = bounds.max_resident_bytes if name.endswith('_bytes') else bounds.max_pending_events
@@ -110,7 +114,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             + limits['source_window_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
         stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
-    if value['schema'] == SCHEMA:
+    if value['schema'] in RESTORE_SCHEMAS:
         for stage_id, stage in expected.items():
             members = [unit['limits'] for unit in value['units'].values() if unit['stage_id'] == stage_id]
             if any(member['restore_metadata_bytes'] < 4096 or member['restore_workspace_bytes'] < 4096
@@ -120,6 +124,26 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             stage['restore_bytes'] = sum(member['restore_metadata_bytes'] for member in members) + max(
                 max(member['restore_workspace_bytes'] for member in members),
                 sum(member['restore_carrier_workspace_bytes'] for member in members))
+    if value['schema'] == GROUP_SCHEMA:
+        groups = budget.items(value.get('groups'))
+        used = set()
+        if not groups:
+            raise DataflowError('INVALID_CONTRACT', 'Atomic checkpoint proof requires original shared groups')
+        for group in groups:
+            group = budget.items(group)
+            if len(group) < 2 or len(set(group)) != len(group):
+                raise DataflowError('INVALID_CONTRACT', 'Atomic checkpoint members must be distinct')
+            for occ in group:
+                _id(occ)
+            if any(occ not in owners or occ in used for occ in group):
+                raise DataflowError('FENCED', 'Atomic checkpoint group changes original ownership')
+            used.update(group)
+            stage_ids = {owners[occ] for occ in group}
+            if len(stage_ids) != 1 or any(value['units'][occ]['state_adapter'] != 'kernel' for occ in group):
+                raise DataflowError('FENCED', 'Shared checkpoint boundary requires one original kernel work')
+            stage = expected[next(iter(stage_ids))]
+            stage['capture_bytes'] = max(stage['capture_bytes'],
+                sum(value['units'][occ]['limits']['capture_bytes'] for occ in group))
     if type(value['stages']) is not dict or value['stages'] != expected:
         raise DataflowError('FENCED', 'Operator checkpoint stage peaks differ from their original unit owners')
     for peak in expected.values():

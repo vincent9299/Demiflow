@@ -15,10 +15,10 @@ def install(executor, reference, *, work):
     heads, runtimes, cursors, states, upstream = {}, {}, {}, {}, {}
     demands = {}
     carrier = None
-    from ..contracts.operator_checkpoint_spec import SCHEMA as PROOF_SCHEMA
+    from ..contracts.operator_checkpoint_spec import RESTORE_SCHEMAS
     spec = executor._physical.operator_checkpoint
     metadata_limit = restore_peak = None
-    if spec.get('schema') == PROOF_SCHEMA:
+    if spec.get('schema') in RESTORE_SCHEMAS:
         limits = [unit['limits'] for unit in spec['units'].values() if unit['stage_id'] == work.stage_id]
         metadata_limit = sum(value['restore_metadata_bytes'] for value in limits)
         restore_peak = metadata_limit + max(max(value['restore_workspace_bytes'] for value in limits),
@@ -78,6 +78,9 @@ def install(executor, reference, *, work):
             raw['pending_refs'] = tuple(ArtifactRef(**ref) for ref in raw['pending_refs'])
             cursor = SourceCursor(**raw)
             cursors[cursor.split_id] = cursor
+    from ..contracts.shared_actor_groups import validate_shared_heads
+    validate_shared_heads(heads, groups=(group for group in spec.get('groups', ())
+        if spec['units'][group[0]]['stage_id'] == work.stage_id))
     from ..contracts.operator_routes import input_stream, confirmed_output_prefix, operator_route_producers
     from ..contracts.dataflow_codec import compute_whole_work_id
     for unit_id, selected in carrier.get('upstream', {}).items():

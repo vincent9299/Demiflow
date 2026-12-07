@@ -268,7 +268,8 @@ class OperatorCheckpointJournal:
                 _fail('candidate did not name the current predecessor')
             if row is not None and row['status'] != 'idle':
                 _fail('another candidate still owns this unit', 'CAPACITY_PENDING')
-            if row is not None and row['head'] is not None and json.loads(row['head'])['completion'] is not None:
+            if (row is not None and row['head'] is not None and json.loads(row['head'])['completion'] is not None
+                    and not self._shared_members(candidate['unit'])):
                 _fail('completed unit is immutable')
             added = _size(raw) + (0 if row is not None else _size(unit_raw, stage_id))
             self._charge(db, size=added, units=int(row is None))
@@ -344,7 +345,8 @@ class OperatorCheckpointJournal:
                 'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
                 'WHERE d.reservation_id=s.reservation_id) LIMIT 1', (candidate_id,)).fetchone():
                 _fail('save still has unsettled original physical staging', 'CAPACITY_PENDING')
-            validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds)
+            validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds,
+                shared_group=bool(self._shared_members(manifest['candidate']['unit'])))
             self._streams(db, manifest)
             self._materials(db, candidate_id, manifest, reference, closures)
             size = _size(raw, ref_raw, closure_raw)
@@ -421,70 +423,111 @@ class OperatorCheckpointJournal:
                     _fail('progress changed its original forward partition pair')
 
     def confirm(self, candidate_id):
-        """Atomically confirm one saved unit, or report direct producer waiting.
+        """Atomically confirm one original state boundary or report waiting.
 
         True also acknowledges an identical retry. False leaves all material
-        held and means only a declared upstream range is not yet confirmed.
+        held while a shared member is saving or a direct upstream range waits.
         """
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
             if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
                           (self.action_id,)).fetchone()[0] is not None:
                 _fail('recovery selection still holds the original heads', 'CAPACITY_PENDING')
+            if not (self.physical.operator_checkpoint or {}).get('groups'):
+                return self._confirm_one(db, candidate_id)
             found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
-                               'AND action_id=?', (candidate_id, self.action_id)).fetchone()
-            if found is None:
-                if db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE head_candidate_id=? AND action_id=?',
-                              (candidate_id, self.action_id)).fetchone():
-                    return True
-                _fail('confirmation has no original candidate')
-            unit_id = found[0]; row = _row(db, unit_id)
-            if row['status'] == 'confirmed':
-                return True
-            if row['status'] != 'saved':
-                _fail('candidate has not physically finished saving')
-            manifest = decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
-            candidate = manifest['candidate']
-            if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
-                _fail('confirmation lost its original fence or predecessor')
-            self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
-            for item in manifest['inputs']:
-                stream_id = operator_stream_id(item['stream'])
-                upstream = db.execute('SELECT document FROM runtime_operator_outputs WHERE stream_id=? '
-                    'AND action_id=?', (stream_id, self.action_id)).fetchone()
-                coverage = () if upstream is None else json.loads(upstream[0])['coverage']
-                if not operator_ranges_contain(coverage, item['represented'], bounds=self.bounds):
+                'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+            row = None if found is None else _row(db, found[0])
+            if row is None or row['status'] == 'confirmed':
+                return self._confirm_one(db, candidate_id)
+            candidate = decode_operator_candidate(row['candidate'].encode(), bounds=self.bounds)
+            members = self._shared_members(candidate['unit'])
+            if not members:
+                return self._confirm_one(db, candidate_id)
+            # All registrations and saves bind the same original version and
+            # work epoch. No partial member can publish a shared owner image.
+            ids = []
+            for occurrence in members:
+                unit = {**thaw_json(candidate['unit']), 'occurrence_id': occurrence}
+                member = _row(db, operator_unit_id(unit, bounds=self.bounds))
+                if member is None or member['status'] != 'saved':
                     return False
-            added, count = 0, 0
-            for item in manifest['outputs']:
-                stream_id = operator_stream_id(item['stream'])
-                old = db.execute('SELECT metadata_bytes,document FROM runtime_operator_outputs WHERE stream_id=?',
-                                 (stream_id,)).fetchone()
-                output = document(dict(stream=thaw_json(item['stream']), coverage=thaw_json(item['coverage']),
-                    retired=[] if old is None else json.loads(old[1])['retired'])).decode()
-                added += _size(output) - (0 if old is None else old[0])
-                db.execute('INSERT INTO runtime_operator_outputs VALUES (?,?,?,?,?) '
-                    'ON CONFLICT(stream_id) DO UPDATE SET document=excluded.document,metadata_bytes=excluded.metadata_bytes',
-                    (stream_id, self.action_id, unit_id, output, _size(output)))
-                for part in item['segments']:
-                    raw = document(thaw_json(part)).decode()
-                    if db.execute('SELECT 1 FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?',
-                                  (stream_id, part['segment_id'])).fetchone():
-                        _fail('new output segment was already confirmed')
-                    operation = json.loads(row['closures'])[document(thaw_json(part['material'])).decode()]
-                    db.execute('INSERT INTO runtime_operator_segments VALUES (?,?,?,?,?,?)',
-                        (stream_id, part['segment_id'], self.action_id, raw, operation, _size(raw)))
-                    db.executemany('INSERT INTO runtime_operator_segment_ranges VALUES (?,?,?,?)',
-                        ((stream_id, start, end, part['segment_id']) for start, end in part['coverage']))
-                    added += _size(raw); count += 1
-            change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
-            self._charge(db, size=added + change, segments=count)
-            operation = json.loads(row['closures'])[row['saved_ref']]
-            db.execute("UPDATE runtime_operator_checkpoints SET head_version=?,head=saved,head_ref=saved_ref,"
-                "retired_head_closure=head_closure,head_closure=?,head_candidate_id=?,"
-                "status='confirmed',metadata_bytes=metadata_bytes+? WHERE unit_id=?",
-                (candidate['version'], operation, candidate_id, change, unit_id))
+                other = decode_operator_candidate(member['candidate'].encode(), bounds=self.bounds)
+                if any(other[key] != candidate[key] for key in ('version', 'expected_version', 'origin')):
+                    _fail('shared owner candidates disagree on their atomic boundary')
+                ids.append(member['candidate_id'])
+            # Topological members see preceding outputs in this transaction.
+            # If an external dependency waits, roll back every tentative head,
+            # segment and accounting change before returning to the driver.
+            db.execute('SAVEPOINT operator_shared_confirm')
+            try:
+                for member_id in ids:
+                    if not self._confirm_one(db, member_id):
+                        db.execute('ROLLBACK TO operator_shared_confirm')
+                        return False
+                return True
+            finally:
+                db.execute('RELEASE operator_shared_confirm')
+
+    def _shared_members(self, unit):
+        spec = self.physical.operator_checkpoint or {}
+        return next((group for group in spec.get('groups', ()) if unit['occurrence_id'] in group), ())
+
+    def _confirm_one(self, db, candidate_id):
+        found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
+                           'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+        if found is None:
+            if db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE head_candidate_id=? AND action_id=?',
+                          (candidate_id, self.action_id)).fetchone():
+                return True
+            _fail('confirmation has no original candidate')
+        unit_id = found[0]; row = _row(db, unit_id)
+        if row['status'] == 'confirmed':
             return True
+        if row['status'] != 'saved':
+            _fail('candidate has not physically finished saving')
+        manifest = decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
+        candidate = manifest['candidate']
+        if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
+            _fail('confirmation lost its original fence or predecessor')
+        self._materials(db, candidate_id, manifest, ArtifactRef(**json.loads(row['saved_ref'])), json.loads(row['closures']))
+        for item in manifest['inputs']:
+            stream_id = operator_stream_id(item['stream'])
+            upstream = db.execute('SELECT document FROM runtime_operator_outputs WHERE stream_id=? '
+                'AND action_id=?', (stream_id, self.action_id)).fetchone()
+            coverage = () if upstream is None else json.loads(upstream[0])['coverage']
+            if not operator_ranges_contain(coverage, item['represented'], bounds=self.bounds):
+                return False
+        added, count = 0, 0
+        for item in manifest['outputs']:
+            stream_id = operator_stream_id(item['stream'])
+            old = db.execute('SELECT metadata_bytes,document FROM runtime_operator_outputs WHERE stream_id=?',
+                             (stream_id,)).fetchone()
+            output = document(dict(stream=thaw_json(item['stream']), coverage=thaw_json(item['coverage']),
+                retired=[] if old is None else json.loads(old[1])['retired'])).decode()
+            added += _size(output) - (0 if old is None else old[0])
+            db.execute('INSERT INTO runtime_operator_outputs VALUES (?,?,?,?,?) '
+                'ON CONFLICT(stream_id) DO UPDATE SET document=excluded.document,metadata_bytes=excluded.metadata_bytes',
+                (stream_id, self.action_id, unit_id, output, _size(output)))
+            for part in item['segments']:
+                raw = document(thaw_json(part)).decode()
+                if db.execute('SELECT 1 FROM runtime_operator_segments WHERE stream_id=? AND segment_id=?',
+                              (stream_id, part['segment_id'])).fetchone():
+                    _fail('new output segment was already confirmed')
+                operation = json.loads(row['closures'])[document(thaw_json(part['material'])).decode()]
+                db.execute('INSERT INTO runtime_operator_segments VALUES (?,?,?,?,?,?)',
+                    (stream_id, part['segment_id'], self.action_id, raw, operation, _size(raw)))
+                db.executemany('INSERT INTO runtime_operator_segment_ranges VALUES (?,?,?,?)',
+                    ((stream_id, start, end, part['segment_id']) for start, end in part['coverage']))
+                added += _size(raw); count += 1
+        change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
+        self._charge(db, size=added + change, segments=count)
+        operation = json.loads(row['closures'])[row['saved_ref']]
+        db.execute("UPDATE runtime_operator_checkpoints SET head_version=?,head=saved,head_ref=saved_ref,"
+            "retired_head_closure=head_closure,head_closure=?,head_candidate_id=?,"
+            "status='confirmed',metadata_bytes=metadata_bytes+? WHERE unit_id=?",
+            (candidate['version'], operation, candidate_id, change, unit_id))
+        return True
 
     def finish(self, candidate_id):
         """Retire the replaced head, then admit this unit's next save.

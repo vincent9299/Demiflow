@@ -119,6 +119,7 @@ PLANNING_MAY_IMPORT = {
     'demiflow.execution.contracts.control_memory',  # 16 closed reply-size constant
     'demiflow.execution.contracts.operator_checkpoint_control',  # 16 passive request-size proof
     'demiflow.execution.contracts.operator_checkpoint_spec',  # 16 sealed independent-unit schema
+    'demiflow.execution.contracts.shared_actor_groups',  # 16 pure original actor ownership closure
     'demiflow.execution.contracts.operator_park',  # 16 passive original work-retirement format bound
     'demiflow.execution.contracts.physical_composition',  # 16 sealed allocation composition
     'demiflow.execution.hosts.configuration',  # 08 pure control-carrier requirements

@@ -171,7 +171,7 @@ def terminal_snapshot_memory(*, bounds, partitions, columns_bytes, columns_nodes
     return CheckpointMemory(captured, saving)
 
 
-def operator_stage_memory(units):
+def operator_stage_memory(units, *, groups=()):
     """Sum simultaneous local owners and share only the one physical Saver."""
     if type(units) not in (tuple, list) or len(units) > 65536:
         raise DataflowError('INVALID_CONTRACT', 'Operator stage requires a bounded original unit inventory')
@@ -180,6 +180,14 @@ def operator_stage_memory(units):
         + value['source_window_bytes'] for value in units),
         capture_bytes=max((value['capture_bytes'] for value in units), default=0),
         save_bytes=max((max(value['save_bytes'], value['image_workspace_bytes']) for value in units), default=0))
+    used = set()
+    for group in groups:
+        if (len(group) < 2 or len(set(group)) != len(group)
+                or any(type(index) is not int or not 0 <= index < len(units) or index in used for index in group)):
+            raise DataflowError('FENCED', 'Atomic capture groups must name disjoint original unit indices')
+        used.update(group)
+        # All immutable captures coexist; physical writers still run serially.
+        result['capture_bytes'] = max(result['capture_bytes'], sum(units[i]['capture_bytes'] for i in group))
     if any('restore_metadata_bytes' in value for value in units):
         if any(not {'restore_metadata_bytes', 'restore_workspace_bytes', 'restore_carrier_workspace_bytes'} <= value.keys()
                for value in units):

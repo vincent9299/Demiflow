@@ -13,10 +13,10 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
         restore_proof=restore_proof)
 
 
-def operator_checkpoint_stage_memory(units):
+def operator_checkpoint_stage_memory(units, *, groups=()):
     """Read 09's sum of live unit owners and its one physical Saver peak."""
     from demiflow.execution.worker.operator_budget import operator_stage_memory
-    return operator_stage_memory(units)
+    return operator_stage_memory(units, groups=groups)
 
 
 def operator_checkpoint_verification_memory(unit_limits, *, bounds, unit_counts=None):

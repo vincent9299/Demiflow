@@ -24,7 +24,7 @@ from test_checkpoint_plan_storage import prepared, pure, root_for
 from test_runtime_v3_d import make_record
 
 
-def participants(execution, *, declare_only=False):
+def participants(execution, *, declare_only=False, occurrence_keys=False):
     """Register actual driver work authority without launching business code."""
     ledger = OperatorCheckpointJournal(execution._action.context.journal,
         execution._action.context.fence, execution._action.action_id)
@@ -52,7 +52,8 @@ def participants(execution, *, declare_only=False):
         unit = dict(schema=UNIT_SCHEMA, run_id=ledger.run['run_id'], action_id=ledger.action_id,
             plan_revision=physical.plan_revision, occurrence_id=node.occurrence_id,
             partition_id=work.partition_id, scope_kind='source' if node.kind == 'source' else 'partition',
-            scope_id=physical.splits[0].split_id if node.kind == 'source' else work.partition_id)
+            scope_id=next(split.split_id for split in physical.splits if split.source_id == node.occurrence_id)
+                if node.kind == 'source' else work.partition_id)
         candidate = dict(schema=CANDIDATE_SCHEMA, unit=unit, version=1, expected_version=0,
             origin=dict(attempt=execution._action.context.attempt, fence=ledger.fence,
                 work_id=work.work_id, allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=1))
@@ -60,7 +61,7 @@ def participants(execution, *, declare_only=False):
             ledger.declare(unit, origin=candidate['origin'], work=work)
         else:
             ledger.register(candidate, work=work)
-        result[node.kind] = (candidate, work)
+        result[node.occurrence_id if occurrence_keys else node.kind] = (candidate, work)
     return ledger, result
 
 

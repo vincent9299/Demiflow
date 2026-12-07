@@ -39,7 +39,7 @@ class OperatorUnitBinding:
             raise DataflowError('FENCED', 'Operator already owns an active poll or finish')
         self.active = owner
 
-    def ready_for_input(self):
+    def ready_for_input(self, *, stream=None):
         """Preserve a legal capture boundary when this unit's output is full.
 
         Called under the unit lock before starting new input. An already
@@ -47,6 +47,12 @@ class OperatorUnitBinding:
         Starting another input must not repeatedly hide a safe boundary until
         that candidate exhausts its segment descriptors.
         """
+        group = self.slot.group
+        if (group is not None and group.waiting and stream is not None
+                and stream['producer_unit_id'] not in group.unit_ids):
+            # Let the existing local handoffs and calls drain. Only new input
+            # entering this shared owner waits for its short capture boundary.
+            return False
         if not self.safe():
             spool = self.slot.output_saver
             task = self.slot.current
@@ -120,5 +126,6 @@ class OperatorUnitBinding:
         self.slot.capture = self.slot.persist = self.slot.close_capture = None
         self.slot.accept_capture = self.slot.on_confirm = self.slot.output_saver = None
         self.slot.safe = self.slot._wake = None
+        self.slot.group = None
         self.kernel = None
         self.source_window = None

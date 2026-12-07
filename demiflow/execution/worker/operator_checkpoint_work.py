@@ -66,13 +66,10 @@ class OperatorCheckpointWork:
         from ..contracts.operator_routes import require_operator_incremental
         for spec in (*executor._input_specs, *executor._output_specs):
             require_operator_incremental(spec)
-        from ..contracts.dataflow import shared_binding
         from ..contracts.relational_region import interpret_region
-        if (any(shared_binding(node.kernel.configuration, occ) is not None
-                for occ, node in executor._node_specs.items())
-                or any(interpret_region(executor._graph, stage) is not None
-                       for stage in self.assignment.stages if stage.stage_id == self.work.stage_id)):
-            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Operator work requires an independent state adapter for shared owners')
+        if any(interpret_region(executor._graph, stage) is not None
+               for stage in self.assignment.stages if stage.stage_id == self.work.stage_id):
+            raise DataflowError('UNSUPPORTED_CAPABILITY', 'Relational region requires its original local state adapter')
         self.splits = {}
         for split in executor.source_splits:
             self.splits.setdefault(split.source_id, []).append(split)
@@ -199,6 +196,11 @@ class OperatorCheckpointWork:
                 captured=self.channel.captured,
                 completion=partial(self._completion, occurrence), demand=self._demand, finite=finite)
             self.controller.add(unit.slot)
+        for members in self.spec.get('groups', ()):
+            if set(members).intersection(self.units):
+                if not set(members) <= set(self.units):
+                    raise DataflowError('FENCED', 'Atomic state boundary crossed original work ownership')
+                self.controller.add_group(tuple(self.units[occ].slot.unit_id for occ in members))
         self.ready = True
         self.executor._wake_checkpoint()
 

@@ -378,6 +378,16 @@ class FrameWorkspace:
             if not pending:
                 self._wake('save')
 
+    def can_save_capture(self, key):
+        """An admitted group member may write beside its already held peers."""
+        with self._lock:
+            return key in self._capture and not self._save_active and self._save_retained_by is None
+
+    def owns_save_roots(self, key):
+        """Identify the one codec owner while other frozen captures coexist."""
+        with self._lock:
+            return self._save_retained_by == key
+
     def release_save_roots(self, key):
         """Return the original save peak only after its retained owners close."""
         with self._lock:
