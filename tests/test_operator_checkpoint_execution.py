@@ -85,7 +85,7 @@ def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
             heads = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
-                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND (json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
                 "AND json_extract(head,'$.completion') IS NULL").fetchall()
         if heads:
@@ -128,7 +128,7 @@ def test_partial_business_batch_restores_exact_members_before_final_tail(
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
             pending = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
-                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND (json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_extract(head,'$.inputs[0].pending[0][1]')>0 LIMIT 1").fetchone()
         if pending:
             saved.append(pending[0])

@@ -75,7 +75,9 @@ def install(executor, reference, *, work):
             if demand['candidate'] != head['candidate']:
                 raise DataflowError('FENCED', 'Restored demand changed its original selected head')
             demands[occurrence] = demand
-        if 'kernel' in head['state_refs']:
+        if 'kernel' in head:
+            states[occurrence] = ArtifactRef(**selected['reference'])
+        elif 'kernel' in head['state_refs']:
             states[occurrence] = ArtifactRef(**head['state_refs']['kernel'])
         from ..contracts.operator_routes import operator_finite_outputs
         for key in operator_finite_outputs(executor._physical, executor._graph, occurrence):

@@ -285,6 +285,33 @@ def store_mapped_arrow(batch, bindings, schema_ref, *, store, bounds, assignment
 
 def read_kernel_image(store, ref, bounds, *, occurrence, partition, admit=None):
     """Single bounded compatibility reader shared by runtime and observations."""
+    from ..contracts.operator_checkpoint import KERNEL_MANIFEST_MEDIA, decode_operator_manifest, operator_manifest_media
+    if ref.media_type == KERNEL_MANIFEST_MEDIA:
+        from ..contracts.recovery_contract import MAX_DOCUMENT_BYTES
+        raw = read_document(ref, store, bounds,
+            _maximum=min(bounds.max_state_bytes, bounds.max_control_bytes, MAX_DOCUMENT_BYTES))
+        from ..contracts.record_codec import raw_workspace, admit_workspace
+        peak = 6 * raw_workspace(raw, typed=False)
+        admit_workspace(peak, bounds)
+        if admit is not None:
+            admit(peak)
+        manifest = decode_operator_manifest(raw, bounds=bounds)
+        if operator_manifest_media(manifest) != ref.media_type:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Inline kernel storage type differs from its manifest')
+        image = manifest['kernel']
+        if image['occurrence_id'] != occurrence or image['partition_id'] != partition:
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Inline kernel has another original occurrence or partition')
+        from ..contracts.state_codec import dumps
+        from ..contracts.dataflow import thaw_json
+        from ..contracts.operator_kernel_image import PURE_BYTES
+        from ..contracts.record_codec import metadata_bytes
+        retained = len(raw) + metadata_bytes(manifest) + 2 * metadata_bytes(image)
+        def admit_image(size):
+            admit_workspace(retained + size, bounds)
+            if admit is not None:
+                admit(retained + size)
+        admit_image(0)
+        return dumps(thaw_json(image), max_bytes=min(PURE_BYTES, bounds.max_state_bytes), admit=admit_image)
     if ref.media_type != PACK_MEDIA:
         if ref.size_bytes > bounds.max_state_bytes:
             from demiflow.execution.contracts.state_codec import size_error

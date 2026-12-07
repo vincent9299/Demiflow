@@ -40,7 +40,7 @@ from demiflow.execution.contracts.record_codec import input_row_bytes as _input_
 from demiflow.execution.contracts.record_codec import canonical_record_json as _canonical, record_identity as _hash_id
 
 IMAGE_VERSION = "demiflow-kernel-image-v3"
-PURE_IMAGE_VERSION = 'demiflow-kernel-image-pure-drained-v1'
+from ..contracts.operator_kernel_image import PURE_SCHEMA as PURE_IMAGE_VERSION
 IMAGE_MEDIA_TYPE = "application/x-demiflow-kernel-image-v3"
 _PURE_IMAGE_BOUND = 8192  # Closed identity fields plus at most seven int63 counters.
 _SPOOL_OWNER = "kernel-spool"
@@ -2796,7 +2796,7 @@ class OperatorKernel:
             raise _err('INCOMPATIBLE_HISTORY', 'Restored kernel cannot change its original contribution')
         self._restore_binding = binding
 
-    def _bind_operator_restore(self, ref, *, unit, manifest):
+    def _bind_operator_restore(self, ref, *, unit, manifest, manifest_ref=None):
         """Accept 09's authenticated local head, scoped to this original work.
 
         This is the executor-to-kernel handoff after 13/15 selected and pinned
@@ -2818,7 +2818,14 @@ class OperatorKernel:
                 or unit['occurrence_id'] != self._occurrence or unit['partition_id'] != self._partition_id
                 or unit['scope_kind'] != ('chunk' if work.chunk is not None else 'partition')
                 or unit['scope_id'] != (work.work_id if work.chunk is not None else work.partition_id)
-                or type(ref) is not ArtifactRef or manifest['state_refs'].get('kernel') is None
+                or type(ref) is not ArtifactRef):
+            raise _err('INCOMPATIBLE_HISTORY', 'Kernel ref differs from its authenticated operator head')
+        if 'kernel' in manifest:
+            from ..contracts.operator_checkpoint import KERNEL_MANIFEST_MEDIA
+            if (type(manifest_ref) is not ArtifactRef or ref != manifest_ref
+                    or ref.media_type != KERNEL_MANIFEST_MEDIA):
+                raise _err('INCOMPATIBLE_HISTORY', 'Inline kernel ref differs from its authenticated head')
+        elif (manifest['state_refs'].get('kernel') is None
                 or ArtifactRef(**thaw_json(manifest['state_refs']['kernel'])) != ref):
             raise _err('INCOMPATIBLE_HISTORY', 'Kernel ref differs from its authenticated operator head')
         binding = (work, epoch, ref)

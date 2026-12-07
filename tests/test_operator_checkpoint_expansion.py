@@ -106,7 +106,7 @@ def test_expanding_iterator_cold_resume_keeps_confirmed_original_results(
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
             heads = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
-                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND (json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
                 "AND json_extract(head,'$.completion') IS NULL").fetchall()
         if heads:

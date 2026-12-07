@@ -6,6 +6,7 @@ from ..contracts.dataflow import thaw_json
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
     MANIFEST_MEDIA, MANIFEST_SCHEMA, INLINE_MANIFEST_MEDIA, INLINE_MANIFEST_SCHEMA,
+    KERNEL_MANIFEST_MEDIA, KERNEL_MANIFEST_SCHEMA,
     decode_operator_candidate, decode_operator_completion, decode_operator_outputs,
     encode_operator_manifest, merge_operator_ranges, operator_candidate_id, operator_stream_id,
 )
@@ -107,9 +108,20 @@ class OperatorSnapshotHandle:
             if set(saved) != {sink}:
                 raise DataflowError('FENCED', 'Terminal snapshot lost its original sink manifest')
             states['terminal'] = asdict(saved[sink])
+        kernel = None
         if self.image is not None:
-            states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
-                                                    media_type=IMAGE_MEDIA_TYPE))
+            from ..contracts.operator_kernel_image import PURE_BYTES, compact_kernel_image
+            from ..contracts.state_codec import image_decode_workspace
+            if len(self.image) <= PURE_BYTES and not any(item['pending'] for item in self.inputs):
+                try:
+                    self.frame_call(admit_workspace, image_decode_workspace(self.image), self.bounds)
+                    kernel = compact_kernel_image(self.image, candidate=self.candidate, bounds=self.bounds)
+                except DataflowError as error:
+                    if error.code != 'BUDGET_EXCEEDED':
+                        raise
+            if kernel is None:
+                states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
+                                                        media_type=IMAGE_MEDIA_TYPE))
         completion = thaw_json(self.completion)
         if self.demand is not None:
             from ..contracts.operator_demand import MEDIA as DEMAND_MEDIA
@@ -144,9 +156,25 @@ class OperatorSnapshotHandle:
         from ..contracts.operator_runtime import compact_operator_runtime
         value['runtime'] = compact_operator_runtime(self.runtime,
             finished=completion is not None, bounds=self.bounds)
-        media = INLINE_MANIFEST_MEDIA
+        media, raw = INLINE_MANIFEST_MEDIA, None
+        if kernel is not None:
+            value.update(schema=KERNEL_MANIFEST_SCHEMA, kernel=kernel)
+            try:
+                raw = encode_operator_manifest(value, bounds=self.bounds)
+                media = KERNEL_MANIFEST_MEDIA
+            except DataflowError as error:
+                if error.code != 'BUDGET_EXCEEDED':
+                    raise
+                # Same state bytes and limits, with the original individual
+                # image when the combined control document cannot fit.
+                value.pop('kernel')
+                kernel = None
+                value['schema'] = INLINE_MANIFEST_SCHEMA
+                states['kernel'] = asdict(self.store.put(iter((self.image,)), max_bytes=len(self.image),
+                                                        media_type=IMAGE_MEDIA_TYPE))
         try:
-            raw = encode_operator_manifest(value, bounds=self.bounds)
+            if raw is None:
+                raw = encode_operator_manifest(value, bounds=self.bounds)
         except DataflowError as error:
             if error.code != 'BUDGET_EXCEEDED':
                 raise

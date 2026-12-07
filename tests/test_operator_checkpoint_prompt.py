@@ -47,7 +47,7 @@ def test_out_of_order_prompt_restores_pending_input_and_preserves_confirmed_answ
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
             head = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
-                "AND json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND (json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_array_length(head,'$.inputs[0].completed')>0 "
                 "AND json_array_length(head,'$.inputs[0].pending')>0 LIMIT 1").fetchone()
         if head:

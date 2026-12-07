@@ -134,17 +134,30 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
         validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])
         adapter = unit_spec['state_adapter']
         required = (set() if 'runtime' in value else {'runtime'}) | (
-            {adapter} if adapter in ('kernel', 'terminal') else set())
+            {adapter} if adapter in ('kernel', 'terminal') and not (adapter == 'kernel' and 'kernel' in value) else set())
         if graph is not None and physical is not None:
             from ..contracts.operator_routes import operator_finite_outputs
             required.update(operator_finite_outputs(physical, graph, value['candidate']['unit']['occurrence_id']))
         if not required <= set(value['state_refs']) or set(value['state_refs']) - required - {'demand'}:
             raise DataflowError('FENCED', 'Operator snapshot differs from its sealed state adapter')
-        if adapter == 'kernel':
+        if adapter == 'kernel' and 'kernel' not in value:
             from ..kernels.operator import IMAGE_MEDIA_TYPE
             image = value['state_refs']['kernel']
             if image['media_type'] != IMAGE_MEDIA_TYPE or image['size_bytes'] > unit_spec['limits']['image_bytes']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator state exceeds its sealed image format or limit')
+    if 'kernel' in value:
+        from ..kernels.operator import _pure_image_spec
+        from ..contracts.state_codec import measure
+        from ..contracts.operator_kernel_image import PURE_BYTES
+        if node is not None and (node.kernel.kind != value['kernel']['kind'] or not _pure_image_spec(node.kernel)):
+            raise DataflowError('FENCED', 'Inline kernel differs from its sealed state owner')
+        maximum = min(PURE_BYTES, bounds.max_state_bytes,
+            PURE_BYTES if unit_spec is None else unit_spec['limits']['image_bytes'])
+        # This only checks the old image's format limit. No encoded copy is
+        # needed during confirmation; restoration owns the actual encoding.
+        image = dict(value['kernel'], operator_inputs=dict(version=1, batch=[]))
+        measure(image, max_bytes=maximum,
+            workspace_bytes=bounds.max_resident_bytes if workspace is None else workspace.capacity - workspace.retained)
     runtime = _runtime(value, store=store, bounds=bounds, workspace=workspace)
     if (unit_spec is not None and unit_spec['state_adapter'] == 'source'
             and (runtime is None or 'source_window_usage' not in runtime)):

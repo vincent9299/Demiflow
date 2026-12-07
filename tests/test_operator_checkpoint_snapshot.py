@@ -247,8 +247,13 @@ def test_sealed_kernel_snapshot_restores_original_input_membership_and_output_co
             kernel.close()
             restored = OperatorKernel(node.kernel, services=svc, partition_id=work.partition_id)
             restored.bind_operator_inputs()
-            image = ArtifactRef(**value['state_refs']['kernel'])
-            restored._bind_operator_restore(image, unit=slot.unit, manifest=value)
+            image = reference if 'kernel' in value else ArtifactRef(**value['state_refs']['kernel'])
+            if 'kernel' in value:
+                from dataclasses import replace
+                with pytest.raises(DataflowError, match='authenticated head'):
+                    restored._bind_operator_restore(replace(image, key='foreign-key'),
+                        unit=slot.unit, manifest=value, manifest_ref=reference)
+            restored._bind_operator_restore(image, unit=slot.unit, manifest=value, manifest_ref=reference)
             restored.restore(image)
             restored.start()
             from demiflow.execution.contracts import state_codec

@@ -819,7 +819,12 @@ class DataflowWorkerExecutor:
                 if state_ref is not None:
                     if self._operator_restore is not None:
                         head = self._operator_restore['heads'][occ]
-                        kernel._bind_operator_restore(state_ref, unit=head['candidate']['unit'], manifest=head)
+                        from ..contracts.operator_checkpoint import operator_unit_id
+                        from ..contracts.dataflow import ArtifactRef
+                        unit = head['candidate']['unit']
+                        selected = self._operator_restore['carrier']['units'][operator_unit_id(unit, bounds=self._physical.bounds)]
+                        kernel._bind_operator_restore(state_ref, unit=unit, manifest=head,
+                            manifest_ref=ArtifactRef(**selected['reference']))
                     else:
                         kernel._bind_restore(state_ref, contribution=self._restore_contribution)
                 self._check_finite_stop()

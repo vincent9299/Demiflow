@@ -1164,6 +1164,7 @@ class _Trace:
                         self.add(dependency)
                 elif media in ('application/vnd.demiflow.operator_checkpoint_manifest.v1',
                                'application/vnd.demiflow.operator_checkpoint_manifest.v2',
+                               'application/vnd.demiflow.operator_checkpoint_manifest.v3',
                                'application/vnd.demiflow.operator_output_segment.v1',
                                'application/vnd.demiflow.operator_output_segment.v2'):
                     from ..contracts.operator_checkpoint import (MANIFEST_MEDIA_TYPES,

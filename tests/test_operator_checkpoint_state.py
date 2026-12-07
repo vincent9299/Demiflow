@@ -38,7 +38,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
         result = original(owner, **kwargs)
         with owner._action.context.journal._connection() as db:
             found = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
-                "json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
                 "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
         if found:
@@ -138,7 +138,7 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
         result = original(owner, **kwargs)
         with owner._action.context.journal._connection() as db:
             found = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
-                "json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
                 "AND json_extract(head,'$.inputs[0]." + cut + "[0][1]')>0 "
                 "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
         if found:

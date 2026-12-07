@@ -130,7 +130,7 @@ def test_finite_partial_batch_resumes_original_members_without_refeeding_them(
         result = pump(owner, **kwargs)
         with owner._action.context.journal._connection() as db:
             row = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
-                "json_extract(head,'$.state_refs.kernel') IS NOT NULL AND "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) AND "
                 "json_array_length(head,'$.inputs[0].pending')>0 LIMIT 1").fetchone()
         if row is not None:
             saved.append(json.loads(row[0]))

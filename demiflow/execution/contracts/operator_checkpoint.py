@@ -19,7 +19,9 @@ MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v1'
 MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v1'
 INLINE_MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v2'
 INLINE_MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v2'
-MANIFEST_MEDIA_TYPES = (MANIFEST_MEDIA, INLINE_MANIFEST_MEDIA)
+KERNEL_MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v3'
+KERNEL_MANIFEST_MEDIA = 'application/vnd.demiflow.operator_checkpoint_manifest.v3'
+MANIFEST_MEDIA_TYPES = (MANIFEST_MEDIA, INLINE_MANIFEST_MEDIA, KERNEL_MANIFEST_MEDIA)
 SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v1'
 SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v1'
 DIRECT_SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v2'
@@ -351,8 +353,9 @@ def decode_operator_manifest(value, *, bounds):
     value = budget.copy(value)
     _fields(value, ('schema', 'candidate', 'inputs', 'outputs', 'state_refs',
                     'source_cursor', 'completion',
-                    *(('runtime',) if value.get('schema') == INLINE_MANIFEST_SCHEMA else ())))
-    if value['schema'] not in (MANIFEST_SCHEMA, INLINE_MANIFEST_SCHEMA):
+                    *(('runtime',) if value.get('schema') in (INLINE_MANIFEST_SCHEMA, KERNEL_MANIFEST_SCHEMA) else ()),
+                    *(('kernel',) if value.get('schema') == KERNEL_MANIFEST_SCHEMA else ())))
+    if value['schema'] not in (MANIFEST_SCHEMA, INLINE_MANIFEST_SCHEMA, KERNEL_MANIFEST_SCHEMA):
         _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
     candidate = _candidate(value['candidate'])
     unit = candidate['unit']
@@ -377,10 +380,15 @@ def decode_operator_manifest(value, *, bounds):
     elif value['source_cursor'] is not None:
         _fail('only a source unit may supply a source cursor')
     completion = _completion(value['completion'], budget)
-    if value['schema'] == INLINE_MANIFEST_SCHEMA:
+    if value['schema'] in (INLINE_MANIFEST_SCHEMA, KERNEL_MANIFEST_SCHEMA):
         if 'runtime' in states:
             _fail('runtime cannot be both inline and separately referenced')
         inline_operator_runtime(value, bounds=bounds)
+    if value['schema'] == KERNEL_MANIFEST_SCHEMA:
+        from .operator_kernel_image import validate_compact_kernel
+        if 'kernel' in states or any(item['pending'] for item in value['inputs']):
+            _fail('inline kernel cannot replace separate state or pending inputs')
+        validate_compact_kernel(value['kernel'], candidate=candidate)
     if completion is not None and completion['reason'] == 'input_exhausted':
         if any(item['pending'] for item in value['inputs']):
             _fail('completed unit cannot retain an unfinished input')
@@ -396,6 +404,8 @@ def operator_manifest_media(value):
         return MANIFEST_MEDIA
     if value['schema'] == INLINE_MANIFEST_SCHEMA:
         return INLINE_MANIFEST_MEDIA
+    if value['schema'] == KERNEL_MANIFEST_SCHEMA:
+        return KERNEL_MANIFEST_MEDIA
     _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
 
 
@@ -407,7 +417,7 @@ def inline_operator_runtime(value, *, bounds):
     """
     if value['schema'] == MANIFEST_SCHEMA:
         return None
-    if value['schema'] != INLINE_MANIFEST_SCHEMA:
+    if value['schema'] not in (INLINE_MANIFEST_SCHEMA, KERNEL_MANIFEST_SCHEMA):
         _fail('unsupported manifest version', 'INCOMPATIBLE_HISTORY')
     from .operator_runtime import expand_operator_runtime
     return expand_operator_runtime(value['runtime'], finished=value['completion'] is not None, bounds=bounds)

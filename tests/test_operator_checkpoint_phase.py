@@ -304,7 +304,7 @@ def test_phase_restores_saved_partial_business_batch_without_double_absorption(
         result = original(owner, **kwargs)
         with owner._action.context.journal._connection() as db:
             head = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
-                "json_extract(head,'$.state_refs.kernel') IS NOT NULL AND "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) AND "
                 "json_array_length(head,'$.inputs[0].pending')>0 LIMIT 1").fetchone()
         if head is not None:
             saved.append(json.loads(head[0]))
