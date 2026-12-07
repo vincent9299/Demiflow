@@ -11,6 +11,21 @@ from test_checkpoint_plan_storage import prepared
 import pytest
 
 
+def test_concurrent_row_proof_reserves_pending_calls_without_admitting_shared_owners(tmp_path):
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    with prepared(tmp_path, data.range(3).map(lambda row: row, concurrency=3, node_concurrency=3)) as (execution, _):
+        spec = next(node.kernel for node in execution._graph.nodes if node.kind == 'transform')
+        def query(spec=spec):
+            return operator_image_memory(spec, occurrence_id='row', partition_id='p0',
+                bounds=execution._bounds, record_bytes=4096, record_memory_bytes=8192)
+        proved = query()
+        assert proved is not None and proved.pending_inputs == 4
+        assert proved.image_bytes < 8192
+        for change in ({'callable_scope': 'worker'}, {'shared_binding': 'other-owner'},
+                       {'task_batch_rows': 4}):
+            assert query(replace(spec, configuration={**thaw_json(spec.configuration), **change})) is None
+
+
 def test_owner_limits_include_terminal_forest_fused_handoff_and_original_input_tokens(tmp_path):
     with prepared(tmp_path, data.range(3).select_columns(['id'])) as (execution, _):
         graph, physical = execution._graph, execution._physical

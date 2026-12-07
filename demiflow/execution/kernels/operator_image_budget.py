@@ -17,6 +17,25 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
+def drained_stateless_rows(spec):
+    """Prove an ordinary concurrent row owner's image after actual call exit.
+
+    State-free callbacks still require their original call-slot permutation
+    and progress counters. Active calls have no snapshot here; their exact
+    inputs remain pending until the existing queue and callbacks drain.
+    """
+    facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
+    return (spec.state == 'none' and spec.effect == 'pure'
+        and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
+        and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
+        and facts.get('output_cardinality') in ('one', 'at_most_one')
+        and type(config.get('concurrency')) is int and 1 < config['concurrency'] <= 65536
+        and config.get('callable_scope') != 'worker'
+        and not config.get('task_batch_rows') and not config.get('shared_binding')
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
+        and operator_scalar_layout(spec))
+
+
 def measured_operator_state(spec):
     """One original drained semantic owner with runtime-measured state.
 
@@ -203,6 +222,13 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         image = dict(schema_version=PURE_IMAGE_VERSION, output_cursor=maximum,
                      batch_ordinal=maximum, call_ordinal=maximum,
                      operator_inputs=dict(version=1, batch=[]))
+    elif drained_stateless_rows(spec):
+        calls = spec.configuration['concurrency']
+        if calls + 1 > bounds.max_pending_events:
+            return None
+        image = _fixed_batch_image_template()
+        image['call_slots'] = list(range(calls))
+        image['operator_inputs'] = dict(version=1, batch=[])
     elif pure_fixed_batch_image(spec) or write is not None:
         members = spec.configuration['batch_size'] if write is None else write['input_rows']
         if members > bounds.max_pending_events:
@@ -240,4 +266,6 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
     # or are retained in an authenticated final demand-stop head.
     fact = pending_image_capability(spec)
     pending_inputs = members if fact is None else fact['input_rows'] * (fact['concurrent_calls'] + 1)
+    if drained_stateless_rows(spec):
+        pending_inputs = spec.configuration['concurrency'] + 1
     return OperatorImageMemory(encoded, workspace, pending_inputs)
