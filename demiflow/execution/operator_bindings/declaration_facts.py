@@ -60,7 +60,7 @@ def local_read_roots(operation):
     from sys import modules
     receipts = modules.get('demiflow.collect.document_receipts')
     actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
-    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt and actor.run_ref is not None:
+    if type(actor) is getattr(receipts, 'ReadDocumentReceipt', None) and actor.run_ref is not None:
         return (actor.run_ref.directory,)
     return ()
 
@@ -68,7 +68,9 @@ def _ordinary_fetch_declaration(operation):
     from sys import modules
     fetch = modules.get('demiflow.collect.fetch_declaration')
     callable_spec = getattr(operation, 'callable', None)
-    if fetch is not None and getattr(callable_spec, 'target', None) is fetch.FetchFactory:
+    # Another compilation can observe the module before its factory is bound.
+    factory = getattr(fetch, 'FetchFactory', None)
+    if factory is not None and getattr(callable_spec, 'target', None) is factory:
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.data.plan import MapOp
 
@@ -98,10 +100,10 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
     actor = actor_owner(getattr(getattr(operation, 'callable', None), 'target', None))
     from sys import modules
     receipts = modules.get('demiflow.collect.document_receipts')
-    if receipts is not None and type(actor) is receipts.ReadDocumentReceipt:
+    if type(actor) is getattr(receipts, 'ReadDocumentReceipt', None):
         return DomainVariant('verified_read', {'material_output': True}, 'none')
     reading = modules.get('demiflow.collect.reading')
-    if reading is not None and type(actor) is reading.ReadDocuments:
+    if type(actor) is getattr(reading, 'ReadDocuments', None):
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
         controls = getattr(operation, 'stream_options', None)
         concurrency = getattr(controls, 'concurrency', 1)
@@ -119,7 +121,7 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
         return None
     name, configuration, state = None, {}, None
     search = modules.get('demiflow.execution.operator_bindings.dataflow_search')
-    if search is not None and declaration.target is search.NativeSearchCall:
+    if search is not None and declaration.target is getattr(search, 'NativeSearchCall', None):
         from demiflow.execution.operator_bindings.dataflow_search import budget_projection
         from demiflow.execution.operator_bindings.search_state import semantic_state
         name = 'resource_effect'
@@ -159,7 +161,7 @@ def declared_output_growth(operation, *, row_bytes):
         return TYPED_ROW_EXPANSION * actor.max_bytes + OUTPUT_FIELD_BYTES
     from sys import modules
     search = modules.get('demiflow.collect.operators')
-    if search is not None and type(actor) is search.SearchWeb:
+    if type(actor) is getattr(search, 'SearchWeb', None):
         # The bound worker adapter validates the complete ordinary output row
         # with document(row, response_bytes(...)) before it leaves the kernel.
         from demiflow.collect.search_contract import response_bytes
@@ -215,7 +217,7 @@ def collect_fixed_residency(operation, *, concurrency):
         return 0
     from sys import modules
     search = modules.get('demiflow.collect.operators')
-    if search is not None and type(actor) is search.SearchWeb:
+    if type(actor) is getattr(search, 'SearchWeb', None):
         from demiflow.collect.search_contract import search_facts
         return search_facts(actor, concurrency=concurrency)['reserved_bytes']
     from demiflow.operators.lookup import LanceLookup
@@ -340,7 +342,7 @@ def declaration_facts(operation, *, bounds, concurrency):
     # real NativeSearchCall class already has its defining module loaded.
     from sys import modules
     search = modules.get('demiflow.execution.operator_bindings.dataflow_search')
-    if declaration is not None and search is not None and declaration.target is search.NativeSearchCall:
+    if declaration is not None and search is not None and declaration.target is getattr(search, 'NativeSearchCall', None):
         from demiflow.collect.search_contract import search_facts
         network = search_facts(declaration.constructor_args[0], concurrency=concurrency).get('browser_network')
         if network is not None:
