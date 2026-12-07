@@ -2844,11 +2844,21 @@ def _project_payload(value, type_name, *, bounds: Bounds, wire_schema=None, _sta
 
 
 def _project_payload_size(value, type_name, *, bounds, wire_schema=None):
-    """Detach once after admission, retaining that same pass's exact byte count."""
-    proof = _Projection(bounds, emit=False)
-    proof.payload(value, type_name, 1, wire_schema=wire_schema)
-    if proof.requires_peak_admission and 6*(2048*proof.nodes+8*proof.size)+4*proof.size > bounds.max_resident_bytes:
-        raise _budget_err('Versioned contract projection exceeds its original copy/codec workspace')
+    """Admit while copying ordinary messages; preflight versioned owners."""
+    # Ordinary event/reply fields contain only closed JSON and ArtifactRefs.
+    # The projector admits each empty container, node, key and scalar before
+    # retaining it; strings remain shared immutable leaves. A second complete
+    # traversal adds no byte/depth/node protection to these bounded copies.
+    # Owners requiring the historical whole-tree resident proof keep it.
+    incremental = (type_name == 'ControlReply' or type_name == 'WorkerEvent'
+        and type(value) is WorkerEvent
+        and value.kind not in ('work_satisfaction', 'work_frontier', 'artifact_read')
+        and not (value.kind == 'artifact' and (value.payload or {}).get('kernel_scope') is not None))
+    if not incremental:
+        proof = _Projection(bounds, emit=False)
+        proof.payload(value, type_name, 1, wire_schema=wire_schema)
+        if proof.requires_peak_admission and 6*(2048*proof.nodes+8*proof.size)+4*proof.size > bounds.max_resident_bytes:
+            raise _budget_err('Versioned contract projection exceeds its original copy/codec workspace')
     projection = _Projection(bounds, emit=True)
     payload = projection.payload(value, type_name, 1, wire_schema=wire_schema)
     return payload, projection.size
@@ -2857,7 +2867,7 @@ def _project_payload_size(value, type_name, *, bounds, wire_schema=None):
 def _project_frame(value, type_name, *, bounds):
     """Compose the original envelope with the private payload's measured size.
 
-    Both projection passes enforce the original payload byte, legacy, node and
+    Projection enforces the original payload byte, legacy, node and
     container-depth limits. The detached result contains only private builtin
     containers and immutable scalars. Measuring that same tree a third time
     adds no admission; only the enclosing frame's bytes remain to be charged.
