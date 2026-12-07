@@ -40,6 +40,10 @@ class ObservedIntent:
         assert self.item['status'] == 'quarantined'
         assert physical_proof == self.item['physical_proof']
         assert not any(path.exists() for path in gc.gc_paths(self, self.item))
+        from demiflow.execution.storage.lease import shared_here
+        assert shared_here(self.directory / '.dataflow-store', self.binding['root_identity']['root_v2'])
+        assert not exclusive_object_here(self.directory / '.dataflow-store', self.item['store_id'],
+            self.item['digest'], physical_proof['object_version'], removed=True)
         self.item['status'] = 'done'
         self.finished += 1
         return 0  # This observer is deliberately not the 15 accounting authority.
@@ -113,6 +117,26 @@ def test_actual_live_reader_blocks_online_deletion_without_stopping_store(tmp_pa
         assert store.inspect(another)
 
 
+def test_new_hardlink_after_quarantine_prevents_unlink_and_refund(tmp_path, monkeypatch):
+    import os
+    with prepared_domain(tmp_path) as (run, store, port):
+        _, observer = intent(run, store, port)
+        target, quarantine = gc.gc_paths(observer, observer.item)
+        alias = tmp_path / 'unowned-alias'
+        def link(point):
+            if point == 'after_quarantine':
+                os.link(quarantine, alias)
+        monkeypatch.setattr(gc, '_fault', link)
+        with pytest.raises(UnprovenGC, match='physical identity changed'):
+            reconcile(run, store, port, observer)
+        assert observer.finished == 0 and quarantine.exists() and alias.exists()
+        assert not target.exists()
+        alias.unlink()
+        monkeypatch.setattr(gc, '_fault', lambda point: None)
+        reconcile(run, store, port, observer)
+        assert observer.finished == 1
+
+
 @pytest.mark.parametrize('case', ['missing_prepared', 'version', 'lock_domain', 'creator_host', 'unknown_mode'])
 def test_absence_or_changed_original_witness_never_finishes(tmp_path, case):
     with prepared_domain(tmp_path) as (run, store, port):
@@ -181,7 +205,7 @@ def test_root_sh_witness_is_current_thread_actual_lifetime_and_restores_nested_o
     with store_fixture(tmp_path) as (run, store, port):
         expected = store._lease_identity
         assert not shared_here(store.root, expected)
-        with shared_access(store.root, expected):
+        with shared_access(store.root, expected) as outer:
             assert shared_here(store.root, expected)
             observed = []
             thread = threading.Thread(target=lambda: observed.append(shared_here(store.root, expected)))
@@ -189,9 +213,11 @@ def test_root_sh_witness_is_current_thread_actual_lifetime_and_restores_nested_o
             thread.join(2)
             assert observed == [False]
             with shared_access(store.root, expected) as inner:
+                assert inner is outer
                 assert shared_here(store.root, expected)
                 assert not shared_here(store.root, (*expected[:-1], '0' * 32))
-            assert inner.fd is None and shared_here(store.root, expected)
+            assert inner.fd is not None and shared_here(store.root, expected)
+        assert outer.fd is None
         assert not shared_here(store.root, expected)
 
 

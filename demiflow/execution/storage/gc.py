@@ -113,7 +113,7 @@ def _reclamation_proof(binding, item):
 
 @contextmanager
 def _chunk_object(journal, item, *, path, binding, expected_version=None):
-    """Keep root SH and the actual single object EX through the refund."""
+    """Keep root SH through refund and object EX until physical removal."""
     from .lease import shared_access, ObjectFileLease, held_object_exclusive
     root = journal.directory / '.dataflow-store'
     with shared_access(root, binding['root_identity']['root_v2'], require_protocol=True) as root_lease:
@@ -206,7 +206,7 @@ def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline,
 
 
 def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, physical_proof=None):
-    """The same immutable object stays locked across rename, unlink and settle."""
+    """Lock the same object through unlink, then close it before settlement."""
     target, quarantine = gc_paths(journal, item)
     options = {} if physical_proof is None else {'physical_proof': physical_proof}
 
@@ -239,6 +239,12 @@ def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, ph
         verify(quarantine)
         quarantine.unlink()
         _sync_directory(quarantine.parent)
+    if object_lease is not None:
+        # An unlinked open FD still retains storage (and some shared filesystems
+        # retain a physical link until close). End that actual lifetime before
+        # refund, using the already durable quarantine fact and held root SH.
+        # verify() above still requires the original unique inode/link first.
+        object_lease.close()
     # After a crash in unlink->finish, the original *verified quarantine* fact,
     # its unique owned path and this exclusive original inode prove removal.
     # This is not an arbitrary missing file being treated as free space.

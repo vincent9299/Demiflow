@@ -291,7 +291,7 @@ def held_object_exclusive(lease):
 
 def exclusive_object_here(root, store_id, digest, object_version, *, path=None, removed=False):
     lease = getattr(_LOCAL, 'object_exclusive', {}).get((str(Path(root)), store_id, digest))
-    if lease is None or lease.object_version != object_version:
+    if lease is None or lease.fd is None or lease.object_version != object_version:
         return False
     lease.check(path=path, require_visible=not removed)
     # Hardlinks could retain physical bytes after unlink; refund only a fully
