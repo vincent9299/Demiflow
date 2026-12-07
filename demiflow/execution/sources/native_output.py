@@ -10,7 +10,21 @@ _FIELDS = frozenset({'encoded_bytes', 'metadata_bytes', 'backing_bytes'})
 
 
 def file_native_output_declaration(source, entries, *, bounds):
-    """Seal one direct-output ceiling during the existing file snapshot pass.
+    """Seal a direct native output ceiling; inline empty binary rows exclude it."""
+    return _file_output_layout_declaration(source, entries, bounds=bounds, allow_empty=False)
+
+
+def file_checkpoint_output_declaration(source, entries, *, bounds):
+    """Bound possible native parents without requiring every row to be native.
+
+    Empty binary rows keep their original inline representation. This fact
+    does not grant direct native output or change the existing reader.
+    """
+    return _file_output_layout_declaration(source, entries, bounds=bounds, allow_empty=True)
+
+
+def _file_output_layout_declaration(source, entries, *, bounds, allow_empty):
+    """Seal one output ceiling during the existing file snapshot pass.
 
     Only original binary/image reader grammars participate. Existing entries
     supply fixed sizes and display paths; this function opens no source, probes
@@ -23,7 +37,8 @@ def file_native_output_declaration(source, entries, *, bounds):
     from ..contracts.record_codec import metadata_structure_bound
     if type(source) is not FileSource or source.format not in {'binary_files', 'images'} or not entries:
         return None
-    if source.format == 'binary_files' and any(type(item.get('size')) is not int or item['size'] <= 0
+    if source.format == 'binary_files' and any(type(item.get('size')) is not int
+                                              or item['size'] < (0 if allow_empty else 1)
                                               or item['size'] > bounds.max_row_bytes for item in entries):
         return None
     include_paths = bool(source.options.get('include_paths', False))
@@ -32,7 +47,10 @@ def file_native_output_declaration(source, entries, *, bounds):
         path = entry['path'] if include_paths else None
         if source.format == 'binary_files':
             from .binary_rows import _layout
-            size = entry['size']
+            # A one-byte hypothetical parent conservatively covers an empty
+            # row's lack of a native parent; scalar row storage is budgeted
+            # separately by the original checkpoint row codec.
+            size = max(1, entry['size'])
             layout = _layout(size, path)
         else:
             # Every accepted image_rows output has one <=max_row native owner,
@@ -73,6 +91,19 @@ def source_native_output_bound(snapshot, splits, *, bounds):
     if type(snapshot) is not SourceSnapshot or type(bounds) is not Bounds:
         raise DataflowError('INVALID_CONTRACT', 'Native source bound requires original snapshot and bounds')
     fact = snapshot.immutable_identity.get('native_output_bound')
+    return _source_output_layout_bound(snapshot, splits, fact, bounds=bounds)
+
+
+def source_checkpoint_output_bound(snapshot, splits, *, bounds):
+    """Read the fixed reader's layout bound, including inline-empty fallback."""
+    if type(snapshot) is not SourceSnapshot or type(bounds) is not Bounds:
+        raise DataflowError('INVALID_CONTRACT', 'Source checkpoint bound requires original snapshot and bounds')
+    facts = snapshot.immutable_identity
+    fact = facts.get('native_output_bound', facts.get('checkpoint_output_bound'))
+    return _source_output_layout_bound(snapshot, splits, fact, bounds=bounds)
+
+
+def _source_output_layout_bound(snapshot, splits, fact, *, bounds):
     if fact is None:
         return None
     if (snapshot.kind != 'file' or snapshot.immutable_identity.get('format') not in {'binary_files', 'images'}

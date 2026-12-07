@@ -75,6 +75,14 @@ def source_native_layout_bound(snapshot, split, *, bounds):
         return None
     facts = snapshot.immutable_identity
     if snapshot.kind == 'file':
+        if facts.get('kind') == 'FileSource' and facts.get('format') in ('binary_files', 'images'):
+            if source_chunk_metadata_bounds(snapshot, split, bounds=bounds) is None:
+                return None
+            # The original reader already seals the complete native parent
+            # and layout. Capture/codec coexistence remains in 09's row proof;
+            # querying this fact does not read or decode the source again.
+            from .native_output import source_checkpoint_output_bound
+            return source_checkpoint_output_bound(snapshot, (split,), bounds=bounds)
         if facts.get('kind') != 'FileSource' or facts.get('format') not in ('csv', 'parquet'):
             return None
     elif snapshot.kind == 'lance':

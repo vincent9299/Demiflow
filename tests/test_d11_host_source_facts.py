@@ -20,8 +20,9 @@ from demiflow.execution.hosts.domain_probe import execute_probe, request
 from demiflow.execution.hosts.shared_capability import observe_host_shared_memory
 from demiflow.execution.sources.native_output import source_native_output_bound
 from demiflow.execution.sources import snapshots
-from test_runtime_v3_s import FakeStore, make_bounds, first_split
+from test_runtime_v3_s import FakeStore, make_bounds, first_split, source_policy
 from test_runtime_v3_remote_host_session import deployed, RUN, deadline
+from test_operator_checkpoint_execution import operator_store_capability
 
 
 def host(**changes):
@@ -101,7 +102,8 @@ def sealed_source(path, fmt, *, bounds=None, options=None):
     from types import SimpleNamespace as NS
     bounds=bounds or make_bounds()
     plan=FileSource(fmt,(str(path),),options or {})
-    snapshot=snapshots.snapshot_source(plan,action=NS(action_id='action'),store=FakeStore(),bounds=bounds)
+    snapshot=snapshots.snapshot_source(plan,action=NS(action_id='action'),store=FakeStore(),bounds=bounds,
+                                       policy=source_policy())
     return snapshot,(first_split(snapshot,plan,bounds=bounds),),bounds
 
 
@@ -116,6 +118,8 @@ def test_source_bound_query_uses_only_sealed_metadata_no_io_or_factory(tmp_path,
     proof=source_native_output_bound(snapshot,splits,bounds=bounds)
     assert type(proof) is FrozenRowLayoutBound and min(proof.encoded_bytes,proof.metadata_bytes,proof.backing_bytes)>0
     assert proof.backing_bytes == (len(body) if fmt=='binary_files' else bounds.max_row_bytes)
+    from demiflow.execution.sources.chunk_metadata import source_native_layout_bound
+    assert source_native_layout_bound(snapshot,splits[0],bounds=bounds) == proof
 
 
 @pytest.mark.parametrize('fmt,body', [('binary_files',b''),('text',b'abc'),('json',b'[{}]')])
@@ -124,6 +128,12 @@ def test_empty_or_plain_source_has_no_native_claim(tmp_path,fmt,body):
     snapshot,splits,bounds=sealed_source(path,fmt)
     assert 'native_output_bound' not in snapshot.immutable_identity
     assert source_native_output_bound(snapshot,splits,bounds=bounds) is None
+    from demiflow.execution.sources.chunk_metadata import source_native_layout_bound
+    proof=source_native_layout_bound(snapshot,splits[0],bounds=bounds)
+    if fmt=='binary_files':
+        assert type(proof) is FrozenRowLayoutBound and proof.backing_bytes == 1
+    else:
+        assert proof is None
 
 
 def test_source_fact_requires_original_split_and_closed_byte_fields(tmp_path):
@@ -142,9 +152,9 @@ def test_source_fact_requires_original_split_and_closed_byte_fields(tmp_path):
 
 
 @pytest.mark.parametrize('fmt',['binary_files','images'])
-def test_public_reader_actual_native_layout_fits_same_passive_source_bound(tmp_path,monkeypatch,fmt):
+def test_public_reader_actual_native_layout_fits_same_passive_source_bound(tmp_path,monkeypatch,operator_store_capability,fmt):
     from demiflow.execution.sources.source_readers import FileReader
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     path=tmp_path/'源.bin'
     if fmt=='binary_files':
@@ -165,7 +175,8 @@ def test_public_reader_actual_native_layout_fits_same_passive_source_bound(tmp_p
             checked.append(proof)
         return result
     monkeypatch.setattr(FileReader,'next_record',observed)
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':30}),local_execution(workers=1,worker_mode='thread'):
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':30},
+            execution=ExecutionConfig(workers=1,worker_mode='thread')):
         dataset = (data.read_binary_files if fmt == 'binary_files' else data.read_images)(str(path), include_paths=True)
         rows=dataset.take_all(max_rows=100,max_bytes=1<<20)
     assert len(rows)==len(checked)==1 and rows[0]['path']==str(path)

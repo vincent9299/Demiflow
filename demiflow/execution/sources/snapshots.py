@@ -570,6 +570,11 @@ def snapshot_source(
         native_output = file_native_output_declaration(source, entries, bounds=bounds)
         if native_output is not None:
             immutable['native_output_bound'] = native_output
+        else:
+            from .native_output import file_checkpoint_output_declaration
+            checkpoint_output = file_checkpoint_output_declaration(source, entries, bounds=bounds)
+            if checkpoint_output is not None:
+                immutable['checkpoint_output_bound'] = checkpoint_output
         if declared is not None:
             import pyarrow as pa
             from demiflow.execution.contracts.record_schema import encode, KEY
