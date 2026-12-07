@@ -351,9 +351,10 @@ def relational_profile(kind, source, bounds):
         from demiflow.operators.reducer_memory import declare
         from demiflow.execution.contracts.relational_region import REDUCER_MEMORY_FIELD as FIELD
         from demiflow.execution.contracts.relational_region import reducer_resident_bytes as resident_bytes
+        from demiflow.execution.kernels.operator import finite_spool_required_bytes
         declared = declare(source.initial, bounds)
         profile = ResourceProfile(requests={**profile.requests,
-            'memory_bytes':resident_bytes(declared,bounds)},
+            'memory_bytes':finite_spool_required_bytes(resident_bytes(declared,bounds), bounds=bounds)},
             limits=profile.limits,requirements=profile.requirements)
         reducer_memory = (FIELD, declared)
     return profile, reducer_memory
@@ -496,6 +497,9 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         if promised & explicit_limits:
             return None
         floor, target = relational_floor_bytes(kernel, bounds), kernel.profile.requests['memory_bytes']
+        if kernel.kind == 'reduce':
+            from demiflow.execution.kernels.operator import finite_spool_required_bytes
+            floor = finite_spool_required_bytes(floor, bounds=bounds)
         return CodecWindow(floor, target) if target > floor else None
     if kernel.kind == 'exclude_keys':
         return None  # The native anti join owns its explicit key/copy working set.

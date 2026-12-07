@@ -88,7 +88,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                       if offset % len(stage.partitions) == index), references)
             sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
         wire_sizes[stage.stage_id] = max(sizes)
-    from ..kernels.operator_image_budget import (operator_scalar_layout, structural_finite_state,
+    from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts
     finite_counts, _ = _finite_entry_counts(graph, bounds=bounds, stages=stages)
@@ -149,7 +149,17 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         from ..operator_bindings.checkpoint import pending_image_capability
         invocation = pending_image_capability(node.kernel)
         windows = output_segments
-        if invocation is not None and not invocation['snapshot_pending']:
+        if node.kernel.kind == 'reduce':
+            # The original user fold cannot snapshot its active Python
+            # iterator or hidden callback state. Drain all outputs through
+            # the existing finite spool before confirming its local version.
+            # One output per original key is at most one per input; a widest
+            # legal result may need its own segment. Never infer small rows.
+            count = finite_counts[occurrence]
+            if count is None or count + 1 > bounds.max_pending_events:
+                return None
+            windows = max(windows, count + 1)
+        elif invocation is not None and not invocation['snapshot_pending']:
             # These calls must physically drain before this unit can capture.
             # Every already admitted result can require its own byte-limited
             # segment. Reserve that original concurrency before execution;
@@ -188,7 +198,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     else finite_counts[occurrence],
                 borrowed_ports={edge.input_port: len(exchange.producer_partitions)
                     for edge in graph.edges if edge.consumer == occurrence for exchange in exchanges
-                    if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}) if structural_finite_state(node.kernel)
+                    if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}) if finite_spool_state(node.kernel)
                 else operator_image_memory(node.kernel, **arguments))
             if memory is None:
                 return None

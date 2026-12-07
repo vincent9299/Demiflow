@@ -102,7 +102,7 @@ def operator_scalar_layout(spec):
     from ..outputs.write_batches import write_batch_checkpoint_capability
     # Streaming union yields each input record separately and drops only its
     # incoming block identity. Scalar inputs therefore remain scalar outputs.
-    if spec.kind == 'union' or structural_finite_state(spec):
+    if spec.kind == 'union' or finite_spool_state(spec):
         return True
     if write_batch_checkpoint_capability(spec) is not None:
         return True
@@ -114,17 +114,19 @@ def operator_scalar_layout(spec):
         or spec.kind == 'embedding' and pending['input_rows'] == pending['output_rows']))
 
 
-def structural_finite_state(spec):
-    """Recognize original scalar finite owners with a replayable finish.
+def finite_spool_state(spec):
+    """Recognize original scalar finite spool images at legal boundaries.
 
     Their image contains original spool Records/references and the original
-    finish cursor. Algorithms reconstruct their temporaries; whole writes
-    reconcile their original target receipt. User state needs its own proof.
+    finish cursor. Structural algorithms reconstruct their temporaries; whole
+    writes reconcile their original target receipt. A user fold has no image
+    while its iterator is active: the existing kernel rejects that boundary.
+    Its spool is capturable before invocation and after complete physical exit.
     """
     from ..outputs.write_operator import whole_write_checkpoint_capability
     if whole_write_checkpoint_capability(spec):
         return True
-    structural = (spec.kind in ('SortOp', 'join', 'AggregateOp', 'RepartitionOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp')
+    structural = (spec.kind in ('SortOp', 'join', 'AggregateOp', 'RepartitionOp', 'RandomShuffleOp', 'RandomizeBlockOrderOp', 'reduce')
                   and spec.implementation_ref is None)
     # AggregateOp folds its original immutable declarations over the saved
     # finite input; its temporary accumulator is not a mutable kernel owner.
@@ -145,7 +147,7 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
     from ..contracts.dataflow import ArtifactRef
     from .operator import _fixed_batch_image_template, IMAGE_MEDIA_TYPE
     borrowed_ports = {} if borrowed_ports is None else borrowed_ports
-    if (not structural_finite_state(spec) or type(input_rows) is not int
+    if (not finite_spool_state(spec) or type(input_rows) is not int
             or not 0 <= input_rows <= bounds.max_pending_events):
         return None
     if (set(borrowed_ports) - {port.name for port in spec.inputs}

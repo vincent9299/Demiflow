@@ -187,6 +187,17 @@ def kernel_working_bytes(spec: KernelSpec) -> int:
     return working
 
 
+def finite_spool_required_bytes(execution_bytes, *, bounds):
+    """Fit a declared algorithm beside its original finite spool and codec.
+
+    The existing split keeps half of the post-codec window for execution.
+    This conservative inverse preserves that split without growing a grant.
+    """
+    if type(execution_bytes) is not int or not 0 < execution_bytes < CONTROL_INT_MAX:
+        raise _err('INVALID_CONTRACT', 'Finite algorithm needs a positive bounded declaration')
+    return 2 * execution_bytes + min(bounds.max_batch_bytes, execution_bytes)
+
+
 def finite_spool_windows(spec: KernelSpec, *, bounds, memory_bytes: int):
     """Partition one original working grant across finite inputs and execution.
 
