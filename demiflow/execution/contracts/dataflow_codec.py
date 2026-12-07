@@ -2618,8 +2618,9 @@ class _Projection:
             raise _err('wire projection keys must be strings')
         if len(value) + 2 + self.size > self.bounds.max_control_bytes:
             raise _budget_err('wire projection exceeds control byte budget')
-        width = len(value) if value.isascii() else 0
-        if not value.isascii():
+        ascii_text = value.isascii()
+        width = len(value) if ascii_text else 0
+        if not ascii_text:
             for char in value:
                 code = ord(char)
                 if 0xD800 <= code <= 0xDFFF:
@@ -2628,6 +2629,8 @@ class _Projection:
                 if width + 2 + self.size > self.bounds.max_control_bytes:
                     raise _budget_err('wire projection exceeds control byte budget')
         self.add(width + 2)
+        if _JSON_ESCAPES.search(value) is None:
+            return width
         for match in _JSON_ESCAPES.finditer(value):
             self.add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
         return width
@@ -2837,11 +2840,35 @@ def _project_payload(value, type_name, *, bounds: Bounds, wire_schema=None, _sta
     if _state is not None:
         projector, depth = _state
         return projector.payload(value, type_name, depth, wire_schema=wire_schema)
+    return _project_payload_size(value, type_name, bounds=bounds, wire_schema=wire_schema)[0]
+
+
+def _project_payload_size(value, type_name, *, bounds, wire_schema=None):
+    """Detach once after admission, retaining that same pass's exact byte count."""
     proof = _Projection(bounds, emit=False)
     proof.payload(value, type_name, 1, wire_schema=wire_schema)
     if proof.requires_peak_admission and 6*(2048*proof.nodes+8*proof.size)+4*proof.size > bounds.max_resident_bytes:
         raise _budget_err('Versioned contract projection exceeds its original copy/codec workspace')
-    return _Projection(bounds, emit=True).payload(value, type_name, 1, wire_schema=wire_schema)
+    projection = _Projection(bounds, emit=True)
+    payload = projection.payload(value, type_name, 1, wire_schema=wire_schema)
+    return payload, projection.size
+
+
+def _project_frame(value, type_name, *, bounds):
+    """Compose the original envelope with the private payload's measured size.
+
+    Both projection passes enforce the original payload byte, legacy, node and
+    container-depth limits. The detached result contains only private builtin
+    containers and immutable scalars. Measuring that same tree a third time
+    adds no admission; only the enclosing frame's bytes remain to be charged.
+    """
+    payload, size = _project_payload_size(value, type_name, bounds=bounds)
+    frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": {}}
+    size += _measure_document(frame, bounds) - 2
+    if size > bounds.max_control_bytes:
+        raise _budget_err('wire frame exceeds control byte budget')
+    frame['payload'] = payload
+    return frame, size
 
 
 def _walk_budget(value, max_depth, depth=0, state=None):
@@ -2926,15 +2953,16 @@ def validate_dataflow_record(value, *, type_name: str, bounds: Bounds) -> None:
     _check_bounds(bounds)
     cls = _WIRE_TYPES[type_name][0]
     if isinstance(value, cls):
-        payload = _project_payload(value, type_name, bounds=bounds)
+        frame, _ = _project_frame(value, type_name, bounds=bounds)
+        payload = frame['payload']
     elif type(value) is dict:
         payload = value
         if type_name == "TerminalResult" and "write_receipts" not in payload:
             raise _err("New TerminalResult payload requires write_receipts")
+        frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
+        _measure_document(frame, bounds)
     else:
         raise _err(type_name + " must be a frozen DTO or a closed payload object")
-    frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
-    _measure_document(frame, bounds)
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
     _check_runtime_value_budget(payload, type_name, bounds)
 
@@ -2945,9 +2973,8 @@ def encode_wire(value: object, *, type_name: str, bounds: Bounds) -> bytes:
     cls = _WIRE_TYPES[type_name][0]
     if not isinstance(value, cls):
         raise _err(type_name + " encode requires the frozen DTO instance")
-    payload = _project_payload(value, type_name, bounds=bounds)
-    frame = {"schema": _frame_schema(type_name, payload), "type": type_name, "payload": payload}
-    size = _measure_document(frame, bounds)
+    frame, size = _project_frame(value, type_name, bounds=bounds)
+    payload = frame['payload']
     _validate_payload(payload, type_name, wire_schema=frame['schema'])
     _check_runtime_value_budget(payload, type_name, bounds)
     raw = json.dumps(
