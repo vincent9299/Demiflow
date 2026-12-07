@@ -3781,6 +3781,14 @@ class WorkerGraphRunner:
                 with purpose as transport_store:
                     ref = transport_store.put(iter([frame]), max_bytes=len(frame),
                                               media_type=RECORD_FRAMES_MEDIA_TYPE)
+                units = getattr(self, '_operator_units', None)
+                if units is not None:
+                    unit = units[edge.producer]
+                    stream = dict(producer_unit_id=unit.slot.unit_id, edge_id=edge.edge_id,
+                        output_port=edge.output_port, target_partition=target, route_epoch=spec.route_epoch)
+                    with unit.slot.lock:
+                        unit.outputs.reuse_delivery(ref, records, stream=stream, first=first_sequence)
+                    self._frame_metadata_bytes = None
                 block = TransferBlock('demiflow.transfer_block.v1', delivery, row_count,
                                       encoded_bytes, ref, None)
             payload['block'] = json.loads(encode_wire(block, type_name='TransferBlock', bounds=self.bounds))['payload']

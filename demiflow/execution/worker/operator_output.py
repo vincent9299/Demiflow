@@ -50,6 +50,7 @@ class OperatorOutputBuffer:
             raise DataflowError('BUDGET_EXCEEDED', 'Restored output streams exceed their original window')
         self.position_bytes = 256 + 320 * len(self.next_stream_positions)
         self.rows, self.streams = [], {}
+        self.frame_blocks = {}
         self.payload_bytes = 0
         self.holding = _SpoolHolding(bounds, workspace)
         self.metadata = 256
@@ -125,6 +126,51 @@ class OperatorOutputBuffer:
         """Return the position just retained for this exact original route."""
         return self.next_stream_positions[operator_stream_id(stream)] - 1
 
+    def reuse_delivery(self, reference, records, *, stream, first):
+        """Remember an intact durable delivery inside the existing byte window.
+
+        Called under the unit lock, before exposing the delivery. The original
+        transport writer keeps custody through producer confirmation. Partial,
+        interleaved, already captured or overlapping blocks take the normal
+        saver path; this optimization never waits or changes output progress.
+        """
+        from ..contracts.dataflow import ArtifactRef
+        from ..contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE
+        if (self.closed or type(reference) is not ArtifactRef
+                or reference.media_type != RECORD_FRAMES_MEDIA_TYPE or not records
+                or type(first) is not int or first < 0):
+            raise DataflowError('INVALID_CONTRACT', 'Output reuse requires the original durable delivery')
+        stream_id = operator_stream_id(stream)
+        if self.streams.get(stream_id) != stream:
+            return False
+        selected = [row for row in self.rows if any(key == stream_id and first <= ordinal < first + len(records)
+                    for key, ordinal in row[3])]
+        if (len(selected) != len(records) or any(row[2] is not record
+                or (stream_id, first + index) not in row[3]
+                or row[1] != selected[0][1] + index
+                for index, (row, record) in enumerate(zip(selected, records)))):
+            return False
+        port, start = selected[0][:2]
+        end = start + len(records)
+        if any(key[0] == port and key[1] < end and start < key[1] + value[1]
+               for key, value in self.frame_blocks.items()):
+            return False
+        # Fixed shell headroom plus full reference strings. Optional metadata
+        # shares the original output allowance; no sealed grant is enlarged.
+        extra = 1024 + metadata_bytes(asdict(reference))
+        if self.retained_bytes + extra > self.memory_bytes:
+            return False
+        try:
+            self.frame_call(admit_workspace, extra, self.bounds)
+        except DataflowError as error:
+            if error.code != 'BUDGET_EXCEEDED':
+                raise
+            return False
+        self.frame_blocks[(port, start)] = reference, len(records)
+        self.metadata += extra
+        self.generation += 1
+        return True
+
     def capture(self):
         """Create immutable delta references without changing the live owner."""
         if self.closed:
@@ -149,6 +195,7 @@ class OperatorOutputBuffer:
         frozen.accepted = True
         self.holding = replacement
         self.rows, self.streams, self.metadata = [], {}, 256
+        self.frame_blocks = {}
         self.payload_bytes = 0
         self.needs_save = False
         self.generation += 1
@@ -161,6 +208,7 @@ class OperatorOutputBuffer:
             self.holding.clear()
             self.holding = None
             self.streams.clear()
+            self.frame_blocks.clear()
             self.next_stream_positions.clear()
             self.metadata = 0
             self.closed = True
@@ -280,6 +328,7 @@ class FrozenOperatorOutputs:
     def __init__(self, owner, generation, rows, streams):
         self.owner, self.generation, self.rows = owner, generation, rows
         self.streams = MappingProxyType({key: MappingProxyType(value) for key, value in streams.items()})
+        self.frame_blocks = MappingProxyType(dict(owner.frame_blocks))
         self.unit_id, self.bounds = owner.unit_id, owner.bounds
         self.descriptor_bytes = owner.metadata + 128 + 16 * len(rows)
         self.holding = self.writer = None
@@ -315,11 +364,18 @@ class FrozenOperatorOutputs:
             primary = None
             try:
                 physical_row = 0
+                borrowed_end = -1
                 for row_port, ordinal, record, routes in self.rows:
                     if row_port != port:
                         continue
                     check_stop()
-                    self.writer.append(ordinal, record)
+                    borrowed = self.frame_blocks.get((port, ordinal))
+                    if borrowed is not None:
+                        reference, count = borrowed
+                        self.writer.append_frames_reference(reference, start=ordinal, rows=count)
+                        borrowed_end = ordinal + count
+                    elif ordinal >= borrowed_end:
+                        self.writer.append(ordinal, record)
                     for stream_id, route_ordinal in routes:
                         selected, coverage = selections.setdefault(stream_id, ([], []))
                         for ranges, position in ((selected, physical_row), (coverage, route_ordinal)):
@@ -390,4 +446,5 @@ class FrozenOperatorOutputs:
                 self.holding = None
             self.owner = self.saved = None
             self.streams = {}
+            self.frame_blocks = {}
             self.closed = True

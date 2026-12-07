@@ -547,7 +547,8 @@ class SegmentForest:
                     self._frame_call(admit_workspace, 1024, self.bounds)
                 return _entry(ref, rows=value['rows'], size=value['bytes'], height=value['height'])
 
-    def append(self, ref, *, rows):
+    def append(self, ref, *, rows, coalesce=False):
+        """Append a held leaf, optionally batching equal-height index entries."""
         if ref.media_type not in _LEAF_MEDIA:
             raise DataflowError('INVALID_CONTRACT', 'terminal append requires a direct record or Arrow leaf')
         if (type(rows) is not int or not 0 <= rows < 2**63
@@ -559,8 +560,24 @@ class SegmentForest:
         # Failed writes remain under their original artifact producer owner.
         roots = list(self.roots)
         with self._metadata_context(roots) if self._metadata_context is not None else nullcontext():
-            while roots and roots[-1]['height'] == entry['height']:
-                entry = self._put([roots.pop(), entry])
+            if coalesce:
+                # A bounded checkpoint window already owns all its leaves.
+                # Keep their references in the original root allowance and
+                # publish one index at seal instead of one per binary merge.
+                if len(roots) >= self.bounds.max_depth + 1:
+                    # Only the forest's root may have many children. Fold a
+                    # full page into the original binary internal-node format
+                    # so historical readers and depth proofs remain valid.
+                    compact = []
+                    with self._metadata_context(compact) if self._metadata_context is not None else nullcontext():
+                        for child in roots:
+                            while compact and compact[-1]['height'] == child['height']:
+                                child = self._put([compact.pop(), child])
+                            compact.append(child)
+                    roots = compact
+            else:
+                while roots and roots[-1]['height'] == entry['height']:
+                    entry = self._put([roots.pop(), entry])
             roots.append(entry)
             if len(roots) > self.bounds.max_depth + 1:
                 raise DataflowError('BUDGET_EXCEEDED', 'terminal forest root count exceeds bound')
@@ -736,6 +753,7 @@ class RecordBlocks:
         self._tail_appended = False
         self._tail_close_failed = False
         self._append_failed = False
+        self._coalesce_indices = False
         self._resident_projection = _ResidentProjection(self, bounds, self._resident_values)
         if not metadata_accounted and self._workspace_limit is None:
             # A source spool is absent from the runner's live terminal table.
@@ -1101,6 +1119,34 @@ class RecordBlocks:
         self.append_parts(record, iter((raw,)), size=len(raw))
 
     @_resident_mutation
+    def append_frames_reference(self, reference, *, rows):
+        """Append an already durable, externally held original frame block.
+
+        The caller must keep its existing custody until the sealed index's
+        typed closure takes over. This only builds an index; it does not pin,
+        copy or confirm the frames. Ordinary tails are flushed in order.
+        """
+        if (self.partitioned or type(reference) is not ArtifactRef
+                or reference.media_type != RECORD_FRAMES_MEDIA_TYPE
+                or type(rows) is not int or not 0 < rows <= self.bounds.max_pending_events
+                or self.rows + rows >= 2**63 or self.bytes + reference.size_bytes >= 2**63):
+            raise DataflowError('INVALID_CONTRACT', 'Borrowed frames require a bounded unpartitioned block')
+        self.check_stop()
+        self._coalesce_indices = True
+        self.flush()
+        key = self._block(None)
+        forest = self.blocks[key][1]
+        self._admit_metadata(roots=int(len(forest.roots) < self.bounds.max_depth + 1))
+        try:
+            forest.append(reference, rows=rows, coalesce=True)
+        except BaseException:
+            self._append_failed = True
+            raise
+        self.rows += rows
+        self.bytes += reference.size_bytes
+        self._metadata_revision += 1
+
+    @_resident_mutation
     def append_parts(self, record, chunks, *, size):
         failure = None
         try:
@@ -1239,7 +1285,8 @@ class RecordBlocks:
             if entry['height'] != height:
                 break
             height, merged = height + 1, merged + 1
-        self._admit_metadata(roots=1-merged)
+        self._admit_metadata(roots=(int(len(forest.roots) < self.bounds.max_depth + 1)
+                                  if self._coalesce_indices else 1-merged))
         # The artifact writer retains the preceding chunk/view while asking
         # for the next. Both chunks share the original batch window; a pending
         # terminal append occupies at most max_row_bytes plus its original
@@ -1290,7 +1337,7 @@ class RecordBlocks:
             options['operation_id'] = self._tail_put_operation
         ref = self.store.put(chunks(), max_bytes=max(1, self._tail_bytes), media_type=media, **options)
         self._metadata_revision += 1
-        self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows)
+        self.blocks[self._tail_key][1].append(ref, rows=self._tail_rows, coalesce=self._coalesce_indices)
         self._tail_appended = True
         self._close_flushed_tail()
 

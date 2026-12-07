@@ -525,6 +525,10 @@ class OperatorCheckpointJournal:
                 db.executemany('INSERT INTO runtime_operator_segment_ranges VALUES (?,?,?,?)',
                     ((stream_id, start, end, part['segment_id']) for start, end in part['coverage']))
                 added += _size(raw); count += 1
+            if any(spec.mode == 'durable_incremental' and spec.edge_id == item['stream']['edge_id']
+                   for spec in self.physical.exchanges):
+                from .operator_transport import retire_covered
+                retire_covered(db, action_id=self.action_id, stream_id=stream_id, coverage=item['coverage'])
         change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
         self._charge(db, size=added + change, segments=count)
         operation = json.loads(row['closures'])[row['saved_ref']]
@@ -833,15 +837,17 @@ class OperatorCheckpointJournal:
                     "saved_ref=NULL,closures=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
                     (removed, found[0]))
 
-    def retire_transport_material(self, reference, *, delivery_id, origin):
+    def retire_transport_material(self, reference, *, delivery_id, origin, released=None):
         """Retire exact original staging after 11 authenticates both body exits.
 
         ``origin`` is the original allocation, boot, work and assignment epoch;
-        neither a candidate receipt nor consumption progress authorizes this.
+        ``released`` is 11's authenticated original delivery. Reusable frames
+        stay held until producer checkpoint coverage takes over; delivery
+        receipt alone is never confirmed consumption.
         Physical GC still checks every root, active writer and actual reader.
         """
         from .operator_transport import retire
-        return retire(self, reference, delivery_id=delivery_id, origin=origin)
+        return retire(self, reference, delivery_id=delivery_id, origin=origin, released=released)
 
     def retire_exited_transports(self, *, deadline):
         """Retire failed delivery writers only after original 07 physical exit."""

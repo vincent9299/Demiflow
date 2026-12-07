@@ -190,6 +190,26 @@ class OperatorRecordWriter:
         self.result = unit_id, output_port, reference
         return reference
 
+    def append_frames_reference(self, reference, *, start, rows):
+        """Index an intact original delivery at consecutive output positions.
+
+        The original transport writer must remain held until checkpoint
+        ownership transfers. No payload serialization or publication occurs.
+        """
+        if (self.closed or self.producer is not None or self.failed
+                or type(start) is not int or type(rows) is not int or rows <= 0
+                or not 0 <= start < start + rows < 2**63
+                or self.positions and start <= self.positions[-1]
+                or len(self.positions) + rows > self.bounds.max_pending_events):
+            raise DataflowError('INVALID_CONTRACT', 'Borrowed output positions exceed their original segment')
+        self._call(admit_workspace, 64 * rows, self.bounds)
+        try:
+            self.blocks.append_frames_reference(reference, rows=rows)
+        except BaseException:
+            self.failed = True
+            raise
+        self.positions.extend(range(start, start + rows))
+
     def close(self):
         """Close actual scratch owners before allowing their workspace refund."""
         if not self.closed:

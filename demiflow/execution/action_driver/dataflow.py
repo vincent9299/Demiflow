@@ -3031,7 +3031,8 @@ class DataflowExecution:
                     block = validate_transfer_payload(released)
                     self._operator_checkpoint.retire_transport_material(block.artifact,
                         delivery_id=payload['delivery_id'],
-                        origin=(event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch))
+                        origin=(event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch),
+                        released=released)
             else:
                 self._exchange.acknowledge(payload['delivery_id'], endpoint, **owner,
                     consumed_rows=payload['consumed_rows'], admitted=payload['admitted'], released=payload['released'])

@@ -15,17 +15,22 @@ def migrate(db):
     """Add local writer attribution without reinterpreting historical cut rows."""
     columns = {row[1] for row in db.execute('PRAGMA table_info(runtime_dataflow_staging)')}
     for name in ('operator_candidate_id', 'operator_plan_key', 'operator_action_id',
-                 'operator_delivery_id', 'operator_delivery_fence', 'operator_restore_id'):
+                 'operator_delivery_id', 'operator_delivery_fence', 'operator_restore_id', 'operator_output_stream'):
         if name not in columns:
             db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN ' + name + ' TEXT')
     if 'operator_writer_retired' not in columns:
         db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN operator_writer_retired INTEGER NOT NULL DEFAULT 0')
+    if 'operator_output_through' not in columns:
+        db.execute('ALTER TABLE runtime_dataflow_staging ADD COLUMN operator_output_through INTEGER')
     db.execute('CREATE INDEX IF NOT EXISTS operator_staging_candidate ON runtime_dataflow_staging '
                '(operator_candidate_id) WHERE operator_candidate_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_staging_delivery ON runtime_dataflow_staging '
                '(operator_action_id,operator_delivery_id) WHERE operator_delivery_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_transport_retired ON runtime_dataflow_staging '
                '(operator_action_id,operator_writer_retired,reservation_id) WHERE operator_delivery_id IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS operator_transport_output ON runtime_dataflow_staging '
+               '(operator_action_id,operator_output_stream,operator_output_through) '
+               'WHERE operator_writer_retired=0 AND operator_output_stream IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_restore_staging ON runtime_dataflow_staging '
                '(operator_action_id,operator_restore_id,operator_writer_retired) WHERE operator_restore_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS settled_dataflow_object ON runtime_dataflow_settlements '
