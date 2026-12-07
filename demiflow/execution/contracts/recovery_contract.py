@@ -83,22 +83,48 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
         if nodes > 65536 or depth > max_depth:
             raise RecoveryContractError("Execution metadata exceeds structural budget")
         kind = type(item)
+        # Most checkpoint leaves are unchanged scalar identities and counters.
+        # They need neither container bookkeeping nor a detached allocation.
+        if kind is str:
+            string(item)
+            return item
+        if kind is int:
+            if item.bit_length() > 4 * (maximum - size):
+                raise RecoveryContractError("Execution metadata integer exceeds byte budget")
+            try:
+                add(len(str(item)))
+            except ValueError as exc:
+                raise RecoveryContractError("Execution metadata integer exceeds decimal conversion budget") from exc
+            return item
+        if item is None:
+            add(4)
+            return item
+        if kind is bool:
+            add(4 if item else 5)
+            return item
+        if kind is float:
+            if not math.isfinite(item):
+                raise RecoveryContractError("Nonfinite execution metadata")
+            add(len(repr(item)))
+            return item
         if frozen and kind is types.MappingProxyType:
             from demiflow.resources.contracts import _plain_mapping
             item = _plain_mapping(item)
             if item is None:
                 raise RecoveryContractError("Execution metadata requires a builtin mapping backing")
             kind = dict
-        container = kind in (dict, list, tuple)
-        if container and active is not None:
-            if id(item) in active:
+        if kind not in (dict, list, tuple):
+            raise RecoveryContractError("Execution metadata must be strict JSON")
+        if active is not None:
+            identity = id(item)
+            if identity in active:
                 raise RecoveryContractError("cyclic execution metadata")
-            active.add(id(item))
-        result = item
+            active.add(identity)
+        count = len(item)
         if kind is dict:
-            if len(item) > 16384:
+            if count > 16384:
                 raise RecoveryContractError("Invalid execution metadata keys")
-            add(2 + max(0, len(item) - 1) + len(item))
+            add(1 + 2 * count if count else 2)
             result = {} if detach else None
             for key, child in item.items():
                 if type(key) is not str:
@@ -109,36 +135,17 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
                     raise RecoveryContractError("Durable boundary cannot contain a live peer")
                 if detach:
                     result[key] = copied
-        elif kind in (list, tuple):
-            if len(item) > 16384:
+        else:
+            if count > 16384:
                 raise RecoveryContractError("Execution metadata collection exceeds budget")
-            add(2 + max(0, len(item) - 1))
+            add(1 + count if count else 2)
             result = [] if detach else None
             for child in item:
                 copied = walk(child, depth + 1)
                 if detach:
                     result.append(copied)
-        elif kind is str:
-            string(item)
-        elif kind is int:
-            if item.bit_length() > 4 * (maximum - size):
-                raise RecoveryContractError("Execution metadata integer exceeds byte budget")
-            try:
-                add(len(str(item)))
-            except ValueError as exc:
-                raise RecoveryContractError("Execution metadata integer exceeds decimal conversion budget") from exc
-        elif kind is float:
-            if not math.isfinite(item):
-                raise RecoveryContractError("Nonfinite execution metadata")
-            add(len(repr(item)))
-        elif kind is bool:
-            add(4 if item else 5)
-        elif item is None:
-            add(4)
-        else:
-            raise RecoveryContractError("Execution metadata must be strict JSON")
-        if container and active is not None:
-            active.remove(id(item))
+        if active is not None:
+            active.remove(identity)
         return result
 
     try:

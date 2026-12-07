@@ -56,3 +56,32 @@ def test_nested_proxy_detaches_and_cycles_and_live_peers_still_fail():
 def test_parsed_private_metadata_still_rejects_ambiguous_or_nondurable_values(raw):
     with pytest.raises(DataflowError):
         _Budget(make_bounds()).copy(raw)
+
+
+@pytest.mark.parametrize('frozen', [False, True])
+def test_scalar_metadata_admission_matches_canonical_bytes_at_exact_limit(frozen):
+    import json
+    from demiflow.execution.contracts.recovery_contract import _document_size, RecoveryContractError
+    value = {'empty': [[], {}, ()], 'values': [None, True, False, 0, -123456789,
+        2**63-1, 1.25, -0.0, 'plain', '雪😀\n\t\x00"\\', '\u0080\u0800']}
+    expected = json.dumps(value, sort_keys=True, ensure_ascii=False,
+                          allow_nan=False, separators=(',', ':')).encode('utf-8')
+    source = MappingProxyType(value) if frozen else value
+    assert _document_size(source, len(expected), frozen=frozen) == len(expected)
+    copied = _document_size(source, len(expected), frozen=frozen, detach=True)
+    value['values'].append('changed after capture')
+    assert json.dumps(copied, sort_keys=True, ensure_ascii=False,
+                      allow_nan=False, separators=(',', ':')).encode('utf-8') == expected
+    with pytest.raises(RecoveryContractError, match='byte budget'):
+        _document_size(copied, len(expected)-1, frozen=frozen)
+
+
+def test_scalar_metadata_still_counts_each_logical_value_before_aliasing():
+    from demiflow.execution.contracts.recovery_contract import _document_size, RecoveryContractError
+    # Shared immutable leaves save storage, but do not remove JSON value nodes.
+    values = [[None] * 16383 for _ in range(4)]
+    values[-1].pop()
+    assert _document_size(values, 1 << 20, detach=True) == values  # exactly 65536 nodes
+    values[-1].append(None)
+    with pytest.raises(RecoveryContractError, match='structural budget'):
+        _document_size(values, 1 << 20, detach=True)
