@@ -179,6 +179,13 @@ def measure(value, *, max_bytes, workspace_bytes):
             # These are the original encode_value leaves (including arrays,
             # typed sets, binary and temporal scalars).
             n, held, temporary = _typed_shape(item, min(max_bytes, workspace_bytes))
+            from .array_values import numpy_value
+            if numpy_value(item) is not None:
+                from .buffer_layout import retained_buffer_bytes
+                # A hook may return a tiny view into its large live state.
+                # Encoding copies only the view, but the original parent
+                # remains alive beside that copy until capture completes.
+                held += max(0, retained_buffer_bytes((item,)) - int(item.nbytes))
             add(len(b'["value",]') + n, held, temporary + 96)
 
     visit(value, 0)

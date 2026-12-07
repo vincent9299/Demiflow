@@ -1686,8 +1686,6 @@ class OperatorKernel:
             from demiflow.execution.compiler_support.operator_policy import classify_operator_state
             owner = self._state_owner(instance)
             policy = classify_operator_state(owner, phase='instance')
-            if self._operator_inputs:
-                self._validate_plain_operator_owner(owner, policy=policy)
             if policy.mode == 'function' and not self._measured_task:
                 state = self._snapshot_state(instance)
                 if state['mode'] == 'nonrecoverable':
@@ -1697,6 +1695,8 @@ class OperatorKernel:
             if policy.mode == 'auto_json' and vars(owner) and concurrency != 1:
                 raise _err('INVALID_CONTRACT', 'auto_json state requires concurrency 1; declare snapshot_state/restore_state for higher concurrency')
             if policy.mode == 'unsupported':
+                if self._operator_inputs:
+                    raise _err('UNSUPPORTED_CAPABILITY', policy.reason or 'Operator lacks its semantic state adapter')
                 self.recovery_restriction = policy.reason
                 self._services.journal.restrict_recovery(self._occurrence)
 
@@ -2622,11 +2622,11 @@ class OperatorKernel:
         if self._measured_task:
             self._task_state_bytes(copy=True)
         if capture_bytes is not None:
-            from .operator_image_budget import plain_operator_state
-            if plain_operator_state(self._spec):
-                copying = state_codec.plain_image_workspace_bound(self._services.bounds.max_state_bytes)
+            from .operator_image_budget import measured_operator_state, semantic_image_workspace
+            if measured_operator_state(self._spec):
+                copying = semantic_image_workspace(bounds=self._services.bounds)
                 if copying > capture_workspace:
-                    raise _err('BUDGET_EXCEEDED', 'Plain state lacks its complete detached-copy window')
+                    raise _err('BUDGET_EXCEEDED', 'Semantic state lacks its original capture window')
                 if capture_admit is not None:
                     capture_admit(copying)
             # The fixed tuple/list/dict descriptors are new allocations even
@@ -2734,24 +2734,13 @@ class OperatorKernel:
             return None
         owner = self._state_owner(instance)
         from demiflow.execution.operator_bindings.state import freeze_state
-        from .operator_image_budget import plain_operator_state
         return freeze_state(owner, max_bytes=self._services.bounds.max_state_bytes,
             occurrence=self._occurrence, resolve=instance.resolve,
             function_slots=lambda: self._function_slots(instance),
             mark_restriction=self._mark_recovery_restriction,
-            plain_only=self._operator_inputs and plain_operator_state(self._spec),
+            require_recoverable=self._operator_inputs,
             shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
             shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
-
-    def _validate_plain_operator_owner(self, owner, *, policy=None):
-        from .operator_image_budget import plain_operator_state
-        if not plain_operator_state(self._spec):
-            return
-        from ..compiler_support.operator_policy import classify_operator_state, _passive_attribute
-        policy = policy or classify_operator_state(owner, phase='instance')
-        if (policy.mode != 'auto_json' or self._shared_actor is not None
-                or _passive_attribute(owner, '__demiflow_snapshot__') is not None):
-            raise _err('UNSUPPORTED_CAPABILITY', 'Independent plain-state image requires the original plain-data owner')
 
     # -- K021 restore -------------------------------------------------------
     def _bind_restore(self, ref, *, contribution):
@@ -2836,11 +2825,11 @@ class OperatorKernel:
         data = read_kernel_image(self._services.store, ref, self._services.bounds,
                                  occurrence=self._occurrence, partition=self._partition_id, admit=admit)
         if self._operator_inputs:
-            from .operator_image_budget import plain_operator_state
-            if plain_operator_state(self._spec):
+            from .operator_image_budget import measured_operator_state, semantic_image_workspace
+            if measured_operator_state(self._spec):
                 from ..contracts.record_codec import admit_workspace
                 admit_workspace(state_codec.image_decode_workspace(data), self._services.bounds,
-                    resident_bytes=state_codec.plain_image_workspace_bound(limit))
+                    resident_bytes=semantic_image_workspace(bounds=self._services.bounds))
         if self._measured_task:
             from demiflow.execution.contracts.record_codec import raw_workspace
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
@@ -3166,12 +3155,6 @@ class OperatorKernel:
         owner = self._state_owner(instance)
         if mode == "nonrecoverable":
             raise _err("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"])
-        if self._operator_inputs:
-            from .operator_image_budget import plain_operator_state
-            if plain_operator_state(self._spec):
-                self._validate_plain_operator_owner(owner)
-                if mode != 'plain_json':
-                    raise _err('INCOMPATIBLE_HISTORY', 'Independent plain state changed its original adapter')
         if self._measured_task and mode in ('plain_json', 'function_slots_v1'):
             from demiflow.execution.contracts.record_codec import json_copy_workspace
             fields = state['value']['fields'] if mode == 'plain_json' else state['value']

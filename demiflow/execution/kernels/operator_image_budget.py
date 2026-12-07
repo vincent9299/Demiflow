@@ -17,26 +17,37 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
-def plain_operator_state(spec):
-    """Recognize one drained plain-data owner from its sealed declaration.
+def measured_operator_state(spec):
+    """One original drained semantic owner with runtime-measured state.
 
-    Factories are still validated by the original state policy after creation.
-    This does not authorize hooks, native adapters, shared bindings or mutable
-    concurrent calls. No business constructor runs during this passive query.
+    The sealed window is a ceiling, not a guessed shape or a promise that
+    every hook result fits. The original codec must admit the actual image
+    before packing it. User hooks retain their original business lifecycle;
+    neither active calls nor shared owners become snapshotable here.
     """
     facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
-    return (spec.state == 'auto_json' and spec.effect == 'pure'
-        and facts.get('state_ownership') == 'semantic_owner'
+    return (spec.state in ('auto_json', 'adapter')
+        and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
         and facts.get('batch_membership') == 'row'
         and facts.get('lifecycle', {}).get('resolution') == 'static'
-        and not any(facts.get('lifecycle', {}).get('hooks', {}).values())
         and config.get('callable_scope') == 'stage'
         and config.get('concurrency') in (None, 1)
         and not config.get('task_batch_rows')
         and not config.get('shared_binding')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
         and operator_scalar_layout(spec))
+
+
+def semantic_image_workspace(*, bounds):
+    """Declared original codec subwindow, independent of an actual grant.
+
+    Existing hooks use an explicit measured ceiling, like the original
+    optional capture path; it also covers the original plain-state copy.
+    Retained native parents and actual encoding/decoding must fit this same
+    window. No business state limit is divided between neighboring units.
+    """
+    return 65536 + 64 * bounds.max_state_bytes
 
 
 def operator_scalar_layout(spec):
@@ -153,11 +164,11 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
             for value in (occurrence_id, partition_id))
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
-    if plain_operator_state(spec):
-        workspace = state_codec.plain_image_workspace_bound(bounds.max_state_bytes)
+    if measured_operator_state(spec):
+        workspace = semantic_image_workspace(bounds=bounds)
         if workspace > bounds.max_resident_bytes:
             return None
-        return OperatorImageMemory(bounds.max_state_bytes, workspace, 0)
+        return OperatorImageMemory(bounds.max_state_bytes, workspace, 2)
     facts = spec.configuration.get('execution_contract', {})
     if (spec.state != 'none' or facts.get('state_ownership') not in ('none', None)
             or spec.configuration.get('callable_scope') == 'worker'):

@@ -8,12 +8,13 @@ from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
-from operator_checkpoint_state_fixture import RunningTotal, WideTotal
+from operator_checkpoint_state_fixture import RunningTotal, WideTotal, HookTotal, TypedHookTotal
 
 
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
     ('thread', False, RunningTotal), ('process', True, RunningTotal),
     ('thread', False, WideTotal),
+    ('process', False, HookTotal), ('thread', False, TypedHookTotal),
 ])
 def test_plain_state_and_consumed_prefix_restore_together(
         tmp_path, monkeypatch, operator_store_capability, mode, phases, actor):
@@ -121,14 +122,34 @@ def test_oversized_semantic_image_fails_without_retry_or_publication(
         assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (0,)
 
 
-def test_plain_state_declaration_cannot_invoke_a_dynamic_business_hook():
+def test_independent_capture_rejects_unpaired_and_reserved_hooks_before_call():
     from demiflow.execution.operator_bindings.state import freeze_state
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    class Hooks:
+    class HalfHook:
         def snapshot_state(self):
-            pytest.fail('A plain-state declaration invoked an unproved hook')
-        def restore_state(self, value):
-            pytest.fail('A plain-state declaration invoked an unproved hook')
-    with pytest.raises(DataflowError, match='original plain-data owner'):
-        freeze_state(Hooks(), max_bytes=1 << 20, occurrence='actor', resolve=lambda value: value,
-            function_slots=pytest.fail, mark_restriction=pytest.fail, plain_only=True)
+            pytest.fail('A missing restore hook must be rejected before capture')
+    class ReservedHook:
+        def __demiflow_snapshot__(self):
+            pytest.fail('A user owner cannot replace the original state adapter')
+        def __demiflow_restore__(self, value):
+            pass
+    for owner in (HalfHook(), ReservedHook()):
+        with pytest.raises(DataflowError, match='original semantic adapter'):
+            freeze_state(owner, max_bytes=1 << 20, occurrence='actor', resolve=lambda value: value,
+                function_slots=pytest.fail, mark_restriction=pytest.fail, require_recoverable=True)
+
+
+def test_measured_hook_image_rejects_large_native_parent_before_packing(monkeypatch):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from types import SimpleNamespace
+    import numpy as np
+    owner = SimpleNamespace(_operator_inputs=True, _occurrence='actor')
+    image = {'state': {'mode': 'hooks', 'value': np.zeros(1 << 20, dtype='uint8')[:1]}}
+    def forbidden(*args, **kwargs):
+        pytest.fail('An unadmitted native parent reached the packing allocation')
+    monkeypatch.setattr(state_codec, 'dumps', forbidden)
+    with pytest.raises(DataflowError, match='budget|window|workspace'):
+        OperatorKernel._encode_snapshot(owner, image, maximum=4096,
+            capture_bytes=4096, capture_workspace=65536, capture_admit=None)
