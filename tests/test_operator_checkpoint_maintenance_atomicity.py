@@ -83,26 +83,27 @@ def test_retirement_transfer_rollback_and_lost_drain_preserve_retryable_custody(
                               (closure,)).fetchone() == ('retired',)
 
 
-def test_small_closure_completion_failure_keeps_retry_identity_without_partial_members(tmp_path, monkeypatch):
+def test_small_closure_completion_failure_rolls_back_intent_and_members(tmp_path, monkeypatch):
     from demiflow.execution.journal import artifact_closures as closures
     with stored(tmp_path) as (journal, store, bounds):
         leaf = put(store, b'original material')
         root = record_leaf(store, 'result', materials=(leaf,))
-        complete = closures.complete
+        complete, attempted = closures.complete, []
         with monkeypatch.context() as patch:
             def fail(db, operation):
                 row = db.execute('SELECT status,closure_state FROM runtime_artifact_closures '
                                  'WHERE operation_id=?', (operation,)).fetchone()
                 if row == ('registering', 'live'):
+                    attempted.append(operation)
                     raise RuntimeError('lost final completion')
                 return complete(db, operation)
             patch.setattr(closures, 'complete', fail)
             with pytest.raises(RuntimeError, match='lost final completion'):
                 hold(journal, root, bounds, 'receiver')
         with journal._connection() as db:
-            operation, status, state = db.execute('SELECT operation_id,status,closure_state '
-                "FROM runtime_artifact_closures WHERE owner='receiver'").fetchone()
-            assert (status, state) == ('registering', 'registering')
+            operation, = attempted
+            assert not db.execute('SELECT 1 FROM runtime_artifact_closures '
+                                  "WHERE owner='receiver'").fetchone()
             assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members '
                               'WHERE operation_id=?', (operation,)).fetchone() == (0,)
             assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='receiver'").fetchone()
@@ -111,6 +112,40 @@ def test_small_closure_completion_failure_keeps_retry_identity_without_partial_m
             assert closures.complete(db, operation)
             assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members '
                               'WHERE operation_id=?', (operation,)).fetchone() == (2,)
+
+
+def test_small_closure_lost_commit_reply_retries_from_cold_journal(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from dataclasses import asdict
+    from demiflow.execution.contracts.recovery_contract import identity
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.execution.journal import artifact_closures as closures
+    with stored(tmp_path) as (journal, store, bounds):
+        leaf = put(store, b'original material')
+        root = record_leaf(store, 'result', materials=(leaf,))
+        operation = identity(['test-hold', 'receiver', asdict(root)])
+        guard = journal.execution_guard
+        with monkeypatch.context() as patch:
+            @contextmanager
+            def lost_reply(fence):
+                with guard(fence) as db:
+                    yield db
+                    completed = db.execute('SELECT status FROM runtime_artifact_closures '
+                        'WHERE operation_id=?', (operation,)).fetchone() == ('complete',)
+                if completed:
+                    raise RuntimeError('lost committed closure reply')
+            patch.setattr(journal, 'execution_guard', lost_reply)
+            with pytest.raises(RuntimeError, match='lost committed closure reply'):
+                hold(journal, root, bounds, 'receiver')
+        cold = RunJournal(tmp_path)
+        assert hold(cold, root, bounds, 'receiver') == operation
+        with cold._connection() as db:
+            assert closures.complete(db, operation)
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closure_members '
+                              'WHERE operation_id=?', (operation,)).fetchone() == (2,)
+            assert db.execute('SELECT count(*) FROM runtime_artifact_closures '
+                              "WHERE owner='receiver'").fetchone() == (1,)
+        assert cold.artifact_owners(leaf, limit=8)[0] == ('receiver',)
 
 
 def test_retirement_page_failure_rolls_back_coverage_custody_and_scan_cursor(tmp_path, monkeypatch):

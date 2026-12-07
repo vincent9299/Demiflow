@@ -409,41 +409,43 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         from demiflow.execution.storage.objects import RunArtifactStore
         page_size = min(PAGE, max(1, (bounds.max_open_files - RunArtifactStore.READ_FILES) // RunArtifactStore.READ_FILES))
         physical = {(value.store_id, value.digest, value.key): value for value in trace.refs.values()}
-        with journal.execution_guard(fence) as db:
-            journal._artifact_worker_origin(db, binding)
-            complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
-                           owner=owner, ref=ref, operation_id=operation_id, seal=False)
-            _check_external(db, external, bounds)
-            expected = (raw, origin, digest, count, allocation_scope_id, role, version,
-                        trace.max_depth, len(entries), len(proofs), len(external), external_raw)
-            row = db.execute('SELECT root_document,worker_origin,members_digest,member_count,allocation_scope_id,'
-                'closure_role,closure_version,closure_depth,expanded_count,dependency_count,COALESCE(external_count,0),external_dependencies '
-                'FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
-            if row is not None and row != expected:
-                raise DataflowError('FENCED', 'Incomplete closure changed its immutable membership proof')
-            if row is None:
-                if db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] >= maximum:
-                    raise DataflowError('BUDGET_EXCEEDED', 'Closure receipts exceed the original artifact bound')
-                db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,'
-                    'worker_origin,members_digest,member_count,status,allocation_scope_id,closure_schema,closure_role,'
-                    'closure_revision,closure_version,closure_depth,closure_state,expanded_count,dependency_count,closure_plan,'
-                    'external_count,external_dependencies) '
-                    "VALUES (?,?,?,?,?,?,?,?,?,'registering',?,?,?,1,?,?,'registering',?,?,?,?,?)",
-                    (operation_id, ref.store_id, ref.digest, ref.key, owner, raw, origin, digest, count,
-                     allocation_scope_id, SCHEMA, role, version, trace.max_depth, len(entries), len(proofs), plan,
-                     len(external), external_raw))
-            if external:
-                _index_bound(db, maximum)
-        # A fresh local closure that fits one existing file page can install
-        # its membership and complete atomically. Its durable registering row
-        # above still provides exact retry/cleanup authority on any failure.
-        # Keep the original paged path for inherited or external dependencies.
-        if not proofs and not external and version is not None and len(entries) <= page_size:
-            versions = tuple((part, trace.object_versions[(part.store_id, part.key, part.media_type)])
-                             for part in physical.values())
-            with hold_artifact_versions(journal, bounds, versions, deadline=deadline):
-                with journal.execution_guard(fence) as db:
-                    journal._artifact_worker_origin(db, binding)
+        # A local closure fitting the existing file page has no external
+        # effect before SQL. Hold every observed inode, then install its intent,
+        # members and completion in one transaction. Failure rolls back all
+        # three; a lost reply retries the same complete receipt. Large or
+        # inherited closures keep the original durable paged registration.
+        atomic = not proofs and not external and version is not None and len(entries) <= page_size
+        versions = tuple((part, trace.object_versions[(part.store_id, part.key, part.media_type)])
+                         for part in physical.values()) if atomic else ()
+        from contextlib import nullcontext
+        held = hold_artifact_versions(journal, bounds, versions, deadline=deadline) if atomic else nullcontext()
+        with held:
+            with journal.execution_guard(fence) as db:
+                journal._artifact_worker_origin(db, binding)
+                complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
+                               owner=owner, ref=ref, operation_id=operation_id, seal=False)
+                _check_external(db, external, bounds)
+                expected = (raw, origin, digest, count, allocation_scope_id, role, version,
+                            trace.max_depth, len(entries), len(proofs), len(external), external_raw)
+                row = db.execute('SELECT root_document,worker_origin,members_digest,member_count,allocation_scope_id,'
+                    'closure_role,closure_version,closure_depth,expanded_count,dependency_count,COALESCE(external_count,0),external_dependencies '
+                    'FROM runtime_artifact_closures WHERE operation_id=?', (operation_id,)).fetchone()
+                if row is not None and row != expected:
+                    raise DataflowError('FENCED', 'Incomplete closure changed its immutable membership proof')
+                if row is None:
+                    if db.execute('SELECT count(*) FROM runtime_artifact_closures').fetchone()[0] >= maximum:
+                        raise DataflowError('BUDGET_EXCEEDED', 'Closure receipts exceed the original artifact bound')
+                    db.execute('INSERT INTO runtime_artifact_closures(operation_id,store_id,digest,key,owner,root_document,'
+                        'worker_origin,members_digest,member_count,status,allocation_scope_id,closure_schema,closure_role,'
+                        'closure_revision,closure_version,closure_depth,closure_state,expanded_count,dependency_count,closure_plan,'
+                        'external_count,external_dependencies) '
+                        "VALUES (?,?,?,?,?,?,?,?,?,'registering',?,?,?,1,?,?,'registering',?,?,?,?,?)",
+                        (operation_id, ref.store_id, ref.digest, ref.key, owner, raw, origin, digest, count,
+                         allocation_scope_id, SCHEMA, role, version, trace.max_depth, len(entries), len(proofs), plan,
+                         len(external), external_raw))
+                if external:
+                    _index_bound(db, maximum)
+                if atomic:
                     _registering(db, operation_id)
                     _install_members(journal, db, entries, operation_id=operation_id, owner=owner, maximum=maximum)
                     db.execute("UPDATE runtime_artifact_closures SET closure_state='live' WHERE operation_id=?", (operation_id,))
@@ -452,7 +454,8 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                     complete_chunk(journal, db, scope_id=allocation_scope_id, context=context, origin=origin,
                                    owner=owner, ref=ref, operation_id=operation_id)
                     db.execute("UPDATE runtime_artifact_closures SET status='complete' WHERE operation_id=?", (operation_id,))
-            return reply
+            if atomic:
+                return reply
         # Root guards are finite and outside SQL. A dependency hold established
         # here protects its immutable subtree while the remaining pages finish.
         for proof in proofs:
