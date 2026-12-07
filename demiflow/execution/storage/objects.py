@@ -831,8 +831,31 @@ class RunArtifactStore:
         from .staging import staging_paths
         if staging != staging_paths(self._root, self.store_id, operation_id)[1]:
             raise DataflowError('FENCED', 'Artifact publication differs from the owned staging path')
-        self.artifact(ArtifactCommand(identity([operation_id, 'prepare']),
-            'prepare_staging', ref, operation_id, ref.size_bytes))
+        command = ArtifactCommand(identity([operation_id, 'prepare']),
+            'prepare_staging', ref, operation_id, ref.size_bytes)
+        deadline = None
+        delay = .001
+        while True:
+            try:
+                self.artifact(command)
+                break
+            except DataflowError as error:
+                if error.code != 'CAPACITY_PENDING':
+                    raise
+                # GC won the original claim before this publication. Keep
+                # the already fsynced staged inode and its reservation; retry
+                # only the same idempotent prepare after retirement/admission.
+                # The bounded failure wire carries this code; it does not
+                # transport arbitrary context or a retryable attribute.
+                import time
+                if deadline is None:
+                    deadline = time.monotonic() + min(5, self._bounds.timeout_ms / 1000)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise DataflowError('DEADLINE_EXCEEDED',
+                        'Artifact publication waited beyond its original maintenance budget') from error
+                time.sleep(min(delay, remaining))
+                delay = min(.01, delay * 2)
         target = self._object_path(ref)
         try:
             os.link(staging, target)

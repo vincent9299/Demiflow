@@ -1191,10 +1191,13 @@ class RunJournal:
             raise DataflowError('FENCED', 'Artifact pin is owned by a different Worker or work')
 
     @staticmethod
-    def _require_artifact_not_reclaiming(db, store_id, digest):
+    def _require_artifact_not_reclaiming(db, store_id, digest, *, publication=False):
         if db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE store_id=? AND digest=? AND status!='done'",
                       (store_id, digest)).fetchone():
             from demiflow.execution.contracts.dataflow_errors import DataflowError
+            if publication:
+                raise DataflowError('CAPACITY_PENDING', 'Artifact already has an original reclamation claim',
+                    retryable=True, context={'ownership': 'artifact_reclamation'})
             raise DataflowError('FENCED', 'Artifact already has an original reclamation claim')
 
     def release_artifact_owner(self, fence, ref, *, owner, operation_id, binding=None):
@@ -2633,7 +2636,7 @@ class RunJournal:
             self._check_staging_scope(db, reservation_id, allocation_scope_id, binding)
             from . import kernel_spill
             kernel_spill.check(db, reservation_id, kernel_scope)
-            self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest)
+            self._require_artifact_not_reclaiming(db, ref.store_id, ref.digest, publication=True)
             row = db.execute('SELECT store_id,publication FROM runtime_dataflow_staging WHERE reservation_id=?', (reservation_id,)).fetchone()
             amount = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (reservation_id,)).fetchone()
             if row is None or row[0] != ref.store_id or amount is None or ref.size_bytes > amount[0]:

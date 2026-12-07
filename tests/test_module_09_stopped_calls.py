@@ -82,6 +82,38 @@ def test_stopped_generator_close_failure_prevents_original_node_completion():
         queue.close(timeout=2)
 
 
+@pytest.mark.parametrize('reason', ['terminal_satisfied', 'action_failed', 'model deployment failed'])
+@pytest.mark.parametrize('controlled', [False, True])
+def test_stopped_call_distinguishes_terminal_cancellation_from_service_failure(reason, controlled):
+    from demiflow.execution.contracts.control_errors import ServiceStopped
+    owner, _ = slots()
+    queue = calls(owner) if controlled else ConcurrentCalls(1, check_stop=lambda: None,
+        byte_limit=1024, output_reserve=256)
+    entered, proceed = threading.Event(), threading.Event()
+    error = ServiceStopped(reason)
+    def compute(slot):
+        entered.set()
+        assert proceed.wait(2)
+        raise error
+        yield  # Original callback iterator raises after the directed stop.
+    try:
+        list(queue.submit(compute, scope=lambda _: 'd' * 64, input=row(0)))
+        assert entered.wait(2)
+        assert not queue.stop_output() and queue.pending
+        proceed.set()
+        if reason == 'terminal_satisfied':
+            wait_until(queue.stop_output)
+            assert not queue.pending and not queue._stop_errors
+        else:
+            wait_until(lambda: bool(queue._stop_errors))
+            with pytest.raises(ServiceStopped) as observed:
+                queue.stop_output()
+            assert observed.value is error
+    finally:
+        proceed.set()
+        queue.close(timeout=2)
+
+
 def test_actual_limit_closes_unbounded_generator_before_node_finished(tmp_path, monkeypatch):
     from itertools import count
     from demiflow import data

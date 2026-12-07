@@ -149,6 +149,61 @@ def test_settlement_waits_for_actual_object_lock_without_republishing(tmp_path, 
         assert store.inspect(ref)
 
 
+
+def test_original_publication_waits_for_winning_gc_without_rewriting_staged_bytes(tmp_path, monkeypatch):
+    from threading import Event, Thread
+    from demiflow.execution.storage import gc
+    from demiflow.execution.journal.run_journal import RunJournal
+    with online_worker_store(tmp_path) as (execution, ledger, candidate, work, client, saved_store, wire):
+        raw = b'original saved bytes reused by a later ordinary publication'
+        ref = saved_store.put(iter((raw,)), max_bytes=len(raw), media_type='application/octet-stream')
+        cid, _, _ = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(cid)
+        ledger.finish(cid)
+        claimed, release = Event(), Event()
+        results, retries, prepares = [], [], []
+        fault, prepare = gc._fault, RunJournal.prepare_dataflow_staging
+        def pause(point):
+            if point == 'after_prepare':
+                claimed.set()
+                assert release.wait(5), 'Original publication did not reach the pending GC claim'
+            return fault(point)
+        def observe(journal, fence, reservation, value, **kwargs):
+            if value == ref:
+                prepares.append(reservation)
+            try:
+                return prepare(journal, fence, reservation, value, **kwargs)
+            except DataflowError as error:
+                if error.code == 'CAPACITY_PENDING' and value == ref:
+                    retries.append(reservation)
+                    release.set()
+                raise
+        monkeypatch.setattr(gc, '_fault', pause)
+        monkeypatch.setattr(RunJournal, 'prepare_dataflow_staging', observe)
+        thread = Thread(target=lambda: results.append(collect_retired_operator_material(
+            execution._action, bounds=execution._bounds, max_objects=1)))
+        thread.start()
+        try:
+            assert claimed.wait(5)
+            with closing(execution._store.with_journal(client)) as original:
+                chunks = []
+                def once():
+                    chunks.append(True)
+                    yield raw
+                assert original.put(once(), max_bytes=len(raw), media_type=ref.media_type) == ref
+                assert b''.join(original.read(ref, max_bytes=len(raw))) == raw
+                assert chunks == [True] and retries and len(set(prepares)) == 1
+        finally:
+            release.set()
+            thread.join(5)
+            assert not thread.is_alive()
+        assert results[0]['removed'] == 1 and results[0]['blocked'] is None
+        with ledger.journal._connection() as db:
+            assert not db.execute("SELECT 1 FROM runtime_dataflow_gc WHERE status!='done'").fetchone()
+            assert db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                              (ref.store_id, ref.digest)).fetchone() == (len(raw),)
+
+
 def test_same_logical_delivery_never_retires_another_original_writer(tmp_path):
     from demiflow.execution.worker.runtime import WorkerJournalClient
     from test_operator_checkpoint_storage import WireLoopback

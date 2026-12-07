@@ -953,6 +953,13 @@ class ConcurrentCalls:
     def _retain_stop_error(self, slot, error):
         with self._call_lock:
             if self._output_stopped:
+                from ..contracts.control_errors import is_cooperative_stop_error
+                if is_cooperative_stop_error(error) and str(error) == 'terminal_satisfied':
+                    # Original downstream satisfaction can reject a model
+                    # admission already in flight. This input remains pending;
+                    # real callback/child exit is still required by _close.
+                    _discard_error_frames(error)
+                    return
                 # Each original job has at most one execution error and one
                 # close error. Keep the first actual failure, not dropped EOF.
                 previous = self._stop_errors.setdefault(slot, error)
