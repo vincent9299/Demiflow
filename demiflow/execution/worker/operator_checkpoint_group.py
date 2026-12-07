@@ -49,7 +49,7 @@ class OperatorCheckpointGroup:
                    for slot in self.slots):
                 return False
             if all(slot.current is None for slot in self.slots):
-                if not any(slot.dirty for slot in self.slots):
+                if not any(controller._flush_ready(slot) for slot in self.slots):
                     return False
                 if len({slot.version for slot in self.slots}) != 1:
                     raise DataflowError('FENCED', 'Shared owner lost its atomic confirmed version')
@@ -112,6 +112,7 @@ class OperatorCheckpointGroup:
                     slot.accept_capture(task.handle)
                 task.state, task.retry_at = 'captured', 0
                 slot.dirty = False
+                slot.flush_at = None
             self.waiting = False
             self._submit(controller, self.slots[0].current)
             return True

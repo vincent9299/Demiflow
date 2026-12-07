@@ -15,16 +15,18 @@ def join_rows(left_count=9):
     left = [dict(k=i % 3, a=i) for i in range(left_count)]
     right = [dict(k=i % 3, b=i) for i in range(6)]
     result = data.from_items(left).join(data.from_items(right), on='k').take_all(
-        max_rows=18, max_bytes=65536)
+        max_rows=max(1, 2 * left_count), max_bytes=65536)
     return sorted((row['k'], row['a'], row['b']) for row in result)
 
 
-def expected():
-    return sorted((a % 3, a, b) for a in range(9) for b in range(6) if a % 3 == b % 3)
+def expected(left_count=9):
+    return sorted((a % 3, a, b) for a in range(left_count) for b in range(6) if a % 3 == b % 3)
 
 
 @pytest.mark.parametrize(('mode', 'workers', 'restore', 'left_count'), [
-    ('thread', 4, False, 9), ('thread', 1, False, 0), ('process', 1, True, 9)])
+    # 80 joined rows exceed the original 64-row output window. Smaller finite
+    # work may legally coalesce its entire result into one final checkpoint.
+    ('thread', 4, False, 9), ('thread', 1, False, 0), ('process', 1, True, 40)])
 def test_join_retains_both_original_ports_and_partial_output(
         tmp_path, monkeypatch, operator_store_capability, mode, workers, restore, left_count):
     from demiflow.execution.action_driver import dataflow
@@ -49,9 +51,9 @@ def test_join_retains_both_original_ports_and_partial_output(
             if head['candidate']['unit']['occurrence_id'] != occurrence:
                 continue
             emitted = sum(end - start for item in head['outputs'] for start, end in item['coverage'])
-            if head['completion'] is None and 0 < emitted < 18:
+            if head['completion'] is None and 0 < emitted < 2 * left_count:
                 assert {item['input_port'] for item in head['inputs']} == {'left', 'right'}
-                assert sorted(sum(end - start for start, end in item['completed']) for item in head['inputs']) == [6, 9]
+                assert sorted(sum(end - start for start, end in item['completed']) for item in head['inputs']) == [6, left_count]
                 selected.append(head)
                 raise RuntimeError('interrupt independently saved join output')
         return result
@@ -64,11 +66,11 @@ def test_join_retains_both_original_ports_and_partial_output(
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-                join_rows()
+                join_rows(left_count)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(10)
     assert selected and run._lease is None, getattr(failure.value, '__notes__', ())
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=execution):
-        assert join_rows() == expected()
+        assert join_rows(left_count) == expected(left_count)

@@ -122,8 +122,12 @@ class OperatorCheckpointWork:
         selected = None if self.restore is None else self.restore['carrier']['units'][operator_unit_id(key, bounds=self.bounds)]
         head = None if self.restore is None else self.restore['heads'].get(occurrence)
         runtime = None if self.restore is None else self.restore['runtimes'].get(occurrence)
+        # Retain progress in the existing finite windows before registration.
+        # One second is a flush eligibility bound, not a coordinated cut or
+        # a durability promise while a state owner/writer is still busy.
         slot = OperatorCheckpointSlot(key, bounds=self.bounds, origin=origin, capture=_not_bound,
             persist=_not_bound, close_capture=_not_bound, safe=lambda: True, capture_bytes=limits['capture_bytes'],
+            flush_delay_seconds=min(1.0, self.bounds.timeout_ms / 4000),
             confirmed_version=0 if selected is None else selected['version'],
             issued_version=0 if selected is None else selected['issued_version'])
         inputs = OperatorInputProgress(key, bounds=self.bounds, max_streams=limits['input_streams'],
@@ -331,7 +335,7 @@ class OperatorCheckpointWork:
             self.controller.schedule()
 
     def next_wakeup(self):
-        """Expose only already pending control/capture deadlines to the pump."""
+        """Wake for a local dirty tail or existing control/capture deadline."""
         if not self.ready or self.closed:
             return None
         values = (self.channel.next_wakeup(), self.controller.next_wakeup())

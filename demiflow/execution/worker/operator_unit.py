@@ -25,6 +25,17 @@ class OperatorUnitBinding:
         self.stopped_inputs = None
         self._original_safe = slot.safe
         slot.safe = self.safe
+        slot.flush_pressure = self.flush_pressure
+
+    def flush_pressure(self):
+        """Flush a full original buffer or exhausted source grant, locally.
+
+        The caller holds this unit's mutation lock. No neighbor, storage or
+        resource authority is consulted, and no capacity is granted here.
+        """
+        return (self.outputs.needs_save
+            or self.source_window is not None and not self.source_window.can_read()
+            or self.slot.output_saver is not None and bool(self.slot.output_saver.outputs))
 
     def safe(self):
         """Require this unit's semantic boundary, never a neighbor's lock."""
@@ -128,6 +139,7 @@ class OperatorUnitBinding:
         self.slot.capture = self.slot.persist = self.slot.close_capture = None
         self.slot.accept_capture = self.slot.on_confirm = self.slot.output_saver = None
         self.slot.safe = self.slot._wake = None
+        self.slot.flush_pressure = None
         self.slot.group = None
         self.kernel = None
         self.source_window = None

@@ -47,9 +47,13 @@ def test_plain_state_and_consumed_prefix_restore_together(
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
+    # A small, already sealed phase can finish within the local coalescing
+    # delay. Exceed the maximum original output window to force a real
+    # non-final state boundary without relying on per-row saves or sleeps.
+    count = 65 if phases else 11
     def pipeline():
         concurrency = 10 if actor is ConcurrentHookTotal else 2 if actor is WorkerTotal else 1
-        return data.range(11).map(actor() if actor is total_function else actor,
+        return data.range(count).map(actor() if actor is total_function else actor,
             concurrency=concurrency, node_concurrency=concurrency,
             callable_scope='worker' if actor is WorkerTotal else 'stage')
     with pytest.raises(RuntimeError, match='interrupt after independent semantic state'):
@@ -60,7 +64,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
                 'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
                 execution=config) as run:
             reference = run.ref
-            pipeline().take_all(max_rows=20, max_bytes=1048576)
+            pipeline().take_all(max_rows=count + 1, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(timeout=10)
@@ -69,7 +73,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=config) as resumed:
-        rows = pipeline().take_all(max_rows=20, max_bytes=1048576)
+        rows = pipeline().take_all(max_rows=count + 1, max_bytes=1048576)
         if actor is WorkerTotal:
             assert sorted(row['id'] for row in rows) == list(range(11))
             owners = {row['owner'] for row in rows}
@@ -91,7 +95,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
                 total += row['id']
                 assert row['total'] == total
         else:
-            assert rows == [dict(id=i, total=i*(i+1)//2, count=i+1) for i in range(11)]
+            assert rows == [dict(id=i, total=i*(i+1)//2, count=i+1) for i in range(count)]
         with resumed.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 

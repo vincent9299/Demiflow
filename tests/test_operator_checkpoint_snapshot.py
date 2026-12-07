@@ -36,7 +36,7 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
         controls, workspace, wake, received = controller(size=8 << 20, bounds=bounds, register=register)
         slot = OperatorCheckpointSlot(candidate['unit'], bounds=bounds, origin=candidate['origin'],
             capture=lambda _: None, persist=lambda *a, **kw: None, close_capture=lambda _: None,
-            safe=lambda: True, capture_bytes=1 << 20)
+            safe=lambda: True, capture_bytes=1 << 20, flush_delay_seconds=1)
         progress = OperatorInputProgress(slot.unit, bounds=bounds, max_streams=0, max_ranges=0,
             max_pending=0, admit=lambda size: workspace.hold_queue(size) or (_ for _ in ()).throw(AssertionError('budget')))
         source_bytes = 4096 + source_unit_window_bound(bounds=bounds).peak_bytes
@@ -46,7 +46,8 @@ def test_two_independent_source_versions_use_real_worker_storage_and_exact_new_o
         source_window = SourceWindowUse(bounds=bounds, admit=admit_source)
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=bounds, memory_bytes=1 << 20,
             max_rows=4, frame_call=lambda function, *a, **kw: function(*a, **kw), workspace=workspace)
-        unit = OperatorUnitBinding(slot=slot, inputs=progress, outputs=outputs, kernel=None)
+        unit = OperatorUnitBinding(slot=slot, inputs=progress, outputs=outputs, kernel=None,
+                                   source_window=source_window)
         source = slot.unit['occurrence_id']
         snapshot = next(value for value in execution._physical.sources if value.source_id == source)
         split = next(value for value in execution._physical.splits if value.split_id == slot.unit['scope_id'])

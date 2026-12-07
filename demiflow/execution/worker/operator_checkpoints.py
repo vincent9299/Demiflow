@@ -6,6 +6,7 @@ still verifies material and 15 alone confirms a recoverable version.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 import threading
 import time
 
@@ -45,11 +46,16 @@ class OperatorCheckpointSlot:
     The runner must mark an
     active non-snapshotable iterator via ``safe``; releasing a Python lock does
     not prove a semantic safe point.
+
+    ``flush_delay_seconds`` bounds coalescing before a batch becomes eligible,
+    not storage completion. Full original buffers and final state bypass it.
+    Zero retains immediate capture for explicit low-level callers. The active
+    Work binds a nonzero delay and a passive, unit-local pressure predicate.
     """
 
     def __init__(self, unit, *, bounds, origin, capture, persist, close_capture, safe,
                  capture_bytes, confirmed_version=0, issued_version=None, accept_capture=None,
-                 output_saver=None, on_confirm=None):
+                 output_saver=None, on_confirm=None, flush_delay_seconds=0):
         self.unit = decode_operator_unit(unit, bounds=bounds)
         self.unit_id = operator_unit_id(self.unit, bounds=bounds)
         self.bounds, self.origin = bounds, dict(origin)
@@ -61,6 +67,14 @@ class OperatorCheckpointSlot:
         self.accept_capture = accept_capture
         self.output_saver = output_saver
         self.on_confirm = on_confirm
+        if (type(flush_delay_seconds) not in (int, float) or not math.isfinite(flush_delay_seconds)
+                or not 0 <= flush_delay_seconds <= 1):
+            raise DataflowError('INVALID_CONTRACT', 'Operator flush delay must be bounded by one second')
+        # A live progress marker, not another frozen image or pending queue.
+        # Work assembly enables batching inside the already admitted buffers.
+        self.flush_delay_seconds = flush_delay_seconds
+        self.flush_at = None
+        self.flush_pressure = None
         if issued_version is None:
             issued_version = confirmed_version
         if type(issued_version) is not int or not confirmed_version <= issued_version < 2**63:
@@ -109,6 +123,8 @@ class OperatorCheckpointSlot:
                         self.generation += 1
                         self.dirty = True
                 finally:
+                    if self.dirty and self.flush_at is None:
+                        self.flush_at = time.monotonic() + self.flush_delay_seconds
                     self.mutating -= 1
                     # Dirty can precede a long callback/iterator. Its eventual
                     # safe point and a full output window need their own wake,
@@ -131,6 +147,8 @@ class OperatorCheckpointSlot:
                     raise DataflowError('BUDGET_EXCEEDED', 'Operator progress generation exhausted')
                 self.generation += 1
                 self.final = self.dirty = True
+                if self.flush_at is None:
+                    self.flush_at = time.monotonic()
                 changed = True
         if changed and self._wake is not None:
             self._wake()
@@ -203,6 +221,8 @@ class OperatorCheckpoints:
         try:
             if (not slot.dirty or slot.failed or slot.mutating
                     or slot.current is not None and slot.current.state != 'admitted'):
+                return False
+            if slot.current is None and not self._flush_ready(slot):
                 return False
             output_only = not slot.safe() if output_only is None else output_only
             if output_only and (slot.output_saver is None or not slot.output_saver.ready()):
@@ -283,6 +303,7 @@ class OperatorCheckpoints:
             slot.issued = candidate['version']
             if not output_only:
                 slot.dirty = False
+                slot.flush_at = None
             task.state = 'output_saving' if output_only else 'saving'
             task.retry_at = 0
             return True
@@ -290,18 +311,31 @@ class OperatorCheckpoints:
             slot.lock.release()
 
     def next_wakeup(self):
-        """Expose capture retry deadlines to the existing Worker control pump."""
+        """Expose dirty-tail flush and capture retries to the existing pump."""
         if self._closed:
             return None
         due = None
         for slot in self.slots.values():
             task = slot.current
-            if not slot.failed and task is not None and task.state == 'admitted' and task.retry_at:
+            if not slot.failed and slot.dirty and task is None and slot.flush_at is not None:
+                # An expired deadline cannot make an unsafe continuation spin.
+                # Its real safe-point/pressure notification can wake us sooner.
+                value = max(slot.flush_at, time.monotonic() + .05)
+                due = value if due is None else min(due, value)
+            elif not slot.failed and task is not None and task.state == 'admitted' and task.retry_at:
                 value = min(task.deadline, task.retry_at)
                 due = value if due is None else min(due, value)
             elif not slot.failed and task is not None and task.state in ('saving', 'output_saving'):
                 due = task.deadline if due is None else min(due, task.deadline)
         return due
+
+    @staticmethod
+    def _flush_ready(slot):
+        # Called under the original local mutation lock, before registration.
+        # The oldest dirty deadline never slides when more rows arrive.
+        return (slot.dirty and (slot.final or not slot.flush_delay_seconds or slot.flush_at is None
+            or time.monotonic() >= slot.flush_at
+            or slot.flush_pressure is not None and slot.flush_pressure()))
 
     def _operation_deadline(self):
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
@@ -325,6 +359,8 @@ class OperatorCheckpoints:
                 return False
             task = slot.current
             if task is None:
+                if not self._flush_ready(slot):
+                    return False
                 if not slot.safe() and (slot.output_saver is None or not slot.output_saver.ready()):
                     return False
                 task = self._new_candidate(slot)
