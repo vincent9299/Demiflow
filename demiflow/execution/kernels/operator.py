@@ -2624,7 +2624,7 @@ class OperatorKernel:
         if capture_bytes is not None:
             from .operator_image_budget import measured_operator_state, semantic_image_workspace
             if self._operator_inputs and measured_operator_state(self._spec):
-                copying = semantic_image_workspace(bounds=self._services.bounds)
+                copying = semantic_image_workspace(self._spec, bounds=self._services.bounds)
                 if copying > capture_workspace:
                     raise _err('BUDGET_EXCEEDED', 'Semantic state lacks its original capture window')
                 if capture_admit is not None:
@@ -2829,7 +2829,7 @@ class OperatorKernel:
             if measured_operator_state(self._spec):
                 from ..contracts.record_codec import admit_workspace
                 admit_workspace(state_codec.image_decode_workspace(data), self._services.bounds,
-                    resident_bytes=semantic_image_workspace(bounds=self._services.bounds))
+                    resident_bytes=semantic_image_workspace(self._spec, bounds=self._services.bounds))
         if self._measured_task:
             from demiflow.execution.contracts.record_codec import raw_workspace
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))

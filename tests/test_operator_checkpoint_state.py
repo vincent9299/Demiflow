@@ -9,7 +9,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTotal, TypedHookTotal,
-    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal)
+    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal, WorkerTotal)
 
 
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
@@ -17,6 +17,7 @@ from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTota
     ('thread', False, WideTotal),
     ('process', False, HookTotal), ('thread', False, TypedHookTotal),
     ('thread', False, ConcurrentHookTotal), ('process', False, total_function),
+    ('process', False, WorkerTotal),
 ])
 def test_plain_state_and_consumed_prefix_restore_together(
         tmp_path, monkeypatch, operator_store_capability, mode, phases, actor):
@@ -47,9 +48,10 @@ def test_plain_state_and_consumed_prefix_restore_together(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     def pipeline():
+        concurrency = 10 if actor is ConcurrentHookTotal else 2 if actor is WorkerTotal else 1
         return data.range(11).map(actor() if actor is total_function else actor,
-            concurrency=10 if actor is ConcurrentHookTotal else 1,
-            node_concurrency=10 if actor is ConcurrentHookTotal else 1)
+            concurrency=concurrency, node_concurrency=concurrency,
+            callable_scope='worker' if actor is WorkerTotal else 'stage')
     with pytest.raises(RuntimeError, match='interrupt after independent semantic state'):
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
@@ -68,7 +70,18 @@ def test_plain_state_and_consumed_prefix_restore_together(
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=config) as resumed:
         rows = pipeline().take_all(max_rows=20, max_bytes=1048576)
-        if actor is ConcurrentHookTotal:
+        if actor is WorkerTotal:
+            assert sorted(row['id'] for row in rows) == list(range(11))
+            owners = {row['owner'] for row in rows}
+            assert 1 <= len(owners) <= 2
+            for owner in owners:
+                sequence = sorted((row for row in rows if row['owner'] == owner), key=lambda row: row['count'])
+                assert [row['count'] for row in sequence] == list(range(1, len(sequence)+1))
+                total = 0
+                for row in sequence:
+                    total += row['id']
+                    assert row['total'] == total
+        elif actor is ConcurrentHookTotal:
             assert sorted(row['id'] for row in rows) == list(range(11))
             assert 1 < max(row['peak'] for row in rows) <= 10
             ordered = sorted(rows, key=lambda row: row['count'])

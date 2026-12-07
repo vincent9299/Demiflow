@@ -55,6 +55,22 @@ def test_owner_limits_include_terminal_forest_fused_handoff_and_original_input_t
         assert query(graph=replace(graph, nodes=tuple(opaque if node == kernel else node for node in graph.nodes))) is None
 
 
+def test_worker_state_proof_counts_all_original_instance_copies(tmp_path):
+    from operator_checkpoint_state_fixture import WorkerTotal
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    with prepared(tmp_path, data.range(3).map(WorkerTotal, callable_scope='worker',
+            concurrency=2, node_concurrency=2)) as (execution, _):
+        spec = next(node.kernel for node in execution._graph.nodes if node.kind == 'transform')
+        def query(bounds):
+            return operator_image_memory(spec, occurrence_id='row', partition_id='p0',
+                bounds=bounds, record_bytes=4096, record_memory_bytes=8192)
+        proved = query(execution._bounds)
+        assert proved is not None and proved.pending_inputs == 3
+        assert proved.image_bytes == execution._bounds.max_state_bytes
+        assert proved.workspace_bytes >= 2 * 64 * proved.image_bytes
+        assert query(replace(execution._bounds, max_resident_bytes=proved.workspace_bytes - 1)) is None
+
+
 def test_independent_compilation_admits_real_worker_driver_and_storage_proofs(tmp_path):
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest, encode_wire, decode_wire
     from demiflow.execution.contracts.dataflow_errors import DataflowError

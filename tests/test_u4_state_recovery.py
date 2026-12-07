@@ -1,5 +1,7 @@
 """State adapters: the caller-side precheck and the native adapters' snapshot/restore round trip."""
 import sys
+import asyncio
+import inspect
 
 import pytest
 
@@ -93,16 +95,18 @@ def _bare(cls, **attrs):
     lambda: _bare(__import__("demiflow.operator_llm.runtime", fromlist=["PromptActor"]).PromptActor, when=None),
     lambda: _bare(__import__("demiflow.embeddings.runtime", fromlist=["EmbeddingActor"]).EmbeddingActor),
     lambda: _bare(__import__('demiflow.operators.lookup', fromlist=["LanceLookup"]).LanceLookup,
-                  cache=__import__("collections").OrderedDict(), cache_bytes=0),
+                  cache=__import__("collections").OrderedDict(), cache_bytes=0, when=None),
 ])
 def test_native_adapter_snapshot_restore_round_trip(factory):
+    def resolve(value):
+        return asyncio.run(value) if inspect.isawaitable(value) else value
     actor = factory()
-    snapshot = actor.snapshot_state()
+    snapshot = resolve(actor.snapshot_state())
     assert snapshot == {}
-    actor.restore_state(snapshot)
-    actor.restore_state({})
+    resolve(actor.restore_state(snapshot))
+    resolve(actor.restore_state({}))
     with pytest.raises((ValueError, RecoveryContractError)):
-        actor.restore_state({"semantic": "state"})
+        resolve(actor.restore_state({"semantic": "state"}))
 
 
 def test_embedding_adapter_declares_empty_semantic_state():

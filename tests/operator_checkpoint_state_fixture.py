@@ -19,6 +19,18 @@ class WideTotal(RunningTotal):
         self.padding = [[None] * 14000 for _ in range(3)]
 
 
+class WorkerTotal(RunningTotal):
+    def __init__(self):
+        super().__init__()
+        import uuid
+        self.owner = uuid.uuid4().hex
+
+    async def __call__(self, row):
+        import asyncio
+        await asyncio.sleep(.1)
+        return dict(super().__call__(row), owner=self.owner)
+
+
 class BatchTotal:
     def __init__(self):
         self.total = self.calls = 0

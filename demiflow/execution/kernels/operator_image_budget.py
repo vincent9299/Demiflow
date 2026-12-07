@@ -63,6 +63,7 @@ def measured_operator_state(spec):
         and (row or fixed)
         and facts.get('lifecycle', {}).get('resolution') == 'static'
         and (config.get('callable_scope') == 'stage'
+             or row and config.get('callable_scope') == 'worker'
              or fixed and config.get('callable_scope') is None)
         and type(config.get('concurrency', 1)) is int
         and 0 < config.get('concurrency', 1) <= 65536
@@ -72,7 +73,7 @@ def measured_operator_state(spec):
         and operator_scalar_layout(spec))
 
 
-def semantic_image_workspace(*, bounds):
+def semantic_image_workspace(spec, *, bounds):
     """Declared original codec subwindow, independent of an actual grant.
 
     Existing hooks use an explicit measured ceiling, like the original
@@ -80,7 +81,12 @@ def semantic_image_workspace(*, bounds):
     Retained native parents and actual encoding/decoding must fit this same
     window. No business state limit is divided between neighboring units.
     """
-    return 65536 + 64 * bounds.max_state_bytes
+    # All original worker-callable slots share this logical unit's full image.
+    # Their detached states coexist before encoding; do not count one slot's
+    # copy room as the capacity for all instances. The image's original total
+    # state ceiling is still enforced by the codec.
+    instances = spec.configuration.get('concurrency', 1) if spec.configuration.get('callable_scope') == 'worker' else 1
+    return 65536 + 64 * bounds.max_state_bytes * instances
 
 
 def operator_scalar_layout(spec):
@@ -198,7 +204,7 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
     if measured_operator_state(spec):
-        workspace = semantic_image_workspace(bounds=bounds)
+        workspace = semantic_image_workspace(spec, bounds=bounds)
         members = (spec.configuration['batch_size']
             if spec.configuration['execution_contract']['batch_membership'] == 'fixed' else 1)
         pending = (spec.configuration.get('concurrency', 1) + 1) * members
