@@ -3188,14 +3188,15 @@ class WorkerGraphRunner:
         while True:
             try:
                 with unit.slot.mutation():
-                    unit.outputs.append(record, streams=list(streams.values()))
+                    _, positions = unit.outputs.append(record, streams=list(streams.values()))
             except DataflowError as error:
                 if error.code != 'CAPACITY_PENDING':
                     raise
                 self._checkpoint_wait_notification()
                 yield 0
             else:
-                return {key: (stream, unit.outputs.last_stream_position(stream)) for key, stream in streams.items()}
+                return {key: (stream, position) for (key, stream), (_, position)
+                        in zip(streams.items(), positions)}
 
     def _operator_output_routes(self, occurrence, record, edges, routes):
         """Choose original remote routes once, before retaining or sending output.

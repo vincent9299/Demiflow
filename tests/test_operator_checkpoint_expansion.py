@@ -44,7 +44,9 @@ def test_payload_full_buffer_preserves_positions_until_original_save_acceptance(
         live.accept(frozen)
         try:
             assert live.payload_bytes == 0
-            assert live.append(record, streams=[stream('p0')]) == 2
+            from demiflow.execution.contracts.operator_checkpoint import operator_stream_id
+            route = stream('p0')
+            assert live.append(record, streams=[route]) == (2, ((operator_stream_id(route), 2),))
         finally:
             frozen.close()
     finally:

@@ -120,11 +120,10 @@ class OperatorOutputBuffer:
         self.position_bytes = position_bytes
         self.generation += 1
         self.needs_save = len(self.rows) >= self.max_rows
-        return position
-
-    def last_stream_position(self, stream):
-        """Return the position just retained for this exact original route."""
-        return self.next_stream_positions[operator_stream_id(stream)] - 1
+        # Return the original route positions in the supplied stream order.
+        # They were authenticated and retained in this same mutation; callers
+        # need neither a second identity hash nor a later counter lookup.
+        return position, routes
 
     def reuse_delivery(self, reference, records, *, stream, first):
         """Remember an intact durable delivery inside the existing byte window.

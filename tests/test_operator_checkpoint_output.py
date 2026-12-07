@@ -28,12 +28,13 @@ def test_original_delta_transfers_once_and_replays_each_fanout_selection(tmp_pat
         old = make_record(41, {'answer': 'expensive original'}, bounds)
         new = make_record(41, {'answer': 'different answer'}, bounds)
         routes = [stream('p0'), stream('p1')]
-        assert live.append(old, streams=routes) == 0
-        assert live.append(old, streams=routes[1:]) == 1
+        from demiflow.execution.contracts.operator_checkpoint import operator_stream_id
+        assert live.append(old, streams=routes) == (0, tuple((operator_stream_id(route), 0) for route in routes))
+        assert live.append(old, streams=routes[1:]) == (1, ((operator_stream_id(routes[1]), 1),))
         frozen = live.capture()
         live.accept(frozen)
         assert not live.rows and len(frozen.rows) == 2
-        assert live.append(new, streams=routes[:1]) == 2
+        assert live.append(new, streams=routes[:1]) == (2, ((operator_stream_id(routes[0]), 1),))
         try:
             saved = frozen.persist(store=execution._store, partition_id='p', check_stop=lambda: None,
                 frame_call=lambda fn, *a, **k: fn(*a, resident_bytes=bounds.max_resident_bytes, **k))
@@ -83,8 +84,8 @@ def test_sparse_routes_keep_dense_progress_and_exact_originals_across_save_and_r
                     target = 'p0' if index % 3 == 0 else 'p1'
                     route = stream(target)
                     record = make_record(41, {'original': index}, bounds)
-                    assert live.append(record, streams=[route]) == index
-                    assert live.last_stream_position(route) == len(expected[target])
+                    assert live.append(record, streams=[route]) == (
+                        index, ((operator_stream_id(route), len(expected[target])),))
                     expected[target].append(record)
                     if len(live.rows) == 3 or index == end - 1:
                         frozen = live.capture(); live.accept(frozen)
