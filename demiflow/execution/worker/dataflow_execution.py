@@ -1202,16 +1202,21 @@ class DataflowWorkerExecutor:
                 deadline_ms=min(deadline_ms, self._services.bounds.timeout_ms), owner=(work.work_id, epoch))
 
     def _wake_frame_workspace(self, owner):
+        operator = self._operator_checkpoint_work
+        notify = (owner != 'business' or operator is None
+                  or operator.controller.waiting_for_memory())
         with self._work_condition:
             if owner == 'business':
                 self._checkpoint_memory_generation += 1
-            self._checkpoint_dirty.set()
+            if notify:
+                self._checkpoint_dirty.set()
             if owner == 'native':
                 # Providers may still hold their original peer/source lock.
                 # Relay to the existing control pump before taking a runner
                 # condition, whose business frame may query that provider.
                 self._transport_dirty.set()
-            self._work_condition.notify_all()
+            if notify:
+                self._work_condition.notify_all()
         if owner == 'native':
             return
         runner = getattr(self, '_runner', None)
@@ -1221,7 +1226,7 @@ class DataflowWorkerExecutor:
             # room. Waking itself turns every empty poll's temporary peak into
             # a false readiness notification and defeats its no-progress wait.
             # Saver/queue returns and another thread's real release still wake
-            # this runner; the saver notification above is always preserved.
+            # this runner; a waiting saver still receives the notification.
             runner.wake()
 
     def _wake_storage(self):

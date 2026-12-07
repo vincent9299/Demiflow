@@ -339,6 +339,17 @@ class OperatorCheckpoints:
                 due = task.deadline if due is None else min(due, task.deadline)
         return due
 
+    def waiting_for_memory(self):
+        """Observe original capture retries without a business lock or queue.
+
+        Buffered tails, RPCs and active writers already own their deadline or
+        receipt wake. Only a capture rejected by temporary capacity can use a
+        business workspace return. A racing rejection keeps its existing retry
+        deadline, so this passive observation cannot lose its next attempt.
+        """
+        return not self._closed and any(task is not None and task.state == 'admitted' and task.retry_at
+            for slot in self.slots.values() if not slot.failed for task in (slot.current,))
+
     @staticmethod
     def _flush_ready(slot):
         # Called under the original local mutation lock, before registration.

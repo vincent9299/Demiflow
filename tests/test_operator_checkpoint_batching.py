@@ -297,3 +297,45 @@ def test_original_registration_and_saver_receipts_wake_their_buffered_tail(monke
     finally:
         release.set()
         owner.stop(deadline=owner.deadline)
+
+
+def test_business_codec_returns_wake_only_a_capture_waiting_for_that_memory():
+    from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
+    registered = []
+    owner, workspace, wake, saved = controller(register=registered.append)
+    local = slot('a')
+    owner.add(local)
+    worker = object.__new__(DataflowWorkerExecutor)
+    worker._operator_checkpoint_work = SimpleNamespace(controller=owner)
+    worker._work_condition = threading.Condition()
+    worker._checkpoint_memory_generation = 0
+    worker._checkpoint_dirty = threading.Event()
+    worker._transport_dirty = threading.Event()
+    runner_wakes = []
+    worker._runner = SimpleNamespace(_thread=threading.current_thread(),
+        wake=lambda: runner_wakes.append(1))
+    workspace._wake = worker._wake_frame_workspace
+    try:
+        with local.mutation():
+            pass
+        for _ in range(100):
+            with workspace.business_scope():
+                workspace.claim('business', 4096)
+        assert not worker._checkpoint_dirty.is_set() and not runner_wakes
+        assert worker._checkpoint_memory_generation == 100
+        assert not owner.schedule() and len(registered) == 1
+        with workspace.business_scope():
+            workspace.claim('business', 4096)
+        assert not worker._checkpoint_dirty.is_set(), 'Registration has its original receipt wake'
+        owner.registered(registered[0])
+        workspace.observe_business(workspace.limit - 512)
+        assert not owner.schedule() and owner.waiting_for_memory()
+        worker._checkpoint_dirty.clear()
+        workspace.observe_business(0)
+        assert worker._checkpoint_dirty.is_set(), 'Real capture pressure must retry on returned memory'
+        assert owner.schedule()
+        receive(owner, wake)
+        owner.confirm(saved[0][0])
+        assert not owner.waiting_for_memory()
+    finally:
+        owner.stop(deadline=owner.deadline)

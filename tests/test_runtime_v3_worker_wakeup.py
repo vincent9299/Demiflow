@@ -38,6 +38,7 @@ def runner():
     value._storage_pause_ready = False
     value._drained_reason = None
     value._checkpoint_window = None
+    value._business_failed = False
     value._condition = ObservedCondition(value.e._cancel_event)
     value._wake_generation = 0
     value._queue = deque()
@@ -256,6 +257,7 @@ def test_business_workspace_return_does_not_echo_through_transport_service():
     worker = object.__new__(DataflowWorkerExecutor)
     worker._work_condition = Condition()
     worker._execution_slots = worker._checkpoint_command = None
+    worker._operator_checkpoint_work = None
     worker._checkpoint_cleanup = False
     worker._material_captures = SimpleNamespace(due=lambda: None)
     worker._pending_work_command = worker._storage_pause = worker._work_binding = None
