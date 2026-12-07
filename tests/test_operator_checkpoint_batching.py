@@ -214,3 +214,86 @@ def test_actual_output_window_forces_flush_before_admitting_another_record(monke
     finally:
         owner.stop(deadline=owner.deadline)
         live.close()
+
+
+def test_dirty_memory_batch_wakes_only_for_first_tail_and_real_flush_eligibility(monkeypatch):
+    now = clock(monkeypatch)
+    owner, workspace, wake, saved = controller()
+    local = slot('a', flush_delay_seconds=1)
+    owner.add(local)
+    notifications = []
+    local._wake = lambda: notifications.append(local.generation)
+    try:
+        for _ in range(100):
+            with local.mutation():
+                pass
+        assert notifications == [1] and local.generation == 100
+        assert owner.next_wakeup() == 101 and not owner.schedule()
+        now[0] = 101
+        with local.mutation():
+            pass
+        assert notifications == [1, 101]
+        assert owner.schedule()
+        receive(owner, wake)
+        owner.confirm(saved[0][0])
+        now[0] = 101.1
+        with local.mutation():
+            pass
+        assert notifications[-1] == 102
+        local.flush_pressure = lambda: True
+        with local.mutation():
+            pass
+        assert notifications[-1] == 103
+        assert owner.schedule()
+        receive(owner, wake)
+        owner.confirm(saved[1][0])
+    finally:
+        owner.stop(deadline=owner.deadline)
+
+
+def test_original_registration_and_saver_receipts_wake_their_buffered_tail(monkeypatch):
+    now = clock(monkeypatch)
+    entered, release = threading.Event(), threading.Event()
+    registered, state, notifications = [], [0], []
+    def persist(handle, **kwargs):
+        entered.set()
+        assert release.wait(3)
+        return handle.value
+    owner, workspace, wake, saved = controller(register=registered.append)
+    local = slot('a', flush_delay_seconds=1, persist=persist,
+        capture=lambda candidate: SimpleNamespace(value=state[0]))
+    owner.add(local)
+    local._wake = lambda: notifications.append(local.generation)
+    try:
+        with local.mutation():
+            state[0] = 1
+        now[0] = 101
+        assert not owner.schedule() and len(registered) == 1
+        for _ in range(100):
+            with local.mutation():
+                state[0] += 1
+        assert notifications == [1]
+        owner.registered(registered[0])
+        with local.mutation():
+            state[0] += 1
+        assert notifications == [1, 102]
+        assert owner.schedule() and entered.wait(1)
+        for _ in range(100):
+            with local.mutation():
+                state[0] += 1
+        assert notifications == [1, 102]
+        release.set()
+        receive(owner, wake)
+        assert saved[0][1] == 102
+        owner.confirm(saved[0][0])
+        assert local.dirty and local.current is None
+        now[0] = 102
+        assert not owner.schedule() and len(registered) == 2
+        owner.registered(registered[1])
+        assert owner.schedule()
+        receive(owner, wake)
+        assert saved[1][1] == 202
+        owner.confirm(saved[1][0])
+    finally:
+        release.set()
+        owner.stop(deadline=owner.deadline)

@@ -126,12 +126,22 @@ class OperatorCheckpointSlot:
                     if self.dirty and self.flush_at is None:
                         self.flush_at = time.monotonic() + self.flush_delay_seconds
                     self.mutating -= 1
-                    # Dirty can precede a long callback/iterator. Its eventual
-                    # safe point and a full output window need their own wake,
-                    # even when no later business input will ever arrive.
-                    notify = (not self.mutating and self.dirty and not self.failed
-                        and (not was_dirty or self.safe()
-                             or self.output_saver is not None and self.output_saver.ready()))
+                    # The first dirty tail arms its existing deadline. More
+                    # small updates need no control wake before that deadline
+                    # or pressure. A busy saver/registration already has its
+                    # own receipt wake; an admitted capture still needs this
+                    # original mutation's eventual safe point.
+                    if not self.mutating and self.dirty and not self.failed:
+                        task = self.current
+                        if self.group is not None:
+                            useful = True  # A peer may already need this shared boundary.
+                        elif task is None:
+                            useful = not was_dirty or OperatorCheckpoints._flush_ready(self)
+                        else:
+                            useful = (task.state == 'admitted'
+                                or task.state == 'registering' and not task.admission_sent)
+                        notify = useful and (not was_dirty or self.safe()
+                            or self.output_saver is not None and self.output_saver.ready())
         finally:
             if notify and self._wake is not None:
                 self._wake()

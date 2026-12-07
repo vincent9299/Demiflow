@@ -12,6 +12,32 @@ from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTota
     ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal, WorkerTotal)
 
 
+def hold_source_after(monkeypatch, rows):
+    """Keep a real prefix nonfinal until the original async save is observed.
+
+    Use ordinary source backpressure, not a shorter flush delay or a sleep in
+    the business function. Only original grants permit reading; duplicate
+    operations still receive the exact original reply.
+    """
+    from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+    from demiflow.execution.contracts.execution_shares import SourceWindowGrant, ShareWait
+    original = ExecutionShareState.lease_source_window
+    granted, issued = [0], set()
+    def limited(owner, source_binding, *, operation_id, desired_rows, desired_bytes):
+        with owner._lock:
+            key = (owner._source_key(source_binding), operation_id)
+            if key not in issued and granted[0] >= rows:
+                return ShareWait('capacity')
+            result = original(owner, source_binding, operation_id=operation_id,
+                desired_rows=desired_rows, desired_bytes=desired_bytes)
+            if isinstance(result, SourceWindowGrant) and key not in issued:
+                issued.add(key)
+                granted[0] += result.rows
+            return result
+    monkeypatch.setattr(ExecutionShareState, 'lease_source_window', limited)
+    return lambda: monkeypatch.setattr(ExecutionShareState, 'lease_source_window', original)
+
+
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
     ('thread', False, RunningTotal), ('process', True, RunningTotal),
     ('thread', False, WideTotal),
@@ -46,6 +72,8 @@ def test_plain_state_and_consumed_prefix_restore_together(
             raise RuntimeError('interrupt after independent semantic state')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    release_source = (hold_source_after(monkeypatch, 2)
+        if not phases and actor is not ConcurrentHookTotal else lambda: None)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     # A small, already sealed phase can finish within the local coalescing
     # delay. Exceed the maximum original output window to force a real
@@ -70,6 +98,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
         finalizer.join(timeout=10)
         assert not finalizer.is_alive()
     assert selected and run._lease is None
+    release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=config) as resumed:
@@ -152,6 +181,8 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
     count = 35 if actor is ConcurrentBatchTotal else 11
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    release_source = (hold_source_after(monkeypatch, 2 if cut == 'pending' else 6)
+        if actor is not ConcurrentBatchTotal else lambda: None)
     with pytest.raises(RuntimeError, match='interrupt original stateful batch'):
         with RunContext.start(tmp_path / 'run', execution=config, limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
@@ -167,6 +198,7 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
         finalizer.join(timeout=10)
         assert not finalizer.is_alive()
     assert selected and run._lease is None
+    release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     expected = [dict(members=[0, 1, 2], total=3, calls=1),
