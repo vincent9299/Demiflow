@@ -94,7 +94,8 @@ def test_dependency_wait_has_no_work_timeout_but_an_unanswered_rpc_still_expires
 
 
 
-def test_local_confirmed_dependency_retries_wait_without_advancing_the_clock(monkeypatch):
+@pytest.mark.parametrize('finishing', [False, True])
+def test_local_confirmed_dependency_retries_wait_without_advancing_the_clock(monkeypatch, finishing):
     from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
     from demiflow.execution.worker.operator_checkpoint_work import OperatorCheckpointWork
     import demiflow.execution.worker.operator_checkpoint_channel as module
@@ -110,7 +111,7 @@ def test_local_confirmed_dependency_retries_wait_without_advancing_the_clock(mon
     mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
     owner = OperatorCheckpointWork.__new__(OperatorCheckpointWork)
     owner.runner = SimpleNamespace(_outgoing={'producer': [SimpleNamespace(consumer='consumer')]})
-    owner.units = {c['unit']['occurrence_id']: SimpleNamespace(slot=SimpleNamespace(current=SimpleNamespace(
+    owner.units = {c['unit']['occurrence_id']: SimpleNamespace(slot=SimpleNamespace(final=finishing, current=SimpleNamespace(
         candidate_id=operator_candidate_id(c, bounds=bounds)))) for c in candidates}
     channel = owner.channel = OperatorCheckpointChannel(mailbox=mailbox, bounds=bounds, work=work,
         deadline=None, make_event=lambda **kwargs: make_event(producer, **kwargs), on_confirmed=owner._confirmed)
@@ -134,6 +135,10 @@ def test_local_confirmed_dependency_retries_wait_without_advancing_the_clock(mon
         channel.saved(producer, reference)
         reply('confirmed')
         assert len(confirmed) == 1  # The hint confirms no downstream state.
+        if not finishing:
+            assert channel.next_wakeup() > now[0]
+            assert not mailbox.drain(max_events=3)
+            return
         # Depending on queue order the retry can be sent by that same poll.
         assert now[0] == 100.0
         channel.poll()

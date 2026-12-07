@@ -101,7 +101,12 @@ class OperatorCheckpointWork:
         # notification, dependency index or checkpoint coordination round.
         if self.runner is None:
             _not_bound()
-        for edge in self.runner._outgoing.get(candidate['unit']['occurrence_id'], ()):
+        occurrence = candidate['unit']['occurrence_id']
+        if not self.units[occurrence].slot.final:
+            return
+        # Let ongoing work coalesce normally. Only drain a finishing producer's
+        # downstream wait; waking every intermediate ACK fragments small saves.
+        for edge in self.runner._outgoing.get(occurrence, ()):
             unit = self.units.get(edge.consumer)
             if unit is not None:
                 # A stale task only produces an ignored hint. Never take a

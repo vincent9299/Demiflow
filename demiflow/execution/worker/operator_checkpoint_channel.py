@@ -206,14 +206,14 @@ class OperatorCheckpointChannel:
         self._send(request)
 
     def retry_dependency(self, candidate_id):
-        """Retry an existing wait after a direct local producer confirmed.
+        """Retry an existing wait after a finishing local producer confirmed.
 
         This is a scheduling hint within the same Worker. The original Driver
         still checks all exact ranges; no head, capture or receipt is created.
         """
         request = self.pending.get(candidate_id)
         if request is not None and request.phase == 'waiting':
-            request.retry_at, request.delay = 0, .05
+            request.retry_at = 0
 
     def poll(self):
         """Consume real replies and retry saved dependencies without blocking."""
