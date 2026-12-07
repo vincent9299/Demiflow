@@ -12,7 +12,7 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                               payload_proof=False):
+                               payload_proof=False, demand_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -113,11 +113,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     demands = {}
     has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
-        bounds=bounds, policy=policy) if has_demand else None)
+        bounds=bounds, policy=policy, finite_extents=demand_proof) if has_demand else None)
     if has_demand and frontiers is None:
         return None
     for stage in stages:
-        # The original stop report captures a drained business frontier. It
+        # The original stop report contains physical ingress facts. It
         # carries no global-cut replay or pending kernel image; use that
         # original format proof, independently of retired cut trigger limits.
         member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
@@ -242,6 +242,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs
+            if demand_proof and has_demand:
+                from ..kernels.operator_image_budget import expanding_invocation_output
+                if expanding_invocation_output(node.kernel, bounds=bounds) is not None:
+                    # A synchronously stopped expansion has one actual input
+                    # whose iterator exited before exhaustion. Its final head
+                    # must keep that token pending, without a resumable call.
+                    # v1-v5 sealed owner arithmetic remains unchanged.
+                    pending = max(1, pending)
         if finite_outputs:
             # Each original unpartitioned producer forest is captured once.
             # Reuse the conservative terminal forest bound; its extra manifest

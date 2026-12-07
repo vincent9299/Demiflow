@@ -4,7 +4,8 @@ from dataclasses import replace
 from ..contracts.dataflow_errors import DataflowError
 
 
-def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, splits, exchanges, policy):
+def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, splits, exchanges, policy,
+                                finite_tails=False):
     """Bound new material for one pending candidate per declared local unit.
 
     Existing confirmed bodies remain actually charged. They are never counted
@@ -33,6 +34,16 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     if row is None:
         return None
     frame = row[0]
+    from ..worker.checkpoint_budget import _finite_entry_counts
+    inputs, outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages,
+        structural=True) if finite_tails else ({}, {})
+    ordinary_tail = record_tail_storage_bound(bounds=bounds)
+    def tail(node):
+        # A live/frozen tail cannot contain more than all original rows of
+        # this owner. Limit's sealed extent remains valid even when its input
+        # expands indefinitely. Unknown extents retain the ordinary ceiling.
+        count = (inputs if node.kind == 'terminal' else outputs).get(node.occurrence_id)
+        return ordinary_tail if count is None else min(ordinary_tail, count * frame)
     document = min(bounds.max_control_bytes, bounds.max_state_bytes)
     extent = staging_growth_step(bounds.max_spill_bytes)
     total = 0
@@ -67,18 +78,22 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             elif node.kind == 'terminal':
                 # The live terminal owns old bodies. Only its frozen tail and
                 # newly sealed original index/manifest are candidate material.
-                total += (2 * record_tail_storage_bound(bounds=bounds)
+                total += (2 * tail(node)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                     + bounds.max_control_bytes + extent)
             for exchange in exchanges:
                 if (exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
                         and edge.producer == node.occurrence_id for edge in graph.edges)):
-                    total += (2 * record_tail_storage_bound(bounds=bounds)
+                    total += (2 * tail(node)
                         + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                         + bounds.max_control_bytes + extent)
             # Each original partition may own a candidate concurrently.
             total += (partitions[node.occurrence_id] - 1) * (total - before)
-        publication = publication_storage_bound(graph, stages, bounds=bounds)
+        terminal_tails = {stage.stage_id: max(tail(node) for node in graph.nodes
+            if node.kind == 'terminal' and node.occurrence_id in stage.occurrences)
+            for stage in stages if any(node.kind == 'terminal' and node.occurrence_id in stage.occurrences
+                                       for node in graph.nodes)} if finite_tails else None
+        publication = publication_storage_bound(graph, stages, bounds=bounds, terminal_tail_bytes=terminal_tails)
         if publication is None:
             return None
         # v4 keeps the original natural-completion/publication workspace

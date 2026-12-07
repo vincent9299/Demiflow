@@ -884,7 +884,10 @@ class _Trace:
 
     def roots(self):
         from demiflow.execution.journal.run_reader import gc_root_documents, gc_owner_publications, gc_recovery_roots
-        limit = min(self.bounds.max_control_bytes, self.workspace_bytes // 32)
+        # The original journal root reader admits at most 64 MiB per document.
+        # A larger available workspace does not enlarge that grammar, and
+        # must not make an otherwise small, valid root query fail admission.
+        limit = min(64 << 20, self.bounds.max_control_bytes, self.workspace_bytes // 32)
         for root in gc_root_documents(self.journal, max_document_bytes=limit, bounds=self.bounds):
             self._journal_root(root)
         # Owners require the original typed publication, not an assumed leaf.

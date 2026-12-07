@@ -43,6 +43,34 @@ def ray_store(tmp_path, private_ray):
         yield
 
 
+def test_ray_limit_closes_active_expansion_without_a_common_boundary(tmp_path, monkeypatch, ray_store):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    from test_operator_checkpoint_expansion_stop import expansion, limits
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Directed Ray stop requested a common cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    audit, closed = tmp_path / 'calls', tmp_path / 'closed'
+    expand = expansion(str(audit), str(closed))
+    declared = {**limits(), 'max_control_bytes': 24 << 20, 'max_batch_bytes': 8192, 'timeout_s': 90}
+    with RunContext.start(tmp_path / 'run', limits=declared,
+            execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=1, partitions=1)) as run:
+        assert data.range(1).flat_map(expand, concurrency=1).limit(2).take_all(
+            max_rows=3, max_bytes=65536) == [{'id': 0}, {'id': 1}]
+    assert audit.read_text().splitlines() == ['called']
+    assert closed.read_text() == 'closed'
+    with run.journal._connection() as db:
+        heads = [json.loads(row[0]) for row in db.execute(
+            'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+    stopped, = [head for head in heads if any(item['pending'] for item in head['inputs'])]
+    assert stopped['completion']['reason'] == 'demand_satisfied'
+    assert stopped['inputs'][0]['pending'] == [[0, 1]]
+    assert stopped['inputs'][0]['completed'] == []
+    assert stopped['runtime']['metrics']['rows_output'] <= 4
+
+
 @pytest.mark.parametrize(('boundary', 'finite'), [('prefix', False), ('final', False), ('final', True)])
 def test_original_ray_workers_restore_independent_results(
         tmp_path, monkeypatch, ray_store, boundary, finite):

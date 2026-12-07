@@ -1,4 +1,4 @@
-"""Read actual input facts at the original business common boundary."""
+"""Read actual ingress facts for directed stop, without a checkpoint round."""
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -7,6 +7,33 @@ def at_common_boundary(runner):
         '_active_kernel', '_active_delivery', '_active_source', '_active_input_handoff', '_active_graph'))
         and not getattr(runner, '_active_finishes', {})
         and all(kernel.checkpoint_ready and not kernel.pending_calls for kernel in runner.e._kernels.values()))
+
+
+def at_frontier_boundary(runner):
+    """Read independent ingress facts without waiting for unrelated kernels.
+
+    A stop report is not a checkpoint image or an input ACK. Independent
+    source cursors are usable once their own output owner retains the rows;
+    unfinished kernel inputs remain with their exact local progress owners.
+    External block coverage contains only completed physical handoffs. The
+    finite drain likewise projects its acknowledged cursor, excluding a row
+    still being handed off. Other reader adapters and legacy captures keep
+    their existing boundary requirement.
+    """
+    units = getattr(runner, '_operator_units', None)
+    if units is None or not active_frontier_supported(runner):
+        return at_common_boundary(runner)
+    handoff = getattr(runner, '_active_input_handoff', None)
+    return ((handoff is None or handoff.reader is runner._finite_input)
+        and all(unit.active is None for unit in units.values()
+                if unit.slot.unit['scope_kind'] == 'source'))
+
+
+def active_frontier_supported(runner):
+    """Old sealed plans keep their original pending-input and frontier proof."""
+    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMA
+    return (getattr(getattr(runner.e, '_physical', None), 'operator_checkpoint', None) or {}).get(
+        'schema') == DEMAND_SCHEMA
 
 
 def receive_work_frontier(runner, command):
@@ -51,10 +78,11 @@ def capture_frontier(runner):
     from ..sources.source_readers import capture_source_state
     from ..contracts.work_satisfaction import freeze_boundary_frontier
     from .snapshot import capture_boundary_facts
-    if not at_common_boundary(runner):
-        raise DataflowError('CAPACITY_PENDING', 'Frontier waits for the original common boundary')
-    for reader in runner._source_readers.values():
-        reader.acknowledge_output()
+    if not at_frontier_boundary(runner):
+        raise DataflowError('CAPACITY_PENDING', 'Frontier waits for its original input owner boundary')
+    if getattr(runner, '_operator_units', None) is None:
+        for reader in runner._source_readers.values():
+            reader.acknowledge_output()
     sources = []
     roots = getattr(runner, '_capture_cleanup_roots', None)
     if roots is None:
@@ -130,7 +158,7 @@ def _publish_frontiers(runner):
     requests = getattr(runner, '_frontier_requests', {})
     pending = [key for key, (_, event, _) in requests.items() if event is None]
     local = getattr(runner, '_local_satisfaction_pending', set())
-    if (not pending and not local) or not at_common_boundary(runner):
+    if (not pending and not local) or not at_frontier_boundary(runner):
         return retried
     from ..contracts.work_satisfaction import work_frontier_payload, make_work_satisfaction_report, REPORT_SCHEMA
     from ..contracts.control_memory import owned_control_memory

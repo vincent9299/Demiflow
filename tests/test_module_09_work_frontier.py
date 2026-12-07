@@ -66,6 +66,24 @@ def test_active_callback_waits_then_fixes_actual_boundary_and_replays_exact_even
     assert e._frame_workspace.query()==initial
 
 
+def test_independent_frontier_waits_only_for_its_source_handoff():
+    e,r,cmd,actual,reads,events=fixture()
+    source=NS(slot=NS(unit={'scope_kind':'source'}),active=object())
+    r._operator_units={'source':source}
+    r._active_kernel=object()
+    r._active_input_handoff=NS(reader=r._finite_input)
+    e._physical=NS(operator_checkpoint={'schema':'demiflow.operator_checkpoint_spec.v5'})
+    receive_work_frontier(r,cmd)
+    assert not publish_frontiers(r) and not events and not reads
+    source.active=None  # Its original output owner now retains that source row.
+    assert not publish_frontiers(r)  # Historical plans retain their original boundary proof.
+    e._physical=NS(operator_checkpoint={'schema':'demiflow.operator_checkpoint_spec.v6'})
+    assert publish_frontiers(r)
+    assert events[0].payload['boundary_frontier']['inputs'][0]['coverage']['through_route']==1
+    assert len(reads)==1
+    release_frontiers(r)
+
+
 @pytest.mark.parametrize('kind',['work_frontier','work_satisfaction'])
 def test_unknown_send_retries_immutable_event_without_losing_local_report(kind):
     e,r,cmd,actual,reads,events=fixture();lost=[]

@@ -1502,7 +1502,8 @@ class DeliveryExchange:
                     if getattr(self._physical, 'operator_checkpoint', None) is not None:
                         evidence = self.output_demand_evidence(spec, producer)
                         if evidence is not None:
-                            command['demand'] = evidence
+                            from ..contracts.dataflow import thaw_json
+                            command['demand'] = thaw_json(evidence)
                     yield target, command
 
     def _output_ended(self, spec, producer):

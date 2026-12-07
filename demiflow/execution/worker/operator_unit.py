@@ -108,18 +108,25 @@ class OperatorUnitBinding:
                    () if self.kernel is None else self.kernel.pending_input_tokens())
         return self.inputs.capture(pending)
 
-    def stop_inputs(self):
+    def stop_inputs(self, *, admission=None):
         """Keep unfinished membership before the original calls release it.
 
         Called under this unit's mutation lock. No nonfinal image may be
         captured during cancellation: only a final, authenticated demand head
         can retain pending input without an executable pending invocation.
+        An explicitly supplied synchronous admission has physically closed
+        under authenticated demand. Retain that unfinished position too.
         Tokens use the original progress window; no business payload is copied.
         """
-        if self.active is not None or not self.inputs.safe:
+        if self.active is not None or (not self.inputs.safe and admission is not self.inputs.active):
             return False
+        if admission is not None and (admission is not self.inputs.active or self.stopped_inputs is not None):
+            raise DataflowError('FENCED', 'Stopped input differs from its original active continuation')
         if self.stopped_inputs is None:
             tokens = () if self.kernel is None else self.kernel.pending_input_tokens()
+            if admission is not None:
+                tokens = (*tokens, admission.token)
+                self.inputs.absorbed(admission)
             self.inputs.capture(tokens)  # Validate the original bounded membership.
             self.stopped_inputs = tokens
         return True

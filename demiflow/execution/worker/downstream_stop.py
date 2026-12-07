@@ -36,10 +36,10 @@ def validate_downstream_stop(runner, value):
 
 
 def close_authorized_ports(runner, ports):
-    """Run only at the existing common boundary, after original calls exit."""
-    from .work_frontier import at_common_boundary, capture_frontier
+    """Request directed closure; original continuations still own real exit."""
+    from .work_frontier import at_frontier_boundary, capture_frontier
     from .terminal_stop import validate_satisfaction_boundary
-    if not at_common_boundary(runner):
+    if not at_frontier_boundary(runner):
         return False
     current = capture_frontier(runner)
     validate_satisfaction_boundary(runner, current['inputs'])

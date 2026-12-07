@@ -4851,6 +4851,10 @@ class WorkerGraphRunner:
             if frame is not None:
                 frame.close()
                 owner.frames.remove(frame)
+                if frame.finish_requested:
+                    self._finish_node(occ)
+                if frame.inputs_requested:
+                    self._close_inputs(occ)
             return
         kernel = self.e._kernels.get((occ, self.partition))
         frame = frame if frame is not None else owner.retain(occ, record, kernel)
@@ -4863,6 +4867,10 @@ class WorkerGraphRunner:
                 if occ in self._finished or occ in getattr(self, '_stopping_nodes', ()):
                     frame.close()
                     owner.frames.remove(frame)
+                    if frame.finish_requested:
+                        self._finish_node(occ)
+                    if frame.inputs_requested:
+                        self._close_inputs(occ)
                     return
                 with unit.slot.lock:
                     if unit.ready_for_input(stream=input_position[0]):
@@ -4902,7 +4910,21 @@ class WorkerGraphRunner:
         frame.raw = kernel.push(port, record, **({} if admission is None else {'input_token': admission.token}))
         frame.results = self._business_results(occ, kernel, frame.raw)
         ended = False
+        from .work_frontier import active_frontier_supported
+        directed_stop = unit is not None and active_frontier_supported(self)
         while True:
+            if occ in getattr(self, '_stopping_nodes', ()):
+                break
+            if (directed_stop
+                    and (getattr(self, '_local_satisfaction_pending', None)
+                         or getattr(self, '_local_satisfaction_reports', None))
+                    and self._outgoing[occ] and all(edge.edge_id in self._closed_outputs
+                        or edge.consumer in self._finished for edge in self._outgoing[occ])):
+                # All local consumers have stopped admitting output. Keep
+                # this original iterator suspended until existing authority
+                # arrives; queued work for live sibling branches still runs.
+                yield 0
+                continue
             previous = self._enter_node(occ)
             try:
                 if unit is None:
@@ -4938,6 +4960,13 @@ class WorkerGraphRunner:
             with unit.slot.mutation():
                 if ended:
                     unit.inputs.absorbed(admission)
+                elif (occ in self._stopping_nodes
+                        and all(edge.edge_id in self._closed_outputs for edge in self._outgoing[occ])):
+                    # The original iterator has physically closed above.
+                    # Its partial input is represented, never completed; only
+                    # the authenticated final demand head may save it.
+                    if not unit.stop_inputs(admission=admission):
+                        raise DataflowError('FENCED', 'Stopped iterator lost its original input owner')
                 else:
                     # A stopped iterator needs the separately authenticated
                     # demand-completion fact; closing it does not absorb input.

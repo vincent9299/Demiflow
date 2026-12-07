@@ -587,7 +587,7 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
-def _finite_entry_counts(graph, *, bounds, stages=()):
+def _finite_entry_counts(graph, *, bounds, stages=(), structural=False):
     """Upper entry counts from sealed source extents and whole-call bounds.
 
     This does not read a source or infer its width from a sample. Unknown
@@ -625,6 +625,15 @@ def _finite_entry_counts(graph, *, bounds, stages=()):
             # batch/timer flushes. Keeping the full vector is conservative for
             # partial batches and arbitrary bounded-many adapters alike.
             value = None if incoming is None or bound is None else incoming * bound[0]
+            if (structural and node.kernel.kind == 'RepartitionOp'
+                    and node.kernel.configuration.get('num_blocks') == 1
+                    and node.kernel.configuration.get('target_num_rows_per_block') is None
+                    and partitions.get(occ) == 1):
+                # The original one-block repartition changes placement and
+                # row order, never row multiplicity. Its whole-call adapter
+                # has no per-input yield bound, but its finite extent is the
+                # complete original input. Historical proofs opt out.
+                value = incoming
             if node.kernel.kind == 'LimitOp' and occ in partitions:
                 # One whole work per logical partition owns this local Limit.
                 # Chunk works may restart the operator, so their caller omits

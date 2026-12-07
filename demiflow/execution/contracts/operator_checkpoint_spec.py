@@ -11,7 +11,9 @@ SCHEMA = 'demiflow.operator_checkpoint_spec.v2'
 GROUP_SCHEMA = 'demiflow.operator_checkpoint_spec.v3'
 EXPANSION_SCHEMA = 'demiflow.operator_checkpoint_spec.v4'
 PAYLOAD_SCHEMA = 'demiflow.operator_checkpoint_spec.v5'
-EXPANSION_SCHEMAS = (EXPANSION_SCHEMA, PAYLOAD_SCHEMA)
+DEMAND_SCHEMA = 'demiflow.operator_checkpoint_spec.v6'
+PAYLOAD_SCHEMAS = (PAYLOAD_SCHEMA, DEMAND_SCHEMA)
+EXPANSION_SCHEMAS = (EXPANSION_SCHEMA, *PAYLOAD_SCHEMAS)
 GROUP_SCHEMAS = (GROUP_SCHEMA, *EXPANSION_SCHEMAS)
 RESTORE_SCHEMAS = (SCHEMA, *GROUP_SCHEMAS)
 LEGACY_UNIT_LIMITS = (
@@ -86,7 +88,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
         fields = UNIT_LIMITS if value['schema'] in RESTORE_SCHEMAS else LEGACY_UNIT_LIMITS
         if value['schema'] in EXPANSION_SCHEMAS:
             fields = (*fields, 'output_payload_bytes')
-        if value['schema'] == PAYLOAD_SCHEMA:
+        if value['schema'] in PAYLOAD_SCHEMAS:
             fields = (*fields, 'row_payload_bytes')
         _fields(limits, fields)
         for name, count in limits.items():

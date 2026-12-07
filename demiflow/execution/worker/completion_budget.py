@@ -33,11 +33,14 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         sources=physical.sources, splits=physical.splits, bounds=bounds, stage=stage,
         partition=work.partition_id, source_split_ids=work.source_split_ids,
         policy=physical.policy, chunk_policies=physical.chunk_policies,
-        independent=getattr(physical, 'operator_checkpoint', None) is not None)
+        independent=getattr(physical, 'operator_checkpoint', None) is not None,
+        finite_extents=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
+            == 'demiflow.operator_checkpoint_spec.v6')
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
-                   partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None, independent=False):
+                   partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None,
+                   independent=False, finite_extents=False):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -111,7 +114,7 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     mapping_wire = ref_wire + 128 + 16
     demand_frontier = independent and any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, all_splits,
-        bounds=bounds, policy=policy) if demand_frontier else None)
+        bounds=bounds, policy=policy, finite_extents=finite_extents) if demand_frontier else None)
     if demand_frontier and frontiers is None:
         return None
     satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
@@ -175,7 +178,7 @@ def natural_frontier_block_limit(stages, *, bounds):
     return min(bounds.max_pending_events, max(1, control // (2 * max(1, owners) * (76 << 10))))
 
 
-def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bounds, policy):
+def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bounds, policy, finite_extents=False):
     """Bound fresh common-boundary facts without claiming recoverable state.
 
     A plan with no capture proof has no checkpoint replay/pending-input image.
@@ -198,7 +201,7 @@ def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bound
             return 1 + sum(nodes(child) for child in value)
         return 1
     from .checkpoint_budget import _finite_entry_counts
-    _, finite_outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages)
+    _, finite_outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages, structural=finite_extents)
     result = {}
     for stage in stages:
         points = []
