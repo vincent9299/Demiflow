@@ -2225,6 +2225,9 @@ class WorkerGraphRunner:
                 continue
             if processed >= max_records or time.monotonic() >= deadline:
                 break
+            ready = getattr(kernel, 'poll_ready', None)
+            if ready is not None and not ready(allow_batch=False):
+                continue
             self._start_kernel(occurrence, kernel, allow_batch=False)
             processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
             if self._active_kernel is not None:
@@ -2732,6 +2735,9 @@ class WorkerGraphRunner:
                         reservation = self._reserve_checkpoint_entry(
                             (occurrence, kernel.spec.inputs[0].name), finishing=True)
                     allow_batch = reservation is not None
+                ready = getattr(kernel, 'poll_ready', None)
+                if reservation is None and ready is not None and not ready(allow_batch=allow_batch):
+                    continue
                 self._start_kernel(occurrence, kernel, allow_batch=allow_batch, reservation=reservation)
                 processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
                 if self._active_kernel is not None:

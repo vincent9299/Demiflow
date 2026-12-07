@@ -131,11 +131,14 @@ def test_timed_partial_batch_keeps_exact_members_and_relative_deadline_on_restor
         target.start()
         clock[0] = 5699
         assert list(target.poll()) == []
+        assert not target.poll_ready()
         assert target.pending_input_tokens() == ((key, 0), (key, 1))
         clock[0] = 5700
+        assert target.poll_ready() and not target.poll_ready(allow_batch=False)
         output = list(target.poll())
         assert len(output) == 1 and list(output[0].inline['members']) == [0, 1]
         assert target.pending_input_tokens() == ()
+        assert not target.poll_ready()
     finally:
         source.close()
         target.close()

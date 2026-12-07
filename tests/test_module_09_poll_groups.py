@@ -21,9 +21,12 @@ def test_group_timer_poll_emits_one_group_and_recovers_the_original_remainder():
     source.start()
     target.start()
     try:
+        assert not source.poll_ready()
         for key in ('a', 'b', 'c'):
             assert list(source.push('input', rec({'key': key, 'value': key}))) == []
+        assert not source.poll_ready()
         now[0] = 1001
+        assert source.poll_ready() and not source.poll_ready(allow_batch=False)
         first, = source.poll()
         assert first.inline['key'] == 'a'
         assert len(source._groups) == 2 and source._timer_deadline == 1000
@@ -31,6 +34,7 @@ def test_group_timer_poll_emits_one_group_and_recovers_the_original_remainder():
         image = image_of(source)
         target.restore(store_image(target, image))
         assert len(target._groups) == 2 and target._emitted == 1
+        assert target.poll_ready()
         output = []
         for _ in range(2):
             row, = target.poll()
@@ -38,6 +42,7 @@ def test_group_timer_poll_emits_one_group_and_recovers_the_original_remainder():
         assert output == ['b', 'c']
         assert not target._groups and target._group_buffer_bytes == 0
         assert target._timer_deadline is None and target._emitted == 3
+        assert not target.poll_ready()
         assert list(target.poll()) == []
     finally:
         source.close()

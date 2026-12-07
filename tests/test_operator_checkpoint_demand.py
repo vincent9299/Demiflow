@@ -58,11 +58,9 @@ def test_take_recovers_independently_confirmed_stop_before_other_units_finish(
         from test_operator_checkpoint_remote import independent_unfused
         separated(monkeypatch, 'durable')
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
-    confirm, interrupted = OperatorCheckpointJournal.confirm, []
-    def interrupt(ledger, candidate_id):
-        if interrupted:
-            raise RuntimeError('injected lost checkpoint reply')
-        result = confirm(ledger, candidate_id)
+    confirm, saved = OperatorCheckpointJournal.confirm, OperatorCheckpointJournal.saved
+    interrupted = []
+    def after_confirmation(ledger, candidate_id, result):
         if result and not interrupted:
             import json
             with ledger.journal._connection() as db:
@@ -73,7 +71,21 @@ def test_take_recovers_independently_confirmed_stop_before_other_units_finish(
                 interrupted.append(head)
                 raise RuntimeError('injected lost checkpoint reply')
         return result
+    def interrupt(ledger, candidate_id):
+        if interrupted:
+            raise RuntimeError('injected lost checkpoint reply')
+        return after_confirmation(ledger, candidate_id, confirm(ledger, candidate_id))
+    def interrupt_saved(ledger, manifest, **kwargs):
+        if interrupted:
+            raise RuntimeError('injected lost checkpoint reply')
+        result = saved(ledger, manifest, **kwargs)
+        # The combined save/confirm transaction can publish the same head.
+        # Lose its reply only after commit, never inside the transaction.
+        from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
+        return after_confirmation(ledger,
+            operator_candidate_id(manifest['candidate'], bounds=ledger.bounds), result)
     monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', interrupt)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'saved', interrupt_saved)
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
     def pipeline():
         if kind == 'shared':
@@ -102,6 +114,7 @@ def test_take_recovers_independently_confirmed_stop_before_other_units_finish(
         assert not finalizer.is_alive()
     assert run._lease is None
     monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', confirm)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'saved', saved)
     def forbidden(*args, **kwargs):
         raise AssertionError('Cold independent recovery recompiled the current pipeline')
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
