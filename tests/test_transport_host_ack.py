@@ -21,6 +21,9 @@ def connection():
     endpoint = object.__new__(LocalHostEndpoint)
     endpoint._sock = original
     endpoint._control_reader = ControlFrameReader(original, timeout_s=2)
+    endpoint._frame_admission = endpoint._control_residency = None
+    endpoint._stop_pending = None
+    endpoint._late_k3 = set()
     endpoint._services = SimpleNamespace(bounds=BOUNDS)
     endpoint.deliver_pending_journal_replies = lambda: None
     try:

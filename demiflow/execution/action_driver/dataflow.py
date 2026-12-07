@@ -970,6 +970,18 @@ class DataflowExecution:
 
     def _bind_live_transport(self, *, deadline):
         """Install only the sealed routes of the currently assigned work."""
+        if self._policy.provider == 'ray_core' and self._control_residency is not None:
+            from ..contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            # Startup polls may still own irreversible mailbox reads. Settle
+            # those original replies before the sequential binding RPCs need
+            # their receive window; do not rearm empty mailbox reads here.
+            room = 4096 + 3 * MAX_DOCUMENT_BYTES
+            while self._control_residency.budget.available('ingress') < room:
+                self._check_stop()
+                _startup_remaining(deadline)
+                self._poll_control(min(deadline, time.monotonic() + .01), received_only=True)
+                if self._control_residency.budget.available('ingress') < room:
+                    time.sleep(min(.001, max(0, deadline - time.monotonic())))
         works = tuple(self._works[endpoint.logical_worker_identity[1][0]] for endpoint in self._endpoints.values()
                       if endpoint.logical_worker_identity[1] is not None)
         physical = self._physical
@@ -2566,7 +2578,7 @@ class DataflowExecution:
         else:
             time.sleep(pause)
 
-    def _poll_control(self, deadline, *, draining=False):
+    def _poll_control(self, deadline, *, draining=False, received_only=False):
         max_events = self._bounds.max_pending_events
         control = self._services.journal_service
         replies = control.poll_replies(max_replies=max_events)
@@ -2666,7 +2678,7 @@ class DataflowExecution:
             first = True
             progress = True
             while first or (progress and time.monotonic() < deadline):
-                receive = first
+                receive = first and not received_only
                 first, progress = False, False
                 for allocation_id, endpoint in endpoints:
                     room = max_events - received
