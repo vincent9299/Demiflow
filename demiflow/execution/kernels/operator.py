@@ -488,8 +488,14 @@ class _SpoolHolding:
     def account_blocks(self, blocks=None, *, actual=False):
         if self.native_workspace is None:
             return
-        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, buffer_block_holding_facts
         values = self.blocks if blocks is None else blocks
+        # Ordinary rows are already charged by row_bytes. Until this holder
+        # actually adopts a native block, an empty native registration adds
+        # only metadata and wakeups. A previously registered holder must still
+        # publish its empty snapshot to release its last real native body.
+        if not values and not self.native_revision:
+            return False
+        from demiflow.execution.contracts.buffer_layout import NativeHoldingSnapshot, buffer_block_holding_facts
         snapshot = NativeHoldingSnapshot(self.native_revision + 1, tuple(
             ('block-' + str(key), buffer_block_holding_facts(block))
             for key, (block, _) in values.items()), non_native_retained_bytes=0)

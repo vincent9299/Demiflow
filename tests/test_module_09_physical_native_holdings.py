@@ -18,6 +18,32 @@ def setup():
     return bounds,frame,wake,batch
 
 
+def test_ordinary_calls_need_no_native_owner_but_later_native_input_keeps_full_parent():
+    from demiflow.execution.kernels.concurrent_calls import _CallHoldings
+    from demiflow.execution.worker.arrow_output import _native_batch_records
+    from demiflow.execution.contracts.dataflow import Record
+    from test_runtime_v3_k import rec
+    bounds = make_bounds(max_resident_bytes=8 << 20)
+    wake = []
+    frame = FrameWorkspace(bounds.max_resident_bytes, wake.append)
+    calls = _CallHoldings(bounds, bounds.max_resident_bytes, frame)
+    ordinary = rec({'id': 1})
+    for _ in range(3):
+        calls.replace(('input', 0), (ordinary,))
+        assert calls.physical_size > ordinary.encoded_bytes
+        calls.replace(('input', 0), ())
+    assert not frame._native.owners and not wake and calls.physical_size == 0
+    batch = pa.record_batch([pa.array(range(1024))], names=['x'])
+    rows = _native_batch_records(batch.slice(100, 1), owner=batch, bounds=bounds,
+        admit=lambda _: None, make_record=lambda i, row, size: Record('f' * 64, {}, None, row, size, i))
+    calls.replace(('input', 0), rows)
+    assert frame._native.body_bytes == batch.get_total_buffer_size()
+    calls.replace(('input', 0), (ordinary,))
+    assert frame._native.body_bytes == 0 and calls.physical_size > ordinary.encoded_bytes
+    calls.replace(('input', 0), ())
+    assert calls.physical_size == 0
+
+
 def test_parent_union_across_work_and_capture_and_last_release():
     bounds,frame,wake,batch=setup()
     left=native_buffer_holding_facts(batch.slice(0,1),bounds=bounds)
