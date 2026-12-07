@@ -168,3 +168,36 @@ def test_store_scope_holds_actual_io_until_exit_and_releases_on_failure(tmp_path
         store.pause_checkpoint_storage(pause)
         store.resume_checkpoint_storage(pause)
         assert store.open_file_slots == before
+
+
+@pytest.mark.parametrize('operation', ['read', 'inspect'])
+def test_content_access_checks_its_path_once_and_still_rejects_symlink_parent(tmp_path, monkeypatch, operation):
+    from demiflow.execution.storage import objects
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = put(store, b'original bytes under the same content inode')
+        path = store._object_path(ref)
+        original, calls = objects._no_symlink, []
+        def checked(candidate):
+            if candidate == path:
+                calls.append(candidate)
+            return original(candidate)
+        monkeypatch.setattr(objects, '_no_symlink', checked)
+        def access():
+            if operation == 'read':
+                return b''.join(store.read(ref, max_bytes=ref.size_bytes))
+            return store.inspect(ref)
+        assert access() == (b'original bytes under the same content inode' if operation == 'read' else True)
+        assert len(calls) == 1
+        moved = path.parent.with_name('moved-objects')
+        path.parent.rename(moved)
+        path.parent.symlink_to(moved, target_is_directory=True)
+        try:
+            # The target still has the original inode, bytes and digest; path
+            # authorization must fail despite those matching content facts.
+            with pytest.raises(DataflowError, match='symlink'):
+                access()
+        finally:
+            path.parent.unlink()
+            moved.rename(path.parent)

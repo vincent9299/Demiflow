@@ -249,11 +249,14 @@ class ObjectFileLease:
                 if self._root_lease.fd is None:
                     raise DataflowError('FENCED', 'Artifact object original root lease closed')
                 self._root_lease.check()
-            root_stat = self.root.lstat()
-            if (not stat.S_ISDIR(root_stat.st_mode)
-                    or root_stat.st_ino != self.root_identity[2]
-                    or root_stat.st_dev != self.inode[0]):
-                raise DataflowError('FENCED', 'Artifact object shared root version changed')
+            else:
+                # A borrowed original root check already validates this same
+                # directory inode/device. Standalone objects perform it here.
+                root_stat = self.root.lstat()
+                if (not stat.S_ISDIR(root_stat.st_mode)
+                        or root_stat.st_ino != self.root_identity[2]
+                        or root_stat.st_dev != self.inode[0]):
+                    raise DataflowError('FENCED', 'Artifact object shared root version changed')
         if require_visible:
             try:
                 visible = (self.path if path is None else Path(path)).lstat()

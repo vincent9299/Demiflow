@@ -634,8 +634,9 @@ class RunArtifactStore:
     def _object_access(self, ref, *, object_lease=None, root_lease=None, deadline=None):
         """Borrow a verified content descriptor within the caller's FD window."""
         from .lease import ObjectFileLease, protocol_identity
-        path = self._object_path(ref)
+        path = self._reference_path(ref)
         if object_lease is not None:
+            _no_symlink(path)
             if type(object_lease) is not ObjectFileLease or object_lease.size != ref.size_bytes:
                 raise DataflowError('INVALID_CONTRACT', 'Artifact read has a different object lease')
             object_lease.check(path=path)
@@ -643,8 +644,12 @@ class RunArtifactStore:
             return
         # Read the actual header under the surrounding root SH. A readonly
         # view created before capability binding must not bypass v2 locks.
+        if root_lease is None:
+            _no_symlink(path)
         physical = root_lease.identity if root_lease is not None else protocol_identity(self._root)
         if len(physical or ()) != 5:
+            if root_lease is not None:
+                _no_symlink(path)
             yield None  # v1 retains its original quiescent root protocol.
             return
         import math
@@ -672,6 +677,13 @@ class RunArtifactStore:
             lease.close()
 
     def _object_path(self, ref: ArtifactRef) -> Path:
+        path = self._reference_path(ref)
+        _no_symlink(path)
+        return path
+
+    def _reference_path(self, ref: ArtifactRef) -> Path:
+        # Pure reference checks precede access. A newly opened ObjectFileLease
+        # validates the entire path once, immediately before opening its FD.
         identifier(ref.digest)
         identifier(ref.store_id)
         identifier(ref.key)
@@ -679,9 +691,7 @@ class RunArtifactStore:
             raise DataflowError("INVALID_CONTRACT", "artifact belongs to another store domain")
         if ref.key != ref.digest:
             raise DataflowError("INVALID_CONTRACT", "artifact key must be its content digest")
-        path = self._objects / ref.key
-        _no_symlink(path)
-        return path
+        return self._objects / ref.key
 
     def _staging_operation(self) -> str:
         return secrets.token_hex(32)
@@ -892,7 +902,6 @@ class RunArtifactStore:
             raise DataflowError("INVALID_CONTRACT", "max_bytes must be a positive int")
         if ref.size_bytes > max_bytes:
             raise DataflowError("BUDGET_EXCEEDED", "artifact is larger than max_bytes")
-        path = self._object_path(ref)
         maximum_chunk = min(_MAX_CHUNK_BYTES, max(1, self._bounds.max_row_bytes))
         if chunk_bytes is None:
             chunk_bytes = maximum_chunk
@@ -900,7 +909,7 @@ class RunArtifactStore:
             raise DataflowError('INVALID_CONTRACT', 'read chunk_bytes must be within the original chunk bound')
         try:
             with self._object_access(ref, object_lease=object_lease, root_lease=root_lease) as lease:
-                fd = lease.fd if lease is not None else os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+                fd = lease.fd if lease is not None else os.open(self._object_path(ref), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
                 try:
                     held = os.fstat(fd)
                     if not stat.S_ISREG(held.st_mode):
@@ -950,9 +959,9 @@ class RunArtifactStore:
             return self._inspect(ref, root_lease=root_lease, deadline=deadline)
 
     def _inspect(self, ref, *, object_lease=None, root_lease=None, deadline=None):
-        path = self._object_path(ref)
         try:
             with self._object_access(ref, object_lease=object_lease, root_lease=root_lease, deadline=deadline) as lease:
+                path = lease.path if lease is not None else self._object_path(ref)
                 if path.stat().st_size != ref.size_bytes:
                     raise DataflowError('CORRUPT_ARTIFACT', 'artifact size differs from its reference')
                 if _file_digest(path, max_bytes=ref.size_bytes, object_lease=lease, deadline=deadline) != ref.digest:
