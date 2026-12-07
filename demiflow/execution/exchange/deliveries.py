@@ -1615,6 +1615,11 @@ class DeliveryExchange:
         self._target_eoi[key] = dict(payload)
         if all((*member, target) in self._target_eoi for target in spec.consumer_partitions):
             self.edge_eoi.add(member)
+        from .streams import exchange_stream_targets
+        if payload['last_route_sequence'] is None and target_id not in exchange_stream_targets(spec, producer):
+            # Keep the producer's original complete target evidence. A
+            # forward peer with no data route needs no business notification.
+            return
         target = by_partition.get(target_id)
         if target is not None:
             work, epoch = _logical_identity(target)[1]

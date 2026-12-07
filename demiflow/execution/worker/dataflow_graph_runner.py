@@ -1853,8 +1853,17 @@ class WorkerGraphRunner:
                 if kind in ('edge_eoi', 'input_drained'):
                     member = (command.get('edge_id'), command.get('producer_partition'))
                     known = self._finished_inputs if kind == 'edge_eoi' else self._drained_inputs
+                    spec = self._exchange.get(member[0])
+                    if (kind == 'edge_eoi' and spec is not None and spec.routing == 'forward'
+                            and member[1] not in self._input_producers(member[0])
+                            and command.get('target_partition') == self.partition
+                            and command.get('route_epoch') == spec.route_epoch
+                            and 'last_route_sequence' in command and command['last_route_sequence'] is None):
+                        # Older senders also report empty tails to unreachable
+                        # forward members. They grant no input/progress and
+                        # cannot reopen this work after its real upstream ended.
+                        return
                     if all(type(value) is str for value in member) and member in known:
-                        spec = self._exchange.get(member[0])
                         if (spec is not None and spec in self.e._input_specs
                                 and self.partition in spec.consumer_partitions and member[1] in spec.producer_partitions):
                             return  # The original input tail carried by recovery is already installed.

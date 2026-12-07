@@ -394,19 +394,25 @@ class ConcurrentCalls:
             primary = exc
             raise
         finally:
-            with self._business_step(slot):
-                close = getattr(iterator, 'close', None)
-                if close is not None:
-                    try:
-                        close()
-                    except BaseException as exc:
-                        if primary is None or isinstance(primary, GeneratorExit):
-                            raise
-                        primary.add_note('Business iterator close also failed: ' + str(exc))
+            try:
+                with self._business_step(slot):
+                    close = getattr(iterator, 'close', None)
+                    if close is not None:
+                        try:
+                            close()
+                        except BaseException as exc:
+                            if primary is None or isinstance(primary, GeneratorExit):
+                                raise
+                            primary.add_note('Business iterator close also failed: ' + str(exc))
+                        else:
+                            metadata.pop('iterator', None)
                     else:
                         metadata.pop('iterator', None)
-                else:
-                    metadata.pop('iterator', None)
+            finally:
+                # Normal close injects GeneratorExit. Keeping that exception
+                # here would cycle through this frame and its compute closure,
+                # retaining a finished call's original borrowed input until GC.
+                primary = None
 
     def _close_job_iterator(self, slot, metadata):
         iterator = metadata.get('iterator')

@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import traceback
+import weakref
 
 import pytest
 
@@ -15,14 +16,38 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from test_runtime_v3_inflight_calls import row
 
 
+def test_closed_business_iterator_releases_its_compute_capture_without_gc():
+    calls = ConcurrentCalls(1, check_stop=lambda: None)
+    metadata = {}
+
+    def begin():
+        original = row(0)
+        reference = weakref.ref(original)
+        iterator = calls._business_iterator(0, lambda slot: iter((original,)), metadata=metadata)
+        assert next(iterator) is original
+        return iterator, reference
+
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        iterator, reference = begin()
+        assert reference() is not None and 'iterator' in metadata
+        iterator.close()
+        assert metadata == {} and not calls.business_active
+        # GeneratorExit has no error consumer. Its traceback must not form a
+        # cycle with the closed wrapper and retain the original input closure.
+        assert reference() is None
+    finally:
+        calls.close(timeout=2)
+        if enabled:
+            gc.enable()
+
+
 @pytest.mark.parametrize('controlled', [False, True])
 @pytest.mark.parametrize('failure', ['discarded', 'queued', 'delivered'])
 def test_real_call_error_keeps_live_input_but_releases_discarded_frames(controlled, failure):
-    class Slots:
-        generation = 1
-        def try_begin(self, occurrence): return object()
-        def finish(self, permit): pass
-        def notify_demand(self, *args): pass
+    from test_execution_slots_runtime import slots, OCCURRENCE
+    owner, _ = slots()
 
     bounds = resolve_runtime_policy({}, {}, provider='local')[1]
     sender, receiver = PeerBuffers(bounds=bounds), PeerBuffers(bounds=bounds)
@@ -35,7 +60,7 @@ def test_real_call_error_keeps_live_input_but_releases_discarded_frames(controll
         peer.bind_peer(other, shared_allowed=True)
     released, entered, finish = threading.Event(), threading.Event(), threading.Event()
     calls = ConcurrentCalls(1, check_stop=lambda: None,
-        execution_slots=Slots() if controlled else None, occurrence_id='node')
+        execution_slots=owner if controlled else None, occurrence_id=OCCURRENCE)
     enabled = gc.isenabled()
     gc.disable()
     try:

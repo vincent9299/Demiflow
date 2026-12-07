@@ -68,7 +68,7 @@ def test_cold_restore_keeps_separate_original_results_from_both_partitions(
         with owner._action.context.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
-        kernels = [head for head in heads if 'kernel' in head['state_refs']
+        kernels = [head for head in heads if ('kernel' in head['state_refs'] or 'kernel' in head)
                    and any(item['completed'] for item in head['inputs'])]
         # This ordinary callback has one original semantic owner. Both source
         # partitions feed that owner; do not invent extra callable replicas.
