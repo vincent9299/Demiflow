@@ -11,7 +11,8 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
-                               output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False):
+                               output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
+                               payload_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -64,8 +65,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         return None
     # The original source owner proves complete cursor, native-parent and
     # Record formats below. Do not replace that proof with a scalar-kind list.
+    from dataclasses import replace
+    from .checkpoint_budget import checkpoint_closed_payload_bound
+    payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds) if payload_proof else None
+    row_bounds = bounds if payload is None else replace(bounds, max_row_bytes=payload)
     row = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
-        splits=splits, policy=policy, bounds=bounds)
+        splits=splits, policy=policy, bounds=row_bounds)
     if row is None:
         return None
     frame, body, codec, _ = row
@@ -93,13 +98,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
         return None  # A different original block topology needs its own bound.
-    if bounds.max_row_bytes + 2 > bounds.max_control_bytes or bounds.max_row_bytes // 3 + 2 > 65536:
+    if row_bounds.max_row_bytes + 2 > bounds.max_control_bytes or row_bounds.max_row_bytes // 3 + 2 > 65536:
         return None
     # Scalar terminal columns are names from its first bounded mapping row.
     # The list's JSON string fragments are a subset of that typed payload.
     # Every empty-name entry still needs two quotes and a separator.
     terminal = terminal_snapshot_memory(bounds=bounds, partitions=1,
-        columns_bytes=bounds.max_row_bytes + 2, columns_nodes=bounds.max_row_bytes // 3 + 2)
+        columns_bytes=row_bounds.max_row_bytes + 2, columns_nodes=row_bounds.max_row_bytes // 3 + 2,
+        scalar_frames=payload is not None)
     if terminal is None:
         return None
     from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
@@ -262,6 +268,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 extra_state_refs=finite_outputs, output_body_bytes=output_body)
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
+            if payload_proof:
+                result[occurrence]['row_payload_bytes'] = 0 if payload is None else payload
             if demand is not None:
                 result[occurrence]['control_bytes'] += demand.decoded_resident_bytes
                 if restore_proof:

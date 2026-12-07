@@ -256,6 +256,24 @@ def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
         metadata_bytes=source_record_metadata_bytes, outer_metadata_bytes=outer)
 
 
+def checkpoint_closed_payload_bound(graph, *, sources, bounds):
+    """Compose exact inline source facts through payload-subset adapters.
+
+    Unknown source or output grammars retain their full nominal row limit.
+    The returned bound describes this sealed graph, never sampled data and
+    never a change to execution Bounds. All covered rows use scalar frames.
+    """
+    from ..sources.chunk_metadata import source_inline_payload_bound
+    from ..kernels.operator_image_budget import operator_payload_subset
+    source_ids = {node.occurrence_id for node in graph.nodes if node.kind == 'source'}
+    if (not source_ids or {source.source_id for source in sources} != source_ids
+            or any(node.kind not in ('source', 'terminal') and not operator_payload_subset(node.kernel)
+                   for node in graph.nodes)):
+        return None
+    sizes = [source_inline_payload_bound(source, bounds=bounds) for source in sources]
+    return None if any(size is None for size in sizes) else max(sizes)
+
+
 def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds,
                                 source_record_metadata_bytes=None):
     """Compose one complete source/scalar row's capture and reliable formats.

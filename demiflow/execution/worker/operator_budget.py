@@ -145,7 +145,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     return result
 
 
-def terminal_snapshot_memory(*, bounds, partitions, columns_bytes, columns_nodes):
+def terminal_snapshot_memory(*, bounds, partitions, columns_bytes, columns_nodes, scalar_frames=False):
     """Keep the full frozen forest and original v4 manifest codec beside it.
 
     This is one terminal's state, not a share of the state limit divided by
@@ -163,6 +163,13 @@ def terminal_snapshot_memory(*, bounds, partitions, columns_bytes, columns_nodes
     # One already prepared reference may coexist with the frozen forest.
     reference = control_value_format_bound(encoded_bytes=8192, nodes=16)
     captured = bounds.max_state_bytes + reference.decoded_resident_bytes + 4096
+    if scalar_frames:
+        from ..storage.block_capture import scalar_forest_capture_bound
+        forest = scalar_forest_capture_bound(bounds=bounds, partitions=partitions,
+            columns_bytes=columns_bytes, columns_nodes=columns_nodes)
+        if forest is None:
+            return None
+        captured = min(captured, forest + reference.decoded_resident_bytes + 4096)
     index = min(bounds.max_control_bytes,
         forest_seal_storage_bound(bounds=replace(bounds, max_partitions=partitions)))
     scratch = 2 * min(65536, max(0, (bounds.max_batch_bytes - 1) // 2)) + 512

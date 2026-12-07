@@ -110,6 +110,17 @@ def semantic_image_workspace(spec, *, bounds):
     return 65536 + 64 * bounds.max_state_bytes * instances
 
 
+def operator_payload_subset(spec):
+    """Whether the original scalar adapter only drops rows or mapping fields.
+
+    This proves neither an arbitrary callable's output nor native parent size.
+    Filter returns its original Record; Select/Drop use existing keys/values.
+    Renaming, map callbacks and batch/native adapters have no subset proof.
+    """
+    return spec.kind in ('union', 'FilterOp', 'LimitOp', 'RandomSampleOp',
+                         'SelectColumnsOp', 'DropColumnsOp')
+
+
 def operator_scalar_layout(spec):
     """Prove preserved scalar block lineage from the original kernel adapter.
 

@@ -90,7 +90,7 @@ def test_expanding_iterator_cold_resume_keeps_confirmed_original_results(
         tmp_path, monkeypatch, operator_store_capability, worker_mode):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.seal.sealed_plans import load_execution_plan
-    from demiflow.execution.contracts.operator_checkpoint_spec import EXPANSION_SCHEMA
+    from demiflow.execution.contracts.operator_checkpoint_spec import PAYLOAD_SCHEMA
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
     audit = str(tmp_path / 'calls.jsonl')
     def expand(row):
@@ -141,7 +141,8 @@ def test_expanding_iterator_cold_resume_keeps_confirmed_original_results(
                 {'v': child + original_call[1]} for child in range(320)]
     sealed = load_execution_plan(tmp_path / 'run', 'action-1', purpose='confirmed_results')
     spec = sealed['physical'].operator_checkpoint
-    assert spec['schema'] == EXPANSION_SCHEMA
+    assert spec['schema'] == PAYLOAD_SCHEMA
+    assert all(unit['limits']['row_payload_bytes'] == 0 for unit in spec['units'].values())
     unit = next(spec['units'][node.occurrence_id] for node in sealed['graph'].nodes
                 if node.kernel.kind == 'FlatMapOp')
     assert unit['limits']['output_segments'] > 8

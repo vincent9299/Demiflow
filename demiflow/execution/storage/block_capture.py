@@ -152,6 +152,32 @@ def forest_seal_storage_bound(*, bounds):
     return seals + merges * min(bounds.max_control_bytes, encoded(header) + 2 * (encoded(entry) + 1))
 
 
+def scalar_forest_capture_bound(*, bounds, partitions, columns_bytes, columns_nodes):
+    """Bound a native-free forest capture from its closed metadata grammar.
+
+    The caller must prove that every appended value uses Record frames: no
+    retained Arrow/native batch is covered here. Scratch tails contribute an
+    original prefix holder, never their disk bytes. Forest/root counts follow
+    the same limits enforced by capture_record_blocks. No live sample is used.
+    """
+    from ..contracts.completion_bounds import control_value_format_bound
+    if (type(partitions) is not int or not 0 < partitions <= bounds.max_partitions
+            or type(columns_bytes) is not int or not 0 <= columns_bytes <= bounds.max_control_bytes
+            or type(columns_nodes) is not int or not 0 <= columns_nodes <= 65536):
+        raise DataflowError('INVALID_CONTRACT', 'Scalar capture requires complete original format bounds')
+    # Columns, layout names/counts, partition identity and the closed original
+    # capture-budget tuple coexist with their temporary sorted projections.
+    metadata = control_value_format_bound(encoded_bytes=8192 + columns_bytes + 8192 * partitions,
+        nodes=64 + columns_nodes + 32 * partitions)
+    if metadata is None:
+        return None
+    # Eight KiB also covers each complete maximum-width ArtifactRef and root
+    # tuple; no alias discount depends on the live forest retaining its refs.
+    roots = partitions * (bounds.max_depth + 1)
+    return (4096 + _CAPTURE_BASE_BYTES + _CAPTURE_FOREST_BYTES * partitions
+            + 8192 * roots + 2 * metadata.decoded_resident_bytes)
+
+
 def capture_record_blocks(blocks, *, bounds, capture_limit=None):
     """Freeze sealed roots and one bounded complete scratch prefix without I/O."""
     if not isinstance(blocks, RecordBlocks) or blocks.bounds != bounds:

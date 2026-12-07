@@ -20,8 +20,16 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     if (not stages
             or set(unit_limits) != {node.occurrence_id for node in graph.nodes}):
         return None
+    from ..worker.checkpoint_budget import checkpoint_closed_payload_bound
+    payloads = {value.get('row_payload_bytes') for value in unit_limits.values()}
+    if len(payloads) != 1:
+        return None
+    payload = next(iter(payloads))
+    if payload is not None and payload != (checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds) or 0):
+        return None
     row = checkpoint_row_format_bound(graph, exchanges=exchanges,
-        sources=sources, splits=splits, policy=policy, bounds=bounds)
+        sources=sources, splits=splits, policy=policy,
+        bounds=replace(bounds, max_row_bytes=payload) if payload else bounds)
     if row is None:
         return None
     frame = row[0]
