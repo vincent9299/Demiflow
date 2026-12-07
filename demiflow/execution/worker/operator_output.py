@@ -383,14 +383,18 @@ class FrozenOperatorOutputs:
                             else:
                                 ranges.append([position, position + 1])
                     physical_row += 1
-                reference = self.writer.seal(unit_id=self.unit_id, output_port=port)
-                # The writer publishes the validated segment as canonical
-                # JSON. Its content digest is exactly the segment identity.
-                segment_id = reference.digest
+                from ..contracts.operator_checkpoint import INLINE_DESCRIPTOR_SCHEMA, operator_segment_id
+                inline = self.writer.seal_inline(unit_id=self.unit_id, output_port=port)
+                if inline is None:
+                    reference = self.writer.seal(unit_id=self.unit_id, output_port=port)
+                    segment_id, material, fields = reference.digest, asdict(reference), {}
+                else:
+                    segment_id, material = operator_segment_id(inline, bounds=self.bounds), inline['records_ref']
+                    fields = dict(schema=INLINE_DESCRIPTOR_SCHEMA, position_range=inline['position_range'])
                 for stream_id, (selection, coverage) in selections.items():
                     output.append(dict(stream=self.streams[stream_id], coverage=coverage, segments=[dict(
-                        segment_id=segment_id, material=asdict(reference), selection=selection, coverage=coverage,
-                        route_start=coverage[0][0])]))
+                        segment_id=segment_id, material=material, selection=selection, coverage=coverage,
+                        route_start=coverage[0][0], **fields)]))
             except BaseException as error:
                 primary = error
                 raise

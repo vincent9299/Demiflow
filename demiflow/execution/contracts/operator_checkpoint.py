@@ -27,6 +27,14 @@ SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v1'
 DIRECT_SEGMENT_MEDIA = 'application/vnd.demiflow.operator_output_segment.v2'
 DIRECT_SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v2'
 SEGMENT_MEDIA_TYPES = (SEGMENT_MEDIA, DIRECT_SEGMENT_MEDIA)
+INLINE_SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v3'
+INLINE_DESCRIPTOR_SCHEMA = 'demiflow.operator_output_descriptor.v2'
+
+
+def _record_media():
+    from .record_codec import RECORD_FRAMES_MEDIA_TYPE
+    return ('application/x-demiflow-records-v3', 'application/x-demiflow-material-records.v1',
+            RECORD_FRAMES_MEDIA_TYPE, 'application/x-demiflow-terminal-segments.v1')
 
 
 def _fail(message, code='INVALID_CONTRACT'):
@@ -249,7 +257,8 @@ def _input(value, budget, unit):
 
 def _segment(value, budget):
     dense = ('route_start',) if 'route_start' in value else ()
-    _fields(value, ('segment_id', 'coverage', 'selection', 'material', *dense))
+    inline = ('schema', 'position_range') if 'schema' in value else ()
+    _fields(value, ('segment_id', 'coverage', 'selection', 'material', *dense, *inline))
     _digest(value['segment_id'])
     coverage = _ranges(value['coverage'], budget)
     selection = _ranges(value['selection'], budget)
@@ -262,7 +271,13 @@ def _segment(value, budget):
         if coverage != [[start, start + count]] or start + count >= 2**63:
             _fail('dense route must retain its exact consecutive selected rows')
     value['material'] = _ref(value['material'])
-    if value['material']['media_type'] not in SEGMENT_MEDIA_TYPES:
+    if inline:
+        if value['schema'] != INLINE_DESCRIPTOR_SCHEMA or not dense:
+            _fail('unsupported inline output descriptor', 'INCOMPATIBLE_HISTORY')
+        start, end = _position_range(value['position_range'], budget.bounds)
+        if any(high > end - start for _, high in selection):
+            _fail('output selection exceeds its original inline position count')
+    if value['material']['media_type'] not in (_record_media() if inline else SEGMENT_MEDIA_TYPES):
         _fail('output requires an original typed segment')
     return value
 
@@ -473,28 +488,68 @@ def _operator_segment(value, *, bounds):
     """Detach and validate one private segment tree before its final use."""
     budget = _Budget(bounds)
     value = budget.copy(value)
-    _fields(value, ('schema', 'producer_unit_id', 'output_port', 'positions', 'records_ref'))
-    if value['schema'] not in (SEGMENT_SCHEMA, DIRECT_SEGMENT_SCHEMA):
+    if type(value) is not dict:
+        _fail('output segment requires a closed mapping')
+    inline = value.get('schema') == INLINE_SEGMENT_SCHEMA
+    _fields(value, ('schema', 'producer_unit_id', 'output_port',
+                    'position_range' if inline else 'positions', 'records_ref'))
+    if value['schema'] not in (SEGMENT_SCHEMA, DIRECT_SEGMENT_SCHEMA, INLINE_SEGMENT_SCHEMA):
         _fail('unsupported output segment version', 'INCOMPATIBLE_HISTORY')
     _digest(value['producer_unit_id']); _id(value['output_port'])
-    previous = -1
-    for position in budget.items(value['positions']):
-        _uint(position)
-        if position <= previous or position >= 2**63 - 1:
-            _fail('segment positions must retain original increasing ordinals')
-        previous = position
-    if not value['positions']:
-        _fail('output segment cannot be empty')
+    if inline:
+        _position_range(value['position_range'], bounds)
+    else:
+        previous = -1
+        for position in budget.items(value['positions']):
+            _uint(position)
+            if position <= previous or position >= 2**63 - 1:
+                _fail('segment positions must retain original increasing ordinals')
+            previous = position
+        if not value['positions']:
+            _fail('output segment cannot be empty')
     value['records_ref'] = _ref(value['records_ref'])
     # Records, their nested payloads and sidecars are validated by 14's
     # original typed traversal; arbitrary JSON is not a RecordBlocks body.
     from .record_codec import RECORD_FRAMES_MEDIA_TYPE
-    allowed = (('application/x-demiflow-records-v3', 'application/x-demiflow-material-records.v1',
+    allowed = (_record_media() if inline else ('application/x-demiflow-records-v3', 'application/x-demiflow-material-records.v1',
                 RECORD_FRAMES_MEDIA_TYPE) if value['schema'] == DIRECT_SEGMENT_SCHEMA else
                ('application/x-demiflow-terminal-segments.v1',))
     if value['records_ref']['media_type'] not in allowed:
         _fail('segment requires its original RecordBlocks index')
     return value
+
+
+def _position_range(value, bounds):
+    if type(value) is not list or len(value) != 2:
+        _fail('inline output positions require one exact interval')
+    start, end = value
+    _uint(start); _uint(end)
+    if not 0 <= start < end <= 2**63 - 1:
+        _fail('inline output positions require a nonempty int63 interval')
+    if end - start > bounds.max_pending_events:
+        _fail('inline output positions exceed their original bounded window', 'BUDGET_EXCEEDED')
+    return start, end
+
+
+def operator_segment_positions(value):
+    """Read validated original ordinals without expanding a dense interval."""
+    return range(*value['position_range']) if value['schema'] == INLINE_SEGMENT_SCHEMA else value['positions']
+
+
+def inline_operator_segment(descriptor, stream, *, bounds):
+    """Authenticate an in-head position interval against its original data.
+
+    The segment identity binds producer, port, exact positions and body ref.
+    This is metadata validation only; callers still verify the actual Record
+    count and typed material before confirming or replaying original output.
+    """
+    if descriptor.get('schema') != INLINE_DESCRIPTOR_SCHEMA:
+        return None
+    _stream(dict(stream))
+    value = dict(schema=INLINE_SEGMENT_SCHEMA, producer_unit_id=stream['producer_unit_id'],
+        output_port=stream['output_port'], position_range=descriptor['position_range'],
+        records_ref=descriptor['material'])
+    return validate_operator_segment_selection(value, descriptor, bounds=bounds)
 
 
 def decode_operator_segment(value, *, bounds):
@@ -536,7 +591,12 @@ def validate_operator_segment_selection(segment, descriptor, *, bounds):
     segment = _operator_segment(segment, bounds=bounds)
     budget = _Budget(bounds)
     descriptor = _segment(budget.copy(descriptor), budget)
-    positions = segment['positions']
+    positions = operator_segment_positions(segment)
+    inline = descriptor.get('schema') == INLINE_DESCRIPTOR_SCHEMA
+    if inline != (segment['schema'] == INLINE_SEGMENT_SCHEMA) or inline and (
+            segment['position_range'] != descriptor['position_range']
+            or segment['records_ref'] != descriptor['material']):
+        _fail('inline segment differs from its original descriptor', 'CORRUPT_ARTIFACT')
     # This exact private tree has already passed the complete segment grammar.
     # Hash it before freezing; another detach/freeze/thaw adds no validation.
     if identity(segment) != descriptor['segment_id']:

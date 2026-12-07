@@ -8,12 +8,11 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.dataflow import ArtifactRef, TransferBlock
-from demiflow.execution.contracts.operator_checkpoint import decode_operator_segment, operator_unit_id
+from demiflow.execution.contracts.operator_checkpoint import inline_operator_segment, operator_unit_id, SEGMENT_MEDIA_TYPES
 from demiflow.execution.contracts.record_codec import RECORD_FRAMES_MEDIA_TYPE, encode_frame
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.exchange.operator_replay import OperatorReplay
 from demiflow.execution.storage.segments import segment_refs, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA
-from demiflow.execution.storage.streams import read_document
 from test_checkpoint_plan_storage import prepared
 from test_operator_checkpoint_output import buffer, stream
 from test_operator_checkpoint_execution import operator_store_capability
@@ -74,8 +73,9 @@ def test_borrowed_frames_replay_original_rows_and_fanout_without_payload_rewrite
                 actual = list(OperatorReplay(output['segments'][0], stream=output['stream'], represented=[[0, 1]],
                     store=store, bounds=bounds))
                 assert actual == list(zip(records[1:], range(1, 6)))
-            segment = decode_operator_segment(read_document(ArtifactRef(**outputs[0]['segments'][0]['material']),
-                store, bounds), bounds=bounds)
+            segment = inline_operator_segment(outputs[0]['segments'][0], outputs[0]['stream'], bounds=bounds)
+            assert segment is not None
+            assert not any(media in SEGMENT_MEDIA_TYPES for media in writes)
             leaves = list(segment_refs(store, ArtifactRef(**segment['records_ref']), bounds))
             assert all(ref in leaves for ref in borrowed)
             assert sum(media in (RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, RECORD_FRAMES_MEDIA_TYPE)

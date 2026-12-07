@@ -201,20 +201,25 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                 if operator_ranges_contain(retired.get(operator_stream_id(output['stream']), ()),
                                            descriptor['coverage'], bounds=bounds):
                     continue
-            reference = ArtifactRef(**descriptor['material'])
-            segment = _read_value(reference, store=store, bounds=bounds,
-                decoder=validate_operator_segment_selection, descriptor=descriptor, workspace=workspace)
-            if unit_spec is not None and len(segment['positions']) > unit_spec['limits']['output_rows']:
+            from ..contracts.operator_checkpoint import inline_operator_segment, operator_segment_positions
+            segment = inline_operator_segment(descriptor, output['stream'], bounds=bounds)
+            if segment is None:
+                reference = ArtifactRef(**descriptor['material'])
+                segment = _read_value(reference, store=store, bounds=bounds,
+                    decoder=validate_operator_segment_selection, descriptor=descriptor, workspace=workspace)
+                if operator_segment_media(segment) != reference.media_type:
+                    raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment type differs from its original format')
+            positions = operator_segment_positions(segment)
+            if unit_spec is not None and len(positions) > unit_spec['limits']['output_rows']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its sealed original row window')
-            if (operator_segment_media(segment) != reference.media_type
-                    or segment['producer_unit_id'] != output['stream']['producer_unit_id']
+            if (segment['producer_unit_id'] != output['stream']['producer_unit_id']
                     or segment['output_port'] != output['stream']['output_port']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
             from demiflow.execution.storage.operator_records import OperatorRecords
             with _hold(workspace, segment):
                 records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds, verify=False,
                     frame_call=None if workspace is None else workspace.frame_call,
-                    expected_rows=len(segment['positions']))
+                    expected_rows=len(positions))
                 count = 0
                 try:
                     for record in records:
@@ -222,7 +227,7 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                         del record
                 finally:
                     records.close()
-            if count != len(segment['positions']):
+            if count != len(positions):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
 
 

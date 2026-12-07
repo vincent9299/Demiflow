@@ -124,6 +124,17 @@ def test_partial_business_batch_restores_exact_members_before_final_tail(
     def pipeline():
         return data.range(11).map_batches(batch, batch_size=3, batch_format='rows')
     original, saved = dataflow.DataflowExecution._pump_once, []
+    from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+    ready = OperatorUnitBinding.ready_for_input
+    def hold_partial(unit, **kwargs):
+        # Keep a real two-row business batch until its original asynchronous
+        # save confirms. Fast persistence must not make fault injection depend
+        # on whether eleven tiny rows happen to finish before the flush delay.
+        if (unit.kernel is not None and unit.kernel._spec.kind == 'MapBatchesOp'
+                and len(unit.kernel.pending_input_tokens()) == 2 and not saved):
+            return False
+        return ready(unit, **kwargs)
+    monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', hold_partial)
     def interrupt(execution, **kwargs):
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
@@ -144,6 +155,7 @@ def test_partial_business_batch_restores_exact_members_before_final_tail(
             reference = run.ref
             pipeline().take_all(max_rows=20, max_bytes=1048576)
     assert len(saved) == 1
+    monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', ready)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     with RunContext.resume(reference, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
         assert pipeline().take_all(max_rows=20, max_bytes=1048576) == [

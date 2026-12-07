@@ -170,22 +170,18 @@ class OperatorRecordWriter:
             raise
         self.positions.append(ordinal)
 
-    def seal(self, *, unit_id, output_port):
-        """Persist one typed segment; this reference grants no confirmation."""
+    def _seal_records(self, *, unit_id, output_port):
         if self.closed or self.failed or not self.positions:
             raise DataflowError('FENCED', 'Output segment requires an open nonempty original writer')
-        if self.result is not None:
-            if (unit_id, output_port) != self.result[:2]:
-                raise DataflowError('FENCED', 'Sealed output segment cannot change its original producer')
-            return self.result[2]
         from dataclasses import asdict
         from ..contracts.operator_checkpoint import (SEGMENT_SCHEMA, DIRECT_SEGMENT_SCHEMA,
-            operator_segment_media, decode_operator_segment)
-        from ..contracts.recovery_contract import document
+            decode_operator_segment)
         from ..contracts.local_boundary import _digest, _id
         _digest(unit_id); _id(output_port)
         if self.producer is not None and self.producer != (unit_id, output_port):
             raise DataflowError('FENCED', 'Output segment cannot change its original producer during save')
+        if self.segment is not None:
+            return self.segment
         self.producer = unit_id, output_port
         keys = self.blocks.prepare_blocks()
         if len(keys) != 1:
@@ -198,8 +194,35 @@ class OperatorRecordWriter:
                     positions=self.positions, records_ref=asdict(reference))
         self._call(admit_workspace, 3 * metadata_bytes(body), self.bounds)
         self.segment = decode_operator_segment(body, bounds=self.bounds)
-        raw = document(body, self.bounds.max_control_bytes)
-        reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=operator_segment_media(self.segment))
+        return self.segment
+
+    def seal_inline(self, *, unit_id, output_port):
+        """Seal original data once; return its bounded contiguous-position fact.
+
+        The caller embeds this metadata in its existing checkpoint descriptor.
+        Sparse producer positions keep the historical separate segment format.
+        No new file, writer, ownership or confirmation is created for metadata.
+        """
+        from ..contracts.operator_checkpoint import INLINE_SEGMENT_SCHEMA, decode_operator_segment
+        segment = self._seal_records(unit_id=unit_id, output_port=output_port)
+        positions = segment['positions']
+        start = positions[0]
+        if any(position != start + index for index, position in enumerate(positions)):
+            return None
+        return decode_operator_segment(dict(schema=INLINE_SEGMENT_SCHEMA, producer_unit_id=unit_id,
+            output_port=output_port, position_range=[start, start + len(positions)],
+            records_ref=segment['records_ref']), bounds=self.bounds)
+
+    def seal(self, *, unit_id, output_port):
+        """Persist one typed segment; this reference grants no confirmation."""
+        from ..contracts.operator_checkpoint import operator_segment_media
+        from ..contracts.recovery_contract import document
+        from ..contracts.dataflow import thaw_json
+        segment = self._seal_records(unit_id=unit_id, output_port=output_port)
+        if self.result is not None:
+            return self.result[2]
+        raw = document(thaw_json(segment), self.bounds.max_control_bytes)
+        reference = self.store.put(iter((raw,)), max_bytes=len(raw), media_type=operator_segment_media(segment))
         self.result = unit_id, output_port, reference
         return reference
 
