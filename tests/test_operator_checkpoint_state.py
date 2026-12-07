@@ -8,13 +8,15 @@ from demiflow.execution.pipeline.execution_config import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
-from operator_checkpoint_state_fixture import RunningTotal, WideTotal, HookTotal, TypedHookTotal
+from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTotal, TypedHookTotal,
+                                               ConcurrentHookTotal, total_function)
 
 
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
     ('thread', False, RunningTotal), ('process', True, RunningTotal),
     ('thread', False, WideTotal),
     ('process', False, HookTotal), ('thread', False, TypedHookTotal),
+    ('thread', False, ConcurrentHookTotal), ('process', False, total_function),
 ])
 def test_plain_state_and_consumed_prefix_restore_together(
         tmp_path, monkeypatch, operator_store_capability, mode, phases, actor):
@@ -45,7 +47,9 @@ def test_plain_state_and_consumed_prefix_restore_together(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     def pipeline():
-        return data.range(11).map(actor, concurrency=1, node_concurrency=1)
+        return data.range(11).map(actor() if actor is total_function else actor,
+            concurrency=10 if actor is ConcurrentHookTotal else 1,
+            node_concurrency=10 if actor is ConcurrentHookTotal else 1)
     with pytest.raises(RuntimeError, match='interrupt after independent semantic state'):
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
@@ -63,8 +67,18 @@ def test_plain_state_and_consumed_prefix_restore_together(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=config) as resumed:
-        assert pipeline().take_all(max_rows=20, max_bytes=1048576) == [
-            dict(id=i, total=i*(i+1)//2, count=i+1) for i in range(11)]
+        rows = pipeline().take_all(max_rows=20, max_bytes=1048576)
+        if actor is ConcurrentHookTotal:
+            assert sorted(row['id'] for row in rows) == list(range(11))
+            assert 1 < max(row['peak'] for row in rows) <= 10
+            ordered = sorted(rows, key=lambda row: row['count'])
+            assert [row['count'] for row in ordered] == list(range(1, 12))
+            total = 0
+            for row in ordered:
+                total += row['id']
+                assert row['total'] == total
+        else:
+            assert rows == [dict(id=i, total=i*(i+1)//2, count=i+1) for i in range(11)]
         with resumed.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
 

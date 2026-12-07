@@ -59,3 +59,32 @@ class CountingPredicate:
         self.count = value['count']
         with open(self.path, 'a') as stream:
             stream.write(json.dumps(value) + '\n')
+
+
+class ConcurrentHookTotal(HookTotal):
+    def __init__(self):
+        super().__init__()
+        self.active = self.peak = 0
+
+    async def __call__(self, row):
+        import asyncio
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        # Concurrency is a maximum; the finite input window can admit fewer.
+        await asyncio.sleep(.02 * (3 - row['id'] % 3))
+        result = dict(super().__call__(row), peak=self.peak)
+        self.active -= 1
+        return result
+
+    def snapshot_state(self):
+        assert self.active == 0
+        return super().snapshot_state()
+
+
+def total_function():
+    state = {'total': 0, 'seen': []}
+    def apply(row):
+        state['total'] += row['id']
+        state['seen'].append(row['id'])
+        return dict(id=row['id'], total=state['total'], count=len(state['seen']))
+    return apply

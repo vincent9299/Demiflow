@@ -22,7 +22,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     """
     from ..contracts.dataflow import shared_binding
     from ..contracts.relational_region import interpret_region
-    from ..kernels.operator_image_budget import operator_image_memory
+    from ..kernels.operator_image_budget import operator_image_memory, measured_operator_state
     from ..sources.chunk_metadata import (
         source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound,
     )
@@ -155,6 +155,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # segment. Reserve that original concurrency before execution;
             # fresh inputs stop once any completed output awaits capture.
             windows = max(windows, invocation['concurrent_calls'] * invocation['output_rows'] + 1)
+        elif measured_operator_state(node.kernel):
+            # Mutable row owners drain all already admitted calls before
+            # capture. Their sealed cardinality is at most one per call.
+            windows = max(windows, node.kernel.configuration.get('concurrency', 1) + 1)
         segments = windows * outgoing
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         finite_outputs = sum(exchange.mode == 'finite_sealed' and exchange.edge_id in

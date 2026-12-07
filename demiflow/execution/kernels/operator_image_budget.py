@@ -30,9 +30,11 @@ def measured_operator_state(spec):
         and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
         and facts.get('batch_membership') == 'row'
+        and facts.get('output_cardinality') in ('one', 'at_most_one')
         and facts.get('lifecycle', {}).get('resolution') == 'static'
         and config.get('callable_scope') == 'stage'
-        and config.get('concurrency') in (None, 1)
+        and type(config.get('concurrency', 1)) is int
+        and 0 < config.get('concurrency', 1) <= 65536
         and not config.get('task_batch_rows')
         and not config.get('shared_binding')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
@@ -166,9 +168,10 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
     if measured_operator_state(spec):
         workspace = semantic_image_workspace(bounds=bounds)
-        if workspace > bounds.max_resident_bytes:
+        pending = spec.configuration.get('concurrency', 1) + 1
+        if workspace > bounds.max_resident_bytes or pending > bounds.max_pending_events:
             return None
-        return OperatorImageMemory(bounds.max_state_bytes, workspace, 2)
+        return OperatorImageMemory(bounds.max_state_bytes, workspace, pending)
     facts = spec.configuration.get('execution_contract', {})
     if (spec.state != 'none' or facts.get('state_ownership') not in ('none', None)
             or spec.configuration.get('callable_scope') == 'worker'):
