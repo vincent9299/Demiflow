@@ -378,6 +378,7 @@ def test_original_pump_waits_through_public_reply_and_endpoint_owners(tmp_path, 
             driver._closed, driver._started = False, True
             driver._terminal = driver._storage_pause_round = None
             driver._control_residency = None
+            driver._operator_checkpoint = None
             driver._chunk_domains = {}
             driver._deliver_request_share_notices = driver._deliver_execution_share_notices = lambda n: None
             driver._confirmed_readonly = False
@@ -386,6 +387,7 @@ def test_original_pump_waits_through_public_reply_and_endpoint_owners(tmp_path, 
             driver._cut = driver._capture_round = driver._restore_image = None
             driver._awaiting_capture_image = driver._awaiting_release_image = None
             driver._check_stop = driver._renew_workers = driver._advance_cut = lambda: None
+            driver._retire_confirmed_whole_completions = lambda: None
             driver._retry_source_windows = driver._dispatch_pending_whole = lambda: None
             driver._checkpoint_progress = lambda: 0
             from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator

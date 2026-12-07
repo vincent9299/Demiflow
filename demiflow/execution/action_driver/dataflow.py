@@ -2495,7 +2495,8 @@ class DataflowExecution:
             # Capture savers and the same-process publisher need CPU for their
             # bounded material proofs. Real mailbox arrivals wake this wait;
             # do not repeatedly walk unchanged metadata while they perform IO.
-            quantum = .05 if self._cut is not None or self._publication_future is not None else .002
+            quantum = (.05 if self._operator_checkpoint is not None or self._cut is not None
+                       or self._publication_future is not None else .002)
             pause = max(0, min(quantum, deadline - time.monotonic()))
             next_share_wakeup = getattr(self._services.journal_service, 'next_request_share_wakeup', None)
             wake = next_share_wakeup() if next_share_wakeup is not None else None
