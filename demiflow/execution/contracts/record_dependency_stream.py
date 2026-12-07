@@ -11,6 +11,8 @@ import re
 from .dataflow_errors import DataflowError
 
 _SPECIAL = re.compile(rb'["\\\x00-\x1f]')
+_STRING_END = re.compile(rb'[^"\\\x00-\x1f]*(?:\\.[^"\\\x00-\x1f]*)*"')
+_DIGITS = re.compile(rb'[0-9]+')
 _SIMPLE = {34:b'"', 92:b'\\', 47:b'/', 98:b'\b', 102:b'\f', 110:b'\n', 114:b'\r', 116:b'\t'}
 _HEX = frozenset(b'0123456789abcdefABCDEF')
 
@@ -105,39 +107,38 @@ def _small_string(reader):
     limit = min(1024, room // 12, len(reader.chunk) - reader.offset)
     if limit <= 0:
         return None
-    start, position = reader.offset, reader.offset
+    start = reader.offset
     end = start + limit
-    escaped = False
-    while position < end:
-        match = _SPECIAL.search(reader.chunk, position, end)
+    match = _SPECIAL.search(reader.chunk, start, end)
+    if match is None:
+        return None
+    byte = reader.chunk[match.start()]
+    if byte not in (34, 92):
+        _bad('invalid control character in record JSON string')
+    escaped = byte == 92
+    if escaped:
+        # Locate the bounded closing quote in C. The original JSON string
+        # scanner below still validates every escape and Unicode sequence.
+        match = _STRING_END.match(reader.chunk, start, end)
         if match is None:
             return None
-        position = match.start()
-        byte = reader.chunk[position]
-        if byte == 34:
-            raw = reader.take(position - start + 1)
-            try:
-                if not escaped:
-                    # The scan excluded escapes and control bytes. Preserve
-                    # these original UTF-8 bytes after validating them; no
-                    # decoded/encoded JSON string copies are needed.
-                    result = raw[:-1]
-                    if not result.isascii():
-                        result.decode('utf-8')
-                    return result
-                text = '"' + raw.decode('utf-8')
-                value, consumed = json.decoder.scanstring(text, 1, True)
-                if consumed != len(text):
-                    _bad('invalid record JSON string boundary')
-                result = value.encode('utf-8')
-            except (ValueError, UnicodeError) as exc:
-                raise DataflowError('CORRUPT_ARTIFACT', 'invalid record JSON string') from exc
+        stop = match.end()
+    else:
+        stop = match.start() + 1
+    raw = reader.take(stop - start)
+    try:
+        if not escaped:
+            result = raw[:-1]
+            if not result.isascii():
+                result.decode('utf-8')
             return result
-        if byte != 92:
-            _bad('invalid control character in record JSON string')
-        escaped = True
-        position += 2  # The original JSON scanner validates the whole escape.
-    return None
+        text = '"' + raw.decode('utf-8')
+        value, consumed = json.decoder.scanstring(text, 1, True)
+        if consumed != len(text):
+            _bad('invalid record JSON string boundary')
+        return value.encode('utf-8')
+    except (ValueError, UnicodeError) as exc:
+        raise DataflowError('CORRUPT_ARTIFACT', 'invalid record JSON string') from exc
 
 
 def _string(reader):
@@ -206,6 +207,28 @@ def _key(reader, maximum):
     return value.decode('utf-8')
 
 
+def _literal(reader, literal):
+    # Contiguous tokens use one bounded read; split tokens retain the same
+    # incremental grammar and EOF checks without joining source chunks.
+    if len(reader.chunk) - reader.offset >= len(literal):
+        if not reader.chunk.startswith(literal, reader.offset):
+            _bad('invalid record dependency JSON punctuation')
+        reader.take(len(literal))
+    else:
+        for expected in literal:
+            reader.require(expected)
+
+
+def _digits(reader):
+    while reader.peek() is not None:
+        match = _DIGITS.match(reader.chunk, reader.offset)
+        if match is None:
+            return
+        reader.take(match.end() - reader.offset)
+        if reader.offset < len(reader.chunk):
+            return
+
+
 def _skip(reader, depth=0):
     """Validate one record JSON value, returning only whether it was null."""
     reader.whitespace()
@@ -241,37 +264,32 @@ def _skip(reader, depth=0):
     # by its original closed decoder after this streaming grammar pass.
     for literal in (b'null', b'true', b'false', b'NaN', b'Infinity'):
         if byte == literal[0]:
-            for expected in literal:
-                reader.require(expected)
+            _literal(reader, literal)
             return literal == b'null'
     if byte == 45:
         reader.take()
         byte = reader.peek()
         if byte == 73:
-            for expected in b'Infinity':
-                reader.require(expected)
+            _literal(reader, b'Infinity')
             return False
     if byte == 48:
         reader.take()
     elif byte is not None and 49 <= byte <= 57:
-        while reader.peek() is not None and 48 <= reader.peek() <= 57:
-            reader.take()
+        _digits(reader)
     else:
         _bad('invalid record dependency JSON value')
     if reader.peek() == 46:
         reader.take()
         if reader.peek() is None or not 48 <= reader.peek() <= 57:
             _bad('invalid record JSON number')
-        while reader.peek() is not None and 48 <= reader.peek() <= 57:
-            reader.take()
+        _digits(reader)
     if reader.peek() in (69, 101):
         reader.take()
         if reader.peek() in (43, 45):
             reader.take()
         if reader.peek() is None or not 48 <= reader.peek() <= 57:
             _bad('invalid record JSON exponent')
-        while reader.peek() is not None and 48 <= reader.peek() <= 57:
-            reader.take()
+        _digits(reader)
     return False
 
 

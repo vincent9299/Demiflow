@@ -300,3 +300,29 @@ def test_small_inner_payload_string_still_rejects_invalid_original_json(tmp_path
             list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0, len(raw), split)),
                 bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
         assert failure.value.code == 'CORRUPT_ARTIFACT'
+
+
+@pytest.mark.parametrize('token,valid', [
+    ('123456789012345678901234567890', True), ('-123.456789e-123', True),
+    ('0', True), ('-0.0E+12', True), ('true', True), ('false', True),
+    ('NaN', True), ('Infinity', True), ('-Infinity', True),
+    ('01', False), ('1.', False), ('1e+', False), ('--1', False),
+    ('truth', False), ('fals', False), ('NaNa', False), ('-Infinit', False),
+])
+def test_dependency_scalar_grammar_keeps_split_tokens_and_exact_original_bytes(token, valid):
+    from test_runtime_v3_c import bounds as make_bounds
+    bounds = make_bounds(max_row_bytes=4096, max_control_bytes=4096, max_resident_bytes=1 << 20)
+    frame = json.loads(codec.encode_frame(row_record({'value': 1234567}, bounds), bounds))
+    assert '1234567' in frame['document']
+    frame['document'] = frame['document'].replace('1234567', token)
+    raw = json.dumps(frame).encode() + b'\n'
+    for split in (1, 3, 17, 4096):
+        def read():
+            return list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0, len(raw), split)),
+                bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
+        if valid:
+            assert read() == [((), (), None, False)]
+        else:
+            with pytest.raises(DataflowError) as error:
+                read()
+            assert error.value.code == 'CORRUPT_ARTIFACT'
