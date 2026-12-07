@@ -43,8 +43,8 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
     """Measure canonical JSON, optionally detaching the same admitted tree.
 
     Frozen input is restricted to builtin containers and builtin dict proxies.
-    The local-boundary caller first measures without copying, then detaches
-    with the same checks to protect against changes between those two passes.
+    Detachment checks each container before allocating its empty copy and
+    shares immutable scalar leaves. No serialized business payload is built.
     """
     if type(maximum) is not int or maximum <= 0:
         raise RecoveryContractError("Execution metadata requires a positive byte budget")

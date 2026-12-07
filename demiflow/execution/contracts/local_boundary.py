@@ -86,7 +86,7 @@ class _Budget:
         self.entries = 0
 
     def copy(self, value):
-        """Bound the original graph before copying or parsing its containers."""
+        """Admit original bytes or each container before detaching its tree."""
         from .dataflow_codec import _scan_depth, _no_duplicate_keys, _reject_constant
         parsed = type(value) is bytes
         if parsed:
@@ -98,20 +98,19 @@ class _Budget:
                                    parse_constant=_reject_constant)
             except (ValueError, UnicodeError, RecursionError) as error:
                 _fail('invalid JSON: ' + str(error))
-        # Admit the entire original graph before allocating its copied tree.
-        # Exact encoded size preserves the original local-document ceiling;
-        # the wire DTO's separate conservative estimate is not this format.
         options = dict(frozen=True, max_depth=min(self.bounds.max_depth, 32), durable=self.durable)
         try:
-            _document_size(value, self.limit, **options)
             if parsed:
                 # json.loads already created a private builtin tree from the
                 # admitted immutable bytes. No caller can mutate that tree;
                 # detaching it again adds neither isolation nor validation.
+                _document_size(value, self.limit, **options)
                 return value
-            # Recheck exact bytes and shape while making the private copy.
-            # Scalar/container allocation follows its admission; caller growth
-            # after the first pass cannot enlarge this tree without a check.
+            # The same walk checks depth, nodes, collection length and bytes
+            # before allocating each empty builtin container; scalar leaves
+            # are immutable and shared. The original workspace already holds
+            # this bounded copy. A preceding complete walk adds no admission
+            # or isolation, and caller growth still meets the same checks.
             return _document_size(value, self.limit, detach=True, **options)
         except (RecoveryContractError, ValueError) as error:
             code = 'BUDGET_EXCEEDED' if 'budget' in str(error) else 'INVALID_CONTRACT'
