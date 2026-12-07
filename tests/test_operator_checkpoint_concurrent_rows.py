@@ -12,7 +12,8 @@ from test_operator_checkpoint_execution import operator_store_capability
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
-def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, operator_store_capability, mode):
+@pytest.mark.parametrize('batch_size', [1, 3])
+def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, operator_store_capability, mode, batch_size):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     audit = str(tmp_path / 'original-calls.jsonl')
@@ -20,14 +21,17 @@ def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, 
         import asyncio
         import time
         import uuid
+        members = [row['id']] if batch_size == 1 else [r['id'] for r in row]
         started = time.monotonic()
-        await asyncio.sleep(.04 * (3 - row['id'] % 3))
-        result = dict(id=row['id'], answer=uuid.uuid4().hex, started=started, finished=time.monotonic())
+        await asyncio.sleep(.04 * (3 - members[0] % 3))
+        result = dict(id=members[0], members=members, answer=uuid.uuid4().hex, started=started, finished=time.monotonic())
         with open(audit, 'a') as stream:
             stream.write(json.dumps(result) + '\n')
-        return result
+        return result if batch_size == 1 else [result]
     def pipeline():
-        return data.range(18).map(paid, concurrency=3, node_concurrency=3)
+        source = data.range(18)
+        return (source.map(paid, concurrency=3, node_concurrency=3) if batch_size == 1 else
+                source.map_batches(paid, batch_size=batch_size, batch_format='rows', concurrency=3, node_concurrency=3))
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent row recovery requested a global cut or recompile')
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -66,11 +70,12 @@ def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, 
     with RunContext.resume(reference, execution=execution):
         rows = pipeline().take_all(max_rows=20, max_bytes=1 << 20)
     after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
-    assert sorted(row['id'] for row in rows) == list(range(18))
+    assert sorted(row['members'] for row in rows) == [list(range(i, i+batch_size)) for i in range(0, 18, batch_size)]
     assert any(a['started'] < b['started'] < a['finished'] for a in after for b in after)
-    assert selected[0]['inputs'][0]['pending'] == []
+    if batch_size == 1:
+        assert selected[0]['inputs'][0]['pending'] == []
     for start, end in selected[0]['inputs'][0]['completed']:
         for index in range(start, end):
-            expected, = [row for row in before if row['id'] == index]
-            assert [row for row in after if row['id'] == index] == [expected]
-            assert [row for row in rows if row['id'] == index] == [expected]
+            expected, = [row for row in before if index in row['members']]
+            assert [row for row in after if index in row['members']] == [expected]
+            assert [row for row in rows if index in row['members']] == [expected]

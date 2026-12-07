@@ -9,7 +9,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTotal, TypedHookTotal,
-    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal)
+    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal)
 
 
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
@@ -105,7 +105,7 @@ def test_plain_image_budget_covers_original_codec_and_detached_copy():
 
 @pytest.mark.parametrize(('mode', 'cut', 'actor'), [
     ('thread', 'pending', BatchTotal), ('process', 'completed', BatchTotal),
-    ('thread', 'completed', SilentFirstBatchTotal)])
+    ('thread', 'completed', SilentFirstBatchTotal), ('thread', 'completed', ConcurrentBatchTotal)])
 def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
         tmp_path, monkeypatch, operator_store_capability, mode, cut, actor):
     from demiflow.execution.action_driver import dataflow
@@ -128,16 +128,20 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
             raise RuntimeError('interrupt original stateful batch')
         return result
     def pipeline():
-        return data.range(11).map_batches(actor, batch_size=3, batch_format='rows',
-            concurrency=1, node_concurrency=1)
+        concurrency = 3 if actor is ConcurrentBatchTotal else 1
+        return data.range(count).map_batches(actor, batch_size=3, batch_format='rows',
+            concurrency=concurrency, node_concurrency=concurrency)
+    count = 35 if actor is ConcurrentBatchTotal else 11
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     with pytest.raises(RuntimeError, match='interrupt original stateful batch'):
         with RunContext.start(tmp_path / 'run', execution=config, limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
-                'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
-                'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192}) as run:
+                'max_row_bytes': 4096,
+                'max_batch_bytes': 49152 if actor is ConcurrentBatchTotal else 8192, 'timeout_s': 90,
+                'checkpoint_unconfirmed_rows': 12 if actor is ConcurrentBatchTotal else 2,
+                'checkpoint_unconfirmed_bytes': 49152 if actor is ConcurrentBatchTotal else 8192}) as run:
             reference = run.ref
             pipeline().take_all(max_rows=20, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
@@ -152,8 +156,19 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
         dict(members=[6, 7, 8], total=36, calls=3),
         dict(members=[9, 10], total=55, calls=4)]
     with RunContext.resume(reference, execution=config):
-        assert pipeline().take_all(max_rows=20, max_bytes=1048576) == (
-            expected[1:] if actor is SilentFirstBatchTotal else expected)
+        actual = pipeline().take_all(max_rows=20, max_bytes=1048576)
+        if actor is ConcurrentBatchTotal:
+            batches = [list(range(i, min(i+3, count))) for i in range(0, count, 3)]
+            assert sorted(row['members'] for row in actual) == batches
+            ordered = sorted(actual, key=lambda row: row['calls'])
+            assert [row['calls'] for row in ordered] == list(range(1, len(batches)+1))
+            total = 0
+            for row in ordered:
+                total += sum(row['members'])
+                assert row['total'] == total
+            assert 1 < max(row['peak'] for row in actual) <= 3
+        else:
+            assert actual == (expected[1:] if actor is SilentFirstBatchTotal else expected)
 
 
 def test_oversized_semantic_image_fails_without_retry_or_publication(

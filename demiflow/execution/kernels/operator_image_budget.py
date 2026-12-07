@@ -17,18 +17,22 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
-def drained_stateless_rows(spec):
-    """Prove an ordinary concurrent row owner's image after actual call exit.
+def drained_stateless_calls(spec):
+    """Prove an ordinary concurrent row/batch image after actual call exit.
 
     State-free callbacks still require their original call-slot permutation
     and progress counters. Active calls have no snapshot here; their exact
     inputs remain pending until the existing queue and callbacks drain.
     """
     facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
+    row = (facts.get('batch_membership') == 'row'
+        and facts.get('output_cardinality') in ('one', 'at_most_one'))
+    fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0
+        and not config.get('flush_interval'))
     return (spec.state == 'none' and spec.effect == 'pure'
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
-        and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
-        and facts.get('output_cardinality') in ('one', 'at_most_one')
+        and (row or fixed) and facts.get('instance_scope') == 'work'
         and type(config.get('concurrency')) is int and 1 < config['concurrency'] <= 65536
         and config.get('callable_scope') != 'worker'
         and not config.get('task_batch_rows') and not config.get('shared_binding')
@@ -48,12 +52,12 @@ def measured_operator_state(spec):
     row = (facts.get('batch_membership') == 'row'
            and facts.get('output_cardinality') in ('one', 'at_most_one'))
     # The existing v3 image already owns this exact partial business batch,
-    # its input tokens and the callable's state. A single active invocation
-    # uses the same bounded output-only spool as the stateless batch path;
+    # its input tokens and the callable's state. Admitted invocations use
+    # the same bounded output-only spool as the stateless batch path;
     # it cannot snapshot an active Python iterator or regroup the inputs.
     fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
         and type(config.get('batch_size')) is int and config['batch_size'] > 0
-        and config.get('concurrency', 1) == 1 and not config.get('flush_interval'))
+        and not config.get('flush_interval'))
     return (spec.state in ('auto_json', 'adapter')
         and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
@@ -222,13 +226,14 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         image = dict(schema_version=PURE_IMAGE_VERSION, output_cursor=maximum,
                      batch_ordinal=maximum, call_ordinal=maximum,
                      operator_inputs=dict(version=1, batch=[]))
-    elif drained_stateless_rows(spec):
+    elif drained_stateless_calls(spec):
         calls = spec.configuration['concurrency']
-        if calls + 1 > bounds.max_pending_events:
+        members = spec.configuration['batch_size'] if facts['batch_membership'] == 'fixed' else 0
+        if (calls + 1) * max(1, members) > bounds.max_pending_events:
             return None
         image = _fixed_batch_image_template()
         image['call_slots'] = list(range(calls))
-        image['operator_inputs'] = dict(version=1, batch=[])
+        image['operator_inputs'] = dict(version=1, batch=[token for _ in range(members)])
     elif pure_fixed_batch_image(spec) or write is not None:
         members = spec.configuration['batch_size'] if write is None else write['input_rows']
         if members > bounds.max_pending_events:
@@ -266,6 +271,6 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
     # or are retained in an authenticated final demand-stop head.
     fact = pending_image_capability(spec)
     pending_inputs = members if fact is None else fact['input_rows'] * (fact['concurrent_calls'] + 1)
-    if drained_stateless_rows(spec):
-        pending_inputs = spec.configuration['concurrency'] + 1
+    if drained_stateless_calls(spec):
+        pending_inputs = (spec.configuration['concurrency'] + 1) * max(1, members)
     return OperatorImageMemory(encoded, workspace, pending_inputs)

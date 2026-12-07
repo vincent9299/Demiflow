@@ -36,6 +36,30 @@ class SilentFirstBatchTotal(BatchTotal):
         return [] if self.calls == 1 else result
 
 
+class ConcurrentBatchTotal(BatchTotal):
+    def __init__(self):
+        super().__init__()
+        self.active = self.peak = 0
+
+    async def __call__(self, rows):
+        import asyncio
+        self.active += 1
+        self.peak = max(self.peak, self.active)
+        # Leave enough time for the original controlled source to admit the
+        # next complete batch; concurrency is still checked in the result.
+        await asyncio.sleep(.5)
+        result = [dict(row, peak=self.peak) for row in super().__call__(rows)]
+        self.active -= 1
+        return result
+
+    def snapshot_state(self):
+        assert self.active == 0
+        return dict(total=self.total, calls=self.calls)
+
+    def restore_state(self, value):
+        self.total, self.calls = value['total'], value['calls']
+
+
 class HookTotal(RunningTotal):
     def snapshot_state(self):
         return {'total': self.total, 'seen': self.seen}
