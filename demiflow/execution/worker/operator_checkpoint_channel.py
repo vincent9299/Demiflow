@@ -9,6 +9,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import decode_operator_candidate, operator_candidate_id
 from demiflow.execution.contracts.operator_checkpoint_control import (
     CONTROL_SCHEMA, decode_operator_checkpoint_control, decode_operator_checkpoint_reply,
+    validate_operator_checkpoint_control,
 )
 from demiflow.execution.contracts.recovery_contract import identity
 
@@ -93,12 +94,17 @@ class OperatorCheckpointChannel:
         payload['operation_id'] = identity(['operator-checkpoint-request-v1', payload])
         payload = decode_operator_checkpoint_control(payload, bounds=self.bounds)
         origin, unit = candidate['origin'], candidate['unit']
+        wire_payload = thaw_json(payload)
         operation = worker_rpc_id(run_id=unit['run_id'], action_id=unit['action_id'],
             attempt=origin['attempt'], fence=origin['fence'], allocation_id=origin['allocation_id'],
             boot_id=origin['boot_id'], work_id=origin['work_id'], assignment_epoch=origin['assignment_epoch'],
-            kind='operator_checkpoint', payload=thaw_json(payload))
-        event = self.make_event(payload=thaw_json(payload), operation_id=operation)
-        decode_operator_checkpoint_control(payload, bounds=self.bounds, identity=vars(event))
+            kind='operator_checkpoint', payload=wire_payload)
+        event = self.make_event(payload=wire_payload, operation_id=operation)
+        # The private immutable request already passed full Bounds and nested
+        # work admission above. Only the newly constructed event's original
+        # binding remains to be checked; decoding the same request again
+        # would allocate and then discard an identical tree.
+        validate_operator_checkpoint_control(payload, identity=vars(event))
         request.sequence, request.phase = sequence, phase
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         request.deadline = deadline if self.deadline is None else min(deadline, self.deadline)
