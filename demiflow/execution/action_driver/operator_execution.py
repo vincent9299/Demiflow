@@ -199,7 +199,10 @@ def _publish(execution, heads, capacity):
                 outputs[sink_id] = (sink, {**manifest, 'final': True})
                 retained.enter_context(memory.holding(outputs[sink_id][1]))
             position = final_position(execution._action.action_id, heads, bounds=execution._bounds)
-            return CommitCoordinator(execution._action).commit(1, outputs=outputs, position=position)
+            fact = CommitCoordinator(execution._action).commit(1, outputs=outputs, position=position)
+            satisfied = any(head['candidate']['unit']['occurrence_id'] in execution._graph.terminals
+                and head['completion']['reason'] == 'demand_satisfied' for head in heads)
+            return fact, satisfied
 
 
 def poll_publication(execution):
@@ -209,11 +212,11 @@ def poll_publication(execution):
         return
     execution._publication_thread.join()
     execution._publication_future = execution._publication_thread = None
-    fact = future.result()
-    _accept_publication(execution, fact)
+    fact, satisfied = future.result()
+    _accept_publication(execution, fact, satisfied=satisfied)
 
 
-def _accept_publication(execution, fact, *, replay=False):
+def _accept_publication(execution, fact, *, replay=False, satisfied=False):
     if fact['status'] != 'acked' or set(fact['prepared']['sinks']) != set(execution._sinks):
         raise DataflowError('FENCED', 'Independent final result lacks its original target ACK')
     from ..outputs.object_sink import row_preparation
@@ -226,7 +229,7 @@ def _accept_publication(execution, fact, *, replay=False):
         execution._terminal.restore(publication, store=execution._store)
         execution._terminal_seen = publication['manifest']['total_rows']
     rows = publication['manifest']['total_rows']
-    completion = ('terminal_satisfied' if execution._request.kind == 'take'
+    completion = ('terminal_satisfied' if satisfied or execution._request.kind == 'take'
         and execution._limit is not None and rows >= execution._limit else 'source_exhausted')
     from ..journal.dataflow_stage_facts import confirmed_write_receipts
     receipts = confirmed_write_receipts(execution._action.context.journal,
@@ -316,8 +319,8 @@ def prepare_recovery(execution):
                 # Native target reconciliation precedes any source grant.
                 # Reuse the original final membership/intent, including a
                 # prepared publication whose receipt was lost.
-                fact = _publish(execution, heads, size)
-                _accept_publication(execution, fact, replay=True)
+                fact, satisfied = _publish(execution, heads, size)
+                _accept_publication(execution, fact, replay=True, satisfied=satisfied)
                 return True
             for stage in execution._physical.stages:
                 for partition in stage.partitions:
@@ -360,6 +363,10 @@ def prepare_recovery(execution):
             # Failed pin cleanup still retains its original metadata. Keep
             # the same operation loan until close actually retires the view.
             execution._operator_restore_hold = hold
+    if getattr(execution, '_terminal_close_rows', None) is not None:
+        # The selected confirmed heads retain the old consumer decision.
+        # Resume only the remaining independent save/close work, never demand.
+        execution.satisfy_terminal()
     return False
 
 

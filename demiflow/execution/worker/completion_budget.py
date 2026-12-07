@@ -35,12 +35,14 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         policy=physical.policy, chunk_policies=physical.chunk_policies,
         independent=getattr(physical, 'operator_checkpoint', None) is not None,
         finite_extents=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
-            == 'demiflow.operator_checkpoint_spec.v6')
+            in ('demiflow.operator_checkpoint_spec.v6', 'demiflow.operator_checkpoint_spec.v7'),
+        consumer_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
+            == 'demiflow.operator_checkpoint_spec.v7')
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
                    partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None,
-                   independent=False, finite_extents=False):
+                   independent=False, finite_extents=False, consumer_close=False):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -112,14 +114,16 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     # scalar fields; a singleton map/array adds one node. Source usage has
     # an array, two objects, one grant ID and four integer leaves (8 nodes).
     mapping_wire = ref_wire + 128 + 16
-    demand_frontier = independent and any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+    demand_frontier = independent and any(node.kernel.kind in (
+        ('LimitOp', 'take', 'iter_rows', 'iter_batches') if consumer_close else ('LimitOp', 'take'))
+        for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, all_splits,
         bounds=bounds, policy=policy, finite_extents=finite_extents) if demand_frontier else None)
     if demand_frontier and frontiers is None:
         return None
     satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
-        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers)
+        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers, consumer_close=consumer_close)
     if satisfaction is None:
         return None
     limits = dict(
@@ -276,7 +280,7 @@ def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bound
 
 
 def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
-                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None):
+                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None, consumer_close=False):
     """Complete v2/v3 provenance widths from the finite original sealed graph.
 
     Every possible origin and directed consumer edge is included. Work and
@@ -289,11 +293,12 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     from ..exchange.gap_capture import checkpoint_transfer_metadata_bound
     from ..exchange.streams import exchange_stream_targets
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    limits = [node for node in graph.nodes if node.kernel.kind in ('LimitOp', 'take')]
+    terminal_kinds = ('take', 'iter_rows', 'iter_batches') if consumer_close else ('take',)
+    limits = [node for node in graph.nodes if node.kernel.kind in ('LimitOp', *terminal_kinds)]
     if not limits:
         return Limit(0, 0, 0)
     local_count = sum(node.occurrence_id in stage.occurrences for node in limits)
-    action_take = any(node.kernel.kind == 'take' for node in limits)
+    action_take = any(node.kernel.kind in terminal_kinds for node in limits)
     # Demand travels upstream only along sealed row edges. A terminal cannot
     # inherit the Limit before it, nor can an unrelated sibling branch stop
     # this work. Keep every reachable branch, including all fan-out targets.
@@ -372,7 +377,7 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     # Local limits already authorize all then-closed physical inputs in
     # their v2 facts. Only an external Limit requires an additional v3 fact.
     # Action take is global and still needs one v2 authorization on every work.
-    local_count += int(action_take and not any(nodes[occ].kernel.kind == 'take' for occ in stage.occurrences))
+    local_count += int(action_take and not any(nodes[occ].kernel.kind in terminal_kinds for occ in stage.occurrences))
     if not downstream_limits:
         return Limit(local_count, local_wire, local_nodes)
     ports = {(e.consumer, e.input_port) for e in graph.edges

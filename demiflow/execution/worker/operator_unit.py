@@ -125,7 +125,8 @@ class OperatorUnitBinding:
         if self.stopped_inputs is None:
             tokens = () if self.kernel is None else self.kernel.pending_input_tokens()
             if admission is not None:
-                tokens = (*tokens, admission.token)
+                if admission.token not in tokens:
+                    tokens = (*tokens, admission.token)
                 self.inputs.absorbed(admission)
             self.inputs.capture(tokens)  # Validate the original bounded membership.
             self.stopped_inputs = tokens

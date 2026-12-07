@@ -12,7 +12,7 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                               payload_proof=False, demand_proof=False):
+                               payload_proof=False, demand_proof=False, close_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -31,6 +31,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             or type(output_segments) is not int or not 0 < output_segments <= bounds.max_pending_events):
         raise DataflowError('INVALID_CONTRACT', 'Operator output capacity requires finite original windows')
     nodes = {node.occurrence_id: node for node in graph.nodes}
+    close_proof = close_proof and any(node.kernel.kind in ('iter_rows', 'iter_batches') for node in graph.nodes)
     if (graph.jobs or not stages
             or {occ for stage in stages for occ in stage.occurrences} != set(nodes)
             or any(interpret_region(graph, stage) is not None for stage in stages)):
@@ -111,7 +112,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
     from ..contracts.completion_bounds import control_value_format_bound
     demands = {}
-    has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+    has_demand = any(node.kernel.kind in (('LimitOp', 'take', 'iter_rows', 'iter_batches')
+        if close_proof else ('LimitOp', 'take')) for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
         bounds=bounds, policy=policy, finite_extents=demand_proof) if has_demand else None)
     if has_demand and frontiers is None:
@@ -121,7 +123,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         # carries no global-cut replay or pending kernel image; use that
         # original format proof, independently of retired cut trigger limits.
         member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
-            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers)
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers, consumer_close=close_proof)
         if member is None:
             return None
         # One flat original output-demand table can coexist with this work's
@@ -242,7 +244,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs
-            if demand_proof and has_demand:
+            if close_proof:
+                # The current synchronous input can be between its output
+                # yield and iterator exhaustion when the consumer closes.
+                # Keep that one token alongside actual kernel pending calls.
+                pending += 1
+            elif demand_proof and has_demand:
                 from ..kernels.operator_image_budget import expanding_invocation_output
                 if expanding_invocation_output(node.kernel, bounds=bounds) is not None:
                     # A synchronously stopped expansion has one actual input

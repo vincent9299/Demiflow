@@ -492,11 +492,22 @@ class DataflowExecution:
     def subscribe_terminal(self):
         return self._terminal
 
-    def satisfy_terminal(self, *, completion="terminal_satisfied"):
+    def satisfy_terminal(self, *, completion="terminal_satisfied", consumed_rows=None):
         if self._stopping or self._state == "succeeded":
             return
         if completion not in {"terminal_satisfied", "cancelled"}:
             raise DataflowError('INVALID_CONTRACT', 'Invalid terminal stop reason')
+        if (self._operator_checkpoint is not None and completion == 'terminal_satisfied'
+                and self._request.kind in ('iter_rows', 'iter_batches')):
+            restored = getattr(self, '_terminal_close_rows', None)
+            if restored is None:
+                if (self._physical.operator_checkpoint['schema'] != 'demiflow.operator_checkpoint_spec.v7'
+                        or type(consumed_rows) is not int or consumed_rows < 0
+                        or self._terminal is None or consumed_rows != self._terminal.consumed_rows()):
+                    raise DataflowError('FENCED', 'Consumer close requires its original confirmed delivery position')
+                self._terminal_close_rows = consumed_rows
+            elif not self._action.replaying or consumed_rows is not None and consumed_rows != restored:
+                raise DataflowError('FENCED', 'Consumer close changed its confirmed original position')
         progress = self._terminal.publication_progress() if self._terminal is not None else None
         if progress is not None:
             observed = dict(work_id=progress[0], consumed_rows=progress[1])
@@ -534,8 +545,8 @@ class DataflowExecution:
         # return their original permits during an authenticated successful
         # take. Revoking the holder here races those existing control messages;
         # final physical cleanup still stops this action's share authority.
-        draining_take = (completion == 'terminal_satisfied' and self._limit is not None
-                         and self._terminal_seen == self._limit)
+        draining_take = (completion == 'terminal_satisfied' and (self._limit is not None
+                         and self._terminal_seen == self._limit or self._draining_operator_demand()))
         if self._services.execution_shares is not None and not draining_take:
             admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
@@ -561,7 +572,8 @@ class DataflowExecution:
         # parked assignments start paused. Model admission is already stopped.
         return (self._operator_checkpoint is not None
             and self._stopping and self._terminal_completion == 'terminal_satisfied'
-            and self._limit is not None and self._terminal_seen == self._limit)
+            and (self._limit is not None and self._terminal_seen == self._limit
+                 or getattr(self, '_terminal_close_rows', None) is not None))
 
     def _stop_work(self, endpoint):
         allocation_id = endpoint.worker_identity[0]
@@ -578,10 +590,10 @@ class DataflowExecution:
             self._control_residency.reserve_retained((allocation_id, permission))
         self._terminal_stop_sources[allocation_id] = permission
         endpoint.send_business({"kind": "pause"})
-        # An iterator close only requests a prefix cut. Only a met
-        # declared take limit can authorize satisfying the demand.
-        if (self._terminal_completion == 'terminal_satisfied' and self._limit is not None
-                and self._terminal_seen >= self._limit):
+        # A declared take or an authenticated iterator close withdraws only
+        # this action's demand. Each original unit still saves independently.
+        if (self._terminal_completion == 'terminal_satisfied' and (self._limit is not None
+                and self._terminal_seen >= self._limit or self._draining_operator_demand())):
             satisfaction = getattr(self, '_terminal_satisfaction', None)
             if satisfaction is not None:
                 from ..contracts.terminal_prefix import terminal_satisfied_command
@@ -3151,11 +3163,11 @@ class DataflowExecution:
             if payload["scope"] == "input_satisfied":
                 edge = next((edge for edge in self._graph.edges if edge.edge_id == payload['edge_id']), None)
                 if (edge is not None and edge.consumer in self._graph.terminals
-                        and (self._limit is None or self._terminal_seen < self._limit)):
-                    # Only the driver's actual declared demand authorizes a
-                    # terminal stop. A closed iterator requests a recoverable
-                    # prefix; accepting this event would turn its discarded
-                    # finite suffix into a finished WorkCompletion.
+                        and (self._limit is None or self._terminal_seen < self._limit)
+                        and getattr(self, '_terminal_close_rows', None) is None):
+                    # Only the declared take or original consumer-close
+                    # authority permits this directed stop. Unread input
+                    # remains unused rather than completed or exhausted.
                     raise DataflowError('INVALID_CONTRACT',
                         'Terminal input closed without satisfying its declared demand')
                 spec = next((x for x in self._physical.exchanges if x.edge_id == payload["edge_id"]), None)

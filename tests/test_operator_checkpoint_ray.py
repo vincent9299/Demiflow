@@ -270,3 +270,26 @@ with _RayDataBlocker() as blocked:
     for index in confirmed:
         original, = [item['value'] for item in audit if item['value']['id'] == index]
         assert [row for row in rows if row['id'] == index] == [original]
+
+
+def test_ray_consumer_close_finishes_original_independent_units(tmp_path, monkeypatch, ray_store):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from test_operator_checkpoint_terminal_batches import limits, heads
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Iterator close must not initiate a coordinated checkpoint')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    with RunContext.start(tmp_path / 'run', limits={**limits(), 'memory_bytes':1536 << 20,
+            'max_scratch_bytes':512 << 20, 'max_control_bytes':32 << 20, 'timeout_s':90},
+            execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1)) as run:
+        rows = data.range(4096).select_columns(['id']).iter_rows()
+        assert next(rows) == {'id':0}
+        rows.close()
+        saved = heads(run)
+        assert all(head['completion'] is not None for head in saved)
+        source, = [head for head in saved if head['source_cursor']]
+        assert not source['source_cursor']['end_of_input']
+        assert source['completion']['reason'] == 'demand_satisfied'
+        assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+    assert run._lease is None

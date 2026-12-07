@@ -35,15 +35,21 @@ def receive_terminal_stop(runner, command):
             validate_downstream_stop(runner, facts)
             multi, local, occurrence = True, False, None
         else:
-            multi = facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3')
-            scoped = facts['schema'] in ('demiflow.work_satisfaction.v1', 'demiflow.work_satisfaction.v2')
+            multi = facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3', 'demiflow.work_satisfaction.v4')
+            scoped = facts['schema'] in ('demiflow.work_satisfaction.v1', 'demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v4')
             occurrence = facts['occurrence_id'] if scoped else facts['terminal_id']
             terminal = next((node for node in runner.e._graph.nodes if node.occurrence_id == occurrence), None)
             local = scoped and facts['kind'] == 'local_limit'
             expected = (None if terminal is None else terminal.kernel.configuration.get('limit') if local
                         else terminal.kernel.configuration.get('arguments', {}).get('limit'))
-            if (terminal is None or terminal.kernel.kind != ('LimitOp' if local else 'take')
-                    or not local and terminal.kind != 'terminal' or expected != facts['limit']
+            consumer_close = facts['kind'] == 'consumer_close'
+            if (consumer_close and (runner.e._physical.operator_checkpoint or {}).get('schema')
+                    != 'demiflow.operator_checkpoint_spec.v7'):
+                raise DataflowError('FENCED', 'Consumer close lacks its original independent owner proof')
+            kinds = ('iter_rows', 'iter_batches') if consumer_close else ('LimitOp',) if local else ('take',)
+            if (terminal is None or terminal.kernel.kind not in kinds
+                    or not local and terminal.kind != 'terminal'
+                    or not consumer_close and expected != facts['limit']
                     or not scoped and work.chunk is not None and work.chunk.domain_id != facts['domain_id']):
                 raise DataflowError('FENCED', 'Terminal stop differs from the original sealed terminal or domain')
             if local and runner._metrics.get(occurrence, {}).get('rows_output') != facts['accepted_rows']:
@@ -132,7 +138,7 @@ def completion_satisfaction(stop):
 def completion_satisfactions(runner):
     from ..contracts.work_satisfaction import freeze_work_satisfactions
     values = [value['satisfaction'] for value, _ in getattr(runner, '_terminal_stops', {}).values()
-              if value['satisfaction']['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3')]
+              if value['satisfaction']['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3', 'demiflow.work_satisfaction.v4')]
     return freeze_work_satisfactions(sorted(values, key=lambda item: item['satisfaction_id']), bounds=runner.bounds)
 
 
@@ -151,8 +157,8 @@ def permit_logical_close(runner, occurrence, *, ports=None):
     # inputs; it must not invent a local Limit report or wait for one.
     covered = {p['input_port'] for value, _ in getattr(runner, '_terminal_stops', {}).values()
         if (value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v3'
-            or value['satisfaction']['schema'] == 'demiflow.work_satisfaction.v2'
-            and value['satisfaction']['kind'] == 'action_take')
+            or value['satisfaction']['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v4')
+            and value['satisfaction']['kind'] in ('action_take', 'consumer_close'))
         for p in value['satisfaction']['affected_inputs'] if p['occurrence_id'] == occurrence}
     requested = ({edge.input_port for edge in runner._incoming.get(occurrence, ())}
                  if ports is None else set(ports))
@@ -184,6 +190,12 @@ def apply_authorized_closes(runner):
                 continue
         else:
             runner._close_inputs(occurrence)
+            if any(value['satisfaction']['kind'] == 'consumer_close'
+                    and value['satisfaction']['occurrence_id'] == occurrence
+                    for value, _ in getattr(runner, '_terminal_stops', {}).values()):
+                # Closing the iterator is its logical end; produced/prefetched
+                # output stays distinct from actual adapter consumption.
+                runner._finish_node(occurrence)
         pending.remove(occurrence)
 
 
@@ -232,7 +244,7 @@ def validate_satisfaction_boundary(runner, inputs):
     from ..contracts.dataflow import thaw_json
     for stop, _ in stops.values():
         facts = stop['satisfaction']
-        if facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3'):
+        if facts['schema'] in ('demiflow.work_satisfaction.v2', 'demiflow.work_satisfaction.v3', 'demiflow.work_satisfaction.v4'):
             expected = facts['boundary_frontier']['inputs']
             for previous in expected:
                 current = actual.get(previous['input_id'])

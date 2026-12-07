@@ -232,7 +232,7 @@ def terminal_satisfied_command(satisfaction, *, run_id, allocation_id, boot_id, 
 
 
 def decode_terminal_satisfied_command(value, *, bounds):
-    if type(value) in (dict, MappingProxyType) and value.get('schema') in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3','demiflow.terminal_satisfied_control.v4'):
+    if type(value) in (dict, MappingProxyType) and value.get('schema') in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3','demiflow.terminal_satisfied_control.v4','demiflow.terminal_satisfied_control.v5'):
         from .work_satisfaction import decode_work_satisfied_command
         return decode_work_satisfied_command(value, bounds=bounds)
     value = _copy(value, bounds)
@@ -261,7 +261,7 @@ def validate_terminal_stop_owner(command, *, assignment, work, assignment_epoch,
             or (facts['action_id'], facts['plan_id'], facts['plan_revision']) !=
                 (assignment.action_id, assignment.plan_id, assignment.plan_revision)):
         raise DataflowError('FENCED', 'Terminal stop belongs to another physical or logical work')
-    if command['schema'] in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3','demiflow.terminal_satisfied_control.v4'):
+    if command['schema'] in ('demiflow.terminal_satisfied_control.v2','demiflow.terminal_satisfied_control.v3','demiflow.terminal_satisfied_control.v4','demiflow.terminal_satisfied_control.v5'):
         from .work_satisfaction import validate_work_satisfaction_owner
         validate_work_satisfaction_owner(facts,assignment=assignment,work=work,
             assignment_epoch=assignment_epoch,bounds=bounds)
@@ -270,7 +270,7 @@ def validate_terminal_stop_owner(command, *, assignment, work, assignment_epoch,
 
 def validate_terminal_completion_stop(completion, satisfaction, *, bounds):
     """09/13 link the exact completion to the original stop, including cold proof."""
-    if type(satisfaction) in (dict,MappingProxyType) and satisfaction.get('schema') in ('demiflow.work_satisfaction.v2','demiflow.work_satisfaction.v3'):
+    if type(satisfaction) in (dict,MappingProxyType) and satisfaction.get('schema') in ('demiflow.work_satisfaction.v2','demiflow.work_satisfaction.v3','demiflow.work_satisfaction.v4'):
         from .work_satisfaction import freeze_work_satisfaction,validate_work_completion_satisfactions
         facts=freeze_work_satisfaction(satisfaction,bounds=bounds)
         values=validate_work_completion_satisfactions(completion,completion.work_satisfactions,bounds=bounds)

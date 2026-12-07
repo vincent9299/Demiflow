@@ -438,6 +438,13 @@ def restore_operator_demands(ex, work, projections):
 
     for item in projections:
         proof = item['proof']
+        for fact in proof['satisfactions']:
+            if fact['kind'] == 'consumer_close':
+                rows = fact['accepted_rows']
+                prior = getattr(ex, '_terminal_close_rows', None)
+                if prior is not None and prior != rows:
+                    raise DataflowError('FENCED', 'Selected heads disagree on original consumer close')
+                ex._terminal_close_rows = rows
         if proof['outputs'] is not None:
             evidence = typed_evidence(ex, proof['outputs'])
             DemandProof(ex, evidence)
@@ -463,7 +470,7 @@ def restore_operator_demands(ex, work, projections):
                     for p in exchange_stream_producers(spec, work.partition_id)]
                 evidence = merge(evidence, dict(origins=[], demand_edges=rows))
                 DemandProof(ex, evidence)
-            elif not any(fact['kind'] == 'action_take' for fact in proof['satisfactions']):
+            elif not any(fact['kind'] in ('action_take', 'consumer_close') for fact in proof['satisfactions']):
                 raise DataflowError('FENCED', 'Selected closed input lost its original demand proof')
             record(edge_id, work.partition_id, work, None if evidence is None else frozen(evidence))
     ex._restored_input_demands = restored

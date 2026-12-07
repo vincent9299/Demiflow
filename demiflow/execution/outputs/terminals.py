@@ -609,6 +609,10 @@ class TerminalSubscription:
             self._publication['consumed'] += count
         self._mark_drained()
 
+    def consumed_rows(self):
+        """Actual adapter consumption, excluding prefetched or discarded rows."""
+        return self._consumed_rows
+
     def publication_progress(self):
         """Return the actual consumed position; no prefetch or release is implied."""
         current = self._publication

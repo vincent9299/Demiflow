@@ -8,7 +8,7 @@ from demiflow.execution.contracts.shared_actor_groups import shared_actor_groups
 def _uses_demand_proof(graph, unit_limits):
     """Version directed-demand ingress, pending-token and finite-tail proofs."""
     return (all('row_payload_bytes' in value for value in unit_limits.values())
-        and any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes))
+        and any(node.kernel.kind in ('LimitOp', 'take', 'iter_rows', 'iter_batches') for node in graph.nodes))
 
 
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
@@ -37,7 +37,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             continue
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows,
-            expansion_proof=True, payload_proof=True, demand_proof=True)
+            expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True)
         if limits is None:
             continue
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -167,7 +167,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     non-executable until the original v9 control/composition proof is sealed.
     """
     from demiflow.execution.contracts.operator_checkpoint_spec import (
-        SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA)
+        SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -202,7 +202,8 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     # Select v6 for directed-demand owner proofs. Other plans retain v5;
     # loading v1-v5 recomputes their unchanged historical arithmetic.
     demand = _uses_demand_proof(graph, unit_limits)
-    return dict(schema=DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    close = demand and any(node.kernel.kind in ('iter_rows', 'iter_batches') for node in graph.nodes)
+    return dict(schema=CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -219,7 +220,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     )
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import (
-        EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMA)
+        EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -231,14 +232,14 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
         output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS,
         expansion_proof=spec['schema'] in EXPANSION_SCHEMAS, payload_proof=spec['schema'] in PAYLOAD_SCHEMAS,
-        demand_proof=spec['schema'] == DEMAND_SCHEMA)
+        demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] == CLOSE_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
         unit_counts={occ: len(stage.partitions) for stage in physical.stages for occ in stage.occurrences})
     storage = operator_checkpoint_storage_requirement(expected, graph=graph, stages=physical.stages,
         exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
-        policy=physical.policy, bounds=physical.bounds, finite_tails=spec['schema'] == DEMAND_SCHEMA)
+        policy=physical.policy, bounds=physical.bounds, finite_tails=spec['schema'] in DEMAND_SCHEMAS)
     if (operation is None or spec['driver_workspace_bytes'] != operation or storage is None
             or storage != physical.checkpoint_storage_bytes
             or physical.residency.required_spill_bytes + checkpoint_business_minimum(bounds=physical.bounds)

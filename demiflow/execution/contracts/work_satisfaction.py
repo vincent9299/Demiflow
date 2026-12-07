@@ -14,6 +14,8 @@ from .local_boundary import (_fields, _digest, _uint, _id, _freeze, _port, _stre
 SCHEMA = 'demiflow.work_satisfaction.v1'
 SCHEMA_V2 = 'demiflow.work_satisfaction.v2'
 SCHEMA_V3 = 'demiflow.work_satisfaction.v3'
+SCHEMA_V4 = 'demiflow.work_satisfaction.v4'
+CONTROL_SCHEMA_V5 = 'demiflow.terminal_satisfied_control.v5'
 CONTROL_SCHEMA_V4 = 'demiflow.terminal_satisfied_control.v4'
 REPORT_SCHEMA = 'demiflow.work_satisfaction_report.v2'
 CONTROL_SCHEMA_V3 = 'demiflow.terminal_satisfied_control.v3'
@@ -26,7 +28,7 @@ _FIELDS = {'schema','action_id','plan_id','plan_revision','work_id','assignment_
 def work_satisfaction_digest(value, *, bounds):
     """Digest original content without its proof_digest; never invent a frontier."""
     value = copied(value, bounds=bounds)
-    _fields(value, (_FIELDS_V3 if value.get('schema')==SCHEMA_V3 else _FIELDS_V2 if value.get('schema')==SCHEMA_V2 else _FIELDS) - {'proof_digest'})
+    _fields(value, (_FIELDS_V4 if value.get('schema')==SCHEMA_V4 else _FIELDS_V3 if value.get('schema')==SCHEMA_V3 else _FIELDS_V2 if value.get('schema')==SCHEMA_V2 else _FIELDS) - {'proof_digest'})
     return hashlib.sha256(encoded(value, bounds=bounds)).hexdigest()
 
 
@@ -44,7 +46,7 @@ def freeze_work_satisfaction(value, *, bounds=None):
         raise DataflowError('INVALID_CONTRACT','Work satisfaction requires a closed mapping')
     if value.get('schema')==SCHEMA_V3:
         return _freeze_v3(value,bounds=b)
-    if value.get('schema')==SCHEMA_V2:
+    if value.get('schema') in (SCHEMA_V2, SCHEMA_V4):
         return _freeze_v2(value,bounds=b,report=False)
     _fields(value, _FIELDS)
     if value['schema'] != SCHEMA or value['kind'] not in ('action_take','local_limit'):
@@ -91,7 +93,7 @@ def freeze_work_satisfaction(value, *, bounds=None):
 def make_work_satisfaction(value, *, bounds):
     """Seal actual producer facts; 03 must still validate graph and shared demand."""
     result = copied(value, bounds=bounds)
-    if result.get('schema') in (SCHEMA_V2,SCHEMA_V3): result.setdefault('satisfaction_id',work_satisfaction_id(result,bounds=bounds))
+    if result.get('schema') in (SCHEMA_V2,SCHEMA_V3,SCHEMA_V4): result.setdefault('satisfaction_id',work_satisfaction_id(result,bounds=bounds))
     result['proof_digest'] = work_satisfaction_digest(result, bounds=bounds)
     return freeze_work_satisfaction(result, bounds=bounds)
 
@@ -108,7 +110,7 @@ def work_satisfied_command(satisfaction, *, run_id, allocation_id, boot_id, work
     """Build the versioned command on the original authenticated stop channel."""
     from .dataflow_codec import wire_digest
     facts = freeze_work_satisfaction(satisfaction, bounds=bounds)
-    result = dict(schema=CONTROL_SCHEMA_V4 if facts['schema']==SCHEMA_V3 else CONTROL_SCHEMA_V3 if facts['schema']==SCHEMA_V2 else CONTROL_SCHEMA,kind='terminal_satisfied',run_id=run_id,
+    result = dict(schema=CONTROL_SCHEMA_V5 if facts['schema']==SCHEMA_V4 else CONTROL_SCHEMA_V4 if facts['schema']==SCHEMA_V3 else CONTROL_SCHEMA_V3 if facts['schema']==SCHEMA_V2 else CONTROL_SCHEMA,kind='terminal_satisfied',run_id=run_id,
         allocation_id=allocation_id,boot_id=boot_id,work_id=work.work_id,
         assignment_epoch=assignment_epoch,work_digest=wire_digest(work,'PartitionWork',bounds),
         satisfaction=copied(facts,bounds=bounds),satisfaction_digest=facts['proof_digest'])
@@ -119,13 +121,13 @@ def decode_work_satisfied_command(value, *, bounds):
     value = copied(value,bounds=bounds)
     _fields(value, {'schema','kind','run_id','allocation_id','boot_id','work_id',
                    'assignment_epoch','work_digest','satisfaction','satisfaction_digest'})
-    if value['schema'] not in (CONTROL_SCHEMA,CONTROL_SCHEMA_V3,CONTROL_SCHEMA_V4) or value['kind'] != 'terminal_satisfied':
+    if value['schema'] not in (CONTROL_SCHEMA,CONTROL_SCHEMA_V3,CONTROL_SCHEMA_V4,CONTROL_SCHEMA_V5) or value['kind'] != 'terminal_satisfied':
         raise DataflowError('INVALID_CONTRACT','Unknown work stop command')
     for key in ('run_id','allocation_id','boot_id'): _id(value[key])
     for key in ('work_id','work_digest','satisfaction_digest'): _digest(value[key])
     _uint(value['assignment_epoch'],positive=True)
     facts = freeze_work_satisfaction(value['satisfaction'],bounds=bounds)
-    if {SCHEMA:CONTROL_SCHEMA,SCHEMA_V2:CONTROL_SCHEMA_V3,SCHEMA_V3:CONTROL_SCHEMA_V4}[facts['schema']] != value['schema']:
+    if {SCHEMA:CONTROL_SCHEMA,SCHEMA_V2:CONTROL_SCHEMA_V3,SCHEMA_V3:CONTROL_SCHEMA_V4,SCHEMA_V4:CONTROL_SCHEMA_V5}[facts['schema']] != value['schema']:
         raise DataflowError('FENCED','Stop command changed its original fact version')
     if any(value[k] != facts[k] for k in ('work_id','assignment_epoch')) or value['satisfaction_digest'] != facts['proof_digest']:
         raise DataflowError('FENCED','Work stop command changed its original authorization')
@@ -144,16 +146,16 @@ def validate_work_satisfaction_owner(value, *, assignment, work, assignment_epoc
     occurrences = stages[0].occurrences
     if value['schema']==SCHEMA_V3 and any(o['run_id']!=assignment.run_id for o in value['origins']):
         raise DataflowError('FENCED','Downstream origins belong to another run')
-    if value['schema'] in (SCHEMA_V2, SCHEMA_V3):
+    if value['schema'] in (SCHEMA_V2, SCHEMA_V3, SCHEMA_V4):
         # action_take names the sealed action terminal even on an upstream
         # work. Only affected_inputs authorize this physical owner to close;
         # 03 and 13 separately verify the global terminal and logical ports.
         local_ports = value['affected_inputs']
-        if value['kind'] != 'action_take':
+        if value['kind'] not in ('action_take', 'consumer_close'):
             local_ports = (*value.get('satisfied_ports', ()), *local_ports)
         if any(p['occurrence_id'] not in occurrences for p in local_ports):
             raise DataflowError('FENCED','Satisfaction targets another logical occurrence')
-    for entry in ((*value['boundary_frontier']['inputs'],*value['boundary_frontier']['pending_inputs']) if value['schema'] in (SCHEMA_V2,SCHEMA_V3) else value['consumption_frontier']):
+    for entry in ((*value['boundary_frontier']['inputs'],*value['boundary_frontier']['pending_inputs']) if value['schema'] in (SCHEMA_V2,SCHEMA_V3,SCHEMA_V4) else value['consumption_frontier']):
         stream,port=entry['stream'],entry['port']
         if port['occurrence_id'] not in occurrences:
             raise DataflowError('FENCED','Satisfaction targets another stage input')
@@ -189,7 +191,7 @@ def work_satisfaction_roots(value, *, bounds=None):
         if key in refs and refs[key]!=ref:
             raise DataflowError('FENCED','Conflicting satisfaction material identity')
         refs[key]=ref
-    for entry in (value['boundary_frontier']['inputs'] if value['schema'] in (SCHEMA_V2,SCHEMA_V3) else value['consumption_frontier']):
+    for entry in (value['boundary_frontier']['inputs'] if value['schema'] in (SCHEMA_V2,SCHEMA_V3,SCHEMA_V4) else value['consumption_frontier']):
         cursor,coverage=entry['cursor'],entry['coverage']
         candidates = ([cursor['lease_ref'],*cursor['pending_refs']] if cursor is not None else [])
         if coverage['kind']=='finite': candidates.append(coverage['manifest_ref'])
@@ -198,7 +200,7 @@ def work_satisfaction_roots(value, *, bounds=None):
             ref=artifact_reference_from_fields(dict(fields)); key=(ref.store_id,ref.key)
             if key in refs and refs[key]!=ref: raise DataflowError('FENCED','Conflicting satisfaction material identity')
             refs[key]=ref
-    if value['schema'] in (SCHEMA_V2,SCHEMA_V3):
+    if value['schema'] in (SCHEMA_V2,SCHEMA_V3,SCHEMA_V4):
         for ref in boundary_frontier_roots(value['boundary_frontier'],work_id=value['work_id'],bounds=limits(bounds)):
             keep(ref)
     if value['schema']==SCHEMA_V3:
@@ -277,6 +279,7 @@ def validate_work_satisfaction_report(value, *, work_id, assignment_epoch, plan_
     return facts
 
 _FIELDS_V2=(_FIELDS-{'consumption_frontier'})|{'satisfaction_id','satisfied_ports','boundary_frontier'}
+_FIELDS_V4=_FIELDS_V2-{'limit'}
 _REPORT_FIELDS=_FIELDS_V2-{'affected_inputs','proof_digest'}
 _ID_FIELDS=('action_id','plan_id','plan_revision','work_id','assignment_epoch','kind','occurrence_id')
 _FIELDS_V3={'schema','kind','action_id','plan_id','plan_revision','work_id','assignment_epoch',
@@ -411,14 +414,18 @@ def freeze_boundary_frontier(value, *, work_id, bounds):
 
 
 def _freeze_v2(value, *, bounds, report):
-    value=copied(value,bounds=bounds);_fields(value,_REPORT_FIELDS if report else _FIELDS_V2)
-    if value['schema']!=(REPORT_SCHEMA if report else SCHEMA_V2) or value['kind'] not in ('local_limit','action_take'):
-        raise DataflowError('INVALID_CONTRACT','Unknown multi-Limit fact')
+    value=copied(value,bounds=bounds)
+    close = not report and value.get('schema') == SCHEMA_V4
+    _fields(value,_REPORT_FIELDS if report else _FIELDS_V4 if close else _FIELDS_V2)
+    if (value['schema']!=(REPORT_SCHEMA if report else SCHEMA_V4 if close else SCHEMA_V2)
+            or value['kind'] not in (('consumer_close',) if close else ('local_limit','action_take'))):
+        raise DataflowError('INVALID_CONTRACT','Unknown work demand fact')
     _id(value['action_id'])
     for k in ('plan_id','work_id','occurrence_id','satisfaction_id'):_digest(value[k])
-    for k in ('plan_revision','limit','accepted_rows'):_uint(value[k])
+    for k in (('plan_revision','accepted_rows') if close else ('plan_revision','limit','accepted_rows')):_uint(value[k])
     _uint(value['assignment_epoch'],positive=True)
-    if value['accepted_rows']!=value['limit'] or value['satisfaction_id']!=work_satisfaction_id(value,bounds=bounds):
+    if (not close and value['accepted_rows']!=value['limit']
+            or value['satisfaction_id']!=work_satisfaction_id(value,bounds=bounds)):
         raise DataflowError('FENCED','Limit fact changed its stable identity or satisfied value')
     for key in (('satisfied_ports',) if report else ('satisfied_ports','affected_inputs')):
         if type(value[key]) is not list or len(value[key])>bounds.max_edges:
@@ -456,9 +463,9 @@ def freeze_work_satisfactions(values, *, bounds=None):
     if type(values) is not list or len(values)>b.max_nodes+b.max_edges:
         raise DataflowError('BUDGET_EXCEEDED','Satisfaction set exceeds original graph/control limits')
     result=tuple(freeze_work_satisfaction(v,bounds=b) for v in values)
-    if any(v['schema'] not in (SCHEMA_V2,SCHEMA_V3) for v in result):
+    if any(v['schema'] not in (SCHEMA_V2,SCHEMA_V3,SCHEMA_V4) for v in result):
         raise DataflowError('INCOMPATIBLE_HISTORY','Old single facts cannot prove a multiple-Limit completion')
-    if sum(v['schema']==SCHEMA_V2 for v in result)>b.max_nodes:
+    if sum(v['schema'] in (SCHEMA_V2,SCHEMA_V4) for v in result)>b.max_nodes:
         raise DataflowError('BUDGET_EXCEEDED','Local Limit set exceeds the original node bound')
     keys=[v['satisfaction_id'] for v in result]
     if keys!=sorted(set(keys)):raise DataflowError('FENCED','Completion satisfaction set must be sorted and unique')
@@ -482,7 +489,7 @@ def validate_work_completion_satisfactions(completion, values, *, bounds=None):
     if get('completion_reason')=='terminal_satisfied' and not facts:
         raise DataflowError('FENCED','Satisfied completion lacks its original authorizations')
     for fact in facts:
-        if get('schema')=='demiflow.work_completion.v4' and fact['schema']==SCHEMA_V3:
+        if get('schema')=='demiflow.work_completion.v4' and fact['schema'] in (SCHEMA_V3,SCHEMA_V4):
             raise DataflowError('INCOMPATIBLE_HISTORY','Downstream authority requires completion v5')
         if fact['schema']==SCHEMA_V3 and any(o['run_id']!=get('run_id') for o in fact['origins']):
             raise DataflowError('FENCED','Completion changed the original demand run')
@@ -507,7 +514,7 @@ def boundary_frontier_roots(value, *, work_id, bounds):
 
 
 def work_frontier_request_identity(*, action_id, plan_id, plan_revision, work_id,
-                                   assignment_epoch, limit=None, affected_inputs=None):
+                                   assignment_epoch, limit=None, affected_inputs=None, consumed_rows=None):
     """One public identity for the request and its later stop authority.
 
     Preserve existing v1 request IDs; no new wire field or authority is added.
@@ -516,6 +523,11 @@ def work_frontier_request_identity(*, action_id, plan_id, plan_revision, work_id
     from .recovery_contract import identity
     _id(action_id); _digest(plan_id); _digest(work_id)
     _uint(plan_revision); _uint(assignment_epoch, positive=True)
+    if consumed_rows is not None:
+        _uint(consumed_rows)
+        if limit is not None or affected_inputs is not None:
+            raise DataflowError('INVALID_CONTRACT', 'Consumer close cannot claim a declared limit or another demand')
+        return identity(['consumer-close-frontier', action_id, plan_id, plan_revision, work_id, assignment_epoch, consumed_rows])
     if affected_inputs is None:
         _uint(limit)
         return identity(['action-take-frontier', action_id, plan_id, work_id, assignment_epoch, limit])

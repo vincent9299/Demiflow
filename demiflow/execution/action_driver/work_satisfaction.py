@@ -165,7 +165,8 @@ def _authorize(ex, event, endpoint, work, report, *, action_take=False):
     closed = {(p['occurrence_id'], p['input_port']) for v in old.values() for p in v.get('satisfied_ports', ())}
     closed.update((p['occurrence_id'], p['input_port']) for p in report['satisfied_ports'])
     value = thaw_json(report)
-    value['schema'] = 'demiflow.work_satisfaction.v2'
+    if value['kind'] != 'consumer_close':
+        value['schema'] = 'demiflow.work_satisfaction.v2'
     previous = old.get(value['satisfaction_id'])
     # Exact report retry retains the original directed authorization even if
     # another branch has since legitimately stopped or advanced its frontier.
@@ -238,7 +239,9 @@ def request_terminal_frontier(ex, endpoint, work, epoch, *, demand=None):
         pending, key = ex._terminal_frontier_requests, work.work_id
         request_id = work_frontier_request_identity(action_id=ex._action.action_id,
             plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
-            work_id=work.work_id, assignment_epoch=epoch, limit=ex._limit)
+            work_id=work.work_id, assignment_epoch=epoch,
+            **({'consumed_rows':ex._terminal_close_rows} if getattr(ex, '_terminal_close_rows', None) is not None
+               else {'limit':ex._limit}))
     else:
         from .downstream_satisfaction import port_key
         pending = ex._demand_frontier_requests
@@ -279,7 +282,8 @@ def accept_terminal_frontier(ex, event, endpoint):
     downstream = item is not None
     if item is None:
         item = ex._terminal_frontier_requests.get(event.work_id)
-        if item is None or ex._limit is None or ex._terminal_seen != ex._limit or not ex._stopping:
+        if (item is None or not ex._stopping or not (getattr(ex, '_terminal_close_rows', None) is not None
+                or ex._limit is not None and ex._terminal_seen == ex._limit)):
             raise DataflowError('FENCED', 'Work frontier has no original accepted action take')
     if ex._cancelled or ex._publication_stopping or ex._state in ('failed','cancelled','succeeded'):
         raise DataflowError('FENCED', 'Stopped action cannot authorize a frontier')
@@ -308,9 +312,13 @@ def _authorize_terminal_frontier(ex, item):
     endpoint = ex._endpoints[event.allocation_id]
     stage = next(s for s in ex._physical.stages if s.stage_id == work.stage_id)
     terminals = set(ex._graph.terminals).intersection(stage.occurrences)
+    close_rows = getattr(ex, '_terminal_close_rows', None)
+    consumer_close = close_rows is not None
     declared = [node.occurrence_id for node in ex._graph.nodes
-        if node.occurrence_id in ex._graph.terminals and node.kernel.kind == 'take'
-        and node.kernel.configuration.get('arguments', {}).get('limit') == ex._limit]
+        if node.occurrence_id in ex._graph.terminals and (
+            node.kernel.kind == ex._request.kind and node.kernel.kind in ('iter_rows', 'iter_batches')
+            if consumer_close else node.kernel.kind == 'take'
+            and node.kernel.configuration.get('arguments', {}).get('limit') == ex._limit)]
     if not declared:
         raise DataflowError('FENCED', 'Action take lost its original sealed terminal')
     occurrence = min(terminals.intersection(declared) or declared)
@@ -328,12 +336,16 @@ def _authorize_terminal_frontier(ex, item):
         # paused reply until every input is no longer needed by another branch.
         if actual - allowed:
             return None
-    report = dict(schema='demiflow.work_satisfaction.v2', action_id=ex._action.action_id,
+    report = dict(schema='demiflow.work_satisfaction.v4' if consumer_close else 'demiflow.work_satisfaction.v2',
+        action_id=ex._action.action_id,
         plan_id=ex._physical.plan_id, plan_revision=ex._physical.plan_revision,
-        work_id=work.work_id, assignment_epoch=event.assignment_epoch, kind='action_take',
-        occurrence_id=occurrence, limit=ex._limit, accepted_rows=ex._terminal_seen,
+        work_id=work.work_id, assignment_epoch=event.assignment_epoch,
+        kind='consumer_close' if consumer_close else 'action_take',
+        occurrence_id=occurrence, accepted_rows=close_rows if consumer_close else ex._terminal_seen,
         satisfied_ports=[dict(occurrence_id=n,input_port=p) for n,p in ports],
         boundary_frontier=thaw_json(payload['boundary_frontier']))
+    if not consumer_close:
+        report['limit'] = ex._limit
     report['satisfaction_id'] = work_satisfaction_id(report, bounds=ex._bounds)
     return _authorize(ex, event, endpoint, work, report, action_take=True)
 

@@ -128,15 +128,16 @@ def start_confirmed_execution(execution):
                 or execution._scope_open or execution._services.resources is not None):
             raise DataflowError('FENCED', 'Independent result read lost its original final boundary')
         from ..outputs.terminals import published_result
-        reference, publication, work_outputs = operator
+        reference, publication, work_outputs, completion = operator
         execution._check_stop()
         terminal = execution._terminal = TerminalSubscription(execution._bounds, execution._exchange,
             batch_commands=partial(batch_business_commands, ()), store=execution._store)
         terminal.restore(publication, store=execution._store, work_outputs=work_outputs)
         execution._confirmed_rows = execution._terminal_seen = publication['manifest']['total_rows']
         execution._terminal_result = published_result(execution._request.kind, publication, result_ref=reference,
-            completion='source_exhausted', write_receipts={})
-        execution._source_exhausted = execution._started = True
+            completion=completion, write_receipts={})
+        execution._source_exhausted = completion == 'source_exhausted'
+        execution._started = True
         execution._state = 'succeeded'
         return
 

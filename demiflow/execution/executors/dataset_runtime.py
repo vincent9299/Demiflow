@@ -201,6 +201,10 @@ class _ScopedDeliveryIterator:
             else:
                 setattr(self, name, None)
         if failure is not None:
+            # A later cleanup retry may release physical owners, but cannot
+            # turn this failed delivery into a completed action receipt.
+            if self._failure is None:
+                self._failure = failure
             raise failure
         if self._checked is not None and self._failure is None:
             self._checked.consumed(rows=self._rows)

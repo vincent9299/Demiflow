@@ -144,4 +144,9 @@ def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bou
     # Whole completed output uses the existing cumulative reader. Only a
     # chunk's still-unconsumed work window supplies 12's three-member facts;
     # a work-to-ref map cannot replace that separate consumption contract.
-    return reference, publication, ()
+    satisfied = any(head['candidate']['unit']['occurrence_id'] in graph.terminals
+        and head['completion']['reason'] == 'demand_satisfied' for head in heads)
+    limit = action.declaration.get('arguments', {}).get('limit')
+    satisfied |= (action.declaration.get('kind') == 'take' and type(limit) is int
+                  and publication['manifest']['total_rows'] >= limit)
+    return reference, publication, (), 'terminal_satisfied' if satisfied else 'source_exhausted'

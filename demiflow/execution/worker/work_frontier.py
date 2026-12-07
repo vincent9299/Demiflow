@@ -31,9 +31,9 @@ def at_frontier_boundary(runner):
 
 def active_frontier_supported(runner):
     """Old sealed plans keep their original pending-input and frontier proof."""
-    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMA
+    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS
     return (getattr(getattr(runner.e, '_physical', None), 'operator_checkpoint', None) or {}).get(
-        'schema') == DEMAND_SCHEMA
+        'schema') in DEMAND_SCHEMAS
 
 
 def receive_work_frontier(runner, command):
@@ -228,11 +228,12 @@ def frontier_authorizations_pending(runner):
     settled = set()
     for control, _ in getattr(runner, '_terminal_stops', {}).values():
         fact = control['satisfaction']
-        if fact.get('kind') not in ('downstream_satisfied', 'action_take'):
+        if fact.get('kind') not in ('downstream_satisfied', 'action_take', 'consumer_close'):
             continue
         key = work_frontier_request_identity(action_id=fact['action_id'], plan_id=fact['plan_id'],
             plan_revision=fact['plan_revision'], work_id=fact['work_id'], assignment_epoch=fact['assignment_epoch'],
             **({'affected_inputs':fact['affected_inputs']} if fact['kind']=='downstream_satisfied'
+               else {'consumed_rows':fact['accepted_rows']} if fact['kind']=='consumer_close'
                else {'limit':fact['limit']}))
         request = requests.get(key)
         if request is not None and request[1] is not None and (
