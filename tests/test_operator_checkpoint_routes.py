@@ -85,12 +85,15 @@ def test_phase_dispatch_carrier_cannot_be_reused_by_another_physical_birth(chang
         validate_operator_restore(carrier, **kwargs)
 
 
-def test_incremental_route_rejects_incompatible_forward_members_and_finite_mode():
+@pytest.mark.parametrize('mode', ['memory_incremental', 'durable_incremental', 'finite_sealed'])
+def test_whole_route_rejects_incompatible_members_and_chunk_scope(mode):
     _, kwargs = fixture()
-    original = kwargs['physical'].exchanges[0]
+    original = NS(**{**vars(kwargs['physical'].exchanges[0]), 'mode': mode})
+    require_operator_incremental(original)
     for change in (dict(consumer_partitions=('pB','pC')),
-                   dict(producer_partitions=('pA','pD')), dict(mode='finite_sealed')):
-        with pytest.raises(DataflowError, match='incremental whole-work adapter'):
+                   dict(producer_partitions=('pA','pD')), dict(mode='unknown'),
+                   dict(chunk_domain_id='other-owner')):
+        with pytest.raises(DataflowError, match='original whole-work adapter'):
             require_operator_incremental(NS(**{**vars(original), **change}))
 
 

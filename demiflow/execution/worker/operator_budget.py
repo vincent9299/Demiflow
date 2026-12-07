@@ -70,7 +70,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     # Candidate, slot and one asynchronous RPC coexist until confirmation.
     # Registration embeds the original work wire as a JSON string; its worst
     # escape expansion is six. The closed candidate/event/ref grammar adds
-    # <=192 value nodes. Existing mailbox capacity remains independently
+    # <=64 value nodes. Existing mailbox capacity remains independently
     # enforced; this hold covers the new local owners and codec copies too.
     from ..contracts.operator_checkpoint_control import operator_checkpoint_control_bound
     request = operator_checkpoint_control_bound(work_wire_bytes=work_wire_bytes)
