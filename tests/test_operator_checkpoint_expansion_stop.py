@@ -60,10 +60,10 @@ def test_limit_stops_active_iterator_and_restores_its_unfinished_input(
         if stopped:
             raise RuntimeError('lost stopped-expansion reply')
         return after_commit(saved(ledger, manifest, **kwargs), manifest)
-    def lost_confirmation(ledger, candidate_id):
+    def lost_confirmation(ledger, candidate_id, **kwargs):
         if stopped:
             raise RuntimeError('lost stopped-expansion reply')
-        result = confirm(ledger, candidate_id)
+        result = confirm(ledger, candidate_id, **kwargs)
         if result:
             with ledger.journal._connection() as db:
                 raw, = db.execute('SELECT head FROM runtime_operator_checkpoints WHERE head_candidate_id=?',

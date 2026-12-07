@@ -38,14 +38,17 @@ def test_take_does_not_reclassify_cancelled_native_input_as_completed(
         finally:
             release.set()  # The real owner must finish cleanup; no timeout bypass.
     monkeypatch.setattr(ConcurrentCalls, 'stop_output', stop)
-    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    from demiflow.execution.checkpoint.operator_control import OperatorCheckpointControl
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    confirm, interrupted = OperatorCheckpointJournal.confirm, []
-    def interrupt(ledger, candidate_id):
+    dispatch, interrupted = OperatorCheckpointControl.dispatch, []
+    def interrupt(control, request, **kwargs):
         if interrupted:
             raise RuntimeError('injected lost final prompt save reply')
-        result = confirm(ledger, candidate_id)
-        if result:
+        # Lose the actual reply after either save-and-confirm or a later
+        # confirmation request has durably adopted the original candidate.
+        result = dispatch(control, request, **kwargs)
+        if result['status'] == 'confirmed':
+            ledger, candidate_id = control.ledger, result['candidate_id']
             with ledger.journal._connection() as db:
                 row = db.execute('SELECT head FROM runtime_operator_checkpoints WHERE head_candidate_id=?',
                                  (candidate_id,)).fetchone()
@@ -56,7 +59,7 @@ def test_take_does_not_reclassify_cancelled_native_input_as_completed(
                 raise RuntimeError('injected lost final prompt save reply')
         return result
     if recover:
-        monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', interrupt)
+        monkeypatch.setattr(OperatorCheckpointControl, 'dispatch', interrupt)
     execution = ExecutionConfig(workers=3, partitions=1, worker_mode='thread')
     def pipeline():
         return data.from_items([{'item': i} for i in range(6)]).map_prompt(
@@ -91,7 +94,7 @@ def test_take_does_not_reclassify_cancelled_native_input_as_completed(
                 assert not finalizer.is_alive()
             assert run._lease is None
             sent = len(server['requests'])
-            monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', confirm)
+            monkeypatch.setattr(OperatorCheckpointControl, 'dispatch', dispatch)
             def forbidden(*args, **kwargs):
                 raise AssertionError('Independent resume recompiled the current graph')
             monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)

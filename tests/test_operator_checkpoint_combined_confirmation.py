@@ -7,7 +7,8 @@ from test_checkpoint_plan_storage import prepared, pure
 from test_operator_checkpoint_journal import participants, output, persist, saved_value, cursor
 
 
-def test_combined_save_keeps_unsatisfied_input_pending_and_confirms_only_ready_heads(tmp_path, monkeypatch):
+@pytest.mark.parametrize('retire', [False, True])
+def test_combined_save_keeps_unsatisfied_input_pending_and_confirms_only_ready_heads(tmp_path, monkeypatch, retire):
     with prepared(tmp_path, data.range(8).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         ledger, members = participants(execution)
         source, _ = members['source']; consumer, _ = members['transform']
@@ -16,7 +17,9 @@ def test_combined_save_keeps_unsatisfied_input_pending_and_confirms_only_ready_h
                         completed=[[0, 1]], pending=[[1, 2]])
         saved, results = ledger.saved, []
         def combined(value, **kwargs):
-            results.append(saved(value, **kwargs, confirm=True))
+            import time
+            results.append(saved(value, **kwargs, confirm=True,
+                retirement_deadline=time.monotonic() + 20 if retire else None))
         monkeypatch.setattr(ledger, 'saved', combined)
         cid, _, _ = persist(execution, ledger, saved_value(consumer, inputs=[incoming]))
         assert results == [False]
@@ -24,7 +27,8 @@ def test_combined_save_keeps_unsatisfied_input_pending_and_confirms_only_ready_h
         sid, _, _ = persist(execution, ledger, saved_value(source, outputs=[emitted], cursor=cursor(source, 2)))
         assert results == [False, True]
         assert ledger.head(operator_unit_id(source['unit'], bounds=ledger.bounds)) is not None
-        assert ledger.confirm(cid)
+        import time
+        assert ledger.confirm(cid, retirement_deadline=time.monotonic() + 20 if retire else None)
         assert ledger.head(operator_unit_id(consumer['unit'], bounds=ledger.bounds))['inputs'][0]['pending'] == ((1, 2),)
         ledger.finish(sid); ledger.finish(cid)
 

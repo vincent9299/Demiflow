@@ -132,10 +132,10 @@ def test_consumer_close_recovers_confirmed_decision_without_new_source_demand(
         result = saved(ledger, manifest, **kwargs)
         from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
         return lose_reply(ledger, operator_candidate_id(manifest['candidate'], bounds=ledger.bounds), result)
-    def interrupted_confirm(ledger, candidate_id):
+    def interrupted_confirm(ledger, candidate_id, **kwargs):
         if lost:
             raise RuntimeError('lost independent consumer-close confirmation reply')
-        return lose_reply(ledger, candidate_id, confirm(ledger, candidate_id))
+        return lose_reply(ledger, candidate_id, confirm(ledger, candidate_id, **kwargs))
     monkeypatch.setattr(OperatorCheckpointJournal, 'saved', interrupted_saved)
     monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', interrupted_confirm)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')

@@ -82,7 +82,7 @@ class OperatorCheckpointControl:
                 # dependencies share this original operation lane. Only an
                 # actual dependency gap needs another asynchronous request.
                 if confirmed is None:
-                    confirmed = self.ledger.confirm(candidate_id)
+                    confirmed = self.ledger.confirm(candidate_id, retirement_deadline=deadline)
                 if confirmed:
                     if candidate['unit']['scope_kind'] == 'source':
                         head = self.ledger.head(operator_unit_id(candidate['unit'], bounds=self.bounds))
@@ -90,10 +90,9 @@ class OperatorCheckpointControl:
                             raise DataflowError('FENCED', 'Operator confirmation changed its original source coverage')
                         with verification.holding(head):
                             self._source_usage(head, confirmed=True, workspace=verification)
-                    # Physical output remains charged. Only exact confirmed
-                    # downstream membership retires its original index/hold;
-                    # its bounded fair page shares the same save cleanup commit.
-                    self.ledger.finish(candidate_id, retirement_deadline=deadline)
+                    # Confirmation already transferred the same candidate's
+                    # retired custody in its original commit. Physical bytes
+                    # stay charged until this existing collector deletes them.
                     from ..storage.operator_gc import collect_retired_operator_material
                     self.last_gc_result = collect_retired_operator_material(self.action,
                         bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline)
@@ -140,7 +139,8 @@ class OperatorCheckpointControl:
                 closures[raw] = operation
             with workspace.holding(closures):
                 self._source_usage(value, confirmed=False, workspace=workspace)
-                return self.ledger.saved(value, reference=reference, closures=closures, confirm=True)
+                return self.ledger.saved(value, reference=reference, closures=closures, confirm=True,
+                    retirement_deadline=workspace.deadline)
 
     def _source_usage(self, manifest, *, confirmed, workspace):
         uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds, workspace=workspace)

@@ -315,15 +315,21 @@ class OperatorCheckpointJournal:
             if row != (candidate_id, root, 'material', 'complete') or not complete(db, operation):
                 _fail('saved material has no complete original owner')
 
-    def saved(self, manifest, *, reference, closures, confirm=False):
+    def saved(self, manifest, *, reference, closures, confirm=False, retirement_deadline=None):
         """Record a physically finished save whose material is already retained.
 
         13 authenticates the bytes and positions before calling. This transaction
         binds that exact content digest and checks every original complete pin.
         Dependency waiting starts after physical I/O, leaving the saver free.
         With ``confirm=True``, reuse this transaction to attempt confirmation
-        and return its boolean result; otherwise only record the save.
+        and return its boolean result; otherwise only record the save. An
+        explicit retirement deadline also finishes this same confirmed
+        candidate in that commit; physical closure cleanup follows commit.
         """
+        if retirement_deadline is not None:
+            if not confirm:
+                _fail('save retirement requires confirmation', 'INVALID_CONTRACT')
+            self._check_retirement_page(retirement_deadline, 4)
         if type(confirm) is not bool:
             _fail('save confirmation mode must be explicit', 'INVALID_CONTRACT')
         manifest = decode_operator_manifest(manifest, bounds=self.bounds)
@@ -342,29 +348,43 @@ class OperatorCheckpointJournal:
         candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
         unit_id = operator_unit_id(candidate['unit'], bounds=self.bounds)
         ref_raw, closure_raw = document(asdict(reference)).decode(), document(closures).decode()
+        maintenance = None
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
             row = _row(db, unit_id)
-            if row is None or row['candidate_id'] != candidate_id:
+            validated = None
+            if (retirement_deadline is not None and row is not None
+                    and row['candidate_id'] != candidate_id
+                    and row['head'] == raw and row['head_ref'] == ref_raw):
+                # A lost reply may follow the combined confirmation/finish.
+                # Its exact current head is the original durable receipt.
+                self._origin(db, candidate, row['stage_id'], require_business=False)
+            elif row is None or row['candidate_id'] != candidate_id:
                 _fail('save has no original candidate')
-            if row['status'] in ('saved', 'confirmed'):
+            elif row['status'] in ('saved', 'confirmed'):
                 if (row['saved'], row['saved_ref'], row['closures']) != (raw, ref_raw, closure_raw):
                     _fail('saved retry changed original material')
-                return self._confirm(db, candidate_id) if confirm else None
-            self._origin(db, candidate, row['stage_id'], require_business=False)
-            if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE operator_candidate_id=? '
-                'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
-                'WHERE d.reservation_id=s.reservation_id) LIMIT 1', (candidate_id,)).fetchone():
-                _fail('save still has unsettled original physical staging', 'CAPACITY_PENDING')
-            validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds,
-                shared_group=bool(self._shared_members(manifest['candidate']['unit'])))
-            self._streams(db, manifest)
-            self._materials(db, candidate_id, manifest, reference, closures)
-            size = _size(raw, ref_raw, closure_raw)
-            self._charge(db, size=size)
-            db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
-                'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
-            return self._confirm(db, candidate_id, validated=(candidate_id, manifest)) if confirm else None
+            else:
+                self._origin(db, candidate, row['stage_id'], require_business=False)
+                if db.execute('SELECT 1 FROM runtime_dataflow_staging s WHERE operator_candidate_id=? '
+                    'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d '
+                    'WHERE d.reservation_id=s.reservation_id) LIMIT 1', (candidate_id,)).fetchone():
+                    _fail('save still has unsettled original physical staging', 'CAPACITY_PENDING')
+                validate_operator_transition(None if row['head'] is None else row['head'].encode(), manifest, bounds=self.bounds,
+                    shared_group=bool(self._shared_members(manifest['candidate']['unit'])))
+                self._streams(db, manifest)
+                self._materials(db, candidate_id, manifest, reference, closures)
+                size = _size(raw, ref_raw, closure_raw)
+                self._charge(db, size=size)
+                db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
+                    'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
+                validated = candidate_id, manifest
+            confirmed = self._confirm(db, candidate_id, validated=validated) if confirm else None
+            if confirmed and retirement_deadline is not None:
+                maintenance = self._finish_in_transaction(db, candidate_id, retirement_deadline=retirement_deadline)
+        if maintenance is not None:
+            self._finish_committed(maintenance, retirement_deadline=retirement_deadline)
+        return confirmed
 
     def saved_receipt(self, candidate, *, reference):
         """Authenticate a save before any fallible material read or new pin.
@@ -434,15 +454,25 @@ class OperatorCheckpointJournal:
                                 != stream['target_partition'])):
                     _fail('progress changed its original forward partition pair')
 
-    def confirm(self, candidate_id):
+    def confirm(self, candidate_id, *, retirement_deadline=None):
         """Atomically confirm one original state boundary or report waiting.
 
         True also acknowledges an identical retry. False leaves all material
         held while a shared member is saving or a direct upstream range waits.
+        An explicit retirement deadline includes the same candidate's finish
+        and bounded output retirement page in this original transaction.
         """
+        if retirement_deadline is not None:
+            self._check_retirement_page(retirement_deadline, 4)
+        maintenance = None
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            return self._confirm(db, candidate_id)
+            confirmed = self._confirm(db, candidate_id)
+            if confirmed and retirement_deadline is not None:
+                maintenance = self._finish_in_transaction(db, candidate_id, retirement_deadline=retirement_deadline)
+        if maintenance is not None:
+            self._finish_committed(maintenance, retirement_deadline=retirement_deadline)
+        return confirmed
 
     def _confirm(self, db, candidate_id, *, validated=None):
         if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
@@ -564,34 +594,44 @@ class OperatorCheckpointJournal:
         """
         if retirement_deadline is not None:
             self._check_retirement_page(retirement_deadline, 4)
-        drain = True  # A retry may follow the metadata commit but precede drain.
-        retirement_cursor = None
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
-                               'AND action_id=?', (candidate_id, self.action_id)).fetchone()
-            if found is not None:
-                row = _row(db, found[0])
-                if row['status'] != 'confirmed':
-                    _fail('candidate material has not been adopted')
-                operation = row['retired_head_closure']
-                drain = operation is not None
-                if operation is not None:
-                    retired = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
-                                         'WHERE operation_id=?', (operation,)).fetchone()
-                    if retired is None:
-                        _fail('retired head lost its original closure', 'CORRUPT_ARTIFACT')
-                    self.journal._release_artifact_closure(db, ArtifactRef(**json.loads(retired[0])),
-                        owner=retired[1], operation_id=identity(['operator-head-release-v1', operation]))
-                from .operator_storage import retire_writer
-                retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
-                removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
-                self._charge(db, size=-removed)
-                db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
-                    "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
-                    (removed, found[0]))
-            if retirement_deadline is not None:
-                _, retirement_cursor = self._retire_output_page(db, deadline=retirement_deadline, limit=4)
+            maintenance = self._finish_in_transaction(db, candidate_id, retirement_deadline=retirement_deadline)
+        self._finish_committed(maintenance, retirement_deadline=retirement_deadline)
+
+    def _finish_in_transaction(self, db, candidate_id, *, retirement_deadline):
+        """Transfer adopted-head custody in this transaction; do no I/O."""
+        drain = True  # A retry may follow the commit but precede physical drain.
+        retirement_cursor = None
+        found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
+                           'AND action_id=?', (candidate_id, self.action_id)).fetchone()
+        if found is not None:
+            row = _row(db, found[0])
+            if row['status'] != 'confirmed':
+                _fail('candidate material has not been adopted')
+            operation = row['retired_head_closure']
+            drain = operation is not None
+            if operation is not None:
+                retired = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
+                                     'WHERE operation_id=?', (operation,)).fetchone()
+                if retired is None:
+                    _fail('retired head lost its original closure', 'CORRUPT_ARTIFACT')
+                self.journal._release_artifact_closure(db, ArtifactRef(**json.loads(retired[0])),
+                    owner=retired[1], operation_id=identity(['operator-head-release-v1', operation]))
+            from .operator_storage import retire_writer
+            retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
+            removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
+            self._charge(db, size=-removed)
+            db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
+                "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
+                (removed, found[0]))
+        if retirement_deadline is not None:
+            _, retirement_cursor = self._retire_output_page(db, deadline=retirement_deadline, limit=4)
+        return drain, retirement_cursor
+
+    def _finish_committed(self, maintenance, *, retirement_deadline):
+        """Publish the scan cursor and drain only after the original commit."""
+        drain, retirement_cursor = maintenance
         if retirement_cursor is not None:
             self._retirement_cursor = retirement_cursor
         if drain or retirement_deadline is not None:

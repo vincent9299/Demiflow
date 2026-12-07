@@ -263,17 +263,17 @@ def test_fixed_write_waits_for_confirmed_inputs_on_existing_delivery_queue(
     from demiflow.execution.outputs.write_batches import GraphWriteBatches
     from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
-    confirm, delayed = OperatorCheckpointJournal.confirm, []
+    confirm, delayed = OperatorCheckpointJournal._confirm, []
     ready, waiting = OperatorCheckpointJournal.publication_input_ready, []
     publish, observed = GraphWriteBatches._publish_original, []
-    def delay(ledger, candidate_id):
-        with ledger.journal._connection() as db:
-            row = db.execute('SELECT unit FROM runtime_operator_checkpoints WHERE candidate_id=?',
-                (candidate_id,)).fetchone()
+    def delay(ledger, db, candidate_id, **kwargs):
+        # Both immediate save confirmation and delayed retries pass here.
+        row = db.execute('SELECT unit FROM runtime_operator_checkpoints WHERE candidate_id=?',
+            (candidate_id,)).fetchone()
         if row is not None and json.loads(row[0])['scope_kind'] == 'source' and len(delayed) < 4:
             delayed.append(candidate_id)
             return False
-        return confirm(ledger, candidate_id)
+        return confirm(ledger, db, candidate_id, **kwargs)
     def inspect(ledger, stream, **kwargs):
         result = ready(ledger, stream, **kwargs)
         if not result:
@@ -293,7 +293,7 @@ def test_fixed_write_waits_for_confirmed_inputs_on_existing_delivery_queue(
             assert ready(ledger, stream, start=start, end=start+batch['rows'])
         observed.append(body['ordinal'])
         return publish(owner, declaration, operation)
-    monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', delay)
+    monkeypatch.setattr(OperatorCheckpointJournal, '_confirm', delay)
     monkeypatch.setattr(OperatorCheckpointJournal, 'publication_input_ready', inspect)
     monkeypatch.setattr(GraphWriteBatches, '_publish_original', guarded)
     with RunContext.start(tmp_path / 'run', limits=limits(),

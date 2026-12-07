@@ -259,10 +259,10 @@ def test_finite_take_recovers_confirmed_stop_without_consuming_unused_material(
                 interrupted.append(head)
                 raise RuntimeError('lost finite stop confirmation')
         return result
-    def confirm_reply(ledger, candidate_id):
+    def confirm_reply(ledger, candidate_id, **kwargs):
         if interrupted:
             raise RuntimeError('lost finite stop confirmation')
-        return after(ledger, candidate_id, confirm(ledger, candidate_id))
+        return after(ledger, candidate_id, confirm(ledger, candidate_id, **kwargs))
     def saved_reply(ledger, manifest, **kwargs):
         if interrupted:
             raise RuntimeError('lost finite stop confirmation')
@@ -324,10 +324,10 @@ def test_stopping_an_active_expansion_keeps_its_original_finite_input_pending(
         if stopped:
             raise RuntimeError('lost finite expansion stop reply')
         return after(saved(ledger, manifest, **kwargs), manifest)
-    def confirm_reply(ledger, candidate_id):
+    def confirm_reply(ledger, candidate_id, **kwargs):
         if stopped:
             raise RuntimeError('lost finite expansion stop reply')
-        result = confirm(ledger, candidate_id)
+        result = confirm(ledger, candidate_id, **kwargs)
         if result:
             with ledger.journal._connection() as db:
                 raw, = db.execute('SELECT head FROM runtime_operator_checkpoints WHERE head_candidate_id=?',

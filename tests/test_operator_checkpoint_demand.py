@@ -71,10 +71,10 @@ def test_take_recovers_independently_confirmed_stop_before_other_units_finish(
                 interrupted.append(head)
                 raise RuntimeError('injected lost checkpoint reply')
         return result
-    def interrupt(ledger, candidate_id):
+    def interrupt(ledger, candidate_id, **kwargs):
         if interrupted:
             raise RuntimeError('injected lost checkpoint reply')
-        return after_confirmation(ledger, candidate_id, confirm(ledger, candidate_id))
+        return after_confirmation(ledger, candidate_id, confirm(ledger, candidate_id, **kwargs))
     def interrupt_saved(ledger, manifest, **kwargs):
         if interrupted:
             raise RuntimeError('injected lost checkpoint reply')

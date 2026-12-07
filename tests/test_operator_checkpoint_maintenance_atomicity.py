@@ -218,3 +218,77 @@ def test_save_cleanup_and_output_page_retry_as_one_original_transaction(tmp_path
             assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
                 (stream_id,)).fetchone() == (0,)
             assert db.execute('SELECT count(*) FROM runtime_operator_retirements').fetchone() == (0,)
+
+
+@pytest.mark.parametrize('phase', ['saved', 'confirm'])
+@pytest.mark.parametrize('after_commit', [False, True])
+def test_confirmation_and_finish_preserve_original_custody_on_failure_and_cold_retry(
+        tmp_path, monkeypatch, phase, after_commit):
+    from copy import deepcopy
+    from dataclasses import asdict
+    from demiflow.execution.journal import artifact_closures
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
+    from test_operator_checkpoint_journal import participants, persist, saved_value
+    with prepared(tmp_path, data.range(2).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, members = participants(execution)
+        candidate, work = members['transform']
+        first, _, old = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(first)
+        ledger.finish(first)
+        candidate = deepcopy(candidate)
+        candidate.update(version=2, expected_version=1)
+        ledger.register(candidate, work=work)
+        state = execution._store.put(iter((b'new state',)), max_bytes=9, media_type='application/octet-stream')
+        arguments = []
+        saved = ledger.saved
+        with monkeypatch.context() as patch:
+            def capture(value, **kwargs):
+                arguments.append((value, kwargs))
+                if phase == 'confirm':
+                    return saved(value, **kwargs)
+            patch.setattr(ledger, 'saved', capture)
+            second, _, new = persist(execution, ledger, saved_value(candidate, states={'state': asdict(state)}))
+        value, kwargs = arguments[0]
+        def retry(owner):
+            deadline = time.monotonic() + 20
+            return (owner.saved(value, **kwargs, confirm=True, retirement_deadline=deadline)
+                    if phase == 'saved' else owner.confirm(second, retirement_deadline=deadline))
+        with monkeypatch.context() as patch:
+            if after_commit:
+                def fail(*args, **kwargs):
+                    raise RuntimeError('lost confirmation finish')
+                patch.setattr(artifact_closures, 'drain', fail)
+            else:
+                charge = ledger._charge
+                def fail(db, **kwargs):
+                    charge(db, **kwargs)
+                    if kwargs.get('size', 0) < 0:
+                        raise RuntimeError('lost confirmation finish')
+                patch.setattr(ledger, '_charge', fail)
+            with pytest.raises(RuntimeError, match='lost confirmation finish'):
+                retry(ledger)
+        uid = operator_unit_id(candidate['unit'], bounds=ledger.bounds)
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT head_version,status,candidate_id FROM runtime_operator_checkpoints '
+                'WHERE unit_id=?', (uid,)).fetchone() == (
+                    (2, 'idle', None) if after_commit else
+                    (1, 'capturing' if phase == 'saved' else 'saved', second))
+            for operation in old.values():
+                assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                    (operation,)).fetchone() == ('released' if after_commit else 'complete',)
+            for operation in new.values():
+                assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                    (operation,)).fetchone() == ('complete',)
+            assert db.execute('SELECT 1 FROM artifact_owner WHERE digest=?', (state.digest,)).fetchone()
+        cold = OperatorCheckpointJournal(ledger.journal, ledger.fence, ledger.action_id)
+        assert retry(cold)
+        assert cold.head(uid)['candidate'] == candidate
+        assert retry(cold)  # Lost replies must not add versions or recreate old custody.
+        with cold.journal._connection() as db:
+            assert db.execute('SELECT head_version,status,candidate_id FROM runtime_operator_checkpoints '
+                'WHERE unit_id=?', (uid,)).fetchone() == (2, 'idle', None)
+            for operation in old.values():
+                assert db.execute('SELECT closure_state FROM runtime_artifact_closures WHERE operation_id=?',
+                    (operation,)).fetchone() == ('retired',)
+            assert db.execute('SELECT 1 FROM artifact_owner WHERE digest=?', (state.digest,)).fetchone()
