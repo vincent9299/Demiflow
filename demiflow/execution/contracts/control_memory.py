@@ -265,13 +265,14 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
         if kind not in _CONTROL_BUILTINS and kind not in shapes:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has no closed resident shape')
         if seen is not None:
-            if id(item) in seen:
+            identity = id(item)
+            if identity in seen:
                 return 0
             # Bound the traversal workspace before adding an identity. The
             # dict slot and retained integer ID together fit this allowance.
             if 256 + 128 * (len(seen) + 1) > maximum:
                 raise DataflowError('BUDGET_EXCEEDED', 'Control identity walk exceeds original resident room')
-            seen[id(item)] = None
+            seen[identity] = None
         size = sys.getsizeof(item) + 128 if seen is not None else 256
         if kind is str:
             if seen is None:
@@ -282,31 +283,29 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
         elif kind is int:
             if seen is None:
                 size += 2 * ((item.bit_length() + 7) // 8)
-        elif kind in (bool, type(None)):
+        elif kind is bool or item is None:
             pass
         elif kind is float:
             if not math.isfinite(item):
                 raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
         elif kind in (dict, MappingProxyType):
-            backing = _plain_mapping(item)
-            if backing is None:
-                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has unknown mapping backing')
             if kind is MappingProxyType:
+                backing = _plain_mapping(item)
+                if backing is None:
+                    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has unknown mapping backing')
                 # Inspect and charge the actual builtin table, including sparse
                 # capacity. Shared backing is counted once in unique mode.
                 size += visit(backing, depth)
             else:
                 if seen is None:
-                    size += 128 * len(item)
-                size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
+                    size = max(size + 128 * len(item), sys.getsizeof(item))
                 for key, child in item.items():
                     size += visit(key, depth + 1) + visit(child, depth + 1)
                     if size > maximum:
                         break
         elif kind in (tuple, list, set, frozenset):
             if seen is None:
-                size += 128 * len(item)
-            size = max(size, sys.getsizeof(item) + (128 if seen is not None else 0))
+                size = max(size + 128 * len(item), sys.getsizeof(item))
             for child in item:
                 size += visit(child, depth + 1)
                 if size > maximum:
