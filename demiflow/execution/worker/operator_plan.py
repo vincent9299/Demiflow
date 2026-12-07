@@ -149,6 +149,20 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         from ..operator_bindings.checkpoint import pending_image_capability
         invocation = pending_image_capability(node.kernel)
         windows = output_segments
+        facts = node.kernel.configuration.get('execution_contract', {})
+        if node.kind == 'source':
+            # A source transfers one original row before its next legal cursor
+            # boundary. Keep one full delta and one in-progress handoff.
+            windows = 2
+        elif (facts.get('batch_membership') == 'row'
+                and facts.get('output_cardinality') in ('one', 'at_most_one')
+                and node.kernel.inputs
+                and all(port.requirement == 'incremental' for port in node.kernel.inputs)):
+            # A completed row cannot expand into arbitrary extra segments.
+            # Once output awaits capture, ready_for_input drains admitted
+            # calls before admitting more; every call can contribute at most
+            # one widest result, beside the preceding full output window.
+            windows = node.kernel.configuration.get('concurrency', 1) + 1
         if node.kernel.kind == 'reduce':
             # The original user fold cannot snapshot its active Python
             # iterator or hidden callback state. Drain all outputs through

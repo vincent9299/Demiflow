@@ -195,17 +195,15 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
     rows = {value['output_rows'] for value in actual.values()}
-    segments = {value['output_segments'] // value['output_streams']
-                for value in actual.values() if value['output_streams']}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent local buffering requires its original complete owner proof')
-    # The source retains the base window. A non-snapshotable call owner may
-    # need additional segments for all already admitted calls to drain. The
-    # original owner query derives those exact minima again below.
+    # Reuse admission's original owner query and base window. A source or
+    # one-result row call has a smaller proven window; taking the smallest
+    # unit's limit as the base would silently shrink a fixed-batch expander.
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
-        output_rows=next(iter(rows)), output_segments=min(segments, default=8), restore_proof=spec['schema'] == SCHEMA)
+        output_rows=next(iter(rows)), restore_proof=spec['schema'] == SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,

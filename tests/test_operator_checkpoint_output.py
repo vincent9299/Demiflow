@@ -208,7 +208,10 @@ def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tm
     from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
     from demiflow.execution.worker.operator_output import OperatorOutputSpool, merge_operator_output_deltas
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_unit_limits
-    with prepared(tmp_path, data.range(15)) as (execution, _):
+    # This component exercises a multi-output invocation. Use the original
+    # batch adapter's expansion window, not a one-row source cursor proof.
+    dataset = data.range(1).map_batches(lambda rows: rows, batch_size=1, batch_format='rows')
+    with prepared(tmp_path, dataset) as (execution, _):
         units, workspace, wake, received = controller(size=8 << 20, bounds=execution._bounds)
         active, captured, invocations = [True], [], []
         local = slot('expander', safe=lambda: not active[0], bounds=units.bounds)
@@ -218,8 +221,8 @@ def test_long_input_flushes_original_outputs_before_its_state_is_snapshotable(tm
         declarations = operator_checkpoint_unit_limits(execution._graph, stages=physical.stages,
             exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
             policy=physical.policy, bounds=units.bounds, output_rows=2)
-        source = next(node.occurrence_id for node in execution._graph.nodes if node.kind == 'source')
-        declared = declarations[source]
+        occurrence = next(node.occurrence_id for node in execution._graph.nodes if node.kind == 'transform')
+        declared = declarations[occurrence]
         live = OperatorOutputBuffer(unit_id=unit_id, bounds=units.bounds, memory_bytes=declared['output_bytes'],
             max_rows=2, frame_call=lambda fn, *args, **kwargs: fn(*args, **kwargs),
             workspace=workspace, limits=declared)
