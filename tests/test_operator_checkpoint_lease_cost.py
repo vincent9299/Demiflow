@@ -94,6 +94,42 @@ def test_content_lease_reuses_pinned_filesystem_but_checks_replaced_bytes(tmp_pa
         root_lease.close()
 
 
+@pytest.mark.parametrize('close_first_on_other_thread', [False, True])
+def test_overlapping_readers_keep_the_root_until_the_last_actual_exit(tmp_path, close_first_on_other_thread):
+    import threading
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    from test_artifact_object_leases import _exclusive_probe
+    from demiflow.execution.storage.lease import shared_here
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = put(store, b'abcdef')
+        before = store.open_file_slots
+        first = store.read(ref, max_bytes=6, chunk_bytes=2)
+        second = store.read(ref, max_bytes=6, chunk_bytes=2)
+        try:
+            assert next(first) == next(second) == b'ab'
+            if close_first_on_other_thread:
+                closer = threading.Thread(target=first.close)
+                closer.start()
+                closer.join(timeout=3)
+                assert not closer.is_alive()
+            else:
+                first.close()
+            assert not _exclusive_probe(store.root / NAME)
+            assert shared_here(store.root, store._lease_identity)
+            # A third synchronous reader must not borrow a closed descriptor.
+            assert b''.join(store.read(ref, max_bytes=6)) == b'abcdef'
+            assert b''.join(second) == b'cdef'
+        finally:
+            first.close()
+            second.close()
+        assert not shared_here(store.root, store._lease_identity)
+        # The live Run retains its separate root lease; these readers must
+        # release their content leases and the slots they actually acquired.
+        assert _exclusive_probe(store._object_path(ref))
+        assert store.open_file_slots == before
+
+
 def test_store_scope_reuses_identity_for_reads_and_journal_but_rechecks_bytes(tmp_path, monkeypatch):
     from test_runtime_v3_artifact_accounting import store_fixture
     from test_runtime_v3_published_gc import put

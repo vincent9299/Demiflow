@@ -549,13 +549,24 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
     if expected is not None and physical is not None and tuple(expected) != physical:
         raise DataflowError('FENCED', 'Published object protocol differs from original identity')
     expected = expected if expected is not None else physical
-    held = getattr(_LOCAL, 'shared', {}).get(str(root))
-    if held is not None and physical is not None and held.identity == physical == tuple(expected):
-        # A nested read/transaction already owns this exact root SH in this
-        # thread. Recheck the header and live inode, but neither reopen it nor
-        # repeat filesystem discovery. The outer scope alone closes its FD.
-        held.check()
-        yield held
+    if not hasattr(_LOCAL, 'shared'):
+        _LOCAL.shared = ({}, threading.RLock())
+    leases, lock = _LOCAL.shared
+    key = str(root)
+    with lock:
+        entry = leases.get(key)
+        if entry is not None and physical is not None and entry[0].identity == physical == tuple(expected):
+            entry[0].check()
+            entry[1] += 1
+        else:
+            entry = None
+    if entry is not None:
+        # Iterators may overlap and exit in either order, including finalization
+        # on another thread. Every scope retains the actual FD until its exit.
+        try:
+            yield entry[0]
+        finally:
+            _release_shared(leases, lock, key, entry)
         return
     try:
         lease = ObjectLease(root, expected=expected, wait_ms=wait_ms)
@@ -583,24 +594,43 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
                                   and current == lease.identity)
             if current != physical and not first_registration:
                 raise DataflowError('FENCED', 'Published object protocol changed while waiting')
-        previous = getattr(_LOCAL, 'shared', {})
-        _LOCAL.shared = {**previous, str(root): lease}
-        try:
-            yield lease
-        finally:
-            _LOCAL.shared = previous
+        with lock:
+            entry = [lease, 1]
+            leases[key] = entry
+        yield lease
     finally:
-        lease.close()
+        if entry is None:
+            lease.close()
+        else:
+            _release_shared(leases, lock, key, entry)
+
+
+def _release_shared(leases, lock, key, entry):
+    with lock:
+        entry[1] -= 1
+        if not entry[1]:
+            if leases.get(key) is entry:
+                del leases[key]
+            entry[0].close()
 
 
 def shared_here(root, expected):
     """Observe this thread's actual root SH/EX, never a caller's claim."""
     key = str(Path(root))
-    lease = getattr(_LOCAL, 'exclusive', {}).get(key) or getattr(_LOCAL, 'shared', {}).get(key)
-    if lease is None or lease.fd is None or lease.identity != tuple(expected):
+    lease = getattr(_LOCAL, 'exclusive', {}).get(key)
+    if lease is not None:
+        lease.check()
+        return lease.identity == tuple(expected)
+    state = getattr(_LOCAL, 'shared', None)
+    if state is None:
         return False
-    lease.check()
-    return True
+    leases, lock = state
+    with lock:
+        entry = leases.get(key)
+        if entry is None or entry[0].identity != tuple(expected):
+            return False
+        entry[0].check()
+        return True
 
 
 @contextmanager
