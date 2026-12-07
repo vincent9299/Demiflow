@@ -34,6 +34,15 @@ def _plain_mapping(value):
     return None
 
 
+def is_plain_mapping(value):
+    """Check for a builtin dict or its proxy without invoking caller hooks.
+
+    This passive contract predicate exposes no mutable backing or resource
+    authority. A proxy over a user-defined Mapping is rejected as unknown.
+    """
+    return _plain_mapping(value) is not None
+
+
 def _resource_mapping(value):
     backing = _plain_mapping(value)
     return backing is not None and len(backing) <= 256 and all(type(key) is str for key in backing)

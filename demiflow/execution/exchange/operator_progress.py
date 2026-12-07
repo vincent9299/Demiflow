@@ -2,7 +2,7 @@
 from bisect import bisect_right
 from dataclasses import dataclass
 
-from demiflow.resources.contracts import _plain_mapping
+from demiflow.resources.contracts import is_plain_mapping
 
 from ..contracts.dataflow import thaw_json
 from ..contracts.dataflow_errors import DataflowError
@@ -52,7 +52,7 @@ class OperatorInputProgress:
             raise DataflowError('BUDGET_EXCEEDED', 'Restored input streams exceed this original unit')
         counts = [0, 0, 0]
         for item in initial:
-            if _plain_mapping(item) is None:
+            if not is_plain_mapping(item):
                 raise DataflowError('INVALID_CONTRACT', 'Restored input progress requires closed original values')
             for index, key in enumerate(('represented', 'completed', 'pending')):
                 value = item.get(key)

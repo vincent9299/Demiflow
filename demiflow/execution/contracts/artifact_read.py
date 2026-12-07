@@ -1,5 +1,5 @@
 """Closed read-only storage observations on the original Worker journal RPC."""
-from demiflow.resources.contracts import _plain_mapping
+from demiflow.resources.contracts import is_plain_mapping
 
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _fields, _freeze, _id, _digest, _uint
@@ -10,7 +10,7 @@ PURPOSE_FIELDS = ('allocation_scope_id', 'checkpoint_id', 'checkpoint_capture_id
 
 def validate_artifact_read(value, *, identity=None):
     """Validate fixed query fields; this conveys no write or refund authority."""
-    if _plain_mapping(value) is None:
+    if not is_plain_mapping(value):
         raise DataflowError('INVALID_CONTRACT', 'Artifact observation requires an inline mapping')
     if set(value) != {'schema', 'operation_id', 'kind', 'reservation_id', 'kernel_scope', 'purpose', 'timeout_ms'}:
         raise DataflowError('INVALID_CONTRACT', 'Artifact observation has unexpected fields')
@@ -18,7 +18,7 @@ def validate_artifact_read(value, *, identity=None):
         raise DataflowError('INVALID_CONTRACT', 'Unknown original artifact observation')
     _digest(value['operation_id']); _uint(value['timeout_ms'], positive=True)
     purpose = value['purpose']
-    if _plain_mapping(purpose) is None:
+    if not is_plain_mapping(purpose):
         raise DataflowError('INVALID_CONTRACT', 'Artifact observation requires its original purpose')
     if set(purpose) != set(PURPOSE_FIELDS):
         raise DataflowError('INVALID_CONTRACT', 'Artifact observation purpose has unexpected fields')

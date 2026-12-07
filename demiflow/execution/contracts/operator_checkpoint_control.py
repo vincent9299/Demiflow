@@ -4,7 +4,7 @@ Admission precedes physical save. The saved request also confirms a ready
 local version; only unmet dependencies need confirm retries. Waiting for a producer never occupies a journal thread or the
 Worker's Saver. A reply is a fact about this exact candidate, not a global cut.
 """
-from demiflow.resources.contracts import _plain_mapping
+from demiflow.resources.contracts import is_plain_mapping
 
 from .dataflow import ArtifactRef
 from .dataflow_errors import DataflowError
@@ -43,7 +43,7 @@ def validate_operator_checkpoint_control(value, *, identity=None):
     in ``decode_operator_checkpoint_control``. This check is also used by the
     WorkerEvent constructor, before the original wire codec runs.
     """
-    if _plain_mapping(value) is None:
+    if not is_plain_mapping(value):
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control requires an inline mapping')
     phase = value.get('phase')
     extra = ({'work_wire'} if phase == 'register' else {'manifest_ref'} if phase == 'saved'
@@ -53,8 +53,8 @@ def validate_operator_checkpoint_control(value, *, identity=None):
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control has unexpected fields')
     _digest(value['operation_id']); _uint(value['sequence'], positive=True)
     candidate = value['candidate']
-    if (_plain_mapping(candidate) is None or _plain_mapping(candidate.get('unit')) is None
-            or _plain_mapping(candidate.get('origin')) is None):
+    if (not is_plain_mapping(candidate) or not is_plain_mapping(candidate.get('unit'))
+            or not is_plain_mapping(candidate.get('origin'))):
         raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint control requires its original candidate')
     if identity is not None:
         if identity.get('schema') != 'demiflow.dataflow_event.v4' or identity.get('payload_ref') is not None:
@@ -69,7 +69,7 @@ def validate_operator_checkpoint_control(value, *, identity=None):
         raise DataflowError('INVALID_CONTRACT', 'Operator registration requires the original work wire')
     if phase == 'saved':
         ref = value['manifest_ref']
-        if (_plain_mapping(ref) is None
+        if (not is_plain_mapping(ref)
                 or set(ref) != {'digest', 'key', 'store_id', 'size_bytes', 'media_type'}
                 or ArtifactRef(**dict(ref)).media_type != MANIFEST_MEDIA):
             raise DataflowError('INVALID_CONTRACT', 'Saved operator control requires its typed original manifest')
