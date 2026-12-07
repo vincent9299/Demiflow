@@ -967,9 +967,21 @@ class ExecutionShareState:
             raise DataflowError('BUDGET_EXCEEDED', 'Execution demand exceeds the declaration bound')
         holder.demand[command.declaration_id] = command
         if command.reason in ('input_wait', 'output_blocked'):
-            for held in self._grants.values():
-                if held.grant.holder == key and held.grant.declaration_id == command.declaration_id:
-                    self._queue_reclaim(held)
+            # Keep an uncontended original grant reusable between local
+            # callbacks. Returning it at every transient empty input/output
+            # boundary forces a driver round trip for the very next row.
+            # An existing competitor still gets this idle capacity; a future
+            # competing request uses _ask_competitors_to_return immediately.
+            # Neither a demand nor a reclaim notice refunds active slots.
+            competing = any(waiter_key != (key, command.declaration_id)
+                and (waiter.command.declaration_id == command.declaration_id
+                    or limits.group is not None
+                    and self._declarations[waiter.command.declaration_id].group == limits.group)
+                for waiter_key, waiter in self._waiters.items())
+            if competing:
+                for held in self._grants.values():
+                    if held.grant.holder == key and held.grant.declaration_id == command.declaration_id:
+                        self._queue_reclaim(held)
         else:
             self._wake_waiters()
 

@@ -188,6 +188,28 @@ def test_demand_revision_is_current_work_total_and_never_returns_active_slots():
     assert request(authority, a, 4).slots == 1
 
 
+@pytest.mark.parametrize('reason', ['input_wait', 'output_blocked'])
+def test_uncontended_idle_grant_is_reused_until_an_actual_competitor_requests_it(reason):
+    authority = state()
+    register(authority)
+    a, b = binding(authority), binding(authority, holder='b')
+    original = request(authority, a, 1, 2)
+    for revision in range(1, 101):
+        authority.dispatch_authenticated(a, a.occurrences[0],
+            ExecutionDemand(1, 'node', revision, reason if revision % 2 else 'ready',
+                            0 if revision % 2 else 2))
+        assert authority.take_notices(action_id='action', max_notices=32) == ()
+    assert len(authority._grants) == 1 and authority._next_grant == 2
+    assert authority._grants[original.grant_id].remaining == 2
+    assert request(authority, b, 1, 2) == ShareWait('capacity')
+    assert authority.take_notices(action_id='action', max_notices=32) == (
+        (a, a.occurrences[0], ExecutionShareReclaim(1, original.grant_id)),)
+    assert authority._grants[original.grant_id].remaining == 2
+    returned(authority, a, 2, original, 1)
+    assert request(authority, b, 2, 2).slots == 1
+    assert authority._grants[original.grant_id].remaining == 1
+
+
 def test_authentication_identity_and_allowed_occurrences_cannot_expand_capacity():
     authority = state()
     register(authority)
