@@ -566,6 +566,20 @@ class RunArtifactStore:
         finally:
             _release_files(self._file_state,count,limit)
 
+    @contextmanager
+    def access_scope(self):
+        """Share one live root lease during a bounded synchronous operation.
+
+        Nested reads and journal calls still verify the original header and
+        live inode. Each object keeps its own byte/lease checks. This borrows
+        one existing FD slot and grants no publication or collection authority.
+        The caller must finish its nested I/O before leaving this scope.
+        """
+        from .lease import shared_access
+        with self._io_gate.operation(), self.file_slots(1), shared_access(
+                self._root, self._lease_identity, require_protocol=self._protocol_required):
+            yield
+
     @store_operation
     def native_owner_lease(self, *, deadline=None):
         """Hold the original root within this store's FD and I/O lifetime.

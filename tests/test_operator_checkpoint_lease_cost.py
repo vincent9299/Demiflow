@@ -92,3 +92,43 @@ def test_content_lease_reuses_pinned_filesystem_but_checks_replaced_bytes(tmp_pa
     finally:
         lease.close()
         root_lease.close()
+
+
+def test_store_scope_reuses_identity_for_reads_and_journal_but_rechecks_bytes(tmp_path, monkeypatch):
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    with store_fixture(tmp_path) as (run, store, port):
+        ref = put(store, b'original bytes')
+        before = store.open_file_slots
+        with store.access_scope():
+            assert store.open_file_slots == before + 1
+            def unavailable(*args):
+                raise AssertionError('One bounded operation must not rediscover its filesystem')
+            with monkeypatch.context() as changed:
+                changed.setattr(os, 'fstatvfs', unavailable)
+                changed.setattr(os, 'statvfs', unavailable)
+                assert b''.join(store.read(ref, max_bytes=ref.size_bytes)) == b'original bytes'
+                store.retain(ref, owner='scope-reader')
+                store.release(ref, owner='scope-reader')
+                store._object_path(ref).write_bytes(b'changed! bytes')
+                with pytest.raises(DataflowError, match='bytes do not match'):
+                    store.inspect(ref)
+                store._object_path(ref).write_bytes(b'original bytes')
+        assert store.open_file_slots == before
+
+
+def test_store_scope_holds_actual_io_until_exit_and_releases_on_failure(tmp_path):
+    from demiflow.execution.contracts.recovery_contract import identity
+    from test_runtime_v3_artifact_accounting import store_fixture
+    with store_fixture(tmp_path) as (_, store, _):
+        before = store.open_file_slots
+        pause = identity('bounded-operation')
+        with pytest.raises(RuntimeError, match='injected scope failure'):
+            with store.access_scope():
+                with pytest.raises(DataflowError, match='I/O has not actually exited'):
+                    store.pause_checkpoint_storage(pause)
+                raise RuntimeError('injected scope failure')
+        assert store.open_file_slots == before
+        store.pause_checkpoint_storage(pause)
+        store.resume_checkpoint_storage(pause)
+        assert store.open_file_slots == before

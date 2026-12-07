@@ -62,7 +62,7 @@ class OperatorCheckpointControl:
             raise DataflowError('FENCED', 'Operator control belongs to another action')
         candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
         from .operator_workspace import OperatorVerificationWorkspace
-        with workspace(self.workspace_bytes), OperatorVerificationWorkspace(capacity=self.workspace_bytes,
+        with workspace(self.workspace_bytes), self.store.access_scope(), OperatorVerificationWorkspace(capacity=self.workspace_bytes,
                 bounds=self.bounds, deadline=deadline).scope() as verification:
             if request['phase'] == 'register':
                 work = decode_wire(request['work_wire'].encode(), type_name='PartitionWork', bounds=self.bounds)
