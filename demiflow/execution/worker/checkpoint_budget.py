@@ -158,6 +158,64 @@ def closed_record_sizes(*, bounds, policy, block_partition=False, finite_target=
                              finite_target=finite_target, material_refs=material_refs)
 
 
+def checkpoint_output_bundle_memory(graph, *, exchanges, sources, splits, policy, bounds,
+                                    rows, payload_bytes):
+    """Retain a bounded expansion using its cumulative original payload limit.
+
+    Every Record/provenance/layout shell is counted separately. Only the typed
+    payload is pooled; native source parents keep their full per-row charge.
+    This is capacity for a physical output buffer, never a capture trigger.
+    """
+    from ..contracts.buffer_layout import frozen_row_layout_bound
+    from ..contracts.record_codec import frozen_payload_memory_bound, frame_storage_bound
+    from ..sources.chunk_metadata import source_chunk_metadata_bounds, source_record_memory_bound
+    row = checkpoint_row_format_bound(graph, exchanges=exchanges, sources=sources,
+        splits=splits, policy=policy, bounds=bounds)
+    if row is None:
+        return None
+    native = _native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+    if native:
+        return rows * row[1]  # Logical payload cannot discount any native parent.
+    options = _row_shape_options(graph, exchanges)
+    meta = _closed_record_metadata(policy=policy, block_partition=options['block_partition'],
+                                  material_refs=options['material_refs'])
+    snapshots = {source.source_id: source for source in sources}
+    source_bytes = max((source_chunk_metadata_bounds(snapshots[split.source_id], split, bounds=bounds)[1]
+                        for split in splits), default=0)
+    source_memory = max((source_record_memory_bound(snapshots[split.source_id], split, bounds=bounds)
+                         for split in splits), default=0)
+    decoded, _ = frozen_payload_memory_bound(payload_bytes, record_count=rows)
+    maximum = 2**63 - 1
+    layout = frozen_row_layout_bound(payload_bytes, record_count=rows,
+        record_metadata=dict(record_id='f' * 64, source_position=meta['sp'], sequence=maximum,
+            encoded_bytes=maximum, schema_ref=meta['s'], block_partition=meta.get('bp'),
+            material_refs=meta.get('mr', [])), backing_bytes=payload_bytes, bounds=bounds)
+    metadata_wire = min(bounds.max_control_bytes, source_bytes + len(document(meta, bounds.max_control_bytes)))
+    outer = dict(record_id='f' * 64, sequence=maximum)
+    if options['finite_target'] is not None:
+        outer['target'] = options['finite_target']
+    frames = frame_storage_bound(rows, payload_bytes, bounds=bounds,
+        metadata_bytes=metadata_wire, outer_metadata_bytes=len(document(outer, bounds.max_control_bytes)))
+    # Sum the ordinary/encoded/native-layout envelopes: a buffer can contain
+    # all three representations concurrently. No alias sharing is assumed.
+    return (decoded + frames + layout.backing_bytes + 3 * layout.encoded_bytes + layout.metadata_bytes
+        + rows * (1024 + metadata_bytes(meta) + source_memory + 3 * source_bytes))
+
+
+def checkpoint_output_frame_bytes(*, row_frame_bytes, rows, payload_bytes, bounds):
+    """Project the original frame proof onto a cumulative typed-payload cap.
+
+    All closed source/scalar frame proofs use frame_storage_bound's same
+    two-byte escape slope. A saturated per-line ceiling cannot be discounted.
+    Provenance/refs/framing remain charged separately for every actual row.
+    """
+    from ..contracts.record_codec import line_limit
+    if row_frame_bytes >= line_limit(bounds):
+        return rows * row_frame_bytes
+    return rows * (row_frame_bytes - 2 * bounds.max_row_bytes) + 2 * min(
+        payload_bytes, rows * bounds.max_row_bytes)
+
+
 def _native_source_formats(graph, *, sources, splits, bounds):
     """Ask the source owner about every original non-inline source split."""
     from demiflow.execution.sources.chunk_metadata import (

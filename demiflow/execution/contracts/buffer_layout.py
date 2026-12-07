@@ -219,7 +219,7 @@ class FrozenRowLayoutBound:
     backing_bytes: int
 
 
-def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bounds):
+def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bounds, record_count=1):
     """Bound the native format of one independently frozen ordinary row.
 
     ``record_metadata`` is the caller's maximal closed record descriptor (all
@@ -235,13 +235,15 @@ def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bo
     scalar encodings and mapping keys are retained from the original payload.
     """
     from .record_codec import metadata_structure_bound as metadata_bytes, _MAX_NODES
+    if type(record_count) is not int or record_count <= 0:
+        _fail('frozen layout requires a positive row count')
     for value in (payload_bytes, backing_bytes):
         if type(value) is not int or value < 0:
             _fail('frozen row layout bound requires nonnegative byte limits')
     if set(record_metadata) != _RECORD_FIELDS - {'value_index'}:
         _fail('frozen row layout bound requires complete record metadata')
     maximum = 2**63 - 1
-    nodes = min(_MAX_NODES, payload_bytes // 12 + 1)
+    nodes = min(record_count * _MAX_NODES, payload_bytes // 12 + record_count)
     array = dict(kind='ndarray', dtype='|c256', shape=[maximum] * 32,
         strides=[maximum] * 32, buffer_index=65535, offset=maximum)
     # Exact built-in temporal scalar is the widest supported scalar shell;
@@ -254,13 +256,13 @@ def frozen_row_layout_bound(payload_bytes, *, record_metadata, backing_bytes, bo
                 values=[], buffers=[])
     shell_wire = max(len(layout_bytes(array)), len(layout_bytes(scalar)))
     shell_memory = max(metadata_bytes(array), metadata_bytes(scalar))
-    encoded = (len(layout_bytes(root)) + payload_bytes
+    encoded = (record_count * len(layout_bytes(root)) + payload_bytes
                + nodes * (shell_wire + len(layout_bytes(span)) + len(layout_bytes(edge)) + 3))
-    resident = (metadata_bytes(root) + 4 * payload_bytes
+    resident = (record_count * metadata_bytes(root) + 4 * payload_bytes
                 + nodes * (shell_memory + metadata_bytes(span) + metadata_bytes(edge) + 32))
     # The actual layout owner independently enforces this wire ceiling. The
     # structural resident proof is not obtained by multiplying that ceiling.
-    return FrozenRowLayoutBound(min(encoded, bounds.max_control_bytes), resident, backing_bytes)
+    return FrozenRowLayoutBound(min(encoded, record_count * bounds.max_control_bytes), resident, backing_bytes)
 
 
 def _layout_budget(layout, bounds):

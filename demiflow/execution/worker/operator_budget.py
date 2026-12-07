@@ -14,7 +14,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
-                         extra_state_refs=0):
+                         extra_state_refs=0, output_body_bytes=None):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -26,10 +26,11 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     The result is an additional Worker window beside its business owners.
     The caller supplies state and cursor proofs, not observed sample sizes.
     """
+    output_body_bytes = row_bytes if output_body_bytes is None else output_body_bytes
     counts = (input_streams, input_ranges, pending_inputs, output_streams, output_rows,
               output_ranges, output_segments, cursor_nodes, remote_inputs, extra_state_refs)
     sizes = (row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes, cursor_bytes, work_wire_bytes,
-             state_capture_bytes, state_save_bytes)
+             state_capture_bytes, state_save_bytes, output_body_bytes)
     if (type(source_window) is not bool or type(restore_proof) is not bool
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
@@ -84,7 +85,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     # small-row window. The count is a ceiling, not a promise that all maximum
     # size rows fit together. This permits asynchronous coalescing without
     # reserving output_rows copies of the worst-case payload.
-    output = 4096 + (row_bytes + output_rows * (256 + 256 * output_streams)
+    output = 4096 + (output_body_bytes + output_rows * (256 + 256 * output_streams)
         + 4096 * output_streams if output_streams else 0)
     # Fused delivery holders can outlive this producer's output capture. The
     # original graph continuation admits their actual business occupancy;

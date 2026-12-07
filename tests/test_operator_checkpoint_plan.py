@@ -91,8 +91,8 @@ def test_independent_compilation_admits_real_worker_driver_and_storage_proofs(tm
         assert plan.control_layout['operation_bytes'] >= plan.operator_checkpoint['driver_workspace_bytes'] > 0
         assert plan.plan_id == compute_physical_digest(plan)
         validate_physical_dataflow(graph, plan)
-        from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA
-        assert plan.operator_checkpoint['schema'] == SCHEMA
+        from demiflow.execution.contracts.operator_checkpoint_spec import EXPANSION_SCHEMA
+        assert plan.operator_checkpoint['schema'] == EXPANSION_SCHEMA
         assert all(value['restore_bytes'] > 0 for value in plan.operator_checkpoint['stages'].values())
         assert decode_wire(encode_wire(plan, type_name='PhysicalDataflow', bounds=plan.bounds),
             type_name='PhysicalDataflow', bounds=plan.bounds) == plan

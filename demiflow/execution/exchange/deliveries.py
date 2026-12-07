@@ -110,6 +110,7 @@ class DeliveryExchange:
         self._inflight = {}
         self._whole_inputs = {}
         self._released_peers = {}
+        self._released_metadata_bytes = 0
         self._receiver_status = {}
         self._peer_history_limit = bounds.max_pending_events
         self._admission_plan = None
@@ -233,7 +234,7 @@ class DeliveryExchange:
         while len(self._inflight.keys() | self._parked.keys() | self._released_peers.keys()) > self._peer_history_limit:
             if not self._released_peers:
                 break
-            self._released_peers.pop(next(iter(self._released_peers)))
+            self._forget_released(next(iter(self._released_peers)))
         self._finite_acks = {key: owner for key, owner in self._finite_acks.items()
                              if key in self._released_peers}
 
@@ -255,8 +256,13 @@ class DeliveryExchange:
         amount += sum(len(document(value['document'])) + 256 for value in self._whole_inputs.values())
         amount += sum(len(document([key, entry])) for key, entry in self._parked.items())
         amount += sum(len(document([key, proof])) for key, proof in self._park_proofs.items())
+        # Completed summaries are immutable and measured once at insertion.
+        # Their list contributes the cached items plus its commas; the empty
+        # list below already accounts for its two brackets. Do not serialize
+        # the entire accumulated ACK history for every subsequent delivery.
+        amount += self._released_metadata_bytes + max(0, len(self._released_peers) - 1)
         amount += len(document([
-            list(self._released_peers.items()), list(self._receiver_status.items()),
+            [], list(self._receiver_status.items()),
             list(self._target_eoi.items()), list(self._target_last.items()),
             [(key, payload) for key, (_, payload) in self._pending_eoi.items()],
             self._edge_acks, self._acked, sorted(self._credited), sorted(self._custody_transfers),
@@ -302,16 +308,15 @@ class DeliveryExchange:
             if amount > minimum:
                 raise DataflowError('BUDGET_EXCEEDED', 'One delivery descriptor exceeds its guaranteed progress space')
             resident = self._control_metadata()
-            resident -= sum(len(document([key, value])) for key, value in self._released_peers.items())
+            resident -= self._released_metadata_bytes
             if resident + amount + minimum * missing_others > self._bounds.max_state_bytes:
                 raise DataflowError('CAPACITY_PENDING', 'Original delivery metadata window is full', retryable=True)
-            while self._released_peers and resident + amount + sum(
-                    len(document([key, value])) for key, value in self._released_peers.items()) > self._bounds.max_state_bytes:
-                self._released_peers.pop(next(iter(self._released_peers)))
+            while self._released_peers and resident + amount + self._released_metadata_bytes > self._bounds.max_state_bytes:
+                self._forget_released(next(iter(self._released_peers)))
         while len(live | self._released_peers.keys()) + 1 > self._peer_history_limit:
             if not self._released_peers:
                 break
-            self._released_peers.pop(next(iter(self._released_peers)))
+            self._forget_released(next(iter(self._released_peers)))
 
     @staticmethod
     def _descriptor(payload, producer, receiver, *, producer_work=None, receiver_work=None, chunk_position=None,
@@ -333,11 +338,22 @@ class DeliveryExchange:
         return True
 
     def _remember(self, key, entry):
-        self._released_peers[key] = (entry.producer_identity, entry.receiver_identity,
+        summary = (entry.producer_identity, entry.receiver_identity,
             entry.payload['producer_partition'] if entry.payload is not None else None, entry.registration)
         if entry.operator_custody is not None:
-            self._released_peers[key] += (entry.operator_custody,)
+            summary += (entry.operator_custody,)
+        amount = len(document([key, summary]))
+        if key in self._released_peers:
+            self._forget_released(key)
+        self._released_peers[key] = summary
+        self._released_metadata_bytes += amount
         self._trim_recent()
+
+    def _forget_released(self, key):
+        """Retire only a completed summary and its original encoded charge."""
+        amount = len(document([key, self._released_peers[key]]))
+        del self._released_peers[key]
+        self._released_metadata_bytes -= amount
 
     def _park_owner(self, key):
         return identity(['exchange-park', self._physical.plan_id, key])
@@ -979,7 +995,7 @@ class DeliveryExchange:
         for key, fingerprint in captured_summaries:
             summary = self._released_peers.get(key)
             if key not in self._inflight and summary is not None and identity(summary) == fingerprint:
-                del self._released_peers[key]
+                self._forget_released(key)
                 if self._finite_acks.get(key) == summary[1]:
                     self._finite_acks.pop(key, None)
 

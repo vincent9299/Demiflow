@@ -17,6 +17,25 @@ class OperatorImageMemory:
     pending_inputs: int
 
 
+def expanding_invocation_output(spec, *, bounds):
+    """Bound original cumulative mapping outputs before their iterator exits.
+
+    FlatMap and streaming map charge every result to _OutputBudget. Even an
+    empty typed mapping occupies 18 bytes; this is a grammar bound, not a
+    sample or a new business limit. Native/batch adapters retain their own
+    independent declarations.
+    """
+    config = spec.configuration
+    if not (spec.kind == 'FlatMapOp' or spec.kind in ('MapOp', 'BoundMapOp')
+            and config.get('streaming_map') and config.get('row_result') != 'mapping'):
+        return None
+    size = spec.output_bound_bytes
+    if size <= 0:
+        raise DataflowError('UNSUPPORTED_CAPABILITY',
+            'Expanding iterator requires its original cumulative output byte bound')
+    return max(1, min(bounds.max_output_rows, size // 18)), size
+
+
 def drained_stateless_calls(spec):
     """Prove an ordinary concurrent row/batch image after actual call exit.
 

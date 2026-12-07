@@ -77,6 +77,8 @@ class OperatorUnitBinding:
         # transfer, so a safe new input cannot race the last available slot.
         pending = (limits['output_streams'] if task is not None
                    and task.state in ('output_saving', 'output_saved') else 0)
+        if limits.get('output_payload_bytes') and (spool.outputs or pending):
+            return False  # Keep this expansion's next original safe boundary.
         return sum(len(value['segments']) for value in spool.outputs) + pending < limits['output_segments']
 
     def finish_activity(self, owner, *, completed):

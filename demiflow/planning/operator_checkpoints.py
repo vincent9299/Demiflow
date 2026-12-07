@@ -30,7 +30,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
         if rows > bounds.max_pending_events:
             continue
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
-            sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows)
+            sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows, expansion_proof=True)
         if limits is None:
             continue
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -158,7 +158,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     A v8 planning candidate can carry these owner declarations. It remains
     non-executable until the original v9 control/composition proof is sealed.
     """
-    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA, GROUP_SCHEMA, RESTORE_SCHEMAS
+    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -186,8 +186,10 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
                 inputs=sorted(edge.edge_id for edge in graph.edges if edge.consumer == occurrence),
                 outputs=sorted(edge.edge_id for edge in graph.edges if edge.producer == occurrence),
                 limits=unit_limits[occurrence])
-    return dict(schema=GROUP_SCHEMA if groups else SCHEMA, units=units, stages=stage_limits,
-        driver_workspace_bytes=driver_workspace_bytes, **(dict(groups=groups) if groups else {}))
+    expansion = all('output_payload_bytes' in unit['limits'] for unit in units.values())
+    return dict(schema=EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+        units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
+        **(dict(groups=groups) if groups or expansion else {}))
 
 
 def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=True):
@@ -201,7 +203,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         operator_checkpoint_storage_requirement, checkpoint_business_minimum,
     )
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
-    from demiflow.execution.contracts.operator_checkpoint_spec import SCHEMA, GROUP_SCHEMA, RESTORE_SCHEMAS
+    from demiflow.execution.contracts.operator_checkpoint_spec import EXPANSION_SCHEMA, RESTORE_SCHEMAS
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -211,7 +213,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     # unit's limit as the base would silently shrink a fixed-batch expander.
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
-        output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS)
+        output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS,
+        expansion_proof=spec['schema'] == EXPANSION_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,

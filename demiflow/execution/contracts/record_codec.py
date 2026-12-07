@@ -670,7 +670,7 @@ def metadata_structure_bound(value):
     return visit(value, 0)
 
 
-def frozen_payload_memory_bound(payload_bytes):
+def frozen_payload_memory_bound(payload_bytes, *, record_count=1):
     """Return (native, typed-tree) bounds for an independently frozen row.
 
     Each typed value occupies at least the 12-byte null descriptor. Frozen
@@ -679,11 +679,14 @@ def frozen_payload_memory_bound(payload_bytes):
     ndarray through this proof. BufferRowRef/shared Arrow parents are outside
     this helper: their original full backing needs its own owner proof.
     """
-    if type(payload_bytes) is not int or payload_bytes < 0:
+    if (type(payload_bytes) is not int or payload_bytes < 0
+            or type(record_count) is not int or record_count <= 0):
         _fail('INVALID_CONTRACT', 'payload size requires a nonnegative integer')
     if not payload_bytes:
         return 0, 0
-    nodes = min(_MAX_NODES, payload_bytes // 12 + 1)
+    # For a bundle, sum(floor(payload_i / 12) + 1) is bounded
+    # by floor(sum(payload_i) / 12) + record_count. Count every row shell.
+    nodes = min(record_count * _MAX_NODES, payload_bytes // 12 + record_count)
     # A primitive array has <=32 dimensions. Include a pointer-sized pair of
     # shape/stride objects per dimension, in addition to the object shell.
     # Fresh frozen-set tables have <8 slots per member at 16 bytes per slot;

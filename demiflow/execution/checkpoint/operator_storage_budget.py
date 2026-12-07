@@ -12,7 +12,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     Output-only saves consume the same candidate's finite segment allowance.
     This query opens no source and writes/reserves no storage.
     """
-    from ..worker.checkpoint_budget import checkpoint_row_format_bound
+    from ..worker.checkpoint_budget import checkpoint_row_format_bound, checkpoint_output_frame_bytes
     from ..storage.segments import chunk_storage_bound, record_tail_storage_bound
     from ..storage.block_capture import forest_seal_storage_bound
     from ..storage.staging import staging_growth_step
@@ -40,7 +40,12 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 return None
             # Closed RecordBlocks trees include actual frames, scratch and all
             # changed indexes. Route fan-out is overcounted, never discounted.
-            material = chunk_storage_bound(payload_bytes=frame * rows, record_count=rows, bounds=bounds)
+            frames = frame * rows
+            if limits.get('output_payload_bytes'):
+                frames = limits['output_segments'] * checkpoint_output_frame_bytes(
+                    row_frame_bytes=frame, rows=limits['output_rows'],
+                    payload_bytes=limits['output_payload_bytes'], bounds=bounds)
+            material = chunk_storage_bound(payload_bytes=frames, record_count=rows, bounds=bounds)
             # One typed position carrier per segment, one runtime carrier and
             # one local manifest. Store.put can retain its next staging extent.
             total += material + limits['output_segments'] * position_carrier
@@ -68,11 +73,20 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
         publication = publication_storage_bound(graph, stages, bounds=bounds)
         if publication is None:
             return None
-        total += publication
+        # v4 keeps the original natural-completion/publication workspace
+        # outside P: those writers use ordinary storage, not a candidate's
+        # purpose. Reserving it inside P can starve their staging growth before
+        # the Driver is able to release P for final publication. Old sealed
+        # proofs retain their exact arithmetic.
+        separate_completion = all('output_payload_bytes' in value for value in unit_limits.values())
+        if not separate_completion:
+            total += publication
     except DataflowError as error:
         if error.code not in ('BUDGET_EXCEEDED', 'RESOURCE_INFEASIBLE'):
             raise
         return None
-    if total >= 2**63 or total + completion_business_minimum(bounds=bounds) > bounds.max_spill_bytes:
+    completion = max(publication, completion_business_minimum(bounds=bounds)) if separate_completion else (
+        completion_business_minimum(bounds=bounds))
+    if total >= 2**63 or total + completion > bounds.max_spill_bytes:
         return None
     return total

@@ -11,7 +11,7 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
-                               output_rows=16, output_segments=8, restore_proof=True):
+                               output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -181,7 +181,29 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # their original finite output-only spool window and capacity
             # for every admitted call to hand off a result before its END.
             windows = max(windows, node.kernel.configuration.get('concurrency', 1) + 1)
+        payload_window = 0
+        output_body = body
+        if expansion_proof:
+            from ..kernels.operator_image_budget import expanding_invocation_output
+            expansion = expanding_invocation_output(node.kernel, bounds=bounds)
+            if expansion is not None:
+                count, payload_window = expansion
+                from .checkpoint_budget import checkpoint_output_bundle_memory
+                output_body = checkpoint_output_bundle_memory(graph, exchanges=exchanges,
+                    sources=sources, splits=splits, policy=policy, bounds=bounds,
+                    rows=output_rows, payload_bytes=payload_window)
+                if output_body is None:
+                    return None
+                # A call's complete byte allowance fits a fresh buffer.
+                # Count-limited windows may split that call. Include one
+                # pre-existing partial window and every already admitted call;
+                # ready_for_input stops new calls once a spool exists.
+                windows = node.kernel.configuration.get('concurrency', 1) * (
+                    (count + output_rows - 1) // output_rows + 1) + 1
         segments = windows * outgoing
+        dense = expansion_proof and all(exchange.routing in ('forward', 'broadcast')
+            or len(exchange.consumer_partitions) == 1 for exchange in exchanges
+            if any(edge.edge_id == exchange.edge_id and edge.producer == occurrence for edge in graph.edges))
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         finite_outputs = sum(exchange.mode == 'finite_sealed' and exchange.edge_id in
             {edge.edge_id for edge in graph.edges if edge.producer == occurrence} for exchange in exchanges)
@@ -231,13 +253,15 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 # Saved output-only windows coexist until this unit reaches
                 # its next state boundary. Every segment's route selections
                 # consume ranges, even when cumulative coverage is contiguous.
-                output_ranges=2 * (outgoing + output_rows * segments) if outgoing else 0,
+                output_ranges=2 * (outgoing + (segments if dense else output_rows * segments)) if outgoing else 0,
                 output_segments=segments,
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
                 state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]),
-                extra_state_refs=finite_outputs)
+                extra_state_refs=finite_outputs, output_body_bytes=output_body)
+            if expansion_proof:
+                result[occurrence]['output_payload_bytes'] = payload_window
             if demand is not None:
                 result[occurrence]['control_bytes'] += demand.decoded_resident_bytes
                 if restore_proof:

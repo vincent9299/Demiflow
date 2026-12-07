@@ -9,7 +9,8 @@ from .local_boundary import _Budget, _fields, _freeze, _id, _uint
 LEGACY_SCHEMA = 'demiflow.operator_checkpoint_spec.v1'
 SCHEMA = 'demiflow.operator_checkpoint_spec.v2'
 GROUP_SCHEMA = 'demiflow.operator_checkpoint_spec.v3'
-RESTORE_SCHEMAS = (SCHEMA, GROUP_SCHEMA)
+EXPANSION_SCHEMA = 'demiflow.operator_checkpoint_spec.v4'
+RESTORE_SCHEMAS = (SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA)
 LEGACY_UNIT_LIMITS = (
     'input_streams', 'input_ranges', 'pending_inputs', 'output_streams', 'output_rows', 'output_ranges', 'output_segments',
     'progress_bytes', 'output_bytes', 'handoff_bytes', 'snapshot_metadata_bytes', 'spool_metadata_bytes',
@@ -54,7 +55,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
     budget = _Budget(bounds)
     value = budget.copy(value)
     _fields(value, ('schema', 'units', 'stages', 'driver_workspace_bytes',
-            *(('groups',) if value.get('schema') == GROUP_SCHEMA else ())))
+            *(('groups',) if value.get('schema') in (GROUP_SCHEMA, EXPANSION_SCHEMA) else ())))
     if value['schema'] not in (LEGACY_SCHEMA, *RESTORE_SCHEMAS):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown operator checkpoint specification')
     _uint(value['driver_workspace_bytes'], positive=True)
@@ -79,7 +80,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             if edges != sorted(set(edges)):
                 raise DataflowError('INVALID_CONTRACT', 'Operator logical edges must be sorted and unique')
         limits = unit['limits']
-        _fields(limits, UNIT_LIMITS if value['schema'] in RESTORE_SCHEMAS else LEGACY_UNIT_LIMITS)
+        fields = UNIT_LIMITS if value['schema'] in RESTORE_SCHEMAS else LEGACY_UNIT_LIMITS
+        _fields(limits, (*fields, 'output_payload_bytes') if value['schema'] == EXPANSION_SCHEMA else fields)
         for name, count in limits.items():
             _uint(count)
             maximum = bounds.max_resident_bytes if name.endswith('_bytes') else bounds.max_pending_events
@@ -124,10 +126,10 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             stage['restore_bytes'] = sum(member['restore_metadata_bytes'] for member in members) + max(
                 max(member['restore_workspace_bytes'] for member in members),
                 sum(member['restore_carrier_workspace_bytes'] for member in members))
-    if value['schema'] == GROUP_SCHEMA:
+    if value['schema'] in (GROUP_SCHEMA, EXPANSION_SCHEMA):
         groups = budget.items(value.get('groups'))
         used = set()
-        if not groups:
+        if not groups and value['schema'] == GROUP_SCHEMA:
             raise DataflowError('INVALID_CONTRACT', 'Atomic checkpoint proof requires original shared groups')
         for group in groups:
             group = budget.items(group)

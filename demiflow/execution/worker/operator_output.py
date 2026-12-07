@@ -50,6 +50,7 @@ class OperatorOutputBuffer:
             raise DataflowError('BUDGET_EXCEEDED', 'Restored output streams exceed their original window')
         self.position_bytes = 256 + 320 * len(self.next_stream_positions)
         self.rows, self.streams = [], {}
+        self.payload_bytes = 0
         self.holding = _SpoolHolding(bounds, workspace)
         self.metadata = 256
         self.generation = 0
@@ -68,6 +69,11 @@ class OperatorOutputBuffer:
         if len(self.rows) >= self.max_rows:
             self.needs_save = True
             raise DataflowError('CAPACITY_PENDING', 'Operator output awaits its independent save', retryable=True)
+        payload_limit = 0 if self.limits is None else self.limits.get('output_payload_bytes', 0)
+        if payload_limit and self.payload_bytes + record.encoded_bytes > payload_limit:
+            self.needs_save = bool(self.rows)
+            raise DataflowError('CAPACITY_PENDING' if self.rows else 'BUDGET_EXCEEDED',
+                'Operator output awaits its admitted cumulative payload window', retryable=bool(self.rows))
         if not isinstance(streams, (tuple, list)) or not 1 <= len(streams) <= self.bounds.max_pending_events:
             raise DataflowError('INVALID_CONTRACT', 'Output requires its bounded complete route selection')
         detached, ports = {}, set()
@@ -105,6 +111,7 @@ class OperatorOutputBuffer:
                         + metadata - self.metadata + position_bytes - self.position_bytes, self.bounds)
         self.holding.commit(update)
         self.rows.append((port, position, record, routes))
+        self.payload_bytes += record.encoded_bytes
         self.streams.update(new_streams)
         self.metadata = metadata
         self.next_positions[port] = position + 1
@@ -142,6 +149,7 @@ class OperatorOutputBuffer:
         frozen.accepted = True
         self.holding = replacement
         self.rows, self.streams, self.metadata = [], {}, 256
+        self.payload_bytes = 0
         self.needs_save = False
         self.generation += 1
         frozen.owner = None
