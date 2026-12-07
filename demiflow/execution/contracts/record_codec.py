@@ -667,7 +667,10 @@ def metadata_structure_bound(value):
         if type(item) in (str, bytes, int, float, bool, type(None)):
             return sys.getsizeof(item)
         _fail('INVALID_CONTRACT', 'metadata bound requires a closed platform template')
-    return visit(value, 0)
+    try:
+        return visit(value, 0)
+    finally:
+        visit = None
 
 
 def frozen_payload_memory_bound(payload_bytes, *, record_count=1):
@@ -1069,7 +1072,13 @@ def metadata_bytes(value):
         if type(item) in (str, bytes, int, float, bool, type(None)):
             return sys.getsizeof(item)
         raise DataflowError('INVALID_CONTRACT', 'finite metadata must contain only closed platform data')
-    return visit(value)
+    try:
+        return visit(value)
+    finally:
+        # Measurement has no future consumer. Its recursive closure must not
+        # retain the bounded identity set until a later cyclic-GC collection.
+        visit = None
+        seen.clear()
 
 def decode_metadata(raw, bounds, *, resident_bytes=None, retained=0):
     _admit(retained + raw_workspace(raw, typed=False), resident_limit(bounds, resident_bytes), retained=retained)

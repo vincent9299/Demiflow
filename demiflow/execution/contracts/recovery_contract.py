@@ -58,9 +58,11 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
             raise RecoveryContractError("Execution metadata exceeds byte budget")
 
     def string(item):
-        if len(item) + 2 > maximum - size:
+        nonlocal size
+        width = len(item) + 2
+        if width > maximum - size:
             raise RecoveryContractError("Execution metadata exceeds byte budget")
-        add(len(item) + 2)
+        size += width
         if not item.isascii():
             if _SURROGATES.search(item) is not None:
                 raise RecoveryContractError("Execution metadata contains invalid Unicode")
@@ -70,6 +72,8 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
             for extra, pattern in enumerate(_UTF8_EXTRA, 1):
                 for match in pattern.finditer(item):
                     add(extra * (match.end() - match.start()))
+        if _JSON_ESCAPES.search(item) is None:
+            return
         for match in _JSON_ESCAPES.finditer(item):
             add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
 

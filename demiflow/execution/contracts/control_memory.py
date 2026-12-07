@@ -86,7 +86,10 @@ def json_memory(value, *, maximum):
 
     if type(maximum) is not int or maximum < 1:
         raise ValueError('Control memory requires a finite positive budget')
-    return visit(value, 0)
+    try:
+        return visit(value, 0)
+    finally:
+        visit = None
 
 
 @dataclass(frozen=True)

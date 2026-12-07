@@ -3100,8 +3100,11 @@ def _measure_document(frame, bounds):
             raise _err("wire frame must be finite Json")
         if legacy[1] > bounds.max_control_bytes:
             raise _budget_err("wire frame exceeds control byte budget")
-    walk(frame, 0)
-    return size
+    try:
+        walk(frame, 0)
+        return size
+    finally:
+        walk = None
 
 
 def decode_wire_document(frame: dict, *, type_name: str, bounds: Bounds) -> object:

@@ -126,3 +126,35 @@ def test_wire_projection_counts_the_detached_pass_after_caller_growth(monkeypatc
     with pytest.raises(DataflowError) as failure:
         wire.encode_wire(value, type_name='SourceCursor', bounds=bounds(max_control_bytes=1024))
     assert failure.value.code == 'BUDGET_EXCEEDED'
+
+
+@pytest.mark.parametrize('kind', ['record', 'format', 'control', 'wire'])
+def test_completed_metadata_measurements_release_workspace_without_cyclic_gc(kind):
+    import gc
+    import tracemalloc
+    from demiflow.execution.contracts import record_codec, control_memory, dataflow_codec
+    from test_runtime_v3_c import bounds
+    value = {str(index): [index, 'value-' + str(index)] for index in range(32)}
+    budget = bounds()
+    measure = {
+        'record': lambda: record_codec.metadata_bytes(value),
+        'format': lambda: record_codec.metadata_structure_bound(value),
+        'control': lambda: control_memory.json_memory(value, maximum=budget.max_control_bytes),
+        'wire': lambda: dataflow_codec._measure_document(
+            {'schema': 'schema', 'type': 'type', 'payload': value}, budget),
+    }[kind]
+    expected = measure()  # Warm imports before measuring retained workspace.
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        for _ in range(512):
+            assert measure() == expected
+        after, _ = tracemalloc.get_traced_memory()
+        assert after - before < 65536
+    finally:
+        tracemalloc.stop()
+        if enabled:
+            gc.enable()
