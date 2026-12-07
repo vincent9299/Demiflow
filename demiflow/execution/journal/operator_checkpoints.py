@@ -937,19 +937,23 @@ class OperatorCheckpointJournal:
         self._charge(db, size=added, segments=-1)
         return True
 
-    def retire_consumed_outputs(self, *, deadline, limit=4):
+    def retire_consumed_outputs(self, *, deadline, limit=4, restart=False):
         """Visit one finite fair page using only confirmed consumer membership.
 
         The small cursor schedules inspections; it grants no retirement or
         free space. A blocked early stream cannot starve later consumers.
         Return whether this traversal reached the end of the current index.
+        Final cleanup starts a complete traversal instead of inheriting a
+        live fair cursor which may already have passed previously held rows.
         """
+        if type(restart) is not bool:
+            _fail('retirement restart must be explicit', 'INVALID_CONTRACT')
         self._check_retirement_page(deadline, limit)
         # One bounded page shares the same fence, consumer heads and commit.
         # Advance the local scan cursor only after the transaction succeeds.
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            complete, cursor = self._retire_output_page(db, deadline=deadline, limit=limit)
+            complete, cursor = self._retire_output_page(db, deadline=deadline, limit=limit, restart=restart)
         self._retirement_cursor = cursor
         from .artifact_closures import drain
         drain(self.journal, fence=self.fence, deadline=deadline)
@@ -965,10 +969,10 @@ class OperatorCheckpointJournal:
         if time.monotonic() >= deadline:
             _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
 
-    def _retire_output_page(self, db, *, deadline, limit):
+    def _retire_output_page(self, db, *, deadline, limit, restart=False):
         """Use the caller's original fence and commit; publish no scan cursor."""
         import time
-        after = getattr(self, '_retirement_cursor', ('', ''))
+        after = ('', '') if restart else getattr(self, '_retirement_cursor', ('', ''))
         rows = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
             'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
             'ORDER BY stream_id,segment_id LIMIT ?', (self.action_id, *after, limit)).fetchall()

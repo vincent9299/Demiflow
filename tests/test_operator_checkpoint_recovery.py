@@ -102,6 +102,21 @@ def test_retired_originals_cannot_be_replaced_by_upstream_reexecution(tmp_path):
                 view.replay(stream_id, represented=[[0, 80]])
 
 
+def test_final_output_retirement_revisits_rows_passed_while_recovery_held_them(tmp_path):
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, emitted = confirmed_pair(execution, pending=False, complete=True)
+        stream_id = operator_stream_id(emitted['stream'])
+        with OperatorRecoverySelection(ledger, store=execution._store, owner='held-during-page',
+                deadline=time.monotonic() + 20):
+            assert not ledger.retire_consumed_outputs(deadline=time.monotonic() + 20, limit=1)
+        # The fair live cursor has passed this still-owned row. Final cleanup
+        # must explicitly revisit it even if its next page is already empty.
+        assert ledger.retire_consumed_outputs(deadline=time.monotonic() + 20, restart=True)
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
+                (stream_id,)).fetchone() == (0,)
+
+
 def test_unknown_pin_reply_retries_original_owner_before_exposing_state(tmp_path, monkeypatch):
     with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         ledger, consumer, _ = confirmed_pair(execution)
