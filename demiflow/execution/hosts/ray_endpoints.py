@@ -582,7 +582,15 @@ class RayHostEndpoint(_EndpointBase):
         if admission is not None:
             from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
             if not admission.reserve_pull(MAX_DOCUMENT_BYTES):
-                raise DataflowError('BUDGET_EXCEEDED', 'Original Ray stop has no receive room')
+                # Nothing has been submitted. The original driver can drain
+                # its already-owned mailbox reads before retrying this stop.
+                raise DataflowError('CAPACITY_PENDING', 'Original Ray stop awaits receive room', retryable=True)
+            # Closing the original runner can still require a journal reply.
+            # Its existing mailbox must remain readable beside the stop reply;
+            # admitting several stops into that last window deadlocks cleanup.
+            if not self._frame_admission.reserve_pull(MAX_DOCUMENT_BYTES):
+                admission.drained(0)  # Neither stop nor mailbox RPC was submitted.
+                raise DataflowError('CAPACITY_PENDING', 'Original Ray stop awaits mailbox receive room', retryable=True)
         payload = dict(payload)
         if 'deadline_ms' in payload:
             payload['deadline_ms'] = min(payload['deadline_ms'], _startup_remaining(deadline))
@@ -645,6 +653,10 @@ class RayHostEndpoint(_EndpointBase):
                 self._early_event(event)
         if progress is not None:
             progress(self, deadline)
+        if self._frame_admission is not None:
+            # A fast stop may finish without using the pre-admitted mailbox
+            # window. All actual reads above have already been consumed.
+            self._frame_admission.drained(0)
         self._retire_late_k3()
         if self._pending_k3_command is not None:
             raise DataflowError('UNKNOWN_EFFECT', 'Original Ray control response is still unconfirmed')
@@ -657,7 +669,9 @@ class RayHostEndpoint(_EndpointBase):
         if self._stopping:
             self._retire_late_k3()
         pending = self._stop_pending
-        start = False
+        # A stop deferred before submission still needs its original journal
+        # requests serviced while a sibling consumes the available stop slot.
+        start = self._stopping and pending is None and not self._cleanup_completed
         if pending is not None and not self._cleanup_completed and pending.get('future') is not None:
             ready, _ = ray.wait([pending['future']], timeout=0)
             start = not ready

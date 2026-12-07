@@ -28,7 +28,7 @@ def advance_phase(execution):
     from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
     from ..checkpoint.operator_park import operator_phase_inputs, verify_operator_delivery_custody
     from ..scheduler.residency import choose_durable_phase
-    parks, finishing, next_index = {}, set(), None
+    parks, next_index = {}, None
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
                 deadline=time.monotonic() + execution._bounds.timeout_ms / 1000).scope() as memory:
@@ -44,23 +44,25 @@ def advance_phase(execution):
                 return  # Only real producer_handed_off/consumer release retires the bodies.
             from ..checkpoint.operator_completion import operator_work_finished
             for key, endpoint in active.items():
-                if key not in execution._done:
-                    continue
                 work = execution._current_work(endpoint)
-                if not operator_work_finished(ledger=execution._operator_checkpoint, work=work, workspace=memory):
+                if key in execution._done or operator_work_finished(
+                        ledger=execution._operator_checkpoint, work=work, workspace=memory):
+                    # Final heads do not replace the original completion /
+                    # WorkReleased exchange. Parking this owner first can
+                    # kill its pending release reply and strand the prepaid
+                    # completion hold in the next phase. The ordinary pump
+                    # finishes that exchange and retires the same hold.
                     return
-                finishing.add(work.work_id)
             completed = {execution._works[key].partition_id
-                for key in execution._operator_completed_work | finishing}
-            if phase.all_partitions <= completed and not finishing:
+                for key in execution._operator_completed_work}
+            if phase.all_partitions <= completed:
                 return  # The original final publication path owns this boundary.
-            if not phase.all_partitions <= completed:
-                ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
-                next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
-                    completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
-                    finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
-                    waiting_for=lambda parts: bool(ready.intersection(parts)) or
-                        execution._exchange.parked_work_ready(parts, execution._physical.exchanges))
+            ready, eof = operator_phase_inputs(ledger=execution._operator_checkpoint, workspace=memory)
+            next_index = choose_durable_phase(execution._physical, phase.groups, phase.partition_groups,
+                completed=completed, value_inputs=phase._value_inputs, sources=phase._sources,
+                finite_seals=execution._exchange.finite_seals, edge_eoi=eof,
+                waiting_for=lambda parts: bool(ready.intersection(parts)) or
+                    execution._exchange.parked_work_ready(parts, execution._physical.exchanges))
             if next_index == phase.active_index and active:
                 execution._resume_workers()
                 return
@@ -69,11 +71,6 @@ def advance_phase(execution):
     # No new business commands enter the old cohort after its quiet receipt.
     execution._retire_phase_workers(set(), parked_images=parks)
     execution._exchange.retire_independent_phase_receivers()
-    # The original quiet custody proved every final head, and 07 has now
-    # proved actual physical exit. Original queued EOI/stop notices remain
-    # with 11 for absent neighbors; they cannot require this owner to restart.
-    execution._control_residency.reserve_retained(finishing)
-    execution._operator_completed_work.update(finishing)
     from .operator_execution import _restore_owner
     for work_id in tuple(execution._phase_work_assignments):
         reference = execution._work_restore_refs.get(work_id)

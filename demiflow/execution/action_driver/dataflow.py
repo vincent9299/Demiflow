@@ -4857,20 +4857,38 @@ class DataflowExecution:
         from functools import partial
         endpoints = tuple(endpoints)
         failure = None
-        for endpoint in endpoints:
-            try:
-                if not endpoint.closed():
-                    endpoint.begin_stop(reason=reason, cancel=cancel, deadline=deadline)
-            except BaseException as exc:
-                failure = _retain_cleanup_error(failure, exc)
-        for endpoint in endpoints:
-            try:
-                # Physical exit can be observed between broadcast and receive.
-                # It does not consume this Driver's original pending reply.
-                endpoint.finish_stop(deadline=deadline,
-                    progress=partial(self._progress_cleanup_controls, received_only=True))
-            except BaseException as exc:
-                failure = _retain_cleanup_error(failure, exc)
+        pending = endpoints
+        while pending:
+            deferred = []
+            for endpoint in pending:
+                try:
+                    if not endpoint.closed():
+                        endpoint.begin_stop(reason=reason, cancel=cancel, deadline=deadline)
+                except DataflowError as exc:
+                    if exc.code == 'CAPACITY_PENDING' and exc.retryable and time.monotonic() < deadline:
+                        deferred.append(endpoint)
+                    else:
+                        failure = _retain_cleanup_error(failure, exc)
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+            for endpoint in pending:
+                try:
+                    # Physical exit can overtake the reply. Consume the same
+                    # original response even when no new stop was necessary.
+                    endpoint.finish_stop(deadline=deadline,
+                        progress=partial(self._progress_cleanup_controls, received_only=True))
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+            pending = tuple(deferred)
+            if pending:
+                # Keep the original cleanup mailbox moving; admit no new
+                # business work before retrying stops that lacked room.
+                try:
+                    self._progress_cleanup_controls(None, deadline, received_only=True)
+                except BaseException as exc:
+                    failure = _retain_cleanup_error(failure, exc)
+                    break
+                time.sleep(min(.001, max(0, deadline - time.monotonic())))
         if failure is not None:
             raise failure
 
@@ -4891,7 +4909,7 @@ class DataflowExecution:
         # to finish that same K3 call. Transfer their existing holds, without
         # reading the connection or admitting any new business work.
         room = self._bounds.max_pending_events - len(self._polled_events)
-        for event in current.take_received_events(max_events=max(0, room)):
+        for event in (() if current is None else current.take_received_events(max_events=max(0, room))):
             if event.allocation_id != current.worker_identity[0] or event.boot_id != current.worker_identity[1]:
                 raise DataflowError('FENCED', 'Cleanup event came from a different original connection')
             self._polled_events.append(event)

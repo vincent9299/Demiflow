@@ -20,6 +20,7 @@ def driver_double():
     execution._worker_renewals = {}
     execution._confirmed_readonly = False
     execution._control_residency = None
+    execution._operator_checkpoint = None
     return execution
 
 
@@ -1333,7 +1334,8 @@ def test_terminal_stop_attempts_all_original_owners_without_inventing_completion
         calls.append((key, command['kind']))
         if command['kind'] == failed_kind and key != 'last':
             raise first if key == 'first' else second
-    workers = {key: EndpointDouble(_work_binding=(key + '-work', 4),
+    workers = {key: EndpointDouble(_allocation_id=key, _boot_id=key + '-boot',
+        _work_binding=(key + '-work', 4),
         send_business=lambda command, key=key: send(key, command)) for key in ('first', 'second', 'last')}
     execution._scheduler = SimpleNamespace(leases={key: SimpleNamespace(boot_id=key + '-boot') for key in workers},
         cancel_ready=lambda: stop_admission('ready_stop'))
@@ -2192,6 +2194,34 @@ def test_stop_receives_original_reply_even_if_physical_exit_overtakes_it():
             events.append('original reply consumed')
     execution._stop_endpoints((Endpoint(),), reason='test', cancel=True, deadline=time.monotonic() + 1)
     assert events == ['physical exit', 'original reply consumed']
+
+
+def test_stop_waits_for_existing_receive_credit_without_reissuing_submitted_stops():
+    execution = driver_double()
+    events = []
+    available = False
+    class Endpoint:
+        def __init__(self, name):
+            self.name = name
+        def closed(self):
+            return False
+        def begin_stop(self, **kwargs):
+            events.append(('begin', self.name))
+            if self.name == 'waiting' and not available:
+                raise DataflowError('CAPACITY_PENDING', 'original receive is occupied', retryable=True)
+        def finish_stop(self, **kwargs):
+            events.append(('finish', self.name))
+    def progress(current, deadline, *, received_only):
+        nonlocal available
+        assert current is None and received_only and deadline > time.monotonic()
+        available = True
+        events.append(('drained', None))
+    execution._progress_cleanup_controls = progress
+    execution._stop_endpoints((Endpoint('waiting'), Endpoint('submitted')),
+        reason='test', cancel=True, deadline=time.monotonic() + 1)
+    assert events == [('begin', 'waiting'), ('begin', 'submitted'),
+        ('finish', 'waiting'), ('finish', 'submitted'), ('drained', None),
+        ('begin', 'waiting'), ('finish', 'waiting')]
 
 
 def test_chunk_initialization_preserves_each_original_source_and_split_order():

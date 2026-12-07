@@ -7,6 +7,52 @@ from demiflow.execution.pipeline.run_context import RunContext
 from test_operator_checkpoint_execution import operator_store_capability
 from test_operator_checkpoint_remote import independent_unfused
 
+
+def test_completed_phase_waits_for_its_original_delayed_work_release(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow, operator_residency
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_checkpoint_window_sdk import separated
+    separated(monkeypatch, 'durable')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    release = dataflow.DataflowExecution._accept_work_released
+    advance = operator_residency.advance_phase
+    delayed, observed = {}, []
+    allowed = False
+    def delay(owner, event):
+        if owner._works[event.work_id].source_split_ids and not allowed:
+            delayed[event.operation_id] = event.allocation_id
+            raise DataflowError('CAPACITY_PENDING', 'test delays original release', retryable=True)
+        return release(owner, event)
+    def phase(owner):
+        nonlocal allowed
+        active = owner._current_work_endpoints()
+        ready = (delayed and not allowed and not owner._whole_pending
+            and all(key in owner._operator_parks for key in active)
+            and owner._exchange.independent_phase_drained())
+        if not ready:
+            return advance(owner)
+        original = {key: owner._endpoints[key] for key in delayed.values()}
+        advance(owner)
+        assert all(owner._endpoints.get(key) is endpoint for key, endpoint in original.items())
+        assert all(not owner._pending_completions[event.work_id]['released']
+                   for event in owner._polled_events if event.operation_id in delayed)
+        observed.append(tuple(original))
+        allowed = True
+    monkeypatch.setattr(dataflow.DataflowExecution, '_accept_work_released', delay)
+    monkeypatch.setattr(operator_residency, 'advance_phase', phase)
+    with RunContext.start(tmp_path / 'run', limits={
+            'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
+            'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
+            'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
+            'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+        assert data.range(7).select_columns(['id']).take_all(max_rows=7, max_bytes=1048576) == [
+            {'id': i} for i in range(7)]
+        assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+    assert observed and delayed
+
+
 @pytest.mark.parametrize(('mode', 'count'), [('thread', 0), ('thread', 7), ('process', 7), ('thread', 129)])
 def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypatch, operator_store_capability, mode, count):
     from demiflow.execution.action_driver import dataflow
@@ -76,8 +122,10 @@ def test_one_worker_rotates_durable_phases_without_global_cut(tmp_path, monkeypa
 
 def test_phase_restore_custody_survives_driver_exit_without_cleanup(
         tmp_path, monkeypatch, operator_store_capability):
+    import os
     import subprocess
     import sys
+    from pathlib import Path
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.action_driver import dataflow
     from test_checkpoint_window_sdk import separated
@@ -142,9 +190,11 @@ with local_capacity_domain(str(root / 'capacity'), store_capabilities=declaratio
         data.range(7).select_columns(['id']).take_all(max_rows=10, max_bytes=1048576)
 raise AssertionError('Original restore handoff was not interrupted')
 '''
+    checkout = Path(__file__).resolve().parents[1]
+    environment = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(checkout), str(checkout / 'tests')))}
     for window in ('selection', 'carrier'):
         result = subprocess.run([sys.executable, '-B', '-c', script, str(tmp_path), window],
-            capture_output=True, text=True, timeout=90)
+            capture_output=True, text=True, timeout=90, env=environment, cwd=checkout)
         assert result.returncode == 73, result.stdout + result.stderr
     reference = RunRef(**json.loads((tmp_path / 'ref.json').read_text()))
     def forbidden(*args, **kwargs):
