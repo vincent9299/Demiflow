@@ -9,7 +9,7 @@ from types import MappingProxyType
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import (
     decode_operator_output, decode_operator_outputs, merge_operator_ranges,
-    operator_candidate_id, operator_segment_id, operator_stream_id,
+    operator_candidate_id, operator_stream_id,
 )
 from ..contracts.record_codec import admit_workspace, metadata_bytes
 from ..kernels.operator import _SpoolHolding
@@ -384,7 +384,9 @@ class FrozenOperatorOutputs:
                                 ranges.append([position, position + 1])
                     physical_row += 1
                 reference = self.writer.seal(unit_id=self.unit_id, output_port=port)
-                segment_id = operator_segment_id(self.writer.segment, bounds=self.bounds)
+                # The writer publishes the validated segment as canonical
+                # JSON. Its content digest is exactly the segment identity.
+                segment_id = reference.digest
                 for stream_id, (selection, coverage) in selections.items():
                     output.append(dict(stream=self.streams[stream_id], coverage=coverage, segments=[dict(
                         segment_id=segment_id, material=asdict(reference), selection=selection, coverage=coverage,

@@ -7,8 +7,8 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import (
     MANIFEST_MEDIA_TYPES, operator_manifest_media, inline_operator_runtime,
-    decode_operator_manifest, decode_operator_segment,
-    operator_segment_id, operator_segment_media, validate_operator_transition, validate_operator_segment_selection,
+    decode_operator_manifest,
+    operator_segment_media, validate_operator_transition, validate_operator_segment_selection,
 )
 from demiflow.execution.storage.streams import read_document
 from contextlib import nullcontext
@@ -18,7 +18,7 @@ def _hold(workspace, value):
     return nullcontext(value) if workspace is None else workspace.holding(value)
 
 
-def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None):
+def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None, **decode_options):
     raw = read_document(reference, store, bounds, _maximum=maximum,
         resident_bytes=None if workspace is None else workspace.capacity)
     if workspace is not None:
@@ -26,7 +26,7 @@ def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None):
         # Closed decoders detach/freeze the same metadata. Admit the six
         # parse/validation/copy owners before constructing any of those trees.
         workspace.admit(6 * raw_workspace(raw, typed=False))
-    return decoder(raw, bounds=bounds)
+    return decoder(raw, bounds=bounds, **decode_options)
 
 
 def operator_verification_memory(unit_limits, *, bounds, unit_counts=None):
@@ -203,15 +203,13 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                     continue
             reference = ArtifactRef(**descriptor['material'])
             segment = _read_value(reference, store=store, bounds=bounds,
-                decoder=decode_operator_segment, workspace=workspace)
+                decoder=validate_operator_segment_selection, descriptor=descriptor, workspace=workspace)
             if unit_spec is not None and len(segment['positions']) > unit_spec['limits']['output_rows']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its sealed original row window')
             if (operator_segment_media(segment) != reference.media_type
-                    or operator_segment_id(segment, bounds=bounds) != descriptor['segment_id']
                     or segment['producer_unit_id'] != output['stream']['producer_unit_id']
                     or segment['output_port'] != output['stream']['output_port']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
-            validate_operator_segment_selection(segment, descriptor, bounds=bounds)
             from demiflow.execution.storage.operator_records import OperatorRecords
             with _hold(workspace, segment):
                 records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds, verify=False,

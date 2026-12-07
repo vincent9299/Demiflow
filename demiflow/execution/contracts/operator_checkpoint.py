@@ -469,8 +469,8 @@ def operator_manifest_roots(value, *, bounds, media_type=None):
     return tuple(artifact_reference_from_fields(dict(ref)) for ref in refs)
 
 
-def decode_operator_segment(value, *, bounds):
-    """Validate a bounded position map over an original RecordBlocks body."""
+def _operator_segment(value, *, bounds):
+    """Detach and validate one private segment tree before its final use."""
     budget = _Budget(bounds)
     value = budget.copy(value)
     _fields(value, ('schema', 'producer_unit_id', 'output_port', 'positions', 'records_ref'))
@@ -494,12 +494,17 @@ def decode_operator_segment(value, *, bounds):
                ('application/x-demiflow-terminal-segments.v1',))
     if value['records_ref']['media_type'] not in allowed:
         _fail('segment requires its original RecordBlocks index')
-    return _freeze(value)
+    return value
+
+
+def decode_operator_segment(value, *, bounds):
+    """Validate a bounded position map over an original RecordBlocks body."""
+    return _freeze(_operator_segment(value, bounds=bounds))
 
 
 def operator_segment_id(value, *, bounds):
     """Bind original producer ordinals to the exact immutable record body."""
-    return identity(thaw_json(decode_operator_segment(value, bounds=bounds)))
+    return identity(_operator_segment(value, bounds=bounds))
 
 
 def operator_segment_roots(value, *, bounds, media_type=None):
@@ -528,16 +533,18 @@ def validate_operator_segment_selection(segment, descriptor, *, bounds):
     sparse hash routes never claim that their unselected rows were consumed.
     Descriptors without that tag retain their original producer coordinates.
     """
-    segment = decode_operator_segment(segment, bounds=bounds)
+    segment = _operator_segment(segment, bounds=bounds)
     budget = _Budget(bounds)
     descriptor = _segment(budget.copy(descriptor), budget)
     positions = segment['positions']
-    if operator_segment_id(segment, bounds=bounds) != descriptor['segment_id']:
+    # This exact private tree has already passed the complete segment grammar.
+    # Hash it before freezing; another detach/freeze/thaw adds no validation.
+    if identity(segment) != descriptor['segment_id']:
         _fail('segment identity differs from its original positions', 'CORRUPT_ARTIFACT')
     if any(end > len(positions) for _, end in descriptor['selection']):
         _fail('output selection exceeds its saved position map', 'CORRUPT_ARTIFACT')
     if 'route_start' in descriptor:
-        return segment  # _segment already proves the exact dense row mapping.
+        return _freeze(segment)  # _segment already proves the exact dense row mapping.
     pairs = []
     for start, end in descriptor['selection']:
         for index in range(start, end):
@@ -548,7 +555,7 @@ def validate_operator_segment_selection(segment, descriptor, *, bounds):
                 pairs.append([position, position + 1])
     if pairs != descriptor['coverage']:
         _fail('output selection differs from original producer ordinals', 'CORRUPT_ARTIFACT')
-    return segment
+    return _freeze(segment)
 
 
 def _transition_error(message):
