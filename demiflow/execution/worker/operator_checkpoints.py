@@ -87,7 +87,9 @@ class OperatorCheckpointSlot:
         try:
             with self.lock:
                 if self.final or self.failed:
-                    raise DataflowError('FENCED', 'Finished or failed operator cannot mutate its state')
+                    raise DataflowError('FENCED', 'Finished or failed operator cannot mutate its state',
+                        context={'occurrence_id': self.unit['occurrence_id'],
+                                 'final': self.final, 'failed': self.failed})
                 was_dirty = self.dirty
                 self.mutating += 1
                 try:

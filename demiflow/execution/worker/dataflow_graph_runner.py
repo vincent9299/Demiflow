@@ -731,6 +731,7 @@ class WorkerGraphRunner:
         self._sealed_cut = None
         self._condition = threading.Condition()
         self._step_lock = threading.Lock()
+        self._business_failed = False
         self._storage_pause_id = None
         self._storage_pause_ready = False
         self._storage_pause_candidate = False
@@ -1553,7 +1554,7 @@ class WorkerGraphRunner:
             return False
         with self._condition:
             work, epoch = self._work_binding
-            if (getattr(self, '_closed_locally', False)
+            if (getattr(self, '_closed_locally', False) or getattr(self, '_business_failed', False)
                     or self.e._work_binding != self._work_binding or self._paused or self._storage_pause_id is not None
                     or self._sealed_cut is not None or self._inputs_sealed or self._cut_controls
                     or self.e._cancel_event.is_set() or self._queue or self._replaying_checkpoint
@@ -1594,6 +1595,10 @@ class WorkerGraphRunner:
                 from demiflow.execution.contracts.record_codec import admit_workspace
                 self._frame_call(admit_workspace, 0, self.bounds)
             return True
+        except BaseException as error:
+            if not isinstance(error, DataflowError) or error.code != 'CAPACITY_PENDING':
+                self._business_failed = True
+            raise
         finally:
             self._step_lock.release()
             self.wake()
@@ -2055,7 +2060,7 @@ class WorkerGraphRunner:
             identity = {'worker_process_id': os.getpid(), 'runner_thread_id': threading.get_native_id()}
             self.e._publish_work_started(self.e._event('work_started', payload=identity,
                                                         work_binding=self._work_binding))
-            while not self.e._cancel_event.is_set():
+            while not self.e._cancel_event.is_set() and not self._business_failed:
                 with self._condition:
                     generation = self._wake_generation
                 processed = self._step_ready()
@@ -2554,6 +2559,12 @@ class WorkerGraphRunner:
 
     def step(self, *, max_records, deadline_ms):
         with self._step_lock, self.e._frame_workspace.business_scope():
+            # Local direct progress and the existing runner share this lock.
+            # Once either caller fails, the other cannot resume the now-closed
+            # business iterator while the original error reaches the Driver.
+            # Keep no exception/traceback owner; cancellation still owns cleanup.
+            if getattr(self, '_business_failed', False):
+                return WorkerStep(0, True, False, ())
             try:
                 from .terminal_stop import apply_authorized_closes
                 apply_authorized_closes(self)
@@ -2568,6 +2579,10 @@ class WorkerGraphRunner:
                 else:
                     result = self._step_owned(max_records=max_records, deadline_ms=deadline_ms)
                     publish_frontiers(self)
+            except BaseException as error:
+                if not isinstance(error, DataflowError) or error.code != 'CAPACITY_PENDING':
+                    self._business_failed = True
+                raise
             finally:
                 delivery = getattr(self, '_active_delivery', None)
                 self._active_command = None if delivery is None else delivery.command

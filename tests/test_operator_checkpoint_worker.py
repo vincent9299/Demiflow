@@ -15,6 +15,34 @@ from test_operator_checkpoint_contract import unit
 from test_runtime_v3_x import make_bounds
 
 
+@pytest.mark.parametrize('retryable', [False, True])
+def test_original_business_failure_prevents_a_second_driver_or_runner_step(monkeypatch, retryable):
+    from contextlib import nullcontext
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from demiflow.execution.worker import terminal_stop, work_frontier
+    runner = object.__new__(WorkerGraphRunner)
+    runner._step_lock = threading.Lock()
+    runner.e = SimpleNamespace(_frame_workspace=SimpleNamespace(business_scope=nullcontext))
+    calls = []
+    error = DataflowError('CAPACITY_PENDING', 'original wait', retryable=True) if retryable else RuntimeError('original failure')
+    def advance(**kwargs):
+        calls.append(1)
+        raise error
+    runner._step_owned = advance
+    monkeypatch.setattr(terminal_stop, 'apply_authorized_closes', lambda owner: None)
+    monkeypatch.setattr(work_frontier, 'publish_frontiers', lambda owner: False)
+    with pytest.raises(type(error), match='original'):
+        runner.step(max_records=1, deadline_ms=50)
+    if retryable:
+        with pytest.raises(DataflowError, match='original wait'):
+            runner.step(max_records=1, deadline_ms=50)
+        assert len(calls) == 2
+    else:
+        result = runner.step(max_records=1, deadline_ms=50)
+        assert result.processed == 0 and result.blocked and not result.end_of_input
+        assert len(calls) == 1
+
+
 def controller(*, saved=None, size=65536, register=None, bounds=None):
     wake = threading.Event()
     workspace = FrameWorkspace(size, lambda *args: wake.set())
