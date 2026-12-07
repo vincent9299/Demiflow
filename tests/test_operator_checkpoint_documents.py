@@ -10,9 +10,10 @@ from test_common_document_read import actor
 from test_operator_checkpoint_execution import operator_store_capability
 
 
-@pytest.mark.parametrize(('mode', 'pool'), [('thread', 0), ('process', 1)])
+@pytest.mark.parametrize(('mode', 'pool', 'selected'), [
+    ('thread', 0, False), ('process', 1, False), ('process', 0, True)])
 def test_confirmed_document_results_restore_without_reopening_reader(
-        tmp_path, monkeypatch, resource, operator_store_capability, mode, pool):
+        tmp_path, monkeypatch, resource, operator_store_capability, mode, pool, selected):
     from demiflow.execution.action_driver import dataflow, operator_execution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -23,7 +24,8 @@ def test_confirmed_document_results_restore_without_reopening_reader(
     request = api_call(resource)['arguments']['request']
     def pipeline():
         return data.from_items([{'id': n, 'request': request} for n in range(3)]).map(
-            actor(reuse_workers=pool, reuse_worker_max_tasks=1), concurrency=1).take_all(
+            actor(reuse_workers=pool, reuse_worker_max_tasks=1,
+                when=(lambda row: row['id'] != 1) if selected else None), concurrency=1).take_all(
                 max_rows=3, max_bytes=1 << 20)
     def interrupt(execution, heads, capacity):
         raise RuntimeError('interrupt after confirmed document results')
@@ -51,7 +53,10 @@ def test_confirmed_document_results_restore_without_reopening_reader(
     with RunContext.resume(reference, execution=execution) as resumed:
         rows = pipeline()
         assert [row['id'] for row in rows] == list(range(3))
-        assert all(row['reading']['materials'] and row['reading']['readings'] for row in rows)
+        assert all(row['reading']['materials'] and row['reading']['readings']
+                   for row in rows if not selected or row['id'] != 1)
+        if selected:
+            assert rows[1] == {'id': 1, 'request': request}
         assert resumed.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
 

@@ -161,9 +161,11 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     for stage in stages:
         limits = [unit_limits[occ] for occ in stage.occurrences]
         stage_limits[stage.stage_id] = operator_checkpoint_stage_memory(limits)
-        # Per-kernel business windows remain intact, including large states.
+        # Kernel grants include fixed instances, already charged separately
+        # from this work window by the original physical composition.
         business = sum((stage.kernel_memory_bytes or {}).get(occ,
-            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences)
+            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences
+            ) - stage.instance_resident_bytes
         if stage.work_buffer_bytes is None or business + sum(stage_limits[stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners do not fit beside their original business windows')
         for occurrence in stage.occurrences:
@@ -222,6 +224,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     nodes = {node.occurrence_id: node for node in graph.nodes}
     for stage in physical.stages:
         business = sum((stage.kernel_memory_bytes or {}).get(occ,
-            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences)
+            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences
+            ) - stage.instance_resident_bytes
         if stage.work_buffer_bytes is None or business + sum(spec['stages'][stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners cannot borrow their live business windows')

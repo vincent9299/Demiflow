@@ -108,12 +108,12 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
         if actor.reuse_workers > concurrency * actor.document_concurrency:
             raise DataflowError('INVALID_CONTRACT',
                                'reuse_workers exceeds the admitted map document concurrency')
-        unproven = (predicate_policy(actor.when)[1] == 'nonrecoverable'
+        predicate_mode = predicate_policy(actor.when)[1]
+        unproven = (predicate_mode == 'nonrecoverable'
                     or predicate_policy(actor.context.build_inputs)[1] != 'none')
-        # Without a predicate, the verified reader retains only reconstructible
-        # services. Its own snapshot_state returns an empty mapping. A mutable
-        # predicate remains with the original semantic state adapter.
-        state = 'nonrecoverable' if unproven else 'none' if actor.when is None else 'adapter'
+        # A stateless predicate adds no semantic state to the reconstructible
+        # reader services. Mutable predicates keep their original adapter.
+        state = 'nonrecoverable' if unproven else 'none' if predicate_mode == 'none' else 'adapter'
         return DomainVariant('verified_read', {}, state)
     if declaration is None:
         return None
@@ -133,7 +133,8 @@ def native_variant(operation, declaration, *, bounds=None) -> DomainVariant | No
     if declaration.target is LanceLookup:
         from demiflow.execution.operator_bindings.predicate_state import predicate_policy
         _, mode, _ = predicate_policy(declaration.constructor_kwargs.get('when'))
-        name, state = 'lookup', 'nonrecoverable' if mode == 'nonrecoverable' else 'adapter'
+        name = 'lookup'
+        state = 'nonrecoverable' if mode == 'nonrecoverable' else 'none' if mode == 'none' else 'adapter'
     return DomainVariant(name, configuration, state) if name is not None else None
 
 def declared_output_growth(operation, *, row_bytes):

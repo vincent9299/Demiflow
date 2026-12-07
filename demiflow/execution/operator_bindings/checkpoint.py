@@ -48,6 +48,7 @@ def pending_image_declaration(declaration, spec):
     from demiflow.data.plan import CallableSpec
     from demiflow.collect.fetch_declaration import FetchDeclaration, FetchFactory
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
+    from demiflow.operators.lookup import LanceLookup
     if (type(declaration) is not CallableSpec or spec.state == 'nonrecoverable'
             or spec.configuration.get('private_journal') is not None):
         return None
@@ -77,7 +78,10 @@ def pending_image_declaration(declaration, spec):
         # The original transport, scratch writer and transfer quota must exit
         # before capture. Only their completed material-bearing row is saved.
         members, snapshot_pending = 1, False
-    elif spec.kind == 'MapOp' and spec.state == 'none' and _document_reader(declaration):
+    elif (spec.kind == 'MapOp' and spec.state == 'none'
+            and (_document_reader(declaration) or declaration.target is LanceLookup)):
+        # Fixed lookup handles/cache are reconstructible. Preserve the same
+        # original scalar result only after the actual read has completed.
         members, snapshot_pending = 1, False
     else:
         return None
