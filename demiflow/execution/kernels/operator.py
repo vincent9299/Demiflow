@@ -1834,8 +1834,8 @@ class OperatorKernel:
     def poll_ready(self, *, allow_batch=True):
         """Check existing lifecycle/demand and whether polling can do work.
 
-        Pending calls keep their ordinary poll, including permit admission and
-        physical END retirement. Idle kernels need no graph continuation;
+        Ready calls keep their ordinary poll, including permit admission and
+        physical END retirement. Waiting kernels need no graph continuation;
         batches and groups become ready only at their original boundaries.
         This check grants no capacity and changes no semantic progress.
         """
@@ -1843,9 +1843,10 @@ class OperatorKernel:
             if instance is not None:
                 instance.check_lifecycle()
         if self._calls is not None:
-            if self._calls.pending:
+            if self._calls.poll_ready():
                 return True
-            self._calls._report_demand()
+            if not self._calls.pending:
+                self._calls._report_demand()
         return bool(allow_batch and (self.needs_batch_poll
             or self._timer_deadline is not None and self._services.clock_ms() >= self._timer_deadline))
 

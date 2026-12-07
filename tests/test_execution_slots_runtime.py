@@ -310,10 +310,12 @@ def test_controlled_restored_jobs_wait_without_resubmitting_threads_or_changing_
         queue.restore(images, slots=[], compute=compute)
         wait_until(lambda: len(attempts) == 1)
         for _ in range(20):
+            assert not queue.poll_ready()
             assert list(queue.poll()) == []
         assert len(attempts) == 1 and not started
         assert queue.snapshot() == images
         grant(owner, request(owner))
+        assert queue.poll_ready()
         assert list(queue.finish()) == [row(0), row(1)]
         assert started == [(0, '1' * 64), (1, '2' * 64)]
     finally:
@@ -662,3 +664,30 @@ def test_wire_reclaim_keeps_initial_work_and_occurrence_after_physical_reuse():
     assert pending[0] == 'execution_share_return' and pending[3] == (first, 11)
     owner.accept_reply(pending, None)
     worker.receive(notice)  # Retired retransmission cannot remove other capacity.
+
+
+def test_consuming_output_reopens_demand_without_an_empty_followup_poll():
+    owner, _ = slots(shared=True)
+    queue = calls(owner)
+    release = threading.Event()
+    def compute(slot):
+        yield row(0)
+        assert release.wait(3)
+    try:
+        assert list(queue.submit(compute, scope=lambda _: 'a' * 64, input=row(0))) == []
+        wait_until(lambda: queue._call_states[0]['generation'] is not None)
+        grant(owner, request(owner))
+        assert queue.poll_ready()
+        queue._activate_controlled()
+        wait_until(lambda: queue.jobs[0][1].full())
+        output = queue.poll()
+        assert next(output) == row(0)
+        assert owner._demand[OCCURRENCE].reason == 'output_blocked'
+        output.close()
+        assert owner._demand[OCCURRENCE].reason == 'ready'
+        assert queue.pending and not queue.poll_ready()
+        release.set()
+        assert list(queue.finish()) == []
+    finally:
+        release.set()
+        queue.close(timeout=3)

@@ -80,3 +80,44 @@ def test_restore_overflow_rejects_before_any_call_starts():
         assert not calls.pending and list(calls.slots) == [0]
     finally:
         calls.close(timeout=1)
+
+
+@pytest.mark.parametrize('ordered', [False, True])
+def test_poll_readiness_waits_for_actual_eligible_output_and_preserves_input(ordered):
+    from test_execution_slots_runtime import wait_until
+    from demiflow.execution.kernels.operator import OperatorKernel
+    from types import SimpleNamespace
+    release, second = threading.Event(), threading.Event()
+    calls = ConcurrentCalls(2, check_stop=lambda: None, ordered=ordered)
+    kernel = SimpleNamespace(_instances=(), _calls=calls)
+    # Avoid batch/timer readiness so this assertion covers the graph's actual
+    # gate, not only the invocation queue helper.
+    kernel.needs_batch_poll = False
+    kernel._timer_deadline = None
+    def compute(slot):
+        if slot == 0:
+            assert release.wait(3)
+        else:
+            assert second.wait(3)
+        yield row(slot)
+    try:
+        assert list(calls.submit(compute, scope=lambda _: 'a' * 64, input=row(0))) == []
+        original = calls.snapshot()
+        assert calls.pending and not calls.poll_ready()
+        assert not OperatorKernel.poll_ready(kernel)
+        assert calls.snapshot() == original
+        assert list(calls.submit(compute, scope=lambda _: 'b' * 64, input=row(1))) == []
+        second.set()
+        wait_until(lambda: calls.jobs[1][1].full())
+        assert calls.poll_ready() is (not ordered)
+        assert OperatorKernel.poll_ready(kernel) is (not ordered)
+        first = [] if ordered else list(calls.poll())
+        assert first == ([] if ordered else [row(1)])
+        release.set()
+        rest = list(calls.finish())
+        assert first + rest == ([row(0), row(1)] if ordered else [row(1), row(0)])
+        assert not calls.pending and not calls.poll_ready()
+    finally:
+        release.set()
+        second.set()
+        calls.close(timeout=3)

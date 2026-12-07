@@ -335,6 +335,9 @@ class ConcurrentCalls:
                 if self._output_pending.get(slot) == id(value):
                     self._output_pending.pop(slot)
                     self._output_condition.notify_all()
+                    # Publish the actual queue release here. Waiting calls no
+                    # longer need an empty graph poll to reopen this demand.
+                    self._report_demand()
 
     def _send_output(self, slot, output, value):
         self._hold_output(slot, value)
@@ -359,6 +362,31 @@ class ConcurrentCalls:
     @property
     def pending(self):
         return bool(self.jobs or self._growth_jobs) or self._deferred_restore is not None
+
+    def poll_ready(self):
+        """Observe existing output or a changed permit generation, without admission.
+
+        A running callback with an empty queue needs no graph continuation.
+        Ordered output still waits for its first input; later controlled
+        callbacks may need their original ordered admission attempt.
+        Deferred restores are activated separately by the owning runner.
+        """
+        with self._call_lock:
+            for _, output, _, _ in self.jobs:
+                if not output.empty():
+                    return True
+                if self.ordered:
+                    break
+            if self.execution_slots is not None and not self.stop.is_set():
+                for slot, _, _, _ in self.jobs:
+                    state = self._call_states[slot]
+                    if state['started']:
+                        continue
+                    if not state['scheduled'] and state['generation'] != self.execution_slots.generation:
+                        return True
+                    if self.ordered:
+                        break
+        return False
 
     @property
     def business_active(self):
