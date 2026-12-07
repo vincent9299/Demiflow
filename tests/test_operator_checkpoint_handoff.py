@@ -40,13 +40,14 @@ def runner_for(first, second, *, rows=2, start=True):
     return runner, names, kernels
 
 
-def test_upstream_kernel_is_snapshotable_while_real_downstream_callback_blocks():
+@pytest.mark.parametrize('rows', (1, 2))
+def test_upstream_kernel_is_snapshotable_while_real_downstream_callback_blocks(rows):
     entered, release = threading.Event(), threading.Event()
     def slow(row):
         entered.set()
         assert release.wait(3)
         yield row
-    runner, (first, second), kernels = runner_for(lambda row: iter((row,)), slow)
+    runner, (first, second), kernels = runner_for(lambda row: iter((row,)), slow, rows=rows)
     errors = []
     iterator = runner._push_steps(first, 'input', rec({'v': 1}))
     def run():
@@ -90,7 +91,7 @@ def test_expansion_backpressures_with_bounded_local_roots_and_exact_multiplicity
     owner = None
     try:
         for count in iterator:
-            assert count == 1
+            assert count in (0, 1)  # A full local handoff yields an original no-progress turn.
             owner = runner._active_graph
             assert max(map(len, owner.handoff.queues.values())) <= rows
             assert len(owner.frames) <= rows + 2  # two active kernels and original queued rows
@@ -150,6 +151,39 @@ def test_local_fifo_does_not_grant_consumption_and_close_retries_same_holder():
     assert list(queue.queues['edge']) == [second]
     queue.close(release)
     assert attempts == [second, second] and not queue.queues['edge']
+
+
+def test_local_checkpoint_wait_does_not_starve_queued_downstream_progress():
+    seen = []
+    def downstream(row):
+        seen.append(row)
+        yield row
+    runner, (first, _), kernels = runner_for(lambda row: iter((row,)), downstream, rows=2)
+    push = runner._push_node_steps
+    def waiting(occurrence, *args, **kwargs):
+        original = push(occurrence, *args, **kwargs)
+        try:
+            for count in original:
+                yield count
+                # The producer has handed off its original output and now
+                # waits for a local save/resource boundary. Other admitted
+                # iterators must still run in this same bounded graph.
+                while occurrence == first and not seen:
+                    yield 0
+        finally:
+            original.close()
+    runner._push_node_steps = waiting
+    iterator = runner._push_steps(first, 'input', rec({'v': 1}))
+    try:
+        for _ in range(12):
+            if next(iterator, None) is None:
+                break
+        assert seen == [{'v': 1}]
+        assert runner._active_graph is None
+    finally:
+        iterator.close()
+        for kernel in kernels.values():
+            kernel.close()
 
 
 def test_original_local_eoi_follows_every_queued_row_before_finishing_consumer():

@@ -19,13 +19,21 @@ CONTROL_KIND = 'operator_checkpoint'
 def operator_checkpoint_control_bound(*, work_wire_bytes):
     """Bound one local candidate and its original RPC reconstruction copies.
 
-    The closed candidate/event/ref grammar has at most 192 value nodes and
-    16384 bytes beside the escaped original work string. Six copies include
-    local descriptors, mailbox validation and raw encoding workspaces.
+    The wire envelope/event add 18 value nodes to the 25-node base request.
+    Register adds one string; saved adds a six-node ArtifactRef; captured adds
+    a 15-node two-grant usage array and one bool: at most 59 nodes, rounded to
+    64. Keys/table/proxy shells are included in the shared per-node charge.
+
+    4096 bytes cover the base fields (13 ASCII identifiers <=128 characters,
+    four digests, fixed keys/literals and int63s). Saved adds <=8192 bytes for
+    a ref including a maximally escaped 1024-character key. Captured's two
+    closed grants also fit that allowance. Only register carries work_wire;
+    its sixfold JSON escape bound never coexists with the saved ref. Six
+    resident copies still include descriptors, validation and encoding work.
     """
     from .completion_bounds import control_value_format_bound
     _uint(work_wire_bytes, positive=True)
-    return control_value_format_bound(encoded_bytes=16384 + 6 * work_wire_bytes, nodes=192)
+    return control_value_format_bound(encoded_bytes=max(12288, 4096 + 6 * work_wire_bytes), nodes=64)
 
 
 def validate_operator_checkpoint_control(value, *, identity=None):

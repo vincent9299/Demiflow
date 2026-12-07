@@ -191,6 +191,77 @@ def test_full_local_output_preserves_safe_boundary_before_accepting_next_input()
         cleanup(controls, workspace, units)
 
 
+@pytest.mark.parametrize(('output', 'entry'), ((False, 'input'), (True, 'input'), (True, 'poll')))
+def test_local_dependency_wait_drains_original_upstream_call_before_retry(output, entry):
+    from demiflow.execution.worker.dataflow_graph_runner import _KernelContinuation
+    from test_operator_checkpoint_kernel import calls
+    entered, release = threading.Event(), threading.Event()
+    seen = []
+    def upstream(row):
+        entered.set()
+        assert release.wait(3)
+        return iter((row,)) if output else iter(())
+    def downstream(row):
+        seen.append(row['v'])
+        return iter(())
+    runner, (first, second), kernels = runner_for(upstream, downstream, start=False)
+    runner._work_binding = None
+    controls, workspace, _, _, units = bind(runner, kernels, rows=1)
+    kernels[first]._calls = calls()
+    units[second].outputs.max_rows = 1
+    units[second].outputs.append(rec({'prior': True}),
+        streams=[dict(incoming(), producer_unit_id=units[second].slot.unit_id)])
+    frozen = []
+    def progress():
+        # Model the downstream save waiting for its producer's own legal
+        # boundary. No downstream result or upstream completion is fabricated.
+        if units[first].safe() and not frozen:
+            with units[second].slot.lock:
+                handle = units[second].outputs.capture()
+                units[second].outputs.accept(handle)
+                frozen.append(handle)
+    runner._checkpoint_wait_notification = progress
+    iterator = owner = None
+    try:
+        assert list(runner._push_steps(first, 'input', rec({'v': 1}),
+            input_position=(incoming(), 0))) == []
+        assert entered.wait(1) and kernels[first].pending_input_tokens()
+        release.set()
+        if entry == 'poll':
+            deadline = time.monotonic() + 2
+            while not kernels[first]._calls.jobs[0][1].qsize() and time.monotonic() < deadline:
+                time.sleep(.001)
+            assert kernels[first]._calls.jobs[0][1].qsize() == 1
+            owner = _KernelContinuation(runner, first, kernels[first])
+            iterator = owner.iterator
+        else:
+            iterator = runner._push_steps(second, 'input', rec({'v': 0}),
+                input_position=(incoming(), 0))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            count = next(iterator, None) if owner is None else owner.context.run(next, iterator, None)
+            if count is None:
+                break
+            time.sleep(.001)  # Let the original callback enqueue its END.
+        assert frozen, 'A blocked downstream prevented the existing upstream call from retiring'
+        assert seen == ([1] if entry == 'poll' else [0, 1] if output else [0])
+        if owner is not None:
+            owner.done = True
+            owner.close()
+        assert not kernels[first].pending_input_tokens()
+        assert units[first].capture_inputs()[0]['completed'] == ((0, 1),)
+        assert runner._active_graph is None
+    finally:
+        release.set()
+        if iterator is not None and owner is None:
+            iterator.close()
+        if owner is not None:
+            owner.close()
+        for handle in frozen:
+            handle.close()
+        cleanup(controls, workspace, units)
+
+
 def test_real_runner_captures_upstream_while_downstream_callback_holds_its_own_lock():
     entered, release = threading.Event(), threading.Event()
     def slow(row):
@@ -310,15 +381,19 @@ def test_actual_final_batch_keeps_pending_membership_until_original_finish_itera
             list(runner._push_steps(first, 'input', rec({'v': ordinal}, sequence=999), input_position=(incoming(), ordinal)))
         pending, = units[first].capture_inputs()
         assert pending['represented'] == pending['pending'] == ((0, 2),) and pending['completed'] == ()
-        owner = _KernelContinuation(runner, first, kernel, port='input')
+        runner._finished_ports = set()
+        owner = _KernelContinuation(runner, first, kernel, port='input', edge_id='incoming')
         assert next(owner.iterator) == 1
         assert not units[first].safe()
+        wake.clear()  # The pump may have consumed the earlier output wake.
         list(owner.iterator)
-        assert not units[first].safe()  # Exhaustion alone has not closed its original owner.
-        wake.clear()  # The control pump may have consumed every earlier wake.
+        # The producer's actual finish iterator has closed before its queued
+        # downstream completes; the remaining outer owner only holds routing.
+        assert units[first].safe() and owner.results is None
+        assert runner._finished_ports == {'incoming'}
+        assert wake.is_set()
         owner.done = True
         owner.close()
-        assert wake.is_set(), 'Closing the original iterator must wake its now-safe capture'
         completed, = units[first].capture_inputs()
         assert completed['completed'] == ((0, 2),) and completed['pending'] == ()
         assert units[first].outputs.rows[0][2].inline['members'] == (0, 1)

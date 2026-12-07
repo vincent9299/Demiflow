@@ -1,0 +1,94 @@
+"""A held root keeps its original identity without repeated filesystem stats."""
+import os
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.storage.lease import (
+    ObjectFileLease, ObjectLease, NAME, HEADER, record_protocol, shared_access,
+)
+
+
+@pytest.mark.parametrize('mutation', ('none', 'nonce', 'lock', 'root'))
+def test_held_lease_checks_live_objects_without_remote_filesystem_statistics(tmp_path, monkeypatch, mutation):
+    root = tmp_path / 'store'
+    root.mkdir()
+    with_lease = ObjectLease(root, create=True, exclusive=True)
+    try:
+        record_protocol(root, with_lease.identity)
+
+        def unavailable(*args):
+            raise AssertionError('A held descriptor must not request filesystem statistics again')
+
+        monkeypatch.setattr(os, 'statvfs', unavailable)
+        monkeypatch.setattr(os, 'fstatvfs', unavailable)
+        with_lease.check()
+        if mutation == 'none':
+            with_lease.check()
+            return
+        if mutation == 'nonce':
+            (root / NAME).write_bytes(b'x' * 32)
+        elif mutation == 'lock':
+            (root / NAME).unlink()
+            (root / NAME).write_bytes(with_lease.identity[4].encode())
+        else:
+            moved = tmp_path / 'moved'
+            root.rename(moved)
+            root.mkdir()
+            # Keep the very same lock inode at the visible path. The different
+            # root must still be rejected, even though the descriptor matches.
+            (moved / NAME).rename(root / NAME)
+        with pytest.raises(DataflowError, match='FENCED'):
+            with_lease.check()
+    finally:
+        with_lease.close()
+
+
+def test_nested_root_reuses_live_lease_but_rejects_changed_header(tmp_path, monkeypatch):
+    import json
+    root = tmp_path / 'store'
+    root.mkdir()
+    created = ObjectLease(root, create=True, exclusive=True)
+    original = created.identity
+    record_protocol(root, original)
+    created.close()
+    with shared_access(root, original, require_protocol=True) as outer:
+        def unavailable(*args):
+            raise AssertionError('A nested borrow must not rediscover its filesystem')
+        monkeypatch.setattr(os, 'fstatvfs', unavailable)
+        with shared_access(root, original, require_protocol=True) as inner:
+            assert inner is outer
+        outer.check()
+        assert outer.fd is not None
+        changed = [*original[:-1], '0' * 32]
+        (root / HEADER).write_text(json.dumps(changed))
+        with pytest.raises(DataflowError, match='FENCED'):
+            with shared_access(root, original, require_protocol=True):
+                pytest.fail('Changed original header was admitted')
+    assert outer.fd is None
+
+
+def test_content_lease_reuses_pinned_filesystem_but_checks_replaced_bytes(tmp_path, monkeypatch):
+    import hashlib
+    root = tmp_path / 'store'
+    root.mkdir()
+    root_lease = ObjectLease(root, create=True, exclusive=True)
+    record_protocol(root, root_lease.identity)
+    content = b'original'
+    digest = hashlib.sha256(content).hexdigest()
+    path = root / 'local' / 'objects' / digest
+    path.parent.mkdir(parents=True)
+    path.write_bytes(content)
+    lease = ObjectFileLease(path=path, expected_size=len(content), content_digest=digest, root_lease=root_lease)
+    try:
+        def unavailable(*args):
+            raise AssertionError('A held content descriptor must not rediscover its filesystem')
+        monkeypatch.setattr(os, 'fstatvfs', unavailable)
+        lease.check()
+        path.unlink()
+        path.write_bytes(content)
+        with pytest.raises(DataflowError, match='path changed'):
+            lease.check()
+    finally:
+        lease.close()
+        root_lease.close()

@@ -1,5 +1,5 @@
 """Bounded operator-purpose pages through the original physical object GC."""
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import math
 
 from ..contracts.dataflow_errors import DataflowError
@@ -31,12 +31,24 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
         return result
     deadline = maintenance if deadline is None else min(deadline, maintenance)
 
+    page = ExitStack()
+    domain = domain_store = None
+
     @contextmanager
     def files(item):
-        with collector_domain(journal, store_id=item['store_id'], bounds=bounds,
-                deadline=deadline, action_id=action.action_id) as (view, binding, host):
-            with view.file_slots(3):
-                yield binding, host
+        nonlocal domain, domain_store
+        if domain_store != item['store_id']:
+            # One bounded page can reuse its original live root observation.
+            # Every object still holds its own EX and every SQL transaction
+            # rechecks the original domain fact. At most one store is open.
+            page.close()
+            domain = domain_store = None
+            domain = page.enter_context(collector_domain(journal, store_id=item['store_id'], bounds=bounds,
+                deadline=deadline, action_id=action.action_id))
+            domain_store = item['store_id']
+        view, binding, host = domain
+        with view.file_slots(3):
+            yield binding, host
 
     try:
         scanned = 0
@@ -77,4 +89,9 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
                     result['blocked'] = result['blocked'] or str(error)
     except Exception as error:
         result['blocked'] = result['blocked'] or str(error)
+    finally:
+        try:
+            page.close()
+        except Exception as error:
+            result['blocked'] = result['blocked'] or str(error)
     return result

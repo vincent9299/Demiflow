@@ -337,13 +337,12 @@ class _OperatorGraphContinuation(_GraphContinuation):
         """Give each original iterator bounded turns without recursive pushes."""
         while self.tasks:
             selected = next((item for item in self.tasks
-                if (item[4] or item[0] not in self.executing)
-                and self.handoff.can_publish(edge for edge in self.edges.get(item[0], ())
-                                              if edge not in self.runner._closed_outputs)), None)
+                if item[4] or item[0] not in self.executing), None)
             if selected is None:
                 raise DataflowError('CAPACITY_PENDING', 'Local graph has no admitted downstream handoff', retryable=True)
             if not selected[4]:
-                self.handoff.claim(selected[2], selected[3])
+                if selected[2] is not None:
+                    self.handoff.claim(selected[2], selected[3])
                 selected[4] = True
                 self.executing.add(selected[0])
             try:
@@ -352,7 +351,46 @@ class _OperatorGraphContinuation(_GraphContinuation):
                 self.tasks.remove(selected)
                 self.executing.remove(selected[0])
             else:
+                if not count:
+                    # A local save/permit wait must not keep winning the
+                    # same first slot. Its queued consumer may be the work
+                    # needed to make that boundary ready. Keep FIFO within
+                    # each occurrence through `executing`, and give another
+                    # already admitted iterator its original bounded turn.
+                    self.tasks.remove(selected)
+                    self._queue_pending_polls()
+                    self.tasks.append(selected)
                 yield count
+
+    def _queue_pending_polls(self):
+        # A suspended consumer can wait for a producer's local checkpoint.
+        # That producer may already have a row/END in its original call queue,
+        # but the outer work poll cannot run until this graph returns. Give
+        # idle original kernels a turn in this same bounded graph. These are
+        # already admitted calls; no new inputs, queues or messages are added.
+        units = getattr(self.runner, '_operator_units', {})
+        owned = {task[0] for task in self.tasks} | self.executing
+        for occurrence, unit in units.items():
+            kernel = unit.kernel
+            if (occurrence in owned or kernel is None or not kernel.pending_calls
+                    or unit.active is not None or not unit.inputs.safe
+                    or occurrence in self.runner._finished
+                    or occurrence in getattr(self.runner, '_stopping_nodes', ())):
+                continue
+            from demiflow.execution.contracts.record_codec import admit_workspace
+            self.runner._frame_call(admit_workspace, 512, self.runner.bounds)
+            self.tasks.append([occurrence, self._poll_pending(occurrence, kernel, unit), None, None, False])
+
+    def _poll_pending(self, occurrence, kernel, unit):
+        if (occurrence in self.runner._finished
+                or occurrence in getattr(self.runner, '_stopping_nodes', ())):
+            return  # A stop may arrive after this ordinary poll was queued.
+        frame = self.retain(occurrence, None, kernel)
+        try:
+            yield from self.runner._drain_operator_calls(occurrence, kernel, unit, self, frame)
+        finally:
+            frame.close()
+            self.frames.remove(frame)
 
     def retained_bytes(self, codec_args=()):
         if self.closed:
@@ -393,6 +431,7 @@ class _KernelContinuation(SuspendedRecords):
         self.edge_id = edge_id
         self.ordinal = kernel._batch_ordinal
         self.results = self.record = None
+        self.results_context = self.context
         # This is the original list, not a copy or a replacement input queue.
         # A synchronous batch invocation removes it from kernel._batch while
         # its suspended invocation still owns those same Records.
@@ -401,6 +440,7 @@ class _KernelContinuation(SuspendedRecords):
         self.finish_requested = self.inputs_requested = False
         self.iterator = self._iterate()
         self.operator_unit = (getattr(runner, '_operator_units', None) or {}).get(occurrence)
+        self.operator_complete = False
         if self.operator_unit is not None:
             with self.operator_unit.slot.lock:
                 self.operator_unit.begin_activity(self)
@@ -414,9 +454,20 @@ class _KernelContinuation(SuspendedRecords):
     def _iterate(self):
         from .checkpoint_window import growth_scope
         with growth_scope(self.reservation):
-            self.results = (self.kernel.poll(allow_batch=self.allow_batch) if self.port is None
-                else self.runner._business_results(self.occurrence, self.kernel,
-                    self.kernel.finish(self.port, wait_for_calls=False)))
+            if self.operator_unit is None:
+                yield from self._iterate_results()
+            else:
+                # Poll/finish has the same independent boundary as push. Its
+                # original iterator must close before queued consumers wait
+                # for this producer's checkpoint, not after they all finish.
+                yield from self.runner._graph_steps(None, self._iterate_results, occurrence=self.occurrence)
+
+    def _iterate_results(self, owner=None):
+        self.results_context = self.context if owner is None else owner.context
+        self.results = (self.kernel.poll(allow_batch=self.allow_batch) if self.port is None
+            else self.runner._business_results(self.occurrence, self.kernel,
+                self.kernel.finish(self.port, wait_for_calls=False)))
+        try:
             while True:
                 if self.operator_unit is None:
                     try:
@@ -437,11 +488,33 @@ class _KernelContinuation(SuspendedRecords):
                     if ended:
                         break
                 self.record = record
-                yield from self.runner._output_steps(self.occurrence, record)
+                if owner is None:
+                    yield from self.runner._output_steps(self.occurrence, record)
+                else:
+                    yield from self.runner._route_output_steps(self.occurrence, record, owner)
                 yield 1
                 self.record = None
                 if self.finish_requested or self.inputs_requested:
-                    return
+                    break
+        finally:
+            self.results.close()
+            self.results = None
+        if owner is not None:
+            self._finish_operator_activity(completed=True)
+
+    def _finish_operator_activity(self, *, completed):
+        if self.operator_unit is None or self.operator_complete:
+            return
+        slot = self.operator_unit.slot
+        with slot.lock:
+            if completed and self.edge_id is not None:
+                # This port's actual finish and its runtime marker are one
+                # local boundary even while queued outputs are still draining.
+                self.runner._finished_ports.add(self.edge_id)
+            self.operator_unit.finish_activity(self, completed=completed)
+            self.operator_complete = True
+        if completed and not slot.failed and slot.dirty and slot._wake is not None:
+            slot._wake()
 
     def close(self):
         if self.closed:
@@ -453,7 +526,7 @@ class _KernelContinuation(SuspendedRecords):
                 try:
                     close = getattr(root, 'close', None)
                     if close is not None:
-                        self.context.run(close)
+                        (self.results_context if name == 'results' else self.context).run(close)
                 except BaseException as error:
                     failures.append(error)
                 else:
@@ -474,13 +547,9 @@ class _KernelContinuation(SuspendedRecords):
             # next() still held activity, so that earlier mutation could not
             # wake a state capture. Publish this transition through the same
             # local mutation owner after the original iterator really closes.
-            slot = self.operator_unit.slot
-            with slot.lock:
-                self.operator_unit.finish_activity(self, completed=self.done)
-            if self.done and not slot.failed and slot.dirty and slot._wake is not None:
-                slot._wake()
+            self._finish_operator_activity(completed=self.done)
             self.operator_unit = None
-        self.reservation = self.context = self.runner = self.kernel = self.inputs = self.record = None
+        self.reservation = self.context = self.results_context = self.runner = self.kernel = self.inputs = self.record = None
         self.closed = True
 
 
@@ -3179,6 +3248,16 @@ class WorkerGraphRunner:
         outgoing = self._outgoing.get(occurrence, ())
         if outgoing and all(edge.edge_id in self._closed_outputs for edge in outgoing):
             return  # An already admitted input may finish after its demand closes.
+        if isinstance(owner, _OperatorGraphContinuation):
+            # Backpressure belongs to an actual next output, not to the next
+            # iterator step: that step may only close the producer's current
+            # call. In a one-slot handoff, gating cleanup on free queue space
+            # starts the consumer before its producer can become snapshotable.
+            while not owner.handoff.can_publish(edge.edge_id for edge in outgoing
+                    if edge.consumer in self.e._node_specs and edge.edge_id not in self._closed_outputs):
+                yield 0
+            if outgoing and all(edge.edge_id in self._closed_outputs for edge in outgoing):
+                return
         following = self._next_metric(occurrence, 'rows_output', 1)
         active = getattr(self, '_active_outputs', None)
         if active is None:

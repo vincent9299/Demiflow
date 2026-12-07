@@ -1534,11 +1534,13 @@ def read_completion_frontiers(completion, *, physical, store, bounds, frame_call
     exact_docs = [doc['exact_coverage'] for doc in docs.values() if completion_has_exact_coverage(doc)]
     if exact_docs:
         from .completion_coverage import decode_completion_coverage
+        from ..contracts.local_boundary import checkpoint_stream_id
         decode_completion_coverage({**{name: [item for value in exact_docs for item in value[name]]
                                     for name in ('inputs', 'outputs')},
                                     **({'unused_inputs': [item for value in exact_docs for item in value.get('unused_inputs', ())]}
                                        if any('unused_inputs' in value for value in exact_docs) else {}), 'prefix': {
-                                    **{name: [item for value in exact_docs for item in value['prefix'][name]]
+                                    **{name: sorted((item for value in exact_docs for item in value['prefix'][name]),
+                                                   key=lambda item: checkpoint_stream_id(item['stream']))
                                        for name in ('inputs', 'outputs')}, 'output_positions': []}}, bounds=bounds)
     return docs
 

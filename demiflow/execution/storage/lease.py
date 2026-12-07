@@ -216,6 +216,14 @@ class ObjectFileLease:
             self.fd, self.inode = fd, (held.st_dev, held.st_ino)
             if expected_inode is not None and self.inode != expected_inode:
                 raise DataflowError('FENCED', 'Artifact object inode differs from its original witness')
+            if self.root_identity is not None:
+                # A borrowed root descriptor already pins the authenticated
+                # filesystem. Match the content's local device to it; only a
+                # standalone probe needs another filesystem observation.
+                same_filesystem = (held.st_dev == self._root_lease._root_local[0]
+                    if self._root_lease is not None else os.fstatvfs(fd).f_fsid == self.root_identity[1])
+                if not same_filesystem:
+                    raise DataflowError('FENCED', 'Artifact object shared root version changed')
             if content_digest is not None:
                 from ..contracts.recovery_contract import identity
                 self.object_version = identity(['artifact-object-v1', self.root_identity,
@@ -244,7 +252,7 @@ class ObjectFileLease:
             root_stat = self.root.lstat()
             if (not stat.S_ISDIR(root_stat.st_mode)
                     or root_stat.st_ino != self.root_identity[2]
-                    or os.fstatvfs(self.fd).f_fsid != self.root_identity[1]):
+                    or root_stat.st_dev != self.inode[0]):
                 raise DataflowError('FENCED', 'Artifact object shared root version changed')
         if require_visible:
             try:
@@ -361,7 +369,15 @@ def _shared_identity(root, fd, local, nonce):
     fsid = os.fstatvfs(fd).f_fsid
     if fsid != os.statvfs(root).f_fsid:
         raise DataflowError('FENCED', 'Published object lock and root are on different filesystems')
-    return validate_identity((2, fsid, root_stat.st_ino, local[1], nonce))
+    # This descriptor pins its filesystem until close. Re-observing filesystem
+    # statistics on every check can block a journal transaction on remote I/O;
+    # subsequent checks need only verify the same local root, descriptor and
+    # nonce. Local device numbers never enter the cross-host identity.
+    root_local = (root_stat.st_dev, root_stat.st_ino)
+    after = root.lstat()
+    if root_local != (after.st_dev, after.st_ino) or root_stat.st_dev != local[0]:
+        raise DataflowError('FENCED', 'Published object root changed during acquisition')
+    return validate_identity((2, fsid, root_stat.st_ino, local[1], nonce)), root_local
 
 
 def protocol_identity(root):
@@ -476,14 +492,14 @@ class ObjectLease:
                         raise OSError('Incomplete published object lock nonce')
                     os.fsync(fd)
                     local = inode(self.path, fd, size=32)
-                    self.identity = _shared_identity(root, fd, local, nonce)
+                    self.identity, self._root_local = _shared_identity(root, fd, local, nonce)
                 else:
                     self.identity = local
             elif expected is not None and len(expected) == 5:
                 if physical != expected:
                     raise DataflowError('FENCED', 'Published object shared protocol header is missing')
                 local = inode(self.path, fd, size=32)
-                self.identity = _shared_identity(root, fd, local, expected[4])
+                self.identity, self._root_local = _shared_identity(root, fd, local, expected[4])
             else:
                 self.identity = inode(self.path, fd)  # Preserve v1's exact, host-local meaning.
             if expected is not None and self.identity != expected:
@@ -497,9 +513,14 @@ class ObjectLease:
 
     def check(self):
         local = inode(self.path, self.fd, size=32 if len(self.identity) == 5 else 0)
-        current = (_shared_identity(self.path.parent, self.fd, local, self.identity[4])
-                   if len(self.identity) == 5 else local)
-        if current != self.identity:
+        if len(self.identity) == 5:
+            root = self.path.parent.lstat()
+            if (not stat.S_ISDIR(root.st_mode)
+                    or (root.st_dev, root.st_ino) != self._root_local
+                    or local != (self._root_local[0], self.identity[3])
+                    or os.pread(self.fd, 33, 0) != self.identity[4].encode('ascii')):
+                raise DataflowError('FENCED', 'Published object lease identity changed')
+        elif local != self.identity:
             raise DataflowError('FENCED', 'Published object lease identity changed')
 
     def close(self):
@@ -528,6 +549,14 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
     if expected is not None and physical is not None and tuple(expected) != physical:
         raise DataflowError('FENCED', 'Published object protocol differs from original identity')
     expected = expected if expected is not None else physical
+    held = getattr(_LOCAL, 'shared', {}).get(str(root))
+    if held is not None and physical is not None and held.identity == physical == tuple(expected):
+        # A nested read/transaction already owns this exact root SH in this
+        # thread. Recheck the header and live inode, but neither reopen it nor
+        # repeat filesystem discovery. The outer scope alone closes its FD.
+        held.check()
+        yield held
+        return
     try:
         lease = ObjectLease(root, expected=expected, wait_ms=wait_ms)
     except FileNotFoundError:

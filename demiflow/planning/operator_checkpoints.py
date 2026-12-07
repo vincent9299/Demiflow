@@ -22,7 +22,9 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                                 _kernel_spill_reservation, _source_widths)
     from .dataflow_compositions import physical_instance_overhead
     failure = None
-    for rows in (16, 8, 4, 2, 1):
+    # This is retained output capacity, not a save trigger. Fit the same
+    # original memory/storage limits without changing business batch sizes.
+    for rows in (64, 32, 16, 8, 4, 2, 1):
         if rows > bounds.max_pending_events:
             continue
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,

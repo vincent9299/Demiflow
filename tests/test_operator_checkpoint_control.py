@@ -123,6 +123,49 @@ def test_control_wire_is_closed_versioned_and_bound_to_original_work():
             replace(event, payload={**thaw_json(event.payload), **extra})
 
 
+@pytest.mark.parametrize('phase', ['register', 'captured', 'saved', 'confirm'])
+def test_closed_control_bound_covers_maximum_legal_fields(phase):
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.control_memory import control_frame_memory
+    from demiflow.execution.contracts.operator_checkpoint_control import operator_checkpoint_control_bound
+    bounds, maximum = make_bounds(), 2**63 - 1
+    candidate = sample_candidate()
+    for key in ('run_id', 'action_id', 'occurrence_id', 'partition_id', 'scope_id'):
+        candidate['unit'][key] = 'u' * 128
+    candidate['unit'].update(plan_revision=maximum, scope_kind='source')
+    for key in ('fence', 'allocation_id', 'boot_id'):
+        candidate['origin'][key] = 'o' * 128
+    candidate['origin'].update(attempt=maximum, assignment_epoch=maximum)
+    candidate.update(version=maximum, expected_version=maximum-1)
+    work_size, extra = 1, {}
+    if phase == 'register':
+        work = PartitionWork('demiflow.partition_work.v1', candidate['origin']['work_id'],
+            's' * 128, candidate['unit']['partition_id'],
+            tuple(str(i).zfill(128) for i in range(32)), ())
+        raw = encode_wire(work, type_name='PartitionWork', bounds=bounds)
+        work_size, extra = len(raw), dict(work_wire=raw.decode())
+    elif phase == 'captured':
+        extra = dict(source_done=True, source_window_usage=[
+            dict(grant=dict(grant_id=str(maximum-i), rows=maximum, bytes=maximum),
+                 consumed_rows=maximum, consumed_bytes=maximum) for i in range(2)])
+    elif phase == 'saved':
+        extra = dict(manifest_ref=dict(digest='f'*64, size_bytes=maximum,
+            store_id='s'*128, key='\x00'*1024, media_type=MANIFEST_MEDIA))
+    event = request(candidate, sequence=maximum, phase=phase, **extra)
+    event = replace(event, scope_id='s'*128, payload=thaw_json(event.payload))
+    raw = encode_wire(event, type_name='WorkerEvent', bounds=bounds)
+    assert decode_wire(raw, type_name='WorkerEvent', bounds=bounds) == event
+    def nodes(value):
+        return 1 + sum(nodes(v) for v in (value.values() if isinstance(value, dict)
+                       else value if isinstance(value, list) else ()))
+    proof = operator_checkpoint_control_bound(work_wire_bytes=work_size)
+    assert nodes(json.loads(raw)) <= 64
+    assert len(raw) <= proof.encoded_bytes
+    assert control_frame_memory(raw) <= proof.decode_peak_bytes
+    demand = journal_request_memory(event, maximum=bounds.max_resident_bytes, shared_failures=True)
+    assert demand.retained_bytes + demand.workspace_bytes <= proof.peak_bytes
+
+
 def test_async_request_has_one_bounded_owner_until_actual_reply():
     bounds = replace(make_bounds(), max_pending_events=3)
     mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
