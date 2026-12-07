@@ -101,3 +101,61 @@ def test_pending_broadcast_keeps_shells_but_counts_native_backing_once():
     finally:
         consumer.close(cancelled=True)
         producer.close(cancelled=True)
+
+
+def test_block_metadata_keeps_exact_prefix_through_handoff_failure_and_retry():
+    import sys
+    from types import SimpleNamespace as NS
+    import pytest
+    from demiflow.execution.worker.delivery_blocks import DeliveryBlocks
+    from demiflow.execution.contracts.record_codec import metadata_bytes
+    from test_runtime_v3_c import bounds
+    from test_runtime_v3_inflight_calls import row
+    b = bounds()
+    runner = NS(bounds=b, e=NS(_frame_workspace=None, _channels=NS(
+        reader_credit=lambda *args: dict(rows_left=1, bytes_left=b.max_batch_bytes))),
+        _frame_call=lambda fn, *args, **kwargs: fn(*args, **kwargs))
+    edge = NS(edge_id='edge', consumer='target')
+    spec = NS(route_epoch=1, credit_rows=8, credit_bytes=b.max_batch_bytes, channel_id='channel')
+    blocks = DeliveryBlocks(runner, {})
+    released, published = [], []
+    callbacks = [lambda i=i: released.append(i) for i in range(3)]
+    def actual():
+        total = sys.getsizeof(blocks.pending)
+        values = tuple(blocks.pending.values()) + (() if blocks.flushing is None else (blocks.flushing,))
+        for value in values:
+            total += sys.getsizeof(value) + sys.getsizeof(value['items'])
+            total += sys.getsizeof(value['metadata_bytes']) + sys.getsizeof(value['encoded_bytes'])
+            header = metadata_bytes((edge.edge_id, spec.route_epoch, value['target'], value['opened']))
+            members = sum(80 + metadata_bytes((item[1], item[2]))
+                          + (0 if item[3] is None else sys.getsizeof(item[3])) for item in value['items'])
+            assert value['metadata_bytes'] == header + members
+            assert value['encoded_bytes'] == sum(item[0].encoded_bytes for item in value['items'])
+            total += header + members
+        assert blocks.retained_bytes == total + blocks._holding.physical_size
+    for i in range(3):
+        blocks.append(row(i), edge=edge, spec=spec, target='p', delivery=str(i), sequence=i, release=callbacks[i])
+        actual()
+    attempt = [0]
+    def publish(records, **kwargs):
+        actual()
+        blocks.handed_off(kwargs['output_releases'])
+        actual()
+        published.extend(kwargs['output_releases'])
+        attempt[0] += 1
+        if attempt[0] == 2:
+            raise ConnectionError('second original outcome remains unknown')
+    runner._publish_records = publish
+    with pytest.raises(ConnectionError):
+        blocks.flush(reason='eoi')
+    actual()
+    assert blocks._holding.rows == 2
+    assert list(blocks.pending.values())[0]['items'][0][3] is None
+    blocks.flush(reason='eoi')
+    assert not blocks and blocks.retained_bytes == 0
+    blocks.close()
+    assert not released
+    for callback in published:
+        if callback is not None:
+            callback()
+    assert released == [0, 1, 2]

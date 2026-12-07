@@ -7,6 +7,10 @@ from ..contracts.record_codec import admit_workspace, metadata_bytes
 from ..contracts.recovery_contract import identity
 
 
+def _item_metadata(delivery, sequence, release):
+    return 80 + metadata_bytes((delivery, sequence)) + (0 if release is None else sys.getsizeof(release))
+
+
 class DeliveryBlocks:
     def __init__(self, runner, row_limits):
         self.runner = runner
@@ -32,13 +36,8 @@ class DeliveryBlocks:
         metadata = sys.getsizeof(self.pending)
         for value in values:
             metadata += sys.getsizeof(value) + sys.getsizeof(value['items'])
-            metadata += metadata_bytes((None if value['edge'] is None else value['edge'].edge_id,
-                                        None if value['spec'] is None else value['spec'].route_epoch,
-                                        value['target'], value['opened']))
-            for record, delivery, sequence, release in value['items']:
-                metadata += 80 + metadata_bytes((delivery, sequence))
-                if release is not None:
-                    metadata += sys.getsizeof(release)
+            metadata += value['metadata_bytes'] + sys.getsizeof(value['metadata_bytes'])
+            metadata += sys.getsizeof(value['encoded_bytes'])
         return metadata + self._holding.physical_size
 
     def append(self, record, *, edge, spec, target, delivery, sequence, release):
@@ -53,13 +52,14 @@ class DeliveryBlocks:
         logical_limit = (runner.bounds.max_batch_bytes if spec is None else
                          min(spec.credit_bytes, runner.bounds.max_batch_bytes))
         if value is not None and (len(value['items']) >= row_limit
-                or sum(item[0].encoded_bytes for item in value['items']) + record.encoded_bytes > logical_limit):
+                or value['encoded_bytes'] + record.encoded_bytes > logical_limit):
             self.flush_key(key)
             value = None
         # Preadmit actual next holding on the same original FrameWorkspace.
         # A full window seals earlier blocks; it never drops an input/result.
         proposed, update = self._holding.prepare(record)
-        size = self._holding.physical_growth(proposed, update) + metadata_bytes((delivery, sequence)) + 1024
+        metadata = _item_metadata(delivery, sequence, release)
+        size = self._holding.physical_growth(proposed, update) + metadata + 1024
         try:
             runner._frame_call(admit_workspace, size, runner.bounds)
         except DataflowError as exc:
@@ -77,11 +77,16 @@ class DeliveryBlocks:
         # the physical index before publication or a producer can release it.
         self._holding.commit(update)
         if value is None:
-            value = dict(edge=edge, spec=spec, target=target, opened=monotonic(), items=[])
+            opened = monotonic()
+            value = dict(edge=edge, spec=spec, target=target, opened=opened, items=[], encoded_bytes=0,
+                metadata_bytes=metadata_bytes((None if edge is None else edge.edge_id,
+                    None if spec is None else spec.route_epoch, target, opened)))
             self.pending[key] = value
         value['items'].append((record, delivery, sequence, release))
+        value['encoded_bytes'] += record.encoded_bytes
+        value['metadata_bytes'] += metadata
         if (len(value['items']) >= row_limit
-                or sum(item[0].encoded_bytes for item in value['items']) >= logical_limit):
+                or value['encoded_bytes'] >= logical_limit):
             self.flush_key(key)
 
     def flush(self, *, reason, edge_id=None):
@@ -137,9 +142,16 @@ class DeliveryBlocks:
                 for member in members:
                     _, update = self._holding.prepare(member[0], remove=True)
                     self._holding.commit(update, account=False)
+                # Handoff may already have removed a callback from the actual
+                # items. Subtract their current ownership, not the old copied
+                # members still present on this publication stack.
+                for index in range(count):
+                    current = items[index]
+                    value['encoded_bytes'] -= current[0].encoded_bytes
+                    value['metadata_bytes'] -= _item_metadata(*current[1:])
                 del items[:count]
                 # Publication has acquired its own original transport hold.
-                del members, member, record
+                del members, member, record, current
                 self._holding.account_blocks()
         except BaseException:
             # A failed attempt still owns these actual unpublished results.
@@ -157,6 +169,7 @@ class DeliveryBlocks:
         items = self.flushing['items']
         for index, (record, delivery, sequence, release) in enumerate(items):
             if release is not None and id(release) in identities:
+                self.flushing['metadata_bytes'] -= sys.getsizeof(release)
                 items[index] = record, delivery, sequence, None
 
     def close(self):
