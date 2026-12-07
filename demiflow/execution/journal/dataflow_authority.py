@@ -1908,7 +1908,9 @@ def batch_membership_request(service, command, record, *, partition_id=None, wor
     )
     from demiflow.execution.contracts.dataflow import thaw_json
     declared = getattr(service, '_batch_nodes', {}).get(command.node_id)
-    if (declared is None or command.action_id != service._action.action_id or command.options
+    options = thaw_json(command.options)
+    replay = set(options) == {'write_selection_replay'} and options['write_selection_replay'] is True
+    if (declared is None or command.action_id != service._action.action_id or command.options and not replay
             or command.reservation is not None or command.value_ref is not None):
         raise DataflowError('INVALID_CONTRACT', 'Batch membership differs from its sealed native owner')
     legacy = record.get('schema') == NATIVE_BATCH_LEGACY_SCHEMA
@@ -1920,6 +1922,8 @@ def batch_membership_request(service, command, record, *, partition_id=None, wor
     if partition_id is not None and value['partition'] != partition_id:
         raise DataflowError('FENCED', 'Batch membership differs from its authenticated work partition')
     members = value['members']
+    if replay and (members is None or legacy or service._graph_write is None):
+        raise DataflowError('INVALID_CONTRACT', 'Write replay requires its original bound batch')
     if legacy:
         operation = identity([NATIVE_BATCH_LEGACY_SCHEMA, command.action_id, command.node_id,
                               value['partition'], value['ordinal'], 'read'])
@@ -1962,6 +1966,11 @@ def batch_membership_request(service, command, record, *, partition_id=None, wor
         return NativeJournalReply(command.operation_id, existing['members'] if existing else None, None)
     fact = dict(action=command.action_id, node=command.node_id, **value)
     raw = document(fact, service._bounds.max_control_bytes).decode()
+    #12 checks the selected owner before15 mutates even the membership fact.
+    # The returned reference cannot leave this call until the exact binding
+    # below has succeeded in the original transaction.
+    reference = (service._graph_write.batch_selection_replay(command.node_id, value)
+                 if replay else None)
     limits = service._action.context.limits
     with journal.execution_guard(service._fence) as db:
         old = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (key,)).fetchone()
@@ -1972,6 +1981,10 @@ def batch_membership_request(service, command, record, *, partition_id=None, wor
             'native_batch_records': (len(members), limits['max_output_rows'] * service._bounds.max_nodes),
             'native_batch_metadata': (len(raw.encode()), limits['max_control_bytes'])})
         db.execute('INSERT OR IGNORE INTO runtime_sources(action_id,document) VALUES (?,?)', (key, raw))
+    if replay:
+        from dataclasses import asdict
+        return NativeJournalReply(command.operation_id,
+            {'members': members, 'write_selection': asdict(reference) if reference is not None else None}, None)
     return NativeJournalReply(command.operation_id, members, None)
 
 

@@ -247,10 +247,17 @@ def compile_write(operation, *, program_ref, bounds):
                      'resident_bytes': resident}
     if minimum < resident:
         config['publication_min_bytes'] = minimum
+    # A selected batch durably retains its post-predicate state before the
+    # target effect. This business-side copy can coexist with the background
+    # local-head saver: account it separately, inside the original run budget.
+    from demiflow.execution.compiler_support.dataflow_native import write_selection_workspace
+    selection_workspace = (write_selection_workspace(bounds=bounds)
+                           if batch and state == 'adapter' else 0)
     return KernelSpec(kind='WriteOp', implementation_ref=program_ref, configuration=config,
                       inputs=(InputPort(name='main', requirement='incremental', ordering='global', schema_ref=None)
                               if batch else _input_port('main', 'WriteOp'),), state=state, effect='journaled',
-                      resource_role='cpu', profile=default_profile(operation, bounds=bounds),
+                      resource_role='cpu', profile=default_profile(operation, bounds=bounds, state=state,
+                          additional_instance_bytes=selection_workspace),
                       output_bound_bytes=bounds.max_row_bytes, mergeable=False)
 
 
@@ -874,7 +881,7 @@ class _Capture:
             callable_spec = getattr(operation, "callable", None)
             if type(operation) is ops.WriteOp:
                 from demiflow.execution.compiler_support.dataflow_native import graph_write_declaration
-                callable_spec = graph_write_declaration(operation)
+                callable_spec = graph_write_declaration(operation, target_kind=kernel.configuration['target_kind'])
             from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
             native_declaration = native_model_declaration(operation)
             if native_declaration is not None:

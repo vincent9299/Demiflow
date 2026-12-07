@@ -55,7 +55,9 @@ def measured_operator_state(spec):
     # its input tokens and the callable's state. Admitted invocations use
     # the same bounded output-only spool as the stateless batch path;
     # it cannot snapshot an active Python iterator or regroup the inputs.
-    fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
+    from ..outputs.write_batches import write_batch_checkpoint_capability
+    fixed = ((spec.kind == 'MapBatchesOp' or write_batch_checkpoint_capability(spec) is not None)
+        and facts.get('batch_membership') == 'fixed'
         and type(config.get('batch_size')) is int and config['batch_size'] > 0)
     return (spec.state in ('auto_json', 'adapter')
         and facts.get('state_ownership') in ('semantic_owner', 'partition')

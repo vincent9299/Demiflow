@@ -20,10 +20,63 @@ def declaration(tmp_path):
         max_receipt_bytes=2048, index_cache_mb=1)
 
 
-def pipeline(target, *, rows=5):
+def pipeline(target, *, rows=5, when=None):
     inputs = [dict(id=index, request=text_request('document ' + str(index))) for index in range(rows)]
-    return (data.from_items(inputs).write(target, mode='append', output_ref='receipt_ref')
-        .select_columns(['id', 'receipt_ref']))
+    written = data.from_items(inputs).write(target, mode='append', when=when, output_ref='receipt_ref')
+    return written.select_columns(['id', 'receipt_ref']) if when is None else written.drop_columns(['request'])
+
+
+class CountedSelection:
+    def __init__(self, trace):
+        self.trace, self.seen = str(trace), 0
+
+    def __call__(self, row):
+        with open(self.trace, 'a') as stream:
+            stream.write(str(row['id']) + '\n')
+        self.seen += 1
+        return self.seen % 2 == 1
+
+
+@pytest.mark.parametrize(('mode', 'independent'), [('thread', True), ('process', True), ('thread', False)])
+def test_stateful_write_reuses_selection_after_durable_target_receipt(
+        tmp_path, monkeypatch, operator_store_capability, mode, independent):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint import commit
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    if independent:
+        monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    target, trace = declaration(tmp_path), tmp_path / 'selection.calls'
+    execution = ExecutionConfig(workers=4, partitions=1, worker_mode=mode)
+    interrupted = []
+    with pytest.raises(Exception, match='interrupt selected receipt'):
+        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+            reference = run.ref
+            def fault(point, commit_id):
+                fact = run.journal.execution_commit(commit_id)
+                if point == 'after_sink_receipt' and fact is not None and fact['action_id'] != 'action-1':
+                    interrupted.append(fact)
+                    raise RuntimeError('interrupt selected receipt')
+            with monkeypatch.context() as patch:
+                patch.setattr(commit, 'fault_point', fault)
+                pipeline(target, rows=9, when=CountedSelection(trace)).take_all(max_rows=10, max_bytes=1048576)
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert interrupted and run._lease is None
+    assert trace.read_text().splitlines() == ['0', '1']
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Selected write requested a common cut or recompilation')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    if independent:
+        monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+        monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    with RunContext.resume(reference, execution=execution):
+        rows = pipeline(target, rows=9, when=CountedSelection(trace)).take_all(max_rows=10, max_bytes=1048576)
+    assert [row['id'] for row in rows] == list(range(9))
+    assert [row['id'] for row in rows if row.get('receipt_ref') is not None] == [0, 2, 4, 6, 8]
+    assert trace.read_text().splitlines() == [str(i) for i in range(9)]
+    with sqlite3.connect(target.library.index_path) as db:
+        assert db.execute('SELECT count(*) FROM documents').fetchone()[0] == 5
 
 
 def limits():
@@ -31,6 +84,16 @@ def limits():
         max_state_bytes=1 << 20, max_control_bytes=64 << 20,
         max_row_bytes=8192, max_batch_bytes=65536, timeout_s=120,
         checkpoint_unconfirmed_rows=2, checkpoint_unconfirmed_bytes=16384)
+
+
+def test_stateful_write_fits_256_mib_run_with_original_small_row_limits(tmp_path, operator_store_capability):
+    target, trace = declaration(tmp_path), tmp_path / 'default.calls'
+    budget = {**limits(), 'memory_bytes': 256 << 20}
+    with RunContext.start(tmp_path / 'run', limits=budget, execution=ExecutionConfig(
+            workers=2, partitions=1, worker_mode='thread')):
+        rows = pipeline(target, when=CountedSelection(trace)).take_all(max_rows=6, max_bytes=1048576)
+    assert [row['id'] for row in rows if row.get('receipt_ref') is not None] == [0, 2, 4]
+    assert trace.read_text().splitlines() == ['0', '1', '2', '3', '4']
 
 
 def test_fixed_write_capability_does_not_infer_unproved_state_or_target(tmp_path):
@@ -49,7 +112,7 @@ def test_fixed_write_capability_does_not_infer_unproved_state_or_target(tmp_path
     assert write_batch_checkpoint_capability(replace(spec, configuration=stateful, state='adapter')) is None
     assert write_batch_checkpoint_capability(replace(spec, configuration=original, effect='pure')) is None
     for changed in (dict(commit_scope='whole'), dict(target_kind='unproved_target'),
-                    dict(callable_scope='worker'), dict(batch_size=0), dict(task_batch_rows=3)):
+                    dict(callable_scope='worker'), dict(batch_size=0), dict(task_batch_rows=3), dict(concurrency=2)):
         assert write_batch_checkpoint_capability(replace(spec, configuration={**original, **changed})) is None
 
 

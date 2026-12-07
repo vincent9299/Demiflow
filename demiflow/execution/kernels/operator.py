@@ -1471,7 +1471,9 @@ class OperatorKernel:
                 facts = self._spec.configuration.get('execution_contract')
                 if facts is not None and facts['batch_membership'] != 'fixed':
                     raise _err('INVALID_CONTRACT', 'Original native batch requires its sealed fixed membership')
-                self._batch_membership = NativeBatchMembership(self._services,self._occurrence,self._partition_id)
+                self._batch_membership = NativeBatchMembership(self._services,self._occurrence,self._partition_id,
+                    write_selection_replay=bool(self._fixed_write_batch
+                                                and self._spec.state == 'adapter'))
             if self._image is not None:
                 self._apply_image(self._image)
             self._started = True
@@ -2184,13 +2186,16 @@ class OperatorKernel:
     def _invoke_batch_owned(self, batch, *, input_tokens=None):
         ordinal = self._batch_ordinal
         following = _next_control_count(ordinal, 'batch ordinal')
+        replay = None
         if self._batch_membership is not None:
-            self._batch_membership.bind(ordinal,batch)
+            replay = self._batch_membership.bind(ordinal,batch)
         self._batch_ordinal = following
         if self._calls is None:
             yield from self._emit(preserve_block(invoke_batch(self._spec, batch,
                 instance=self._slot_instance(0) if self._adapter.requires_instance else None,
                 services=self._services, schemas=self._schemas, ordinal=ordinal,
+                write_selection=(replay, self._snapshot_write_selection, self._restore_write_selection)
+                    if self._fixed_write_batch and self._spec.state == 'adapter' else None,
                 observe=self.observations.callback(len(batch))), batch[0].block_partition))
         else:
             yield from self._emit(self._calls.submit(lambda slot: preserve_block(invoke_batch(self._spec, batch,
@@ -2206,6 +2211,16 @@ class OperatorKernel:
                    max(1,bounds.max_state_bytes//2))
         chunk=min(int(_cfg(self._spec,'chunk_bytes')),buffer)
         return chunk,buffer
+
+    def _snapshot_write_selection(self):
+        return dict(state=self._snapshot_state(), call_ordinal=self._instance.native_call_ordinal)
+
+    def _restore_write_selection(self, value):
+        if (type(value) is not dict or set(value) != {'state', 'call_ordinal'}
+                or type(value['call_ordinal']) is not int or not 0 <= value['call_ordinal'] < 2**63):
+            raise _err('CORRUPT_ARTIFACT', 'Write selection lacks its original callable progress')
+        self._restore_state(value['state'])
+        self._instance.native_call_ordinal = value['call_ordinal']
 
     def _group_row_bytes(self, row, materials=()):
         from demiflow.operators.grouping import row_size

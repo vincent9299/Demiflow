@@ -91,10 +91,16 @@ def write_material_roots(*, declaration, prepared, receipt, bounds):
         elif request.get('scope') == 'batch':
             batch = value.get('batch')
             if (not isinstance(batch, Mapping) or batch.get('schema') not in
-                    {'demiflow.write-batch.v1', 'demiflow.write-batch.v2'}):
+                    {'demiflow.write-batch.v1', 'demiflow.write-batch.v2', 'demiflow.write-batch.v3'}):
                 raise UnprovenGC('Write batch scope has no original fixed input')
             if batch.get('data_ref') is not None:
                 ref(batch['data_ref'])
+            if batch['schema'] == 'demiflow.write-batch.v3':
+                from .write_selection_replay import STATE_MEDIA
+                state = ArtifactRef(**batch['selection_state'])
+                if state.media_type != STATE_MEDIA or state.size_bytes > bounds.max_state_bytes:
+                    raise UnprovenGC('Write selection state escaped its original material format')
+                ref(state)
             reference(value.get('reference'))
         else:
             raise UnprovenGC('Unknown original write scope')

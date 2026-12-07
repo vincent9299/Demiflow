@@ -8,29 +8,36 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA, RECORDS_MEDIA
 
 BATCH_SCHEMA = 'demiflow.write-batch.v2'
+STATEFUL_BATCH_SCHEMA = 'demiflow.write-batch.v3'
 _FIELDS = {'schema', 'finish', 'rows', 'data_ref', 'selected'}
 
 
 def write_batch_checkpoint_capability(spec):
-    """Describe the original stateless fixed write adapter without effects.
+    """Describe the original fixed write adapter without effects.
 
     Every input member is returned only after its original target receipt.
     A local quiet image retains the partial batch and its original ordinal;
     unfinished target commits remain governed by the existing write journal.
-    Stateful predicates and whole-input writes require separate owner proofs.
+    Stateful selection uses its drained semantic owner and original batch
+    journal; the latter retains the exact selection and post-selection state.
     """
     config = spec.configuration
     facts = config.get('execution_contract', {})
     rows = config.get('batch_size')
-    if (spec.kind != 'WriteOp' or spec.state != 'none' or spec.effect != 'committing'
+    state = (spec.state == 'none' and facts.get('state_ownership') == 'none'
+             and facts.get('snapshot_mode') == 'none')
+    state |= (spec.state == 'adapter' and config.get('write_selection') is True
+              and facts.get('state_ownership') == 'semantic_owner'
+              and facts.get('snapshot_mode') == 'quiescent'
+              and facts.get('lifecycle', {}).get('resolution') == 'static')
+    if (spec.kind != 'WriteOp' or not state or spec.effect != 'committing'
             or config.get('commit_scope') != 'batch'
             or config.get('completion_barrier') != 'ordered_fixed_write'
             or config.get('target_kind') not in ('lance_batch', 'material_batch')
-            or facts.get('state_ownership') != 'none'
             or facts.get('batch_membership') != 'fixed'
-            or facts.get('snapshot_mode') != 'none'
             or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'
             or type(rows) is not int or not 0 < rows < 2**63
+            or type(config.get('concurrency', 1)) is not int or config.get('concurrency', 1) != 1
             or config.get('callable_scope') == 'worker' or config.get('task_batch_rows')
             or config.get('shared_binding') or config.get('flush_interval')):
         return None
@@ -38,7 +45,7 @@ def write_batch_checkpoint_capability(spec):
         and config.get('output_ref') is not None))
 
 
-def spool_batch(records, *, services, finish, selected=None):
+def spool_batch(records, *, services, finish, selected=None, selection_state=None):
     """Persist original record frames, with no row conversion at the worker."""
     from demiflow.execution.contracts.dataflow import stage_resident_bytes
     from demiflow.execution.contracts.record_codec import frame_parts, retained_record_bytes
@@ -60,9 +67,12 @@ def spool_batch(records, *, services, finish, selected=None):
     if records:
         media = MATERIAL_RECORDS_MEDIA if any(record.material_refs for record in records) else RECORDS_MEDIA
         ref = services.store.put(chunks(), max_bytes=bounds.max_batch_bytes, media_type=media)
-    raw = document(dict(schema=BATCH_SCHEMA, finish=finish, rows=len(records),
+    value = dict(schema=BATCH_SCHEMA, finish=finish, rows=len(records),
                         data_ref=asdict(ref) if ref is not None else None,
-                        selected=selected), bounds.max_control_bytes)
+                        selected=selected)
+    if selection_state is not None:
+        value.update(schema=STATEFUL_BATCH_SCHEMA, selection_state=asdict(selection_state))
+    raw = document(value, bounds.max_control_bytes)
     return services.store.put(iter((raw,)), max_bytes=len(raw), media_type='application/json')
 
 
@@ -113,7 +123,8 @@ class GraphWriteBatches:
 
     def _check_batch(self, batch):
         if (type(batch) is not dict
-                or not (set(batch) == _FIELDS and batch['schema'] == BATCH_SCHEMA
+                or not (set(batch) == _FIELDS | {'selection_state'} and batch['schema'] == STATEFUL_BATCH_SCHEMA
+                        or set(batch) == _FIELDS and batch['schema'] == BATCH_SCHEMA
                         or set(batch) == _FIELDS - {'selected'} and batch['schema'] == 'demiflow.write-batch.v1')
                 or type(batch['finish']) is not bool or type(batch['rows']) is not int
                 or not 0 <= batch['rows'] <= self.node.kernel.configuration['batch_size']
@@ -125,6 +136,13 @@ class GraphWriteBatches:
                 or any(type(index) is not int or not 0 <= index < batch['rows'] for index in selected)
                 or selected != sorted(set(selected)) or batch['finish']):
             raise DataflowError('INVALID_CONTRACT', 'Write selection differs from its original fixed members')
+        if batch['schema'] == STATEFUL_BATCH_SCHEMA:
+            from .write_selection_replay import STATE_MEDIA
+            ref = ArtifactRef(**batch['selection_state'])
+            if (batch['finish'] or selected is None or self.node.kernel.state != 'adapter'
+                    or not self.node.kernel.configuration.get('write_selection')
+                    or ref.media_type != STATE_MEDIA or ref.size_bytes > self.bounds.max_state_bytes):
+                raise DataflowError('INVALID_CONTRACT', 'Write selection state differs from its original owner')
 
     def _bound_members(self, body, batch):
         from demiflow.execution.contracts.dataflow_kinds import NATIVE_BATCH_SCHEMA, native_batch_key
@@ -166,7 +184,8 @@ class GraphWriteBatches:
                 raise DataflowError('INVALID_CONTRACT', 'Write batch contains unbound members')
         finally:
             stream.close()
-        validate_material_closure(self.run, self.bounds, (ref,))
+        roots = (ref,) if batch.get('selection_state') is None else (ref, ArtifactRef(**batch['selection_state']))
+        validate_material_closure(self.run, self.bounds, roots)
 
     def _next_target(self, version):
         target = replace(self.target, mode='append', expected_version=version)

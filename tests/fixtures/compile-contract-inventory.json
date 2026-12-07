@@ -179,6 +179,7 @@
    ],
    "batch_size": [
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_model_factory.py",
     "execution/outputs/write_batches.py",
@@ -213,6 +214,7 @@
    ],
    "callable_scope": [
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "planning/dataflow_shared.py"
    ],
    "catch": [
@@ -235,6 +237,7 @@
    ],
    "commit_scope": [
     "execution/action_driver/dataflow.py",
+    "execution/action_driver/operator_execution.py",
     "execution/compiler_support/dataflow_native.py",
     "execution/outputs/write_operator.py",
     "planning/dataflow_budget.py",
@@ -251,8 +254,10 @@
     "execution/action_driver/dataflow.py",
     "execution/contracts/operator_execution.py",
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/request_client.py",
+    "execution/worker/operator_plan.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_configuration.py",
@@ -294,10 +299,12 @@
     "execution/contracts/dataflow.py",
     "execution/contracts/operator_execution.py",
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_model_factory.py",
     "execution/operator_bindings/state.py",
     "execution/seal/plan.py",
+    "execution/worker/operator_plan.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_distribution.py",
@@ -328,6 +335,7 @@
    ],
    "flush_interval": [
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "planning/dataflow_finite_fusion.py",
     "planning/dataflow_fusion.py",
     "planning/dataflow_single_worker.py",
@@ -413,10 +421,11 @@
     "execution/action_driver/work_satisfaction.py",
     "execution/checkpoint/downstream_satisfaction.py",
     "execution/checkpoint/satisfaction.py",
+    "execution/exchange/demand_graph.py",
     "execution/kernels/operator.py",
     "execution/worker/checkpoint_budget.py",
     "execution/worker/dataflow_graph_runner.py",
-    "execution/worker/downstream_stop.py",
+    "execution/worker/operator_restore.py",
     "execution/worker/terminal_stop.py",
     "execution/worker/work_frontier.py"
    ],
@@ -497,6 +506,7 @@
     "execution/operator_bindings/dataflow_models.py",
     "execution/outputs/write_operator.py",
     "execution/outputs/write_projection.py",
+    "execution/outputs/write_selection_replay.py",
     "planning/dataflow_configuration.py"
    ],
    "on": [
@@ -676,6 +686,9 @@
    "shared_auxiliary_state": [
     "execution/kernels/shared.py"
    ],
+   "shared_binding": [
+    "execution/kernels/operator_image_budget.py"
+   ],
    "shuffle": [
     "execution/kernels/block_partition.py",
     "execution/worker/checkpoint_budget.py"
@@ -689,9 +702,13 @@
     "execution/checkpoint/coordinator.py",
     "execution/checkpoint/drained.py",
     "execution/checkpoint/memory_retirement.py",
+    "execution/checkpoint/operator_publication.py",
+    "execution/checkpoint/operator_validation.py",
+    "execution/checkpoint/operator_work_restore.py",
     "execution/exchange/local_capture.py",
     "execution/outputs/checkpoint_evidence.py",
     "execution/worker/dataflow_graph_runner.py",
+    "execution/worker/operator_snapshot.py",
     "execution/worker/snapshot.py",
     "planning/dataflow_training.py"
    ],
@@ -751,6 +768,7 @@
    "task_batch_rows": [
     "execution/contracts/dataflow.py",
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_compile.py",
     "planning/dataflow_place.py"

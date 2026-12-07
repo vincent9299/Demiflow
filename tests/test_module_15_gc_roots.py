@@ -10,6 +10,27 @@ from demiflow.execution.journal.run_reader import gc_owner_publications, gc_root
 from test_module_15_typed_closures import stored, put, hold, release, record_leaf
 
 
+def test_selected_write_retains_typed_post_predicate_state(tmp_path):
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.outputs.material_roots import write_material_roots
+    from demiflow.execution.outputs.write_selection_replay import STATE_MEDIA
+    from demiflow.execution.storage.gc import journal_material_closure_members
+    import time
+    with stored(tmp_path) as (journal, store, bounds):
+        material = put(store, b'original predicate material')
+        business = put(store, b'lookalike is not a material edge')
+        state = put(store, state_codec.dumps({'state': {'actual': material, 'ordinary': asdict(business)}},
+                    max_bytes=bounds.max_state_bytes), STATE_MEDIA)
+        declaration = dict(schema='demiflow.write.v1', request=dict(schema='demiflow.write.v1', scope='batch'),
+            batch=dict(schema='demiflow.write-batch.v3', data_ref=None, selection_state=asdict(state)))
+        roots = write_material_roots(declaration=declaration, prepared=None, receipt=None, bounds=bounds)
+        assert state in roots
+        closure = journal_material_closure_members(journal, bounds, roots, deadline=time.monotonic() + 30)
+        assert state in closure
+        assert material in closure
+        assert business not in closure
+
+
 def test_evidence_dependency_survives_without_promoting_its_members(tmp_path):
     with stored(tmp_path) as (journal, store, bounds):
         leaf = record_leaf(store, 'material is independently reclaimable')

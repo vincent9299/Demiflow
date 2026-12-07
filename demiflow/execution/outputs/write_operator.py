@@ -71,7 +71,7 @@ def write_input_schema(node, *, target, bounds, selection, graph, physical):
     return getattr(target, 'schema', None) if not selection else None
 
 
-def submit_write(spec, source, *, services, ordinal, finish=False, selected=None):
+def submit_write(spec, source, *, services, ordinal, finish=False, selected=None, selection_state=None):
     """Publish exactly the sealed whole input or original fixed batch and ordinal."""
     if type(ordinal) is not int or not 0 <= ordinal < 2 ** 63 or type(finish) is not bool:
         raise DataflowError('INVALID_CONTRACT', 'Write requires its original ordinal and finish fact')
@@ -84,7 +84,8 @@ def submit_write(spec, source, *, services, ordinal, finish=False, selected=None
                 or any(type(i) is not int or not 0 <= i < len(source) for i in selected)
                 or list(selected) != sorted(set(selected))):
             raise DataflowError('INVALID_CONTRACT', 'Selection must name the original ordered fixed members')
-        manifest = spool_batch(source, services=services, finish=finish, selected=selected)
+        manifest = spool_batch(source, services=services, finish=finish, selected=selected,
+                               selection_state=selection_state)
     elif scope == 'whole':
         if type(source) is not ArtifactRef or ordinal != 0 or finish or selected is not None:
             raise DataflowError('INVALID_CONTRACT', 'Whole write requires its original complete input manifest')
@@ -98,6 +99,23 @@ def sealed_write_options(config):
     """Keep exactly the original sealed options, including historical field shape."""
     return {key: config[key] for key in ('mode', 'commit_scope', 'request_policy',
         'on', 'when_not_matched', 'native_options') if key in config}
+
+
+def submit_replayed_selection(spec, manifest, *, services, ordinal):
+    """Reconcile the original selected batch returned by its membership bind.
+
+    The caller restores that same manifest's predicate state first.12/15 still
+    authenticate its original request key, ordered members and target receipt;
+    a manifest reference alone cannot authorize a different write.
+    """
+    if (spec.kind != 'WriteOp' or spec.state != 'adapter'
+            or spec.configuration.get('commit_scope') != 'batch'
+            or not spec.configuration.get('write_selection')
+            or type(ordinal) is not int or not 0 <= ordinal < 2**63
+            or type(manifest) is not ArtifactRef or manifest.media_type != 'application/json'
+            or manifest.size_bytes > services.bounds.max_control_bytes):
+        raise DataflowError('INVALID_CONTRACT', 'Selected write replay lacks its original bounded batch')
+    return _submit_write(spec, manifest, services=services, ordinal=ordinal, scope='batch')
 
 
 def _submit_write(spec, manifest, *, services, ordinal, scope):
@@ -349,6 +367,35 @@ class GraphWriteService:
                 raise DataflowError('CORRUPT_ARTIFACT', 'Original write scope lost its target baseline')
         finally:
             entries.close()
+
+    def batch_selection_replay(self, occurrence, binding):
+        """Project the original selected batch on its existing membership reply.
+
+        Called after15 authenticates work;15 must bind identical ordered
+        members before returning the reference. Recovery preflight reconciles receipts;
+        this read cannot authorize a new effect or advance any input progress.
+        """
+        from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+        from .write_batches import STATEFUL_BATCH_SCHEMA
+        owner = self._batches.get(occurrence)
+        if (owner is None or owner.node.kernel.state != 'adapter'
+                or not owner.node.kernel.configuration.get('write_selection')):
+            raise DataflowError('INVALID_CONTRACT', 'No original stateful batch write owner')
+        key = write_scope_id(self.action.action_id, occurrence, binding['work_id'], binding['ordinal'])
+        original = stream_scope(self.run.journal, self.action.action_id, key)
+        if original is None:
+            return None
+        body, batch = original['request'], original['batch']
+        owner._check_batch(batch)
+        raw = document(batch, owner.bounds.max_control_bytes)
+        reference = ArtifactRef(**body['manifest'])
+        if (original['node_id'] != occurrence or batch['schema'] != STATEFUL_BATCH_SCHEMA
+                or any(body[name] != binding[name] for name in ('work_id', 'partition', 'ordinal'))
+                or batch['rows'] != len(binding['members'])
+                or reference.media_type != 'application/json' or reference.size_bytes != len(raw)
+                or reference.digest != hashlib.sha256(raw).hexdigest()):
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Original selected batch lacks its exact replay state')
+        return reference
 
     def _bind_whole_target(self, node, stage):
         # The deterministic scope is still committed only after real whole EOI.

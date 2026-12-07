@@ -33,10 +33,14 @@ class WriteSelection:
         await self.state.restore(image)
 
 
-def write_declaration(operation):
+def write_declaration(operation, *, custom_target):
     from demiflow.data.plan import CallableSpec
+    # Built-in targets already have their complete cold declaration in12's
+    # sealed kernel configuration. A selector Worker never needs that target
+    # class. Custom targets still use this original program as12's carrier.
+    target = operation.target if custom_target else None
     return (None if operation.when is None else CallableSpec.create(WriteSelection,
-            fn_constructor_kwargs={'when': operation.when, 'target': operation.target}))
+            fn_constructor_kwargs={'when': operation.when, 'target': target}))
 
 
 def write_state(operation):

@@ -322,6 +322,7 @@ _LEAVES = {'application/octet-stream', 'application/vnd.demiflow.arrow-schema.v1
     'application/vnd.demiflow.mapped-arrow-batch.v1', 'application/vnd.demiflow.record.v3',
     'application/x-demiflow-program-payload-v3', 'text/x-python', 'text/plain'}
 _STRUCTURED = {'application/json',
+    'application/vnd.demiflow.write-selection-state.v1',
     'application/x-demiflow-worker-assignment-v3', 'application/x-demiflow-recovery-image-v3',
     'application/x-demiflow-graph-v3', 'application/x-demiflow-physical-v3',
     'application/x-demiflow-program-v3', 'application/x-demiflow-program-v4',
@@ -1315,7 +1316,8 @@ class _Trace:
                     raw = b''.join(self._read(store, ref, max_bytes=max(1, maximum)))
                     self.check(len(raw))
                     decoded = (self.decode_kernel_image(raw)
-                        if media == 'application/x-demiflow-kernel-image-v3' else self.decode(raw))
+                        if media in ('application/x-demiflow-kernel-image-v3',
+                                     'application/vnd.demiflow.write-selection-state.v1') else self.decode(raw))
                     if media == 'application/json':
                         from demiflow.execution.contracts.dataflow_codec import RUNTIME_WIRE_SCHEMAS
                         schemas = {'demiflow.worker-frontier.v3', 'demiflow.worker-frontier.v5', 'demiflow.worker-frontier.v6',

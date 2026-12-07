@@ -51,8 +51,10 @@ def select_replay_batch(records, expected, bounds, *, indices=False):
 
 
 class NativeBatchMembership:
-    def __init__(self,services,node,partition):
+    def __init__(self,services,node,partition, *, write_selection_replay=False):
         from demiflow.execution.contracts.dataflow import PartitionWork
+        if type(write_selection_replay) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Write membership replay must be boolean')
         work, epoch = getattr(services, 'work', None), getattr(services, 'assignment_epoch', None)
         if (type(work) is not PartitionWork or work.partition_id != partition
                 or type(epoch) is not int or not 0 < epoch < 2**63):
@@ -60,6 +62,7 @@ class NativeBatchMembership:
         self.services,self.node,self.partition=services,node,partition
         self._work_binding = (work, epoch)
         self._cached=(-1,None)
+        self._write_selection_replay = write_selection_replay
 
     def _check_request(self, ordinal):
         if type(ordinal) is not int or not 0 <= ordinal < 2**63:
@@ -80,25 +83,35 @@ class NativeBatchMembership:
             operation='read' if members is None else 'bind')
         raw=document(request,services.bounds.max_control_bytes)
         ref=services.store.put(iter([raw]),max_bytes=len(raw),media_type='application/json')
+        options = {'write_selection_replay': True} if self._write_selection_replay and members is not None else {}
         reply=services.journal.native_request(NativeJournalCommand(op,'batch_membership',
-            services.assignment.action_id,self.node,hashlib.sha256(raw).hexdigest(),ref,None,None,{}))
+            services.assignment.action_id,self.node,hashlib.sha256(raw).hexdigest(),ref,None,None,options))
         if reply.operation_id!=op or reply.value_ref is not None:
             raise DataflowError('INTERNAL_PROTOCOL','Batch membership returned an unrelated fact')
         from demiflow.execution.contracts.dataflow import thaw_json
         value=thaw_json(reply.value)
+        replay = None
+        if options:
+            from demiflow.execution.contracts.dataflow import ArtifactRef
+            if type(value) is not dict or set(value) != {'members', 'write_selection'}:
+                raise DataflowError('INTERNAL_PROTOCOL', 'Write membership reply has another format')
+            replay = ArtifactRef(**value['write_selection']) if value['write_selection'] is not None else None
+            value = value['members']
         validate_native_batch_membership({**request, 'members':value}, bounds=services.bounds)
-        return value
+        return value, replay
 
     def expected(self,ordinal):
         self._check_request(ordinal)
         if self._cached[0]!=ordinal:
-            self._cached=(ordinal,self._request(ordinal))
+            value, _ = self._request(ordinal)
+            self._cached=(ordinal,value)
         return self._cached[1]
 
     def bind(self,ordinal,records):
         self._check_request(ordinal)
         value=[member(record,self.services.bounds) for record in records]
-        bound=self._request(ordinal,value)
+        bound, replay=self._request(ordinal,value)
         if bound!=value:
             raise DataflowError('INCOMPATIBLE_HISTORY','Native batch membership differs')
         self._cached=(ordinal,bound)
+        return replay

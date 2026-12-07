@@ -688,6 +688,7 @@ def invoke_batch(
     schemas=None,
     observe=None,
     ordinal=None,
+    write_selection=None,
 ) -> Iterator[Record]:
     """K003: common map_batches formats, cardinality and zero-copy semantics."""
     _check_stop(services)
@@ -696,9 +697,23 @@ def invoke_batch(
     if spec.configuration.get('completion_barrier') == 'ordered_fixed_write':
         from demiflow.execution.outputs.write_operator import submit_write
         from demiflow.execution.outputs.write_projection import choose_record, output_reference, project_record
-        choices = [choose_record(record, spec=spec, instance=instance, services=services) for record in records]
-        selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
-        reply = submit_write(spec, records, services=services, ordinal=ordinal, selected=selected)
+        replay = write_selection[0] if write_selection is not None else None
+        if replay is not None:
+            from demiflow.execution.outputs.write_selection_replay import restore_selection
+            from demiflow.execution.outputs.write_operator import submit_replayed_selection
+            choices = restore_selection(spec, records, replay, services=services, ordinal=ordinal,
+                                        restore=write_selection[2])
+            reply = submit_replayed_selection(spec, replay, services=services, ordinal=ordinal)
+        else:
+            choices = [choose_record(record, spec=spec, instance=instance, services=services) for record in records]
+            selected = [index for index, choice in enumerate(choices) if choice] if instance is not None else None
+            state = None
+            if write_selection is not None:
+                from demiflow.execution.outputs.write_selection_replay import save_selection_state
+                state = save_selection_state(spec, records, services=services, ordinal=ordinal,
+                                             snapshot=write_selection[1])
+            reply = submit_write(spec, records, services=services, ordinal=ordinal,
+                                 selected=selected, selection_state=state)
         reference = output_reference(reply, spec) if spec.configuration.get('output_ref') else None
         selected_ordinal = 0
         for record, choice in zip(records, choices):

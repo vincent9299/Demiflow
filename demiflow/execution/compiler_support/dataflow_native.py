@@ -417,10 +417,10 @@ def native_input_workspace_bound(spec, layout_bound, *, bounds):
     return 0
 
 
-def graph_write_declaration(operation):
+def graph_write_declaration(operation, *, target_kind):
     """Return the cold ordinary write predicate factory without instantiating it."""
     from demiflow.execution.operator_bindings.write_selection import write_declaration
-    return write_declaration(operation)
+    return write_declaration(operation, custom_target=target_kind == 'datasink')
 
 
 def graph_write_state(operation):
@@ -435,3 +435,9 @@ def write_publication_workspace(operation, *, input_bytes):
     if type(operation.target) is DocumentLibraryTarget:
         return document_publication_workspace(operation.target, input_bytes=input_bytes)
     return 0
+
+
+def write_selection_workspace(*, bounds):
+    """Return12's bounded original fixed-batch decision copy workspace."""
+    from demiflow.execution.outputs.write_selection_replay import selection_workspace
+    return selection_workspace(bounds)
