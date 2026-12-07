@@ -1292,13 +1292,15 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
     # outside strings. Escapes may shrink, never expand beyond four-byte Unicode.
     objects = arrays = strings = string_bytes = colons = commas = numbers = number_bytes = 0
     decoded_string_bytes = 0
+    ascii_only = raw.isascii()
     depth = 0
     # Fixed, bounded lexical context: identify binary leaf v spans without
     # loading their strings or the JSON tree. Last/duplicate fields remain
     # conservatively charged; field order and escaped tag spellings are safe.
-    from array import array
-    flags = bytearray(128)
-    binary_spans = array('Q', [0]) * 128
+    if typed:
+        from array import array
+        flags = bytearray(128)
+        binary_spans = array('Q', [0]) * 128
     extra = 0
     cursor = 0
     while cursor < len(raw):
@@ -1322,17 +1324,18 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
                 if (end - slash - 1) % 2 == 0: break
                 cursor = end + 1
             string_bytes += end - start
-            decoded_span = end - start
-            escape = raw.find(b'\\', start, end)
-            while escape >= 0 and escape + 1 < end:
-                unicode_escape = raw[escape + 1] == 117 and escape + 6 <= end
-                # ASCII JSON escapes shrink to one character; a Unicode escape
-                # needs at most four bytes in a decoded string. Count their
-                # surviving representation, not the encoded escape twice.
-                decoded_span -= 2 if unicode_escape else 1
-                escape = raw.find(b'\\', escape + (6 if unicode_escape else 2), end)
-            decoded_string_bytes += decoded_span
-            if depth and flags[depth - 1] & 1:
+            if ascii_only:
+                decoded_span = end - start
+                escape = raw.find(b'\\', start, end)
+                while escape >= 0 and escape + 1 < end:
+                    unicode_escape = raw[escape + 1] == 117 and escape + 6 <= end
+                    # ASCII JSON escapes shrink to one character; a Unicode escape
+                    # needs at most four bytes in a decoded string. Count their
+                    # surviving representation, not the encoded escape twice.
+                    decoded_span -= 2 if unicode_escape else 1
+                    escape = raw.find(b'\\', escape + (6 if unicode_escape else 2), end)
+                decoded_string_bytes += decoded_span
+            if typed and depth and flags[depth - 1] & 1:
                 index = depth - 1
                 flag = flags[index]
                 token_value = b''
@@ -1352,28 +1355,29 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
             objects += byte == 123
             arrays += byte == 91
             if depth >= max_depth: _frame_budget_error('record frame exceeds codec depth bound')
-            flags[depth] = 17 if byte == 123 else 0
-            binary_spans[depth] = 0
+            if typed:
+                flags[depth] = 17 if byte == 123 else 0
+                binary_spans[depth] = 0
             depth += 1
         elif byte in (125, 93):
             if depth:
                 depth -= 1
-                if flags[depth] & 8: extra += binary_spans[depth]
+                if typed and flags[depth] & 8: extra += binary_spans[depth]
         elif byte == 58: colons += 1
         else:
             commas += 1
-            if depth and flags[depth - 1] & 1:
+            if typed and depth and flags[depth - 1] & 1:
                 flags[depth - 1] = (flags[depth - 1] & 9) | 16
     if objects + arrays + strings + colons + commas > max_structure:
         _frame_budget_error('record frame structure exceeds codec workspace bound')
-    text = len(raw) + 64 if raw.isascii() else 4 * len(raw) + 80
+    text = len(raw) + 64 if ascii_only else 4 * len(raw) + 80
     # Dict/list tables and scalar slots are distinct. Counting every colon
     # and comma as another full object double charges keys already in leaves.
     # 48 bytes per value slot covers a pointer and a small decoded number;
     # long integers are additionally covered by the original raw byte spans.
     containers = objects * 192 + arrays * 64 + (colons + commas) * 16
     containers += numbers * 40 + number_bytes
-    leaves = strings * 64 + (decoded_string_bytes if raw.isascii() else 4 * string_bytes)
+    leaves = strings * 64 + (decoded_string_bytes if ascii_only else 4 * string_bytes)
     # Parsing, row reconstruction/freeze and canonical validation are separate
     # peaks. Include two mutable/frozen container trees and a canonical buffer.
     parsed = len(raw) + text + containers + leaves

@@ -44,6 +44,9 @@ def test_small_rows_coalesce_in_a_fixed_byte_window_without_per_row_save_transac
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent execution computed an old global checkpoint trigger')
+    monkeypatch.setattr(dataflow.DataflowExecution, '_checkpoint_progress', forbidden)
     saved, extents = OperatorCheckpointJournal.saved, []
     def observe(ledger, manifest, **kwargs):
         result = saved(ledger, manifest, **kwargs)

@@ -2501,11 +2501,10 @@ class DataflowExecution:
         self._retry_source_windows()
         for domain in self._chunk_domains:
             self._advance_chunk_frontier(domain)
-        progress = self._checkpoint_progress()
         # A finite input may already be completely committed while its join or
         # sort still emits many rows. Actual output/ACK progress must also drive
         # the original checkpoint policy; source-only progress stalls that cut.
-        if self._checkpoint is not None and self._checkpoint.should_checkpoint(progress_rows=progress,
+        if self._checkpoint is not None and self._checkpoint.should_checkpoint(progress_rows=self._checkpoint_progress(),
                 pending_work_count=self._checkpoint_pending_work_count(),
                 elapsed_ms=max(0, int((time.monotonic() - self._checkpoint_at) * 1000)),
                 policy=self._physical.policy):

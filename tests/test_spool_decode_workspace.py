@@ -43,3 +43,16 @@ def test_spool_keeps_previous_decoded_record_charged():
     state_codec.admit_spool_image(b''.join(state_codec.record_list_chunks(fragments[:1])), maximum)
     with pytest.raises(DataflowError, match='reader subwindow'):
         state_codec.admit_spool_image(b''.join(state_codec.record_list_chunks(fragments)), maximum)
+
+
+@pytest.mark.parametrize('unicode_text', [False, True])
+def test_plain_metadata_workspace_does_not_decode_binary_tag_spellings(monkeypatch, unicode_text):
+    from demiflow.execution.contracts import record_codec as frames
+    raw = b'{"\\u0074":"bytes","v":"eHh4","text":"' + (
+        '原始🙂'.encode() if unicode_text else b'plain\\ntext') + b'"}'
+    def forbidden(*args, **kwargs):
+        pytest.fail('Plain metadata workspace parsed a binary tag value')
+    with monkeypatch.context() as patch:
+        patch.setattr(frames.json, 'loads', forbidden)
+        plain = frames.raw_workspace(raw, typed=False)
+    assert len(raw) < plain <= frames.raw_workspace(raw, typed=True)
