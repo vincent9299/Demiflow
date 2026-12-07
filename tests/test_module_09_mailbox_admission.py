@@ -104,3 +104,39 @@ def test_readiness_wait_wakes_without_transferring_original_outbox(arrival):
         if requester is not None:
             requester.join(1)
             assert not requester.is_alive() and failures == ['UNKNOWN_EFFECT']
+
+
+def test_reply_admission_keeps_canonical_duplicate_identity_and_original_waiter():
+    from demiflow.execution.contracts.dataflow import ControlReply
+    from test_operator_checkpoint_control import request, sample_candidate
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    box = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    event = request(sample_candidate())
+    reply = ControlReply(operation_id=event.operation_id,status='ok',payload={'value':1},
+                         payload_ref=None,error_code=None)
+    try:
+        assert box.begin_request(event)
+        assert box.drain(max_events=1) == (event,)
+        box.deliver(reply)
+        box.deliver(replace(reply,payload={'value':1}))
+        # Python equality alone conflates these values; original canonical
+        # bytes distinguish them and must still reject a conflicting retry.
+        for value in (True, 1.0, 2):
+            with pytest.raises(DataflowError,match='conflicting duplicate'):
+                box.deliver(replace(reply,payload={'value':value}))
+        assert box.take_reply(event.operation_id) is reply
+        assert not box._pending
+    finally:
+        box.close()
+
+
+@pytest.mark.parametrize('method',['send','try_send','deliver'])
+def test_mailbox_keeps_frozen_dto_boundary(method):
+    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
+    box = ControlMailbox(bounds=bounds,check_stop=lambda:None)
+    try:
+        with pytest.raises(DataflowError,match='frozen'):
+            getattr(box,method)({})
+        assert not box._pending and not box._outbox
+    finally:
+        box.close()

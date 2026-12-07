@@ -32,7 +32,8 @@ def copied(value, *, bounds=None):
 
 def encoded(value, *, bounds):
     from .recovery_contract import document
-    measured(value, bounds=bounds)
+    # copied already proves the complete original resident/encode peak.
+    # document still checks the detached canonical tree before encoding.
     return document(copied(value, bounds=bounds), maximum=bounds.max_control_bytes)
 
 

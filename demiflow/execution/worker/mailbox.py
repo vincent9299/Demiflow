@@ -7,7 +7,8 @@ from collections import deque
 from typing import Callable, TYPE_CHECKING
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.control_memory import control_completion
-from demiflow.execution.contracts.dataflow_codec import wire_digest as _wire_digest
+from demiflow.execution.contracts.dataflow_codec import wire_digest as _wire_digest, validate_dataflow_record
+from demiflow.execution.contracts.dataflow import WorkerEvent, ControlReply
 if TYPE_CHECKING:
     from demiflow.execution.contracts.dataflow import Bounds, ControlReply, WorkerEvent
 
@@ -159,9 +160,16 @@ class ControlMailbox:
             del self._pending[event.operation_id]
             self._condition.notify_all()
 
+    def _validate_notification(self, event):
+        # One-way handoff has no digest consumer. Retain complete byte, shape
+        # and resident admission without building an unused encoding/hash.
+        if type(event) is not WorkerEvent:
+            raise DataflowError('INVALID_CONTRACT', 'Mailbox requires an original frozen WorkerEvent')
+        validate_dataflow_record(event, type_name='WorkerEvent', bounds=self._bounds)
+
     def send(self, event):
         # Notifications share the bounded outbox but never wait for a journal RPC.
-        _wire_digest(event, 'WorkerEvent', self._bounds)
+        self._validate_notification(event)
         deadline = time.monotonic() + self._bounds.timeout_ms / 1000
         with self._condition:
             while not self._room(event):
@@ -233,7 +241,7 @@ class ControlMailbox:
         False transfers no responsibility: the original bounded sender must
         retain the event's facts and retry from its existing service thread.
         """
-        _wire_digest(event, 'WorkerEvent', self._bounds)
+        self._validate_notification(event)
         with self._condition:
             if self._closed:
                 raise DataflowError('CANCELLED', 'control mailbox closed')
@@ -297,14 +305,17 @@ class ControlMailbox:
             return {key: tuple(items) for key, items in values.items()}
 
     def deliver(self, reply: "ControlReply") -> None:
-        digest = _wire_digest(reply, "ControlReply", self._bounds)
+        if type(reply) is not ControlReply:
+            raise DataflowError('INVALID_CONTRACT', 'Mailbox requires an original frozen ControlReply')
+        validate_dataflow_record(reply, type_name='ControlReply', bounds=self._bounds)
         wake = None
         with self._condition:
             waiter = self._pending.get(reply.operation_id)
             if waiter is None:
                 return
             if waiter.done:
-                if waiter.reply is not None and _wire_digest(waiter.reply, "ControlReply", self._bounds) != digest:
+                if waiter.reply is not None and (_wire_digest(waiter.reply, "ControlReply", self._bounds)
+                        != _wire_digest(reply, "ControlReply", self._bounds)):
                     raise DataflowError("INVALID_CONTRACT", "conflicting duplicate control reply")
                 return
             waiter.reply = reply
