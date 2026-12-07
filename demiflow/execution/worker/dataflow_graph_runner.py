@@ -2682,6 +2682,8 @@ class WorkerGraphRunner:
             processed += int(self._advance_local_delivery(material_only=True))
         if remaining():
             processed += self._advance_stopped_nodes(max_records=max_records-processed, deadline=deadline)
+        if remaining() and self._closed_inputs and not self._closed_inputs_drained():
+            processed += self._finite_input.drain_closed(max_records=max_records-processed, deadline=deadline)
         if self._storage_pause_id is not None:
             drained = self._drain_storage_pause(max_records=max_records-processed,
                 deadline_ms=deadline_ms, _deadline=deadline)

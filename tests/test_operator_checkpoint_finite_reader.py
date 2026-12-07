@@ -13,7 +13,7 @@ from test_operator_checkpoint_file_sources import limits
 from test_operator_checkpoint_finite_sealed import independent_finite
 
 
-def force_original_finite_edges(monkeypatch):
+def force_original_finite_edges(monkeypatch, *, source_only=False):
     from demiflow.planning import dataflow_place
     from demiflow.execution.action_driver import dataflow
     original = dataflow_place.plan_exchanges
@@ -23,8 +23,10 @@ def force_original_finite_edges(monkeypatch):
             return proposed, exchanges
         # Exercise another legal original transport through the full planner,
         # including its normal placement, storage, scopes and sealing checks.
+        source_edges = {edge.edge_id for edge in graph.edges if edge.producer in graph.sources}
         exchanges = tuple(replace(edge, mode='finite_sealed', scope_id='scope-' + edge.edge_id,
-            storage_bytes=kwargs['bounds'].max_spill_bytes) for edge in exchanges)
+            storage_bytes=kwargs['bounds'].max_spill_bytes)
+            if not source_only or edge.edge_id in source_edges else edge for edge in exchanges)
         return original(graph, stages, **{**kwargs, 'exchange_overrides': exchanges})
     monkeypatch.setattr(dataflow_place, 'plan_exchanges', finite)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_finite)
@@ -198,17 +200,200 @@ def test_finite_reader_uses_selected_target_ordinals_across_original_producers(
 
 
 @pytest.mark.parametrize('kind', ['empty_output', 'early_take'])
+@pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_finite_scalar_input_preserves_zero_output_and_demand_completion(
-        tmp_path, monkeypatch, operator_store_capability, kind):
+        tmp_path, monkeypatch, operator_store_capability, kind, mode):
+    from demiflow.execution.checkpoint import operator_finite
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     force_original_finite_edges(monkeypatch)
+    validate, checked = operator_finite.validate_finite_completion, []
+    def verify(facts, exact, **kwargs):
+        if exact.get('unused_inputs'):
+            changed = thaw_json(exact)
+            changed['unused_inputs'][0]['coverage']['ranges'][0][1] += 1
+            with pytest.raises(DataflowError, match='saved original producer material'):
+                validate(facts, changed, **kwargs)
+            changed = thaw_json(exact)
+            changed['inputs'][0]['coverage']['ranges'] = []
+            changed['unused_inputs'][0]['coverage']['ranges'][0][0] = 0
+            with pytest.raises(DataflowError, match='saved input progress'):
+                validate(facts, changed, **kwargs)
+            edge = next(edge for edge in kwargs['graph'].edges if edge.edge_id == kwargs['spec'].edge_id)
+            changed_facts = {**facts, edge.consumer: {**facts[edge.consumer],
+                'completion': {'reason': 'source_exhausted'}}}
+            with pytest.raises(DataflowError, match='confirmed local stop'):
+                validate(changed_facts, exact, **kwargs)
+            checked.append(True)
+        return validate(facts, exact, **kwargs)
+    monkeypatch.setattr(operator_finite, 'validate_finite_completion', verify)
     declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
                 'max_control_bytes': 32 << 20}
     with RunContext.start(tmp_path / 'run', limits=declared,
-            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode=mode)):
         if kind == 'empty_output':
             assert data.range(7).filter(lambda row: False).take_all(max_rows=7, max_bytes=1048576) == []
         else:
             assert data.range(7).select_columns(['id']).take(3) == [dict(id=i) for i in range(3)]
+    if kind == 'early_take':
+        assert checked
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_finite_take_recovers_confirmed_stop_without_consuming_unused_material(
+        tmp_path, monkeypatch, operator_store_capability, mode):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    force_original_finite_edges(monkeypatch)
+    confirm, saved = OperatorCheckpointJournal.confirm, OperatorCheckpointJournal.saved
+    interrupted = []
+    def after(ledger, candidate_id, result):
+        if result and not interrupted:
+            with ledger.journal._connection() as db:
+                found = db.execute('SELECT head FROM runtime_operator_checkpoints WHERE head_candidate_id=?',
+                    (candidate_id,)).fetchone()
+            head = None if found is None else json.loads(found[0])
+            if head is not None and head['completion'] is not None and head['completion']['reason'] == 'demand_satisfied':
+                interrupted.append(head)
+                raise RuntimeError('lost finite stop confirmation')
+        return result
+    def confirm_reply(ledger, candidate_id):
+        if interrupted:
+            raise RuntimeError('lost finite stop confirmation')
+        return after(ledger, candidate_id, confirm(ledger, candidate_id))
+    def saved_reply(ledger, manifest, **kwargs):
+        if interrupted:
+            raise RuntimeError('lost finite stop confirmation')
+        result = saved(ledger, manifest, **kwargs)
+        return after(ledger, operator_candidate_id(manifest['candidate'], bounds=ledger.bounds), result)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', confirm_reply)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'saved', saved_reply)
+    declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
+                'max_control_bytes': 32 << 20}
+    execution = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
+    def pipeline():
+        return data.range(7).select_columns(['id']).take(3)
+    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+        with RunContext.start(tmp_path/'run', limits=declared, execution=execution) as run:
+            reference = run.ref
+            pipeline()
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+        assert not finalizer.is_alive()
+    assert interrupted and run._lease is None
+    monkeypatch.setattr(OperatorCheckpointJournal, 'confirm', confirm)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'saved', saved)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Finite stop recovery recompiled the original pipeline')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(reference, execution=execution) as resumed:
+        assert pipeline() == [dict(id=i) for i in range(3)]
+        with resumed.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        terminal, = [head for head in heads if 'terminal' in head['state_refs']]
+        assert terminal['completion']['reason'] == 'demand_satisfied'
+        assert terminal['inputs'][0]['completed'] == [[0, 3]]
+        assert terminal['inputs'][0]['represented'] == [[0, 3]]
+        assert not terminal['inputs'][0]['pending']
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+@pytest.mark.parametrize('interrupt', [False, True])
+def test_stopping_an_active_expansion_keeps_its_original_finite_input_pending(
+        tmp_path, monkeypatch, operator_store_capability, mode, interrupt):
+    from operator_checkpoint_state_fixture import slow_finite_expansion
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    force_original_finite_edges(monkeypatch, source_only=True)
+    declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
+                'max_control_bytes': 32 << 20}
+    execution = ExecutionConfig(workers=3, partitions=1, worker_mode=mode)
+    saved, confirm = OperatorCheckpointJournal.saved, OperatorCheckpointJournal.confirm
+    stopped = []
+    def after(result, head):
+        if result and head['completion'] is not None and any(item['pending'] for item in head['inputs']):
+            stopped.append(head)
+            raise RuntimeError('lost finite expansion stop reply')
+        return result
+    def saved_reply(ledger, manifest, **kwargs):
+        if stopped:
+            raise RuntimeError('lost finite expansion stop reply')
+        return after(saved(ledger, manifest, **kwargs), manifest)
+    def confirm_reply(ledger, candidate_id):
+        if stopped:
+            raise RuntimeError('lost finite expansion stop reply')
+        result = confirm(ledger, candidate_id)
+        if result:
+            with ledger.journal._connection() as db:
+                raw, = db.execute('SELECT head FROM runtime_operator_checkpoints WHERE head_candidate_id=?',
+                                  (candidate_id,)).fetchone()
+            return after(result, json.loads(raw))
+        return result
+    def pipeline():
+        return data.range(7).flat_map(slow_finite_expansion).take(2)
+    expected = [{'id': 0, 'copy': i} for i in range(2)]
+    if interrupt:
+        with monkeypatch.context() as fault:
+            fault.setattr(OperatorCheckpointJournal, 'saved', saved_reply)
+            fault.setattr(OperatorCheckpointJournal, 'confirm', confirm_reply)
+            with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+                with RunContext.start(tmp_path/'run', limits=declared, execution=execution) as run:
+                    reference = run.ref
+                    pipeline()
+            finalizer = getattr(run, '_drain_finalizer', None)
+            if finalizer is not None:
+                finalizer.join(10)
+                assert not finalizer.is_alive()
+            assert run._lease is None and stopped
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Finite expansion stop recovery recompiled')
+        monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+        from demiflow.execution.kernels.operator import OperatorKernel
+        push = OperatorKernel.push
+        def resumed_push(kernel, *args, **kwargs):
+            assert kernel.spec.kind != 'FlatMapOp', 'Confirmed stopped expansion was invoked again'
+            return push(kernel, *args, **kwargs)
+        monkeypatch.setattr(OperatorKernel, 'push', resumed_push)
+        with RunContext.resume(reference, execution=execution) as run:
+            assert pipeline() == expected
+    else:
+        with RunContext.start(tmp_path/'run', limits=declared, execution=execution) as run:
+            assert pipeline() == expected
+    with run.journal._connection() as db:
+        heads = [json.loads(row[0]) for row in db.execute(
+            'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+    pending = [item for head in heads for item in head['inputs'] if item['pending']]
+    assert pending and all(item['represented'] != item['completed'] for item in pending)
+
+
+def test_finite_authorized_drain_releases_only_closed_transport_after_real_handoff():
+    import time
+    from types import SimpleNamespace
+    from demiflow.execution.worker.finite_input import FiniteInputDrain
+    closed = []
+    runner = SimpleNamespace(services=None, _active_input_handoff=object(),
+        _paused=True, _closed_inputs={'stopped'}, _finished_inputs=set(), _drained_inputs=set())
+    runner._input_drained = lambda *key: runner._drained_inputs.add(key)
+    reader = FiniteInputDrain(runner)
+    reader._entries = {'live': [{'producer': 'p'}], 'stopped': [{'producer': 'p'}, {'producer': 'q'}]}
+    reader._states = {'stopped': {'positions': {'p': 2, 'q': 0}}}
+    reader._active = ('stopped', 'p')
+    reader._stream = SimpleNamespace(close=lambda: closed.append(True))
+    assert reader.drain_closed(max_records=1, deadline=time.monotonic()+1) == 0
+    assert not closed and not runner._drained_inputs
+    runner._active_input_handoff = None
+    assert reader.drain_closed(max_records=1, deadline=time.monotonic()+1) == 1
+    assert runner._drained_inputs == {('stopped', 'p')}
+    assert reader.drain_closed(max_records=1, deadline=time.monotonic()+1) == 1
+    assert reader.drain_closed(max_records=1, deadline=time.monotonic()+1) == 0
+    assert closed == [True] and not runner._finished_inputs
+    assert runner._drained_inputs == {('stopped', 'p'), ('stopped', 'q')}
+    assert reader._states['stopped']['positions'] == {'p': 2, 'q': 0}
 
 
 def test_unstarted_restore_retry_releases_completion_hold_before_another_birth():

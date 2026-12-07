@@ -258,6 +258,30 @@ def verify_finite_manifest(*, spec, producer_partition, manifest_ref, total_fram
         total_frames=total_frames, ranges=ranges, store=store, bounds=bounds, frame_call=frame_call)
 
 
+def confirmed_finite_prefix_rows(*, spec, producer_partition, target_partition, manifest_ref,
+                                total_frames, position, store, bounds, frame_call=None):
+    """Count one target's prefix of an already authenticated final spool.
+
+    The caller owns the confirmed immutable producer head. Deterministic
+    routing needs only its sealed frame position; value-dependent routing
+    reads the original prefix through the existing bounded verifier. This
+    query creates neither an input completion nor authority to discard a tail.
+    """
+    project_finite_input_boundary(spec=spec, producer_partition=producer_partition,
+        target_partition=target_partition, manifest_ref=manifest_ref,
+        total_frames=total_frames, position=position, bounds=bounds)
+    targets = exchange_stream_targets(spec, producer_partition)
+    if not position or len(targets) == 1:
+        return position
+    if spec.routing in ('rebalance', 'broadcast'):
+        return (position + len(targets) - 1 - targets.index(target_partition)) // len(targets)
+    proof = _scan_finite_ranges(spec=spec, producer_partition=producer_partition,
+        manifest_ref=manifest_ref, total_frames=total_frames,
+        ranges={target: ((0, position),) if target == target_partition else () for target in targets},
+        store=store, bounds=bounds, frame_call=frame_call, stop_at=position)
+    return proof.selected_rows[target_partition]
+
+
 def verify_finite_spool_prefix(previous, current, *, store, bounds, frame_call=None):
     """Prove that append-only finite saving preserves original frame bytes.
 

@@ -12,6 +12,13 @@ class RunningTotal:
         return dict(id=row['id'], total=self.total, count=len(self.seen))
 
 
+def slow_finite_expansion(row):
+    import time
+    for index in range(8):
+        time.sleep(.1)
+        yield {'id': row['id'], 'copy': index}
+
+
 class WideTotal(RunningTotal):
     def __init__(self):
         super().__init__()

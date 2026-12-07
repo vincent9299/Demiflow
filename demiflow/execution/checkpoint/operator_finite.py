@@ -108,13 +108,15 @@ def validate_finite_spools(head, *, physical, graph, store, bounds, workspace=No
 
 
 def validate_finite_completion(facts, exact, *, spec, ledger, physical, graph, work, store, workspace):
-    """Match original full material ranges to final independent input facts."""
+    """Match original material ranges and authorized tails to final local facts."""
     from ..contracts.operator_routes import input_stream, operator_finite_outputs
     from ..contracts.dataflow import thaw_json
     edge = next(edge for edge in graph.edges if edge.edge_id == spec.edge_id)
     bounds = ledger.bounds
-    if any(exact['prefix'][name] for name in ('inputs', 'outputs')) or exact.get('unused_inputs'):
+    if any(exact['prefix'][name] for name in ('inputs', 'outputs')):
         raise DataflowError('FENCED', 'Independent finite completion requires its original full material range')
+    from ..exchange.finite_unused import decode_unused_inputs
+    unused = decode_unused_inputs(exact.get('unused_inputs', ()), inputs=exact['inputs'], bounds=bounds)
     for direction in ('inputs', 'outputs'):
         occurrence = edge.consumer if direction == 'inputs' else edge.producer
         for item in exact[direction]:
@@ -129,13 +131,38 @@ def validate_finite_completion(facts, exact, *, spec, ledger, physical, graph, w
                            if value.channel_id == spec.channel_id)
                 saved = read_finite_spool(ArtifactRef(**producer['state_refs'][key]),
                     store=store, bounds=bounds, workspace=workspace)
+                tail = next((value for value in unused if value['stream'] == original), None) if direction == 'inputs' else None
+                end = saved['count'] if tail is None else tail['coverage']['ranges'][0][0]
                 if (coverage['kind'] != 'finite' or thaw_json(coverage['manifest_ref']) != saved['ref']
-                        or thaw_json(coverage['ranges']) != ([] if not saved['count'] else [[0, saved['count']]])):
+                        or thaw_json(coverage['ranges']) != ([] if not end else [[0, end]])
+                        or tail is not None and tail['coverage']['ranges'][0][1] != saved['count']):
                     raise DataflowError('FENCED', 'Finite completion differs from its saved original producer material')
                 produced = next((value['coverage'] for value in producer['outputs'] if value['stream'] == stream), ())
                 if direction == 'inputs':
-                    consumed = next((value for value in facts[occurrence]['inputs'] if value['stream'] == stream), None)
-                    if ((() if consumed is None else consumed['completed']) != produced
+                    fact = facts[occurrence]
+                    consumed = next((value for value in fact['inputs'] if value['stream'] == stream), None)
+                    if tail is not None:
+                        # The original WorkCompletion parser already binds
+                        # this unused suffix to its authenticated physical
+                        # stop. Require the independently confirmed local stop
+                        # as well; unused material never becomes completed input.
+                        if (fact['completion']['reason'] != 'demand_satisfied'
+                                or spec.edge_id not in fact['runtime']['closed_inputs']):
+                            raise DataflowError('FENCED', 'Finite unused input lacks its confirmed local stop')
+                        from ..exchange.finite_boundary import confirmed_finite_prefix_rows
+                        count = confirmed_finite_prefix_rows(spec=spec,
+                            producer_partition=original['producer_partition'],
+                            target_partition=original['target_partition'], manifest_ref=ArtifactRef(**saved['ref']),
+                            total_frames=saved['count'], position=end, store=store, bounds=bounds,
+                            frame_call=workspace.frame_call)
+                        represented = () if consumed is None else consumed['represented']
+                        represented_end = represented[-1][1] if represented else 0
+                        produced_end = produced[-1][1] if produced else 0
+                        if (represented != (() if not represented_end else ((0, represented_end),))
+                                or not count <= represented_end <= produced_end
+                                or consumed is not None and any(stop > count for _, stop in consumed['completed'])):
+                            raise DataflowError('FENCED', 'Finite unused suffix changes its saved input progress')
+                    elif ((() if consumed is None else consumed['completed']) != produced
                             or consumed is not None and consumed['pending']):
                         raise DataflowError('FENCED', 'Finite completion differs from its absorbed original input')
 

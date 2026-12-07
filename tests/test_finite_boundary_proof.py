@@ -106,6 +106,46 @@ def test_finite_global_positions_are_not_target_row_counts(tmp_path):
                 selections={'c':[[0,4]],'d':[[0,4]]},store=store,bounds=bounds)
 
 
+@pytest.mark.parametrize('routing', ['forward', 'rebalance', 'broadcast', 'hash'])
+def test_confirmed_prefix_counts_target_rows_without_reading_an_unused_tail(tmp_path, routing):
+    from demiflow.execution.exchange.finite_boundary import confirmed_finite_prefix_rows
+    with store_fixture(tmp_path) as (_, store, _):
+        items, _ = finite_fixture(store)
+        bounds = items[0]
+        targets = ('c',) if routing == 'forward' else ('c', 'd')
+        spec = replace(items[3].exchanges[0], routing=routing, consumer_partitions=targets,
+            keys=('value',) if routing == 'hash' else ())
+        forest = SegmentForest(store, bounds)
+        expected, bodies = [], []
+        for index in range(6):
+            ordinal = index // 2 if routing == 'broadcast' else index
+            record = make_record({'value': ordinal}, sequence=ordinal)
+            target = (targets[index % len(targets)] if routing == 'broadcast' else
+                channels._route_targets(record, spec=spec, ordinal=index, window=spec.storage_bytes)[0])
+            expected.append(target)
+            raw = encode_frame(record, bounds, target=target)
+            ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=FINITE_RECORDS_MEDIA)
+            bodies.append(ref)
+            forest.append(ref, rows=1)
+        manifest_ref = forest.seal()
+        verify_finite_manifest(spec=spec, producer_partition='p', manifest_ref=manifest_ref, total_frames=6,
+            selections={target: () for target in targets}, store=store, bounds=bounds)
+        reads = []
+        class Reads:
+            def __getattr__(self, name):
+                return getattr(store, name)
+            def read(self, ref, **kwargs):
+                reads.append(ref)
+                return store.read(ref, **kwargs)
+        for target in targets:
+            assert confirmed_finite_prefix_rows(spec=spec, producer_partition='p', target_partition=target,
+                manifest_ref=manifest_ref, total_frames=6, position=3, store=Reads(), bounds=bounds) == expected[:3].count(target)
+        if routing == 'hash':
+            assert reads and not set(reads).intersection(bodies[3:])
+        else:
+            assert not reads
+
+
 def test_finite_append_checks_only_new_bodies_with_original_global_routing(tmp_path):
     from demiflow.execution.exchange.finite_boundary import verify_finite_append
     from demiflow.execution.storage.segments import block_totals

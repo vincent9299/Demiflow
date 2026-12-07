@@ -343,6 +343,32 @@ class FiniteInputDrain:
                     return edge_id, entry
         return None
 
+    def drain_closed(self, *, max_records, deadline):
+        """Release adopted stopped inputs without reading or advancing cursors.
+
+        A business pause does not retain an already authorized unused tail.
+        The original handoff must exit first; its suspended frame still owns
+        the reader. Only transport drain is reported, never processed EOF.
+        """
+        runner = self.runner
+        if self._chunk is not None or getattr(runner, '_active_input_handoff', None) is not None:
+            return 0
+        processed = 0
+        for edge_id, entries in self._entries.items():
+            if edge_id not in runner._closed_inputs:
+                continue
+            for entry in entries:
+                if processed >= max_records or time.monotonic() >= deadline:
+                    return processed
+                key = edge_id, entry['producer']
+                if key in runner._finished_inputs or key in runner._drained_inputs:
+                    continue
+                if self._active is not None and self._active[0] == edge_id:
+                    self.close()
+                runner._input_drained(*key)
+                processed += 1
+        return processed
+
     def step(self, *, max_records, deadline_ms, _deadline=None):
         if (type(max_records) is not int or not 0 < max_records < 2**63
                 or type(deadline_ms) is not int or not 0 < deadline_ms < 2**63):
