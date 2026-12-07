@@ -72,10 +72,11 @@ def operator_verification_memory(unit_limits, *, bounds, unit_counts=None):
 
 def validate_saved_operator_manifest(reference, *, store, bounds, unit_spec=None, node=None, workspace=None,
                                     graph=None, physical=None, authorize_demand=None, previous=None):
-    """Read an immutable head and prove each new segment's exact selection.
+    """Read a head, prove its new segments and compare its original predecessor.
 
     The caller retains the typed material closures before using this result in
-    a confirmation transaction. Reading bytes alone cannot confirm progress.
+    a confirmation transaction. Runner and terminal transitions use the same
+    decoded current material; reading bytes alone cannot confirm progress.
     """
     if reference.media_type not in MANIFEST_MEDIA_TYPES:
         raise DataflowError('INVALID_CONTRACT', 'Local confirmation requires its typed manifest')
@@ -162,9 +163,8 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
     if (unit_spec is not None and unit_spec['state_adapter'] == 'source'
             and (runtime is None or 'source_window_usage' not in runtime)):
         raise DataflowError('FENCED', 'Sealed source checkpoint omits its original stopped grant use')
+    _validate_runtime_transition(previous, value, runtime, store=store, bounds=bounds, workspace=workspace)
     if runtime is not None:
-        from ..contracts.operator_runtime import validate_operator_runtime_head
-        validate_operator_runtime_head(runtime, value, bounds=bounds)
         if physical is not None and graph is not None:
             from ..contracts.operator_routes import validate_operator_output_counts
             occurrence = value['candidate']['unit']['occurrence_id']
@@ -191,6 +191,8 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                     node.kernel.configuration.get('sink_id', node.kernel.kind))
                 or unit_spec is not None and terminal['stage_id'] != unit_spec['stage_id']):
             raise DataflowError('FENCED', 'Terminal state differs from its original runner or sealed sink')
+    with _hold(workspace, runtime):
+        _validate_terminal_transition(previous, terminal, store=store, bounds=bounds, workspace=workspace)
     del terminal, runtime
     # Keep only the current segment's bounded position map live. Multiple
     # routes may share a segment body; their selections stay independently exact.
@@ -285,18 +287,26 @@ def _terminal(manifest, *, store, bounds, workspace=None):
 
 def validate_saved_operator_runtime_transition(previous, current, *, store, bounds, workspace=None):
     """Read original immutable runner states outside the confirmation transaction."""
+    runtime = _runtime(current, store=store, bounds=bounds, workspace=workspace)
+    _validate_runtime_transition(previous, current, runtime, store=store, bounds=bounds, workspace=workspace)
+    del runtime
+    terminal = _terminal(current, store=store, bounds=bounds, workspace=workspace)
+    _validate_terminal_transition(previous, terminal, store=store, bounds=bounds, workspace=workspace)
+
+
+def _validate_runtime_transition(previous, current, new, *, store, bounds, workspace):
     from ..contracts.operator_runtime import validate_operator_runtime_head
-    old = None if previous is None else _runtime(previous, store=store, bounds=bounds, workspace=workspace)
-    with _hold(workspace, old):
-        new = _runtime(current, store=store, bounds=bounds, workspace=workspace)
+    with _hold(workspace, new):
+        old = None if previous is None else _runtime(previous, store=store, bounds=bounds, workspace=workspace)
     if previous is not None and (old is None) != (new is None):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Operator runtime protocol changed between local versions')
     if new is not None:
         validate_operator_runtime_head(new, current, bounds=bounds, previous=old)
-    del old, new
-    old_terminal = None if previous is None else _terminal(previous, store=store, bounds=bounds, workspace=workspace)
-    with _hold(workspace, old_terminal):
-        new_terminal = _terminal(current, store=store, bounds=bounds, workspace=workspace)
+
+
+def _validate_terminal_transition(previous, new_terminal, *, store, bounds, workspace):
+    with _hold(workspace, new_terminal):
+        old_terminal = None if previous is None else _terminal(previous, store=store, bounds=bounds, workspace=workspace)
     if previous is not None and (old_terminal is None) != (new_terminal is None):
         raise DataflowError('INCOMPATIBLE_HISTORY', 'Terminal state adapter changed between local versions')
     if old_terminal is not None:

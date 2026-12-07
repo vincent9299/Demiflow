@@ -110,13 +110,20 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
                     assert not controls.schedule() and controls.schedule()
                 receive(controls, wake)
                 saved_candidate, reference = received[-1]
-                head = validate_saved_operator_manifest(reference, store=original, bounds=bounds, node=node)
+                reads, read = [], original.read
+                def observed(ref, **kwargs):
+                    reads.append(ref)
+                    return read(ref, **kwargs)
+                with monkeypatch.context() as observe:
+                    observe.setattr(original, 'read', observed)
+                    head = validate_saved_operator_manifest(reference, store=original, bounds=bounds,
+                        node=node, previous=previous)
                 assert set(head['state_refs']) == {'terminal'}
                 assert 'runtime' in head
                 terminal_ref = ArtifactRef(**head['state_refs']['terminal'])
+                assert reads.count(terminal_ref) == 1
                 terminal = decode_metadata(read_document(terminal_ref, original, bounds), bounds)
                 assert terminal['rows'] == version and head['inputs'][0]['completed'] == ((0, version),)
-                validate_saved_operator_runtime_transition(previous, head, store=original, bounds=bounds)
                 key, _, _ = persist(execution, ledger, head)
                 assert ledger.confirm(key)
                 ledger.finish(key)
@@ -157,8 +164,12 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
             changed['state_refs']['terminal'] = asdict(ref)
             with pytest.raises(DataflowError, match='confirmed records|immutable output leaf changed'):
                 validate_saved_operator_runtime_transition(first_head, changed, store=original, bounds=bounds)
-            # A new sealed terminal cannot omit the durable terminal state.
             from demiflow.execution.contracts.operator_checkpoint import encode_operator_manifest, operator_manifest_media
+            raw = encode_operator_manifest(changed, bounds=bounds)
+            ref = original.put(iter((raw,)), max_bytes=len(raw), media_type=operator_manifest_media(changed))
+            with pytest.raises(DataflowError, match='confirmed records|immutable output leaf changed'):
+                validate_saved_operator_manifest(ref, store=original, bounds=bounds, previous=first_head)
+            # A new sealed terminal cannot omit the durable terminal state.
             missing = thaw_json(previous)
             del missing['state_refs']['terminal']
             raw = encode_operator_manifest(missing, bounds=bounds)

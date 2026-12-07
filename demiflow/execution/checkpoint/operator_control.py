@@ -18,7 +18,7 @@ from demiflow.execution.contracts.operator_checkpoint_control import (
 from demiflow.execution.contracts.recovery_contract import document, identity
 
 from .operator_validation import (
-    saved_source_window_usage, validate_saved_operator_manifest, validate_saved_operator_runtime_transition,
+    saved_source_window_usage, validate_saved_operator_manifest,
 )
 
 
@@ -120,9 +120,6 @@ class OperatorCheckpointControl:
                 and value['completion']['reason'] == 'demand_satisfied') and self.authorize_demand is None:
             raise DataflowError('FENCED', 'Live demand confirmation lacks its original driver authority')
         with workspace.holding(value):
-            with workspace.holding(previous):
-                validate_saved_operator_runtime_transition(previous, value, store=self.store, bounds=self.bounds,
-                    workspace=workspace)
             return self._accept_saved(value, candidate_id, reference, workspace=workspace)
 
     def _accept_saved(self, value, candidate_id, reference, *, workspace):

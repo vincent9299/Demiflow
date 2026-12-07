@@ -13,7 +13,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import (
     MANIFEST_MEDIA_TYPES, operator_manifest_media, decode_operator_candidate, decode_operator_manifest,
     decode_operator_unit, decode_operator_origin,
-    encode_operator_manifest, operator_candidate_id, operator_ranges_contain,
+    operator_candidate_id, operator_ranges_contain,
     operator_stream_id, operator_unit_id, validate_operator_transition,
 )
 from demiflow.execution.contracts.recovery_contract import document, identity
@@ -328,7 +328,11 @@ class OperatorCheckpointJournal:
             _fail('save confirmation mode must be explicit', 'INVALID_CONTRACT')
         manifest = decode_operator_manifest(manifest, bounds=self.bounds)
         import hashlib
-        encoded = encode_operator_manifest(manifest, bounds=self.bounds)
+        # The same private immutable tree has just passed the full format and
+        # byte limits. Canonical encoding still checks admission and the exact
+        # stored digest; another decode would only copy/validate it again.
+        from ..contracts.local_boundary import _Budget
+        encoded = _Budget(self.bounds).raw(thaw_json(manifest))
         if (type(reference) is not ArtifactRef or reference.media_type != operator_manifest_media(manifest)
                 or reference.size_bytes != len(encoded) or reference.digest != hashlib.sha256(encoded).hexdigest()):
             _fail('saved bytes differ from their immutable manifest')

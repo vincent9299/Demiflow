@@ -46,7 +46,13 @@ def test_original_finite_seal_is_consumed_without_an_independent_cut(
         assert len(heads) == sum(len(stage.partitions) for stage in sealed['physical'].stages)
         assert all(head['completion'] for head in heads)
         sources = [head for head in heads if head['source_cursor'] is not None]
-        assert sources and all(len(source['state_refs']) == 2 for source in sources)  # Runtime plus the original three-field finite spool.
+        from demiflow.execution.contracts.operator_checkpoint import INLINE_MANIFEST_SCHEMA
+        from demiflow.execution.contracts.operator_routes import operator_finite_outputs
+        assert sources
+        for source in sources:
+            assert source['schema'] == INLINE_MANIFEST_SCHEMA and 'runtime' in source
+            assert set(source['state_refs']) == set(operator_finite_outputs(sealed['physical'],
+                sealed['graph'], source['candidate']['unit']['occurrence_id']))
         occurrence, = [node.occurrence_id for node in sealed['graph'].nodes if node.kernel.kind == 'SortOp']
         sort, = [head for head in heads if head['candidate']['unit']['occurrence_id'] == occurrence]
         assert sum(end - start for item in sort['inputs'] for start, end in item['completed']) == count
@@ -61,6 +67,14 @@ def test_finite_cold_restore_keeps_original_spool_and_borrowed_finish_cursor(
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.kernels.operator import OperatorKernel
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_finite)
+    if phase == 'consumer':
+        from demiflow.execution.worker import operator_plan
+        original_limits = operator_plan.operator_checkpoint_limits
+        def narrow(*args, **kwargs):
+            return original_limits(*args, **{**kwargs, 'output_rows': 1})
+        # Force actual output pressure at a partial original finish boundary.
+        # A fast 24-row Sort can legitimately finish within its flush delay.
+        monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', narrow)
     pump, selected = dataflow.DataflowExecution._pump_once, []
     def interrupt(owner, **kwargs):
         result = pump(owner, **kwargs)
