@@ -1332,6 +1332,17 @@ class RunJournal:
 
     def release_artifact_closure(self, fence, ref, *, owner, operation_id, binding=None):
         """Drop only one completed membership, leaving other roots and pins live."""
+        from .artifact_closures import drain
+        with self.execution_guard(fence) as db:
+            self._release_artifact_closure(db, ref, owner=owner, operation_id=operation_id, binding=binding)
+        drain(self, fence=fence)
+
+    def _release_artifact_closure(self, db, ref, *, owner, operation_id, binding=None):
+        """Retire the exact owner inside the caller's original fenced transaction.
+
+        This performs the same custody checks as the public release. It does
+        no physical I/O; the existing bounded drain runs after commit.
+        """
         from dataclasses import asdict
         from demiflow.execution.contracts.dataflow_errors import DataflowError
         from demiflow.execution.contracts.recovery_contract import document, identifier
@@ -1339,28 +1350,26 @@ class RunJournal:
         identifier(owner)
         identifier(operation_id)
         root = document(asdict(ref)).decode()
-        with self.execution_guard(fence) as db:
-            origin = self._artifact_worker_origin(db, binding, cleanup=True)
-            closure = db.execute('SELECT operation_id,root_document,worker_origin,status,release_operation_id '
-                                  'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
-                                  (store_id, digest, key, owner)).fetchone()
-            if closure is None or closure[1] != root:
-                raise DataflowError('FENCED', 'Artifact release lacks the exact original root and owner')
-            self._check_artifact_pin_origin(origin, closure[2])
-            if closure[4] not in (None, operation_id):
-                raise DataflowError('FENCED', 'Artifact release differs from the original operation')
-            if closure[3] == 'registering':
-                raise DataflowError('UNKNOWN_EFFECT', 'Incomplete artifact membership remains held')
-            closure_id = closure[0]
-            if closure[3] != 'released' and db.execute('SELECT 1 FROM runtime_artifact_closures '
-                    'WHERE operation_id=? AND pending_commit_id IS NOT NULL', (closure_id,)).fetchone():
-                raise DataflowError('UNKNOWN_EFFECT', 'Pending-cut material awaits its original recovery generation CAS')
-            if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE release_operation_id=? AND operation_id<>?',
-                          (operation_id, closure_id)).fetchone():
-                raise DataflowError('INVALID_CONTRACT', 'Artifact release operation belongs to another root')
-            from .artifact_closures import retire_owner, drain
-            retire_owner(db, closure_id, operation_id)
-        drain(self, fence=fence)
+        origin = self._artifact_worker_origin(db, binding, cleanup=True)
+        closure = db.execute('SELECT operation_id,root_document,worker_origin,status,release_operation_id '
+                              'FROM runtime_artifact_closures WHERE store_id=? AND digest=? AND key=? AND owner=?',
+                              (store_id, digest, key, owner)).fetchone()
+        if closure is None or closure[1] != root:
+            raise DataflowError('FENCED', 'Artifact release lacks the exact original root and owner')
+        self._check_artifact_pin_origin(origin, closure[2])
+        if closure[4] not in (None, operation_id):
+            raise DataflowError('FENCED', 'Artifact release differs from the original operation')
+        if closure[3] == 'registering':
+            raise DataflowError('UNKNOWN_EFFECT', 'Incomplete artifact membership remains held')
+        closure_id = closure[0]
+        if closure[3] != 'released' and db.execute('SELECT 1 FROM runtime_artifact_closures '
+                'WHERE operation_id=? AND pending_commit_id IS NOT NULL', (closure_id,)).fetchone():
+            raise DataflowError('UNKNOWN_EFFECT', 'Pending-cut material awaits its original recovery generation CAS')
+        if db.execute('SELECT 1 FROM runtime_artifact_closures WHERE release_operation_id=? AND operation_id<>?',
+                      (operation_id, closure_id)).fetchone():
+            raise DataflowError('INVALID_CONTRACT', 'Artifact release operation belongs to another root')
+        from .artifact_closures import retire_owner
+        retire_owner(db, closure_id, operation_id)
 
     def release_materialized_owner(self, ref, *, owner, pin_operation_id):
         """Drop one driver's handle pin after its execution scope has ended.

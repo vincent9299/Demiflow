@@ -223,12 +223,13 @@ def test_replaced_head_and_cleanup_retry_keep_new_state_pinned(tmp_path, monkeyp
         state2 = execution._store.put(iter((b'new-state',)), max_bytes=9, media_type='application/octet-stream')
         second, _, closures2 = persist(execution, ledger, saved_value(candidate, states={'state': asdict(state2)}))
         assert ledger.confirm(second)
-        original = ledger.journal.release_artifact_closure
+        from demiflow.execution.journal import artifact_closures
+        original = artifact_closures.drain
         def lost(*args, **kwargs):
             original(*args, **kwargs)
             raise ConnectionError('cleanup reply lost')
         with monkeypatch.context() as patch:
-            patch.setattr(ledger.journal, 'release_artifact_closure', lost)
+            patch.setattr(artifact_closures, 'drain', lost)
             with pytest.raises(ConnectionError):
                 ledger.finish(second)
         ledger.finish(second)

@@ -549,42 +549,41 @@ class OperatorCheckpointJournal:
         return True
 
     def finish(self, candidate_id):
-        """Retire the replaced head, then admit this unit's next save.
+        """Atomically retire the old head owner and this completed save receipt.
 
-        A crash during cleanup leaves the candidate fact available for the same
-        retry. The current head and output index keep their original closures;
-        adopting a fact never substitutes a JSON reference for physical custody.
-        No Worker capacity or physical writer lease is released by this method.
+        The new head and output index already hold their exact closures. Old
+        membership cleanup follows the same durable release queue after this
+        commit; a lost reply retries that drain without reopening the writer.
+        No physical deletion or resource refund happens in this transaction.
         """
+        drain = True  # A retry may follow the metadata commit but precede drain.
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
             found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
                                'AND action_id=?', (candidate_id, self.action_id)).fetchone()
-            if found is None:
-                return
-            row = _row(db, found[0])
-            if row['status'] != 'confirmed':
-                _fail('candidate material has not been adopted')
-            operation = row['retired_head_closure']
-            retired = None if operation is None else db.execute('SELECT root_document,owner '
-                'FROM runtime_artifact_closures WHERE operation_id=?', (operation,)).fetchone()
-            if operation is not None and retired is None:
-                _fail('retired head lost its original closure', 'CORRUPT_ARTIFACT')
-        if retired is not None:
-            self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(retired[0])), owner=retired[1],
-                operation_id=identity(['operator-head-release-v1', operation]))
-        with self.journal.execution_guard(self.fence) as db:
-            self._check(db)
-            row = _row(db, found[0])
-            if row['candidate_id'] != candidate_id or row['status'] != 'confirmed':
-                _fail('candidate changed during cleanup')
-            from .operator_storage import retire_writer
-            retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
-            removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
-            self._charge(db, size=-removed)
-            db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
-                "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
-                (removed, found[0]))
+            if found is not None:
+                row = _row(db, found[0])
+                if row['status'] != 'confirmed':
+                    _fail('candidate material has not been adopted')
+                operation = row['retired_head_closure']
+                drain = operation is not None
+                if operation is not None:
+                    retired = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
+                                         'WHERE operation_id=?', (operation,)).fetchone()
+                    if retired is None:
+                        _fail('retired head lost its original closure', 'CORRUPT_ARTIFACT')
+                    self.journal._release_artifact_closure(db, ArtifactRef(**json.loads(retired[0])),
+                        owner=retired[1], operation_id=identity(['operator-head-release-v1', operation]))
+                from .operator_storage import retire_writer
+                retire_writer(db, action_id=self.action_id, candidate_id=candidate_id)
+                removed = _size(row['candidate'], row['saved'], row['saved_ref'], row['closures'])
+                self._charge(db, size=-removed)
+                db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
+                    "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
+                    (removed, found[0]))
+        if drain:
+            from .artifact_closures import drain as drain_closures
+            drain_closures(self.journal, fence=self.fence)
 
     def confirmed_source_finished(self, unit, *, origin, work):
         """Observe confirmed EOF or demand withdrawal before new read grants.
@@ -953,9 +952,11 @@ class OperatorCheckpointJournal:
                 if time.monotonic() >= deadline:
                     _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
                 self._retire_output(db, *row)
+            self._drain_retirements(db, limit=limit)
         complete = len(rows) < limit
         self._retirement_cursor = ('', '') if complete else rows[-1]
-        self.drain_retirements(limit=limit)
+        from .artifact_closures import drain
+        drain(self.journal, fence=self.fence, deadline=deadline)
         return complete
 
     def compact_retired_metadata(self, *, deadline, limit=32):
@@ -964,25 +965,27 @@ class OperatorCheckpointJournal:
         return compact(self, deadline=deadline, limit=limit)
 
     def drain_retirements(self, *, limit=16):
-        """Release a finite page of positively retired output owners, retryably."""
+        """Transfer one finite page to the existing closure release queue."""
         if type(limit) is not int or not 1 <= limit <= 64:
             _fail('retirement page exceeds its bounded window', 'INVALID_CONTRACT')
+        with self.journal.execution_guard(self.fence) as db:
+            self._check(db)
+            self._drain_retirements(db, limit=limit)
+        from .artifact_closures import drain
+        drain(self.journal, fence=self.fence)
+
+    def _drain_retirements(self, db, *, limit):
         for _ in range(limit):
-            with self.journal._execution_read(self.fence) as db:
-                self._check(db)
-                row = db.execute('SELECT operation_id,root_document,owner FROM runtime_operator_retirements '
-                    'WHERE action_id=? ORDER BY operation_id LIMIT 1', (self.action_id,)).fetchone()
+            row = db.execute('SELECT operation_id,root_document,owner FROM runtime_operator_retirements '
+                'WHERE action_id=? ORDER BY operation_id LIMIT 1', (self.action_id,)).fetchone()
             if row is None:
-                return
+                break
             operation, raw, owner = row
-            self.journal.release_artifact_closure(self.fence, ArtifactRef(**json.loads(raw)), owner=owner,
+            self.journal._release_artifact_closure(db, ArtifactRef(**json.loads(raw)), owner=owner,
                 operation_id=identity(['operator-output-release-v1', operation]))
-            with self.journal.execution_guard(self.fence) as db:
-                self._check(db)
-                removed = db.execute('DELETE FROM runtime_operator_retirements WHERE operation_id=? AND action_id=?',
-                                     (operation, self.action_id)).rowcount
-                if removed:
-                    self._charge(db, size=-_size(raw, owner, operation))
+            db.execute('DELETE FROM runtime_operator_retirements WHERE operation_id=? AND action_id=?',
+                       (operation, self.action_id))
+            self._charge(db, size=-_size(raw, owner, operation))
 
     def begin_recovery_selection(self, owner):
         """Hold current head/index choices while 13 pins a bounded restore view."""

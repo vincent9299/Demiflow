@@ -10,6 +10,79 @@ from test_module_15_typed_closures import stored, put, record_leaf, hold
 from test_operator_checkpoint_recovery import confirmed_pair
 
 
+def test_finish_rollback_keeps_both_head_owners_and_original_candidate(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from dataclasses import asdict
+    from test_operator_checkpoint_journal import participants, persist, saved_value
+    with prepared(tmp_path, data.range(2).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, members = participants(execution)
+        candidate, work = members['transform']
+        first, _, old = persist(execution, ledger, saved_value(candidate))
+        assert ledger.confirm(first)
+        ledger.finish(first)
+        candidate = deepcopy(candidate); candidate.update(version=2, expected_version=1)
+        ledger.register(candidate, work=work)
+        state = execution._store.put(iter((b'new state',)), max_bytes=9, media_type='application/octet-stream')
+        second, _, new = persist(execution, ledger, saved_value(candidate, states={'state': asdict(state)}))
+        assert ledger.confirm(second)
+        original = ledger._charge
+        with monkeypatch.context() as patch:
+            def fail(db, **kwargs):
+                original(db, **kwargs)
+                if kwargs.get('size', 0) < 0:
+                    raise RuntimeError('finish commit failed')
+            patch.setattr(ledger, '_charge', fail)
+            with pytest.raises(RuntimeError, match='finish commit failed'):
+                ledger.finish(second)
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT status FROM runtime_operator_checkpoints WHERE candidate_id=?',
+                              (second,)).fetchone() == ('confirmed',)
+            for closure in (*old.values(), *new.values()):
+                assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                                  (closure,)).fetchone() == ('complete',)
+            assert db.execute('SELECT 1 FROM artifact_owner WHERE digest=?', (state.digest,)).fetchone()
+        ledger.finish(second)
+
+
+def test_retirement_transfer_rollback_and_lost_drain_preserve_retryable_custody(tmp_path, monkeypatch):
+    from demiflow.execution.journal import artifact_closures
+    with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, _, emitted = confirmed_pair(execution, pending=False, complete=True)
+        stream_id = operator_stream_id(emitted['stream'])
+        with ledger.journal._connection() as db:
+            segment, closure = db.execute('SELECT segment_id,closure_id FROM runtime_operator_segments '
+                                         'WHERE stream_id=?', (stream_id,)).fetchone()
+        assert ledger.retire_output(stream_id, segment)
+        original = ledger.journal._release_artifact_closure
+        with monkeypatch.context() as patch:
+            def fail(*args, **kwargs):
+                original(*args, **kwargs)
+                raise RuntimeError('retirement transfer failed')
+            patch.setattr(ledger.journal, '_release_artifact_closure', fail)
+            with pytest.raises(RuntimeError, match='retirement transfer failed'):
+                ledger.drain_retirements()
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT operation_id FROM runtime_operator_retirements').fetchone() == (closure,)
+            assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
+                              (closure,)).fetchone() == ('complete',)
+        with monkeypatch.context() as patch:
+            def fail(*args, **kwargs):
+                raise RuntimeError('drain not started')
+            patch.setattr(artifact_closures, 'drain', fail)
+            with pytest.raises(RuntimeError, match='drain not started'):
+                ledger.drain_retirements()
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_operator_retirements').fetchone() == (0,)
+            assert db.execute('SELECT status,closure_state FROM runtime_artifact_closures WHERE operation_id=?',
+                              (closure,)).fetchone() == ('released', 'retiring')
+            assert db.execute('SELECT 1 FROM runtime_artifact_closure_members WHERE operation_id=?',
+                              (closure,)).fetchone()
+        ledger.drain_retirements()
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT closure_state FROM runtime_artifact_closures WHERE operation_id=?',
+                              (closure,)).fetchone() == ('retired',)
+
+
 def test_small_closure_completion_failure_keeps_retry_identity_without_partial_members(tmp_path, monkeypatch):
     from demiflow.execution.journal import artifact_closures as closures
     with stored(tmp_path) as (journal, store, bounds):
