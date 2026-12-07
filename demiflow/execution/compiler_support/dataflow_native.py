@@ -335,10 +335,13 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     if 'native_input_view' in roles:
         contract['native_input'] = 'preserve_backing'
     from demiflow.execution.operator_bindings.checkpoint import pending_image_declaration, business_wait_declaration
-    pending = pending_image_declaration(facts.get('declaration'), spec)
+    declaration = facts.get('declaration')
+    if declaration is None:
+        declaration = getattr(operation, 'callable', None)
+    pending = pending_image_declaration(declaration, spec)
     if pending is not None:
         contract['pending_image'] = pending
-    business_wait = business_wait_declaration(facts.get('declaration'), spec)
+    business_wait = business_wait_declaration(declaration, spec)
     if business_wait is not None:
         contract['business_wait'] = business_wait
     ordered = kind in {'SortOp', 'WriteOp'} or kind == 'union' and spec.configuration.get('ordered', False)

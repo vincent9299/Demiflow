@@ -13,12 +13,13 @@ def business_wait_declaration(declaration, spec):
     owners; permission to snapshot a pending input is a separate capability.
     """
     from demiflow.data.plan import CallableSpec
+    from demiflow.collect.fetch_declaration import FetchFactory
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
     if (spec.kind == 'reduce' and spec.inputs
             and all(port.requirement == 'finite_complete' for port in spec.inputs)):
         return 'finite_finish'
     if (type(declaration) is CallableSpec
-            and (declaration.target is PromptFactory or declaration.target is EmbeddingFactory)
+            and any(declaration.target is target for target in (PromptFactory, EmbeddingFactory, FetchFactory))
             and spec.inputs and all(port.requirement == 'incremental' for port in spec.inputs)):
         return 'work_retirement'
     return None
@@ -32,6 +33,7 @@ def pending_image_declaration(declaration, spec):
     semantic owner at its actual capture boundary.
     """
     from demiflow.data.plan import CallableSpec
+    from demiflow.collect.fetch_declaration import FetchDeclaration, FetchFactory
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
     if (type(declaration) is not CallableSpec or spec.state == 'nonrecoverable'
             or spec.configuration.get('private_journal') is not None):
@@ -55,6 +57,13 @@ def pending_image_declaration(declaration, spec):
     elif declaration.target is EmbeddingFactory:
         members = spec.configuration.get('max_batch')
         snapshot_pending = spec.state == 'none'
+    elif declaration.target is FetchFactory:
+        parameters, = declaration.constructor_args
+        if type(parameters) is not FetchDeclaration or spec.kind != 'MapOp' or spec.state != 'none':
+            return None
+        # The original transport, scratch writer and transfer quota must exit
+        # before capture. Only their completed material-bearing row is saved.
+        members, snapshot_pending = 1, False
     else:
         return None
     concurrency = spec.configuration.get('concurrency', 1)
