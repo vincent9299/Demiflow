@@ -223,7 +223,9 @@ def test_material_control_recomputes_v2_range_and_fences_v1_downgrade():
 
 
 @pytest.mark.parametrize('value', [{'a': [None, True, False, -123, 1.25, '汉字', '\\"\n']},
-    {str(i): {'same': ['scalar'*80, i]} for i in range(60)}, ['\u0001', '\b', '\t', '😀']])
+    {str(i): {'same': ['scalar'*80, i]} for i in range(60)}, ['\u0001', '\b', '\t', '😀'],
+    {'text': '原始UTF-8🙂' * 200, 'escapes': [chr(i) for i in range(32)],
+     'quote_runs': ['prefix' + chr(92) * n + chr(34) + 'suffix' for n in range(8)]}])
 def test_control_format_and_raw_share_one_lifecycle_proof(value):
     raw = document(value); proof = control_document_format_bound(value, bounds=B)
     assert proof == control_document_decode_bound(raw, bounds=B)
@@ -238,7 +240,9 @@ def test_control_format_and_raw_share_one_lifecycle_proof(value):
 
 
 @pytest.mark.parametrize('raw', [b'{"x":1,"x":2}', b'{"x":1,"\\u0078":2}', b'{"x":NaN}',
-    b'[1,]', b'{}{}', b'{"x":"\xff"}', b'{"x":1e999}', b'{"x":01}', b'{"x":"\\q"}'])
+    b'[1,]', b'{}{}', b'{"x":"\xff"}', b'{"x":1e999}', b'{"x":01}', b'{"x":"\\q"}',
+    b'"unfinished', b'"unfinished' + bytes([92]), b'"raw' + bytes([0]) + b'control"',
+    b'"escaped' + bytes([92, 10]) + b'control"', b'"bad\\u12"'])
 def test_direct_parser_preserves_strict_rejection(raw):
     with pytest.raises(d.DataflowError): wire._decode_control_document(raw, bounds=B)
 

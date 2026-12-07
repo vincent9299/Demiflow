@@ -14,6 +14,7 @@ from types import MappingProxyType
 from .dataflow_errors import DataflowError
 
 _NUMBER = re.compile(rb'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?')
+_STRING_BOUNDARY = re.compile(rb'["\\\x00-\x1f]')
 
 
 def _invalid():
@@ -52,8 +53,13 @@ class _Parser:
         raw, start = self.raw, self.pos
         self.pos += 1
         while self.pos < len(raw):
-            byte = raw[self.pos]
-            self.pos += 1
+            # Ordinary UTF-8 bytes cannot close or escape a JSON string.
+            # Scan that span without copying it or dispatching per byte.
+            match = _STRING_BOUNDARY.search(raw, self.pos)
+            if match is None:
+                _invalid()
+            self.pos = match.end()
+            byte = raw[self.pos-1]
             if byte == 34:
                 span = self.pos-start
                 self.leaves += 80+4*span
