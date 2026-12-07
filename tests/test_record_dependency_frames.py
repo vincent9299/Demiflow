@@ -285,3 +285,18 @@ def test_small_and_split_outer_strings_reject_corrupt_unicode_and_escapes(tmp_pa
             list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0, len(raw), split)),
                 bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
         assert failure.value.code == 'CORRUPT_ARTIFACT'
+
+
+@pytest.mark.parametrize('split', [1, 4096])
+@pytest.mark.parametrize('damage', ['\\ud800', '\\udc00', '\\ud800\\u0041', '\\q', '\x00'])
+def test_small_inner_payload_string_still_rejects_invalid_original_json(tmp_path, split, damage):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        frame = json.loads(codec.encode_frame(row_record({'value': 'original'}, bounds), bounds))
+        assert 'original' in frame['document']
+        frame['document'] = frame['document'].replace('original', damage)
+        raw = json.dumps(frame).encode() + b'\n'
+        with pytest.raises(DataflowError) as failure:
+            list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0, len(raw), split)),
+                bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
+        assert failure.value.code == 'CORRUPT_ARTIFACT'

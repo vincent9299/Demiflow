@@ -92,14 +92,14 @@ class _Reader:
 
 
 def _small_string(reader):
-    """Decode a complete small outer string in the existing spare workspace.
+    """Decode a complete small string in the existing spare workspace.
 
     Inner JSON still uses the streaming grammar, so this creates no business
     value tree. Wide strings and split strings keep the original streaming
     path. Twelve bytes per input byte cover raw, UTF-32 decoded and re-encoded
     strings; the fixed allowance covers their shells and scan result.
     """
-    if reader.line is None or reader.peek() is None:
+    if reader.peek() is None:
         return None
     room = reader.resident - reader.reserve - 4 * len(reader.chunk) - 1024
     limit = min(1024, room // 12, len(reader.chunk) - reader.offset)
@@ -107,6 +107,7 @@ def _small_string(reader):
         return None
     start, position = reader.offset, reader.offset
     end = start + limit
+    escaped = False
     while position < end:
         match = _SPECIAL.search(reader.chunk, position, end)
         if match is None:
@@ -116,6 +117,14 @@ def _small_string(reader):
         if byte == 34:
             raw = reader.take(position - start + 1)
             try:
+                if not escaped:
+                    # The scan excluded escapes and control bytes. Preserve
+                    # these original UTF-8 bytes after validating them; no
+                    # decoded/encoded JSON string copies are needed.
+                    result = raw[:-1]
+                    if not result.isascii():
+                        result.decode('utf-8')
+                    return result
                 text = '"' + raw.decode('utf-8')
                 value, consumed = json.decoder.scanstring(text, 1, True)
                 if consumed != len(text):
@@ -126,6 +135,7 @@ def _small_string(reader):
             return result
         if byte != 92:
             _bad('invalid control character in record JSON string')
+        escaped = True
         position += 2  # The original JSON scanner validates the whole escape.
     return None
 
