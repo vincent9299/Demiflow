@@ -157,7 +157,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             windows = max(windows, invocation['concurrent_calls'] * invocation['output_rows'] + 1)
         elif measured_operator_state(node.kernel):
             # Mutable row owners drain all already admitted calls before
-            # capture. Their sealed cardinality is at most one per call.
+            # capture (at most one result per call). Serial fixed batches
+            # retain the original finite output-only spool window.
             windows = max(windows, node.kernel.configuration.get('concurrency', 1) + 1)
         segments = windows * outgoing
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0

@@ -2623,7 +2623,7 @@ class OperatorKernel:
             self._task_state_bytes(copy=True)
         if capture_bytes is not None:
             from .operator_image_budget import measured_operator_state, semantic_image_workspace
-            if measured_operator_state(self._spec):
+            if self._operator_inputs and measured_operator_state(self._spec):
                 copying = semantic_image_workspace(bounds=self._services.bounds)
                 if copying > capture_workspace:
                     raise _err('BUDGET_EXCEEDED', 'Semantic state lacks its original capture window')

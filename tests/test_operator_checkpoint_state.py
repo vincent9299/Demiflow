@@ -9,7 +9,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTotal, TypedHookTotal,
-                                               ConcurrentHookTotal, total_function)
+    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal)
 
 
 @pytest.mark.parametrize(('mode', 'phases', 'actor'), [
@@ -101,6 +101,59 @@ def test_plain_image_budget_covers_original_codec_and_detached_copy():
         raw = state_codec.dumps(image, max_bytes=limit)
         assert raw_workspace(raw) + json_copy_workspace(fields) < bound
         assert state_codec.loads(raw, max_bytes=limit)['state']['value']['fields'] == fields
+
+
+@pytest.mark.parametrize(('mode', 'cut', 'actor'), [
+    ('thread', 'pending', BatchTotal), ('process', 'completed', BatchTotal),
+    ('thread', 'completed', SilentFirstBatchTotal)])
+def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
+        tmp_path, monkeypatch, operator_store_capability, mode, cut, actor):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Stateful fixed batch requested a global checkpoint')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    original, selected = dataflow.DataflowExecution._pump_once, []
+    def interrupt(owner, **kwargs):
+        result = original(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            found = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
+                "json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND json_extract(head,'$.inputs[0]." + cut + "[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
+        if found:
+            selected.append(json.loads(found[0]))
+            raise RuntimeError('interrupt original stateful batch')
+        return result
+    def pipeline():
+        return data.range(11).map_batches(actor, batch_size=3, batch_format='rows',
+            concurrency=1, node_concurrency=1)
+    config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='interrupt original stateful batch'):
+        with RunContext.start(tmp_path / 'run', execution=config, limits={
+                'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
+                'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
+                'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
+                'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192}) as run:
+            reference = run.ref
+            pipeline().take_all(max_rows=20, max_bytes=1048576)
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(timeout=10)
+        assert not finalizer.is_alive()
+    assert selected and run._lease is None
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    expected = [dict(members=[0, 1, 2], total=3, calls=1),
+        dict(members=[3, 4, 5], total=15, calls=2),
+        dict(members=[6, 7, 8], total=36, calls=3),
+        dict(members=[9, 10], total=55, calls=4)]
+    with RunContext.resume(reference, execution=config):
+        assert pipeline().take_all(max_rows=20, max_bytes=1048576) == (
+            expected[1:] if actor is SilentFirstBatchTotal else expected)
 
 
 def test_oversized_semantic_image_fails_without_retry_or_publication(

@@ -19,6 +19,23 @@ class WideTotal(RunningTotal):
         self.padding = [[None] * 14000 for _ in range(3)]
 
 
+class BatchTotal:
+    def __init__(self):
+        self.total = self.calls = 0
+
+    def __call__(self, rows):
+        members = [row['id'] for row in rows]
+        self.total += sum(members)
+        self.calls += 1
+        return [dict(members=members, total=self.total, calls=self.calls)]
+
+
+class SilentFirstBatchTotal(BatchTotal):
+    def __call__(self, rows):
+        result = super().__call__(rows)
+        return [] if self.calls == 1 else result
+
+
 class HookTotal(RunningTotal):
     def snapshot_state(self):
         return {'total': self.total, 'seen': self.seen}

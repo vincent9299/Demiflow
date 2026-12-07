@@ -26,13 +26,22 @@ def measured_operator_state(spec):
     neither active calls nor shared owners become snapshotable here.
     """
     facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
+    row = (facts.get('batch_membership') == 'row'
+           and facts.get('output_cardinality') in ('one', 'at_most_one'))
+    # The existing v3 image already owns this exact partial business batch,
+    # its input tokens and the callable's state. A single active invocation
+    # uses the same bounded output-only spool as the stateless batch path;
+    # it cannot snapshot an active Python iterator or regroup the inputs.
+    fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
+        and type(config.get('batch_size')) is int and config['batch_size'] > 0
+        and config.get('concurrency', 1) == 1 and not config.get('flush_interval'))
     return (spec.state in ('auto_json', 'adapter')
         and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
-        and facts.get('batch_membership') == 'row'
-        and facts.get('output_cardinality') in ('one', 'at_most_one')
+        and (row or fixed)
         and facts.get('lifecycle', {}).get('resolution') == 'static'
-        and config.get('callable_scope') == 'stage'
+        and (config.get('callable_scope') == 'stage'
+             or fixed and config.get('callable_scope') is None)
         and type(config.get('concurrency', 1)) is int
         and 0 < config.get('concurrency', 1) <= 65536
         and not config.get('task_batch_rows')
@@ -168,7 +177,9 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
     if measured_operator_state(spec):
         workspace = semantic_image_workspace(bounds=bounds)
-        pending = spec.configuration.get('concurrency', 1) + 1
+        members = (spec.configuration['batch_size']
+            if spec.configuration['execution_contract']['batch_membership'] == 'fixed' else 1)
+        pending = (spec.configuration.get('concurrency', 1) + 1) * members
         if workspace > bounds.max_resident_bytes or pending > bounds.max_pending_events:
             return None
         return OperatorImageMemory(bounds.max_state_bytes, workspace, pending)
