@@ -14,7 +14,7 @@ import re
 from types import MappingProxyType
 
 from .dataflow_errors import DataflowError
-from .recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identifier, identity
+from .recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, _document_size, document, identifier, identity
 
 LOCAL_BOUNDARY_SCHEMA = 'demiflow.local_boundary.v1'
 LOCAL_BOUNDARY_MEDIA = 'application/x-demiflow-local-boundary-v1'
@@ -160,7 +160,14 @@ class _Budget:
         finally:
             active.clear()
             visit = None
-        self.raw(result)
+        # The detached tree is private and contains only closed JSON values.
+        # Check its final exact size without allocating a serialized copy that
+        # no caller consumes. Actual encoding remains in raw()/document().
+        try:
+            _document_size(result, self.limit)
+        except (RecoveryContractError, ValueError) as error:
+            code = 'BUDGET_EXCEEDED' if 'budget' in str(error) else 'INVALID_CONTRACT'
+            _fail(str(error), code)
         return result
 
     def raw(self, value):

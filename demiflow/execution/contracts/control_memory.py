@@ -6,6 +6,7 @@ are invoked. Unsupported reply contracts return None rather than a guessed
 average or an allocation based on the current queue being empty.
 """
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import sys
 from types import MappingProxyType
@@ -197,17 +198,16 @@ def journal_request_memory(event, *, maximum, shared_failures=False):
     return ControlMemory(retained, 4 * body, reply, completion)
 
 
-def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
-    """Pure resident bound for original platform DTOs and internal containers.
+_CONTROL_BUILTINS = frozenset((str, bytes, int, bool, type(None), float, dict,
+                              MappingProxyType, tuple, list, set, frozenset))
 
-    This walks existing objects, never encodes/thaws them and never calls a
-    business object's methods. Internal owner maps may use tuple identity keys;
-    those are counted just like their values. Repeated references are charged
-    independently for copy admission. ``unique`` measures an already retained
-    owner graph: aliases are one actual allocation, and the identity walk's
-    own bounded dictionary/ID workspace is included in the returned charge.
-    ``retained_only`` projects the actual owner after that walk has exited.
-    The walk's full peak must still fit maximum before this projection.
+
+@lru_cache(maxsize=1)
+def _control_shapes():
+    """One closed schema table; never retain a measured owner or its values.
+
+    Imports stay lazy because the original wire codec also uses these bounds.
+    The schema is fixed by platform code, not runtime/business registration.
     """
     from dataclasses import fields
     from .dataflow_codec import _WIRE_TYPES
@@ -228,6 +228,22 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
         CompletionMemberLimit, CompletionFormatBound, SourceNativeIdentity,
         WholeFiniteSeal, MemoryRetirementFact, WholeInputRegistration, KernelSpillScope, ChildProcessBirth, ChildExitProof, ProcessIORequirements,
     }
+    return MappingProxyType({kind: tuple(field.name for field in fields(kind)) for kind in allowed})
+
+
+def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
+    """Pure resident bound for original platform DTOs and internal containers.
+
+    This walks existing objects, never encodes/thaws them and never calls a
+    business object's methods. Internal owner maps may use tuple identity keys;
+    those are counted just like their values. Repeated references are charged
+    independently for copy admission. ``unique`` measures an already retained
+    owner graph: aliases are one actual allocation, and the identity walk's
+    own bounded dictionary/ID workspace is included in the returned charge.
+    ``retained_only`` projects the actual owner after that walk has exited.
+    The walk's full peak must still fit maximum before this projection.
+    """
+    shapes = _control_shapes()
     nodes = 0
     if type(unique) is not bool:
         raise ValueError('Control residency mode must be explicit')
@@ -243,8 +259,7 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
         kind = type(item)
         # Inspect exact closed types before sizeof: an unknown object's
         # __sizeof__ is a business callback, not a memory proof.
-        if kind not in (str, bytes, int, bool, type(None), float, dict, MappingProxyType,
-                        tuple, list, set, frozenset) and kind not in allowed:
+        if kind not in _CONTROL_BUILTINS and kind not in shapes:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control owner has no closed resident shape')
         if seen is not None:
             if id(item) in seen:
@@ -293,7 +308,7 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
                 size += visit(child, depth + 1)
                 if size > maximum:
                     break
-        elif kind in allowed:
+        elif kind in shapes:
             if seen is not None:
                 try:
                     attributes = object.__getattribute__(item, '__dict__')
@@ -303,8 +318,8 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
                     if type(attributes) is not dict:
                         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Control DTO has unknown attribute storage')
                     size += sys.getsizeof(attributes)
-            for field in fields(kind):
-                size += (128 if seen is None else 0) + visit(object.__getattribute__(item, field.name), depth + 1)
+            for field in shapes[kind]:
+                size += (128 if seen is None else 0) + visit(object.__getattribute__(item, field), depth + 1)
                 if size > maximum:
                     break
         else:

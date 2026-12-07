@@ -1,6 +1,5 @@
 """Actual aliases, FIFO service coexistence and indivisible retained demand."""
 from collections import deque
-from threading import Lock
 from types import SimpleNamespace
 import sys
 
@@ -41,10 +40,10 @@ def test_retained_empty_dict_keeps_real_table_capacity_and_rejects_business_size
 
 
 def owner_with_history(env, length):
-    run = SimpleNamespace(_object_resource_lock=Lock(), _driver_control_budget=None)
-    budget = bind_run_control(run, capacity_bytes=1 << 20, raw_window_bytes=65536)
+    budget = bind_run_control(env.run, capacity_bytes=1 << 20, raw_window_bytes=65536)
     execution = SimpleNamespace(_action=env.action, _polled_events=deque(),
         **{field: {} for field in _RETAINED_FIELDS})
+    execution._chunk_gc_cursor = None
     execution._works['original'] = 'x' * length
     owner = DriverControlResidency(execution, budget)
     env.service.bind_control_budget(budget)
@@ -54,7 +53,7 @@ def owner_with_history(env, length):
 
 def test_future_received_rpc_does_not_take_current_fifo_handler_or_unacked_reply_room(tmp_path):
     with service_env(tmp_path) as env:
-        owner, budget = owner_with_history(env, 180000)
+        owner, budget = owner_with_history(env, 100000)
         one, two = event(env, 1), event(env, 2)
         try:
             assert owner.admit_event(one) and owner.admit_event(two)
@@ -84,7 +83,7 @@ def test_future_received_rpc_does_not_take_current_fifo_handler_or_unacked_reply
 
 def test_no_release_can_fit_current_state_and_rpc_refuses_before_dispatch(tmp_path):
     with service_env(tmp_path) as env:
-        owner, budget = owner_with_history(env, 240000)
+        owner, budget = owner_with_history(env, 150000)
         value = event(env, 1)
         demand = journal_request_memory(value, maximum=budget.capacity_bytes, shared_failures=True)
         assert demand.peak_bytes < budget.capacities['control']

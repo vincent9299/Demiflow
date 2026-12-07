@@ -19,6 +19,9 @@ MAX_SINKS = 64
 MAX_STATES = 256
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
 _JSON_ESCAPES = re.compile(r'["\\\x00-\x1f]')
+_UTF8_EXTRA = tuple(re.compile(pattern) for pattern in (
+    r'[\u0080-\u07ff]+', r'[\u0800-\uffff]+', r'[\U00010000-\U0010ffff]+'))
+_SURROGATES = re.compile(r'[\ud800-\udfff]')
 COMMIT_STATES = ("pending", "prepared", "data_committed", "checkpoint_committed", "acked")
 
 
@@ -51,15 +54,16 @@ def _document_size(value, maximum):
     def string(item):
         if len(item) + 2 > maximum - size:
             raise RecoveryContractError("Execution metadata exceeds byte budget")
-        if item.isascii():
-            add(len(item) + 2)
-        else:
-            add(2)
-            for char in item:
-                code = ord(char)
-                if 0xD800 <= code <= 0xDFFF:
-                    raise RecoveryContractError("Execution metadata contains invalid Unicode")
-                add(1 if code < 128 else 2 if code < 2048 else 3 if code < 65536 else 4)
+        add(len(item) + 2)
+        if not item.isascii():
+            if _SURROGATES.search(item) is not None:
+                raise RecoveryContractError("Execution metadata contains invalid Unicode")
+            # Count codepoint runs without encoding or copying their text.
+            # Large Unicode identity bounds are measured on every material
+            # admission; a Python callback per character is unnecessary.
+            for extra, pattern in enumerate(_UTF8_EXTRA, 1):
+                for match in pattern.finditer(item):
+                    add(extra * (match.end() - match.start()))
         for match in _JSON_ESCAPES.finditer(item):
             add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
 
