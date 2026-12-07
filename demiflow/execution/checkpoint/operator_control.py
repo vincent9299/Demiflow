@@ -90,11 +90,10 @@ class OperatorCheckpointControl:
                             raise DataflowError('FENCED', 'Operator confirmation changed its original source coverage')
                         with verification.holding(head):
                             self._source_usage(head, confirmed=True, workspace=verification)
-                    self.ledger.finish(candidate_id)
                     # Physical output remains charged. Only exact confirmed
                     # downstream membership retires its original index/hold;
-                    # a bounded fair page keeps this control operation finite.
-                    self.ledger.retire_consumed_outputs(deadline=deadline)
+                    # its bounded fair page shares the same save cleanup commit.
+                    self.ledger.finish(candidate_id, retirement_deadline=deadline)
                     from ..storage.operator_gc import collect_retired_operator_material
                     self.last_gc_result = collect_retired_operator_material(self.action,
                         bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline)

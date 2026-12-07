@@ -135,3 +135,51 @@ def test_retirement_page_failure_rolls_back_coverage_custody_and_scan_cursor(tmp
         with ledger.journal._connection() as db:
             assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
                               (stream_id,)).fetchone() == (0,)
+
+
+@pytest.mark.parametrize('after_commit', [False, True])
+def test_save_cleanup_and_output_page_retry_as_one_original_transaction(tmp_path, monkeypatch, after_commit):
+    from demiflow.execution.journal import artifact_closures
+    from test_operator_checkpoint_journal import participants, persist, saved_value, output, cursor
+    with prepared(tmp_path, data.range(2).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+        ledger, members = participants(execution)
+        producer, _ = members['source']
+        consumer, _ = members['transform']
+        emitted, port, _, _ = output(execution, producer, range(2))
+        first, _, _ = persist(execution, ledger, saved_value(producer, outputs=[emitted], cursor=cursor(producer, 2)))
+        assert ledger.confirm(first)
+        ledger.finish(first)
+        incoming = dict(stream=emitted['stream'], input_port=port, represented=[[0, 2]], completed=[[0, 2]], pending=[])
+        second, _, _ = persist(execution, ledger, saved_value(consumer, inputs=[incoming]))
+        assert ledger.confirm(second)
+        stream_id = operator_stream_id(emitted['stream'])
+        material = emitted['segments'][0]['material']
+        charge = ledger._charge
+        with monkeypatch.context() as patch:
+            if after_commit:
+                def fail(*args, **kwargs):
+                    raise RuntimeError('lost combined cleanup')
+                patch.setattr(artifact_closures, 'drain', fail)
+            else:
+                def fail(db, **kwargs):
+                    charge(db, **kwargs)
+                    if kwargs.get('segments') == -1:
+                        raise RuntimeError('lost combined cleanup')
+                patch.setattr(ledger, '_charge', fail)
+            with pytest.raises(RuntimeError, match='lost combined cleanup'):
+                ledger.finish(second, retirement_deadline=time.monotonic() + 20)
+        assert getattr(ledger, '_retirement_cursor', ('', '')) == ('', '')
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_operator_checkpoints WHERE candidate_id=?',
+                (second,)).fetchone() == (0 if after_commit else 1,)
+            assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
+                (stream_id,)).fetchone() == (0 if after_commit else 1,)
+            assert db.execute('SELECT bytes FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                (material['store_id'], material['digest'])).fetchone() == (material['size_bytes'],)
+        ledger.finish(second, retirement_deadline=time.monotonic() + 20)
+        with ledger.journal._connection() as db:
+            assert db.execute('SELECT count(*) FROM runtime_operator_checkpoints WHERE candidate_id=?',
+                (second,)).fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_operator_segments WHERE stream_id=?',
+                (stream_id,)).fetchone() == (0,)
+            assert db.execute('SELECT count(*) FROM runtime_operator_retirements').fetchone() == (0,)

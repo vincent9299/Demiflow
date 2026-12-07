@@ -548,15 +548,20 @@ class OperatorCheckpointJournal:
             (candidate['version'], operation, candidate_id, change, unit_id))
         return True
 
-    def finish(self, candidate_id):
+    def finish(self, candidate_id, *, retirement_deadline=None):
         """Atomically retire the old head owner and this completed save receipt.
 
         The new head and output index already hold their exact closures. Old
         membership cleanup follows the same durable release queue after this
         commit; a lost reply retries that drain without reopening the writer.
         No physical deletion or resource refund happens in this transaction.
+        The live control path can retire its original bounded output page in
+        the same transaction, then drain both sets of ended closures once.
         """
+        if retirement_deadline is not None:
+            self._check_retirement_page(retirement_deadline, 4)
         drain = True  # A retry may follow the metadata commit but precede drain.
+        retirement_cursor = None
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
             found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
@@ -581,9 +586,13 @@ class OperatorCheckpointJournal:
                 db.execute("UPDATE runtime_operator_checkpoints SET candidate_id=NULL,candidate=NULL,saved=NULL,"
                     "saved_ref=NULL,closures=NULL,retired_head_closure=NULL,status='idle',metadata_bytes=metadata_bytes-? WHERE unit_id=?",
                     (removed, found[0]))
-        if drain:
+            if retirement_deadline is not None:
+                _, retirement_cursor = self._retire_output_page(db, deadline=retirement_deadline, limit=4)
+        if retirement_cursor is not None:
+            self._retirement_cursor = retirement_cursor
+        if drain or retirement_deadline is not None:
             from .artifact_closures import drain as drain_closures
-            drain_closures(self.journal, fence=self.fence)
+            drain_closures(self.journal, fence=self.fence, deadline=retirement_deadline)
 
     def confirmed_source_finished(self, unit, *, origin, work):
         """Observe confirmed EOF or demand withdrawal before new read grants.
@@ -935,29 +944,41 @@ class OperatorCheckpointJournal:
         free space. A blocked early stream cannot starve later consumers.
         Return whether this traversal reached the end of the current index.
         """
-        import time
-        if type(limit) is not int or not 1 <= limit <= 64:
-            _fail('consumed-output page exceeds its original window', 'INVALID_CONTRACT')
-        after = getattr(self, '_retirement_cursor', ('', ''))
-        if time.monotonic() >= deadline:
-            _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+        self._check_retirement_page(deadline, limit)
         # One bounded page shares the same fence, consumer heads and commit.
         # Advance the local scan cursor only after the transaction succeeds.
         with self.journal.execution_guard(self.fence) as db:
             self._check(db)
-            rows = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
-                'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
-                'ORDER BY stream_id,segment_id LIMIT ?', (self.action_id, *after, limit)).fetchall()
-            for row in rows:
-                if time.monotonic() >= deadline:
-                    _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
-                self._retire_output(db, *row)
-            self._drain_retirements(db, limit=limit)
-        complete = len(rows) < limit
-        self._retirement_cursor = ('', '') if complete else rows[-1]
+            complete, cursor = self._retire_output_page(db, deadline=deadline, limit=limit)
+        self._retirement_cursor = cursor
         from .artifact_closures import drain
         drain(self.journal, fence=self.fence, deadline=deadline)
         return complete
+
+    @staticmethod
+    def _check_retirement_page(deadline, limit):
+        import math
+        import time
+        if (type(limit) is not int or not 1 <= limit <= 64
+                or type(deadline) not in (int, float) or not math.isfinite(deadline)):
+            _fail('consumed-output page exceeds its original window', 'INVALID_CONTRACT')
+        if time.monotonic() >= deadline:
+            _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+
+    def _retire_output_page(self, db, *, deadline, limit):
+        """Use the caller's original fence and commit; publish no scan cursor."""
+        import time
+        after = getattr(self, '_retirement_cursor', ('', ''))
+        rows = db.execute('SELECT stream_id,segment_id FROM runtime_operator_segments '
+            'WHERE action_id=? AND (stream_id,segment_id)>(?,?) '
+            'ORDER BY stream_id,segment_id LIMIT ?', (self.action_id, *after, limit)).fetchall()
+        for row in rows:
+            if time.monotonic() >= deadline:
+                _fail('consumed-output page exceeded its deadline', 'DEADLINE_EXCEEDED')
+            self._retire_output(db, *row)
+        self._drain_retirements(db, limit=limit)
+        complete = len(rows) < limit
+        return complete, ('', '') if complete else rows[-1]
 
     def compact_retired_metadata(self, *, deadline, limit=32):
         """Prune a finite original page after positive custody and physical exit."""
