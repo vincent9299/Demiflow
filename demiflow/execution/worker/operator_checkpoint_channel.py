@@ -40,12 +40,14 @@ class OperatorCheckpointChannel:
     A None lifetime deadline keeps each RPC bounded by Bounds.timeout_ms.
     """
 
-    def __init__(self, *, mailbox, bounds, work, make_event, deadline, work_wire_bytes=None):
+    def __init__(self, *, mailbox, bounds, work, make_event, deadline, work_wire_bytes=None,
+                 on_confirmed=None):
         if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
                 or deadline <= time.monotonic()):
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint channel requires its finite original deadline')
         self.mailbox, self.bounds, self.work = mailbox, bounds, work
         self.make_event, self.deadline = make_event, deadline
+        self.on_confirmed = on_confirmed
         if work_wire_bytes is not None and (type(work_wire_bytes) is not int
                 or not 0 < work_wire_bytes <= bounds.max_control_bytes):
             raise DataflowError('INVALID_CONTRACT', 'Checkpoint work wire needs its sealed finite subwindow')
@@ -203,6 +205,16 @@ class OperatorCheckpointChannel:
             raise DataflowError('FENCED', 'Saved notification changed its original manifest')
         self._send(request)
 
+    def retry_dependency(self, candidate_id):
+        """Retry an existing wait after a direct local producer confirmed.
+
+        This is a scheduling hint within the same Worker. The original Driver
+        still checks all exact ranges; no head, capture or receipt is created.
+        """
+        request = self.pending.get(candidate_id)
+        if request is not None and request.phase == 'waiting':
+            request.retry_at, request.delay = 0, .05
+
     def poll(self):
         """Consume real replies and retry saved dependencies without blocking."""
         changed = False
@@ -249,6 +261,8 @@ class OperatorCheckpointChannel:
                 if not self.controller.confirm(request.candidate):
                     continue
                 del self.pending[key]
+                if self.on_confirmed is not None:
+                    self.on_confirmed(request.candidate)
             else:
                 request.phase = 'waiting'
                 request.retry_at = time.monotonic() + (request.delay if status == 'waiting' else 0)

@@ -93,6 +93,63 @@ def test_dependency_wait_has_no_work_timeout_but_an_unanswered_rpc_still_expires
         mailbox.close()
 
 
+
+def test_local_confirmed_dependency_retries_wait_without_advancing_the_clock(monkeypatch):
+    from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id
+    from demiflow.execution.worker.operator_checkpoint_work import OperatorCheckpointWork
+    import demiflow.execution.worker.operator_checkpoint_channel as module
+    now = [100.0]
+    monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic=lambda: now[0]))
+    bounds = make_bounds()
+    candidates = [sample_candidate() for _ in range(3)]
+    for name, candidate in zip(('producer', 'consumer', 'unrelated'), candidates):
+        candidate['unit']['occurrence_id'] = name
+    producer, consumer, unrelated = candidates
+    work = make('PartitionWork', work_id=producer['origin']['work_id'],
+                partition_id=producer['unit']['partition_id'], source_split_ids=(), input_refs=())
+    mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    owner = OperatorCheckpointWork.__new__(OperatorCheckpointWork)
+    owner.runner = SimpleNamespace(_outgoing={'producer': [SimpleNamespace(consumer='consumer')]})
+    owner.units = {c['unit']['occurrence_id']: SimpleNamespace(slot=SimpleNamespace(current=SimpleNamespace(
+        candidate_id=operator_candidate_id(c, bounds=bounds)))) for c in candidates}
+    channel = owner.channel = OperatorCheckpointChannel(mailbox=mailbox, bounds=bounds, work=work,
+        deadline=None, make_event=lambda **kwargs: make_event(producer, **kwargs), on_confirmed=owner._confirmed)
+    confirmed = []
+    channel.bind(SimpleNamespace(bounds=bounds, deadline=None, wake=lambda: None,
+        registered=lambda _: True, confirm=lambda c: confirmed.append(c) or True))
+    def reply(status):
+        event, = mailbox.drain(max_events=1)
+        payload = operator_checkpoint_reply(event.payload, status, bounds=bounds)
+        mailbox.deliver(ControlReply(event.operation_id, 'ok', payload, None, None))
+        channel.poll()
+    reference = replace(aref(), media_type='application/vnd.demiflow.operator_checkpoint_manifest.v1')
+    try:
+        for candidate in candidates:
+            channel.register(candidate)
+            reply('registered')
+        for candidate in (consumer, unrelated):
+            channel.saved(candidate, reference)
+            reply('waiting')
+        assert channel.next_wakeup() > now[0]
+        channel.saved(producer, reference)
+        reply('confirmed')
+        assert len(confirmed) == 1  # The hint confirms no downstream state.
+        # Depending on queue order the retry can be sent by that same poll.
+        assert now[0] == 100.0
+        channel.poll()
+        event, = mailbox.drain(max_events=3)
+        assert event.payload['phase'] == 'confirm' and event.payload['candidate'] == consumer
+        reply_value = operator_checkpoint_reply(event.payload, 'confirmed', bounds=bounds)
+        mailbox.deliver(ControlReply(event.operation_id, 'ok', reply_value, None, None))
+        channel.poll()
+        assert len(confirmed) == 2
+        assert len(channel.pending) == 1 and channel.next_wakeup() > now[0]
+        owner._confirmed(producer)  # A duplicate hint creates no new request.
+        assert not mailbox.drain(max_events=3)
+    finally:
+        mailbox.close()
+
+
 def test_expired_save_keeps_real_capture_until_actual_writer_exit():
     bounds = replace(make_bounds(), timeout_ms=30)
     wake, entered, release = threading.Event(), threading.Event(), threading.Event()

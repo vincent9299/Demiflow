@@ -79,6 +79,7 @@ class OperatorCheckpointWork:
             self._hold(sum(template['limits']['control_bytes'] for template in self.templates.values()))
             self.channel = OperatorCheckpointChannel(mailbox=executor._mailbox, bounds=self.bounds,
                 work=self.work, deadline=None,
+                on_confirmed=self._confirmed,
                 work_wire_bytes=min(template['limits']['work_wire_bytes'] for template in self.templates.values()),
                 make_event=lambda **kwargs: executor._event('operator_checkpoint',
                     work_binding=(self.work, self.epoch), **kwargs))
@@ -93,6 +94,21 @@ class OperatorCheckpointWork:
                 self.workspace.release_queue(self._held)
             self._held = 0
             raise
+
+    def _confirmed(self, candidate):
+        # Reuse the runner's original adjacency and unit/task tables. A real
+        # local ACK can end a direct consumer's retry backoff without another
+        # notification, dependency index or checkpoint coordination round.
+        if self.runner is None:
+            _not_bound()
+        for edge in self.runner._outgoing.get(candidate['unit']['occurrence_id'], ()):
+            unit = self.units.get(edge.consumer)
+            if unit is not None:
+                # A stale task only produces an ignored hint. Never take a
+                # business mutation lock or read the consumer's live state.
+                task = unit.slot.current
+                if task is not None:
+                    self.channel.retry_dependency(task.candidate_id)
 
     def _hold(self, size):
         if not self.workspace.hold_queue(size):
