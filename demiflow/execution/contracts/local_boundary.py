@@ -88,7 +88,8 @@ class _Budget:
     def copy(self, value):
         """Bound the original graph before copying or parsing its containers."""
         from .dataflow_codec import _scan_depth, _no_duplicate_keys, _reject_constant
-        if type(value) is bytes:
+        parsed = type(value) is bytes
+        if parsed:
             if len(value) > self.limit:
                 _fail('document exceeds byte budget', 'BUDGET_EXCEEDED')
             try:
@@ -103,6 +104,11 @@ class _Budget:
         options = dict(frozen=True, max_depth=min(self.bounds.max_depth, 32), durable=self.durable)
         try:
             _document_size(value, self.limit, **options)
+            if parsed:
+                # json.loads already created a private builtin tree from the
+                # admitted immutable bytes. No caller can mutate that tree;
+                # detaching it again adds neither isolation nor validation.
+                return value
             # Recheck exact bytes and shape while making the private copy.
             # Scalar/container allocation follows its admission; caller growth
             # after the first pass cannot enlarge this tree without a check.

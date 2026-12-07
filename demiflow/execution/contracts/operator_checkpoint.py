@@ -54,7 +54,7 @@ def decode_operator_unit(value, *, bounds):
 
 def operator_unit_id(value, *, bounds):
     """Identify the same logical unit across Worker births and run attempts."""
-    return identity(thaw_json(decode_operator_unit(value, bounds=bounds)))
+    return identity(_unit(_Budget(bounds).copy(value)))
 
 
 def _stream(value):
@@ -222,7 +222,7 @@ def decode_operator_candidate(value, *, bounds):
 
 def operator_candidate_id(value, *, bounds):
     """Bind a save to one unit, version, predecessor and original execution."""
-    return identity(thaw_json(decode_operator_candidate(value, bounds=bounds)))
+    return identity(_candidate(_Budget(bounds).copy(value)))
 
 
 def _ordered(values, key):

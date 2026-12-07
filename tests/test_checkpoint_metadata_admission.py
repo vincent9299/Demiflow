@@ -49,3 +49,10 @@ def test_nested_proxy_detaches_and_cycles_and_live_peers_still_fail():
         _Budget(make_bounds()).copy(cyclic)
     with pytest.raises(DataflowError, match='live peer'):
         _Budget(make_bounds()).copy({'nested': {'schema': 'demiflow.peer.v2'}})
+
+
+@pytest.mark.parametrize('raw', [b'{"k":1,"k":2}', b'{"k":NaN}', b'{"k":"\\ud800"}',
+    b'{"nested":{"schema":"demiflow.peer.v2"}}'])
+def test_parsed_private_metadata_still_rejects_ambiguous_or_nondurable_values(raw):
+    with pytest.raises(DataflowError):
+        _Budget(make_bounds()).copy(raw)

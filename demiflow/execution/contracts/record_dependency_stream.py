@@ -54,7 +54,7 @@ class _Reader:
         return self.chunk[self.offset]
 
     def take(self, count=1):
-        if self.peek() is None:
+        if self.offset == len(self.chunk) and self.peek() is None:
             _bad('record stream has an incomplete trailing frame')
         count = min(count, len(self.chunk)-self.offset)
         if self.line is not None and self.position + count - self.start > self.line:
@@ -79,8 +79,10 @@ class _Reader:
 
     def whitespace(self):
         allowed = b' \t\r' if self.line is not None else b' \t\r\n'
-        while self.peek() is not None and self.peek() in allowed:
+        byte = self.peek()
+        while byte is not None and byte in allowed:
             self.take()
+            byte = self.peek()
 
     def close(self):
         self.chunk, self.offset = b'', 0
@@ -89,9 +91,53 @@ class _Reader:
             close()
 
 
+def _small_string(reader):
+    """Decode a complete small outer string in the existing spare workspace.
+
+    Inner JSON still uses the streaming grammar, so this creates no business
+    value tree. Wide strings and split strings keep the original streaming
+    path. Twelve bytes per input byte cover raw, UTF-32 decoded and re-encoded
+    strings; the fixed allowance covers their shells and scan result.
+    """
+    if reader.line is None or reader.peek() is None:
+        return None
+    room = reader.resident - reader.reserve - 4 * len(reader.chunk) - 1024
+    limit = min(1024, room // 12, len(reader.chunk) - reader.offset)
+    if limit <= 0:
+        return None
+    start, position = reader.offset, reader.offset
+    end = start + limit
+    while position < end:
+        match = _SPECIAL.search(reader.chunk, position, end)
+        if match is None:
+            return None
+        position = match.start()
+        byte = reader.chunk[position]
+        if byte == 34:
+            raw = reader.take(position - start + 1)
+            try:
+                text = '"' + raw.decode('utf-8')
+                value, consumed = json.decoder.scanstring(text, 1, True)
+                if consumed != len(text):
+                    _bad('invalid record JSON string boundary')
+                result = value.encode('utf-8')
+            except (ValueError, UnicodeError) as exc:
+                raise DataflowError('CORRUPT_ARTIFACT', 'invalid record JSON string') from exc
+            return result
+        if byte != 92:
+            _bad('invalid control character in record JSON string')
+        position += 2  # The original JSON scanner validates the whole escape.
+    return None
+
+
 def _string(reader):
     """Unescape one JSON string in bounded UTF-8 chunks, including split escapes."""
     reader.require(34)
+    small = _small_string(reader)
+    if small is not None:
+        if small:
+            yield small
+        return
     decoder = codecs.getincrementaldecoder('utf-8')('strict')
     try:
         while True:

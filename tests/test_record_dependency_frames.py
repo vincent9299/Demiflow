@@ -272,3 +272,16 @@ def test_dependency_trace_uses_the_callers_remaining_operation_window(tmp_path):
             assert set(material_closure_members(run, bounds, (ref,))) == {ref, material}
             assert _Trace(run.journal, bounds, workspace_bytes=2 << 20).workspace_bytes == memory.capacity - memory.retained
         assert _Trace(run.journal, bounds).workspace_bytes == bounds.max_resident_bytes
+
+
+@pytest.mark.parametrize('split', [1, 4096])
+@pytest.mark.parametrize('damage', [b'\\ud800', b'\\udc00', b'\\ud800\\u0041', b'\\q', b'\xff', b'\x00'])
+def test_small_and_split_outer_strings_reject_corrupt_unicode_and_escapes(tmp_path, split, damage):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        raw = codec.encode_frame(row_record({'value': 1}, bounds), bounds)
+        raw = raw.replace(b'"' + b'a' * 64 + b'"', b'"' + damage + b'"')
+        with pytest.raises(DataflowError) as failure:
+            list(codec.iter_record_dependencies((raw[i:i+split] for i in range(0, len(raw), split)),
+                bounds, max_bytes=len(raw), max_rows=1, resident_bytes=65536))
+        assert failure.value.code == 'CORRUPT_ARTIFACT'
