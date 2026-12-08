@@ -60,10 +60,10 @@ def json_memory(value, *, maximum):
             size += 2 * ((item.bit_length() + 7) // 8)
         elif kind is float and not math.isfinite(item):
             raise DataflowError('INVALID_CONTRACT', 'Control memory requires finite numbers')
-        elif kind in (bool, float, type(None)):
+        elif kind is bool or kind is float or item is None:
             pass
-        elif kind in (dict, MappingProxyType):
-            if _plain_mapping(item) is None:
+        elif kind is dict or kind is MappingProxyType:
+            if kind is MappingProxyType and _plain_mapping(item) is None:
                 raise DataflowError('INVALID_CONTRACT', 'Control memory requires a builtin mapping backing')
             size += 128 * len(item)
             for key, child in item.items():
@@ -72,7 +72,7 @@ def json_memory(value, *, maximum):
                 size += 256 + 4 * len(key) + visit(child, depth + 1)
                 if size > maximum:
                     break
-        elif kind in (tuple, list):
+        elif kind is tuple or kind is list:
             size += 128 * len(item)
             for child in item:
                 size += visit(child, depth + 1)
@@ -288,7 +288,7 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
         elif kind is float:
             if not math.isfinite(item):
                 raise DataflowError('INVALID_CONTRACT', 'Control metadata requires finite numbers')
-        elif kind in (dict, MappingProxyType):
+        elif kind is dict or kind is MappingProxyType:
             if kind is MappingProxyType:
                 backing = _plain_mapping(item)
                 if backing is None:
@@ -303,7 +303,7 @@ def owned_control_memory(value, *, maximum, unique=False, retained_only=False):
                     size += visit(key, depth + 1) + visit(child, depth + 1)
                     if size > maximum:
                         break
-        elif kind in (tuple, list, set, frozenset):
+        elif kind is tuple or kind is list or kind is set or kind is frozenset:
             if seen is None:
                 size = max(size + 128 * len(item), sys.getsizeof(item))
             for child in item:
