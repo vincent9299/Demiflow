@@ -1663,7 +1663,7 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, fini
 
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
                               finite_spool_bound=None, source_domains=None, constants_ref=None, composition_graph=None,
-                              operator_checkpoint_splits=None):
+                              checkpoint_fit=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Return selected stages, exchanges and residency together. Smaller activity
@@ -1699,17 +1699,12 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                         'memory_bytes': stage.profile.requests['memory_bytes'] + fixed})))
             solve_residency(tuple(charged), selected_exchanges, **arguments)
         result = solve_residency(candidate, selected_exchanges, **arguments)
-        if operator_checkpoint_splits is not None and len(selected_exchanges) == len(graph.edges):
-            from .operator_checkpoints import admit_operator_checkpoint_windows
+        if checkpoint_fit is not None and len(selected_exchanges) == len(graph.edges):
             # A live cohort must fit its independent checkpoint owners too.
             # Feed that refusal into this same transport/replica search;
             # otherwise a business-only winner masks a legal finite layout.
             # Final composition still seals the complete chosen windows once.
-            admit_operator_checkpoint_windows(
-                composition_graph if composition_graph is not None else graph, graph,
-                candidate, selected_exchanges, hosts=hosts, bounds=bounds, policy=policy,
-                sources=snapshots, splits=operator_checkpoint_splits,
-                constants_ref=constants_ref, source_domains=source_domains)
+            checkpoint_fit(candidate, selected_exchanges)
         return result
 
     def restore_independent_targets(selected_stages, selected_exchanges, residency):
@@ -2604,12 +2599,28 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                    bounds=bounds, policy=policy)
         exchanges = _share_exchange_storage(exchanges, bounds, stages=stages, snapshots=snapshots)
     graph_requested_exchanges = exchanges
+    checkpoint_fit = None
+    if _operator_checkpoints:
+        from .operator_checkpoints import admit_operator_checkpoint_windows
+        admitted = None
+        def checkpoint_fit(candidate, selected_exchanges):
+            # Retain only the last successful pure query in this compilation.
+            # If completion fitting leaves that same layout intact, sealing
+            # consumes its exact result instead of repeating the full search.
+            # A changed stage or transport requires a fresh complete proof.
+            nonlocal admitted
+            if admitted is None or admitted[:2] != (candidate, selected_exchanges):
+                proof = admit_operator_checkpoint_windows(declared_graph, graph, candidate, selected_exchanges,
+                    hosts=hosts, bounds=bounds, policy=policy, sources=snapshots, splits=splits,
+                    constants_ref=constants_ref, source_domains=source_domains)
+                admitted = (candidate, selected_exchanges, proof)
+            return admitted[2]
     try:
         stages, exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
             finite_spool_bound=finite_spool_bound, source_domains=source_domains,
             constants_ref=constants_ref if execution is not None else None, composition_graph=declared_graph,
-            operator_checkpoint_splits=splits if _operator_checkpoints else None)
+            checkpoint_fit=checkpoint_fit)
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
@@ -2665,10 +2676,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     # optional codec slack; do not enlarge a kernel's per-call business window.
     operator_limits, operator_workspace = None, 0
     if _operator_checkpoints:
-        from .operator_checkpoints import admit_operator_checkpoint_windows
-        stages, exchanges, residency, operator_limits, operator_workspace, checkpoint_bytes = admit_operator_checkpoint_windows(
-            declared_graph, graph, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
-            sources=snapshots, splits=splits, constants_ref=constants_ref, source_domains=source_domains)
+        stages, exchanges, residency, operator_limits, operator_workspace, checkpoint_bytes = checkpoint_fit(stages, exchanges)
     else:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory

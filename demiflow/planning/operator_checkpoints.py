@@ -52,10 +52,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             continue
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
             unit_counts={occ: len(stage.partitions) for stage in stages for occ in stage.occurrences})
-        storage = operator_checkpoint_storage_requirement(limits, graph=graph, stages=stages,
-            exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
-            finite_tails=_uses_demand_proof(graph, limits))
-        if operation is None or storage is None:
+        if operation is None:
             continue
         proposed = []
         for stage in stages:
@@ -82,6 +79,14 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_reservation=PublicationReservation(floor_graph, proposed, bounds,
                     operator_workspace_bytes=operation), source_domains=source_domains, source_snapshots=sources)
+            # Most rejected windows already exceed memory. Compute the full
+            # storage/codec proof only for a candidate that can be resident;
+            # it still must pass before any layout is accepted or sealed.
+            storage = operator_checkpoint_storage_requirement(limits, graph=graph, stages=stages,
+                exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
+                finite_tails=_uses_demand_proof(graph, limits))
+            if storage is None:
+                continue
             selected_exchanges = exchanges
             if any(edge.mode == 'finite_sealed' for edge in exchanges):
                 from demiflow.execution.compiler_support.capabilities import (checkpoint_business_minimum,
