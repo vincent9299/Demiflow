@@ -1025,6 +1025,12 @@ class DataflowExecution:
                     self._bind_transport(producer.transport_endpoint(deadline_ms=remaining()),
                         receiver.transport_endpoint(deadline_ms=remaining()), deadline_ms=remaining())
                     installed.add(pair)
+        if self._terminal.closed:
+            # An early consumer close still drains independent owners, even
+            # those waiting for a physical slot. They save their stopped
+            # frontier; the closed reader accepts only discard receipts and
+            # must not install another live transport for those owners.
+            return
         terminal_stages = {stage.stage_id for stage in self._physical.stages
                            if set(stage.occurrences).intersection(self._graph.terminals)}
         for producer in self._by_partition.values():

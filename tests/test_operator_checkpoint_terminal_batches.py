@@ -107,7 +107,6 @@ def test_consumer_close_recovers_confirmed_decision_without_new_source_demand(
         tmp_path, monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     import json
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -141,7 +140,7 @@ def test_consumer_close_recovers_confirmed_decision_without_new_source_demand(
     config = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
     def pipeline():
         return data.range(4096).select_columns(['id']).iter_rows()
-    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT'):
+    with pytest.raises(RuntimeError, match='lost independent consumer-close confirmation reply'):
         with RunContext.start(tmp_path / 'run', limits=limits(), execution=config) as run:
             reference = run.ref
             rows = pipeline()

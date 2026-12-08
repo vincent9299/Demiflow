@@ -973,9 +973,20 @@ class TerminalSubscription:
                     if size > byte_window:
                         raise DataflowError('BUDGET_EXCEEDED', 'Terminal row exceeds its admitted window')
                     amount, key = hold(record, block)
-                    workspace(amount)
-                    if admit is not None:
-                        admit(amount, len(records), held_bytes)
+                    try:
+                        workspace(amount)
+                        if admit is not None:
+                            admit(amount, len(records), held_bytes)
+                    except DataflowError as error:
+                        if error.code != 'BUDGET_EXCEEDED' or not records:
+                            raise
+                        # peek has authenticated this row but has not consumed
+                        # it. Hand off the admitted prefix before trying this
+                        # same pending row again; its real reader holding must
+                        # still fit, and a first-row refusal remains an error.
+                        workspace(0)
+                        del record
+                        break
                     records.append(record)
                     held_bytes += amount
                     admitted += size

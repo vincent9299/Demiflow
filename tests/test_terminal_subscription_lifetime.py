@@ -27,6 +27,7 @@ from demiflow.execution.exchange.deliveries import DeliveryExchange
 from demiflow.execution.outputs import terminals
 from demiflow.execution.outputs.arrow_rows import PublishedArrowRows
 from demiflow.execution.outputs.terminals import TerminalSubscription
+from test_operator_checkpoint_execution import operator_store_capability
 
 
 def _bounds(**changes):
@@ -59,7 +60,11 @@ class Terminal:
         self.sender.bind_peer(self.controller, shared_allowed=True)
         self.commands = []
         self.work = identity(['work'])
+        from demiflow.execution.contracts.transport import EndpointBindingSnapshot
+        binding = EndpointBindingSnapshot((self.source.allocation_id, self.source.boot_id),
+            self.source, (self.work, 1, 'partition'), True)
         self.producer = SimpleNamespace(_transport_endpoint=self.source, send_business=self.commands.append,
+            binding_snapshot=lambda: binding,
             logical_worker_identity=((self.source.allocation_id, self.source.boot_id), (self.work, 1)))
         from demiflow.execution.contracts.dataflow import ArtifactRef, PhysicalDataflow, ResidencyPlan
         from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
@@ -170,6 +175,60 @@ def test_borrowed_native_block_is_charged_once_while_its_rows_are_held():
     assert terminal.reader.retained_bytes == 0
     subscription.close()
     terminal.finish()
+
+
+def test_consumer_window_returns_its_prefix_without_consuming_the_next_record():
+    terminal = Terminal(_bounds())
+    subscription = terminal.subscription
+    for index in range(4):
+        terminal.deliver('block-%d' % index,
+            [_record(index, {'array': np.arange(4096, dtype=np.int64)})], native=False)
+    limit = []
+    def admit(size, count, held):
+        if not limit:
+            limit.append(2 * size)
+        if held + size > limit[0]:
+            raise DataflowError('BUDGET_EXCEEDED', 'Actual consumer cannot retain this next view')
+    rows = ()
+    try:
+        rows = subscription.read_admitted(max_records=4, deadline_ms=500, admit=admit)
+        assert [row.sequence for row in rows] == [0, 1]
+        assert subscription._live_block.consumed == 0
+        assert subscription._live_block._pending.sequence == 2
+        assert terminal.exchange._inflight[subscription._queue[0]['delivery_id']].consumed_rows == 0
+        rows = ()
+        gc.collect()
+        subscription.drain_releases()
+        rows = subscription.read_admitted(max_records=4, deadline_ms=500, admit=admit)
+        assert [row.sequence for row in rows] == [2, 3]
+        rows = ()
+        gc.collect()
+        subscription.drain_releases()
+        assert not subscription._queue
+    finally:
+        rows = ()
+        subscription.close()
+        terminal.finish()
+
+
+@pytest.mark.parametrize('code,refused_row', [('BUDGET_EXCEEDED', 0), ('INVALID_CONTRACT', 1)])
+def test_prefix_handoff_keeps_single_row_refusal_and_non_budget_errors(code, refused_row):
+    terminal = Terminal(_bounds())
+    terminal.deliver('frames', [_record(i, {'n': i}) for i in range(3)], native=False)
+    subscription = terminal.subscription
+    def refuse(size, count, held):
+        if count == refused_row:
+            raise DataflowError(code, 'original refusal')
+    try:
+        with pytest.raises(DataflowError, match='original refusal') as failure:
+            subscription.read_admitted(max_records=3, deadline_ms=500, admit=refuse)
+        assert failure.value.code == code
+        assert subscription._read_rows == 0
+        assert subscription._live_block.consumed == refused_row
+        assert subscription._live_block._pending.sequence == refused_row
+    finally:
+        subscription.close()
+        terminal.finish()
 
 
 def test_rows_already_held_count_against_the_grant_for_the_next_row():
@@ -379,6 +438,7 @@ def _arrow_rows(batch, bounds):
         'row_id': pa.array(range(batch.num_rows), pa.int64())})
     rows.lineage = {'source': 'source', 'split': 'split', 'version': 1, 'occurrence': 'occurrence', 'sequence': 0}
     rows.schema_ref, rows.bounds, rows.index = None, bounds, 0
+    rows.identities = None
     rows.bytes = batch.get_total_buffer_size() + rows.positions.get_total_buffer_size()
     return rows
 
@@ -418,10 +478,11 @@ def _executions(monkeypatch):
     return started
 
 
-def test_public_take_all_admits_what_its_prefetched_rows_really_hold(tmp_path, monkeypatch):
+def test_public_take_all_admits_what_its_prefetched_rows_really_hold(
+        tmp_path, monkeypatch, operator_store_capability):
     """SDK take_all -> 03 execution -> real subscription -> collector admission."""
     from demiflow import data
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     seen, read = [], TerminalSubscription.read_admitted
     def observe(subscription, *, admit=None, **options):
@@ -431,8 +492,8 @@ def test_public_take_all_admits_what_its_prefetched_rows_really_hold(tmp_path, m
         return read(subscription, admit=record if admit is not None else None, **options)
     monkeypatch.setattr(TerminalSubscription, 'read_admitted', observe)
     started = _executions(monkeypatch)
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30}), local_execution(
-            workers=1, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30},
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
         rows = data.range(400).map(lambda row: {'id': row['id'], 'text': 'x' * 8}).take_all(
             max_rows=400, max_bytes=1 << 20)
     assert [row['id'] for row in rows] == list(range(400))
@@ -444,10 +505,12 @@ def test_public_take_all_admits_what_its_prefetched_rows_really_hold(tmp_path, m
     assert subscription.closed and not subscription.close_pending
 
 
-def test_public_early_iterator_close_leaves_no_reader_exit_owed(tmp_path, monkeypatch):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_public_early_iterator_close_leaves_no_reader_exit_owed(
+        tmp_path, monkeypatch, operator_store_capability, mode):
     """SDK iter_rows early close -> handle cleanup -> 03 close -> staged close."""
     from demiflow import data
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     closes, close = [], TerminalSubscription.close
     def observe(subscription):
@@ -455,8 +518,8 @@ def test_public_early_iterator_close_leaves_no_reader_exit_owed(tmp_path, monkey
         return close(subscription)
     monkeypatch.setattr(TerminalSubscription, 'close', observe)
     started = _executions(monkeypatch)
-    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30, 'checkpoint_interval_ms': 60000}), \
-            local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', limits={'timeout_s': 30},
+            execution=ExecutionConfig(workers=2, partitions=2, worker_mode=mode)):
         rows = data.range(1000).iter_rows()
         assert next(rows) == {'id': 0}
         rows.close()
