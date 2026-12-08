@@ -1543,6 +1543,30 @@ class RunJournal:
 
     def prepare_dataflow_gc(self, fence, *, store_id, digest, size, charge_id, inode, checkpoint=None,
                             mode='run_exclusive', allocation_scope_id=None, root_revision=None, physical_proof=None):
+        with self.execution_guard(fence) as db:
+            return self._prepare_dataflow_gc_in_transaction(db, fence,
+                store_id=store_id, digest=digest, size=size, charge_id=charge_id, inode=inode,
+                checkpoint=checkpoint, mode=mode, allocation_scope_id=allocation_scope_id,
+                root_revision=root_revision, physical_proof=physical_proof)
+
+    def prepare_operator_gc_page(self, fence, items):
+        """Prepare at most eight actually held operator objects atomically.
+
+        The same original custody and physical EX checks apply to each item.
+        No rename is permitted before this transaction has committed.
+        """
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+        if (type(items) is not tuple or not 1 <= len(items) <= 8
+                or any(type(item) is not tuple or len(item) != 6 for item in items)):
+            raise RecoveryContractError('GC prepare needs its bounded original object page')
+        with self.execution_guard(fence) as db:
+            return tuple(self._prepare_dataflow_gc_in_transaction(db, fence,
+                store_id=store, digest=digest, size=size, charge_id=charge, inode=inode,
+                mode='operator_object', physical_proof=proof)
+                for store, digest, size, charge, inode, proof in items)
+
+    def _prepare_dataflow_gc_in_transaction(self, db, fence, *, store_id, digest, size, charge_id, inode, checkpoint=None,
+                            mode='run_exclusive', allocation_scope_id=None, root_revision=None, physical_proof=None):
         from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
         from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, require_unowned, require_candidate, physical
@@ -1560,64 +1584,82 @@ class RunJournal:
                 or any(type(value) is not int or not 0 <= value < 2**63 for value in inode)):
             raise RecoveryContractError('GC requires its original physical object identity')
         gc_id = identity(['dataflow-published-gc-v1', store_id, digest, charge_id])
-        with self.execution_guard(fence) as db:
-            old = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?',
-                             (gc_id,)).fetchone()
-            if old is not None:
-                previous = intent(old)
-                if (previous['store_id'], previous['digest'], previous['bytes'], previous['charge_id'],
-                        previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['inode']) != (
-                        store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, inode[1]):
-                    raise RecoveryContractError('GC changed its original allocation or responsibility')
-                if mode in ('chunk_object', 'operator_object'):
-                    phase = {'prepared': 'prepare', 'quarantined': 'quarantine', 'done': 'finish'}[previous['status']]
-                    physical(self, db, previous, physical_proof, phase=phase)
-                elif previous['device'] != inode[0] or previous['physical_proof'] != physical_proof:
-                    raise RecoveryContractError('GC changed its original physical proof or device')
-                return gc_id
-            if checkpoint is not None:
-                from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object
-                action_id, pause_id, bounds = checkpoint
-                purpose = require_ready(db, fence, action_id, pause_id, bounds)
-                require_retired_object(db, purpose, store_id=store_id, digest=digest, charge_id=charge_id)
-            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
-                             (store_id, digest)).fetchone()
-            if obj != (size, charge_id):
-                raise RecoveryContractError('GC does not own this object allocation')
-            require_unowned(db, store_id, digest)
-            proof = None
-            if mode == 'chunk_object':
-                require_candidate(db, scope_id=allocation_scope_id, revision=root_revision,
-                                  store_id=store_id, digest=digest, charge_id=charge_id)
-            elif mode == 'operator_object':
-                from .operator_gc import require_candidate as require_operator_candidate
-                require_operator_candidate(db, store_id=store_id, digest=digest, charge_id=charge_id)
+        old = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?',
+                         (gc_id,)).fetchone()
+        if old is not None:
+            previous = intent(old)
+            if (previous['store_id'], previous['digest'], previous['bytes'], previous['charge_id'],
+                    previous['mode'], previous['allocation_scope_id'], previous['root_revision'], previous['inode']) != (
+                    store_id, digest, size, charge_id, mode, allocation_scope_id, root_revision, inode[1]):
+                raise RecoveryContractError('GC changed its original allocation or responsibility')
             if mode in ('chunk_object', 'operator_object'):
-                proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size,
-                                 inode=inode[1], allocation_scope_id=allocation_scope_id, mode=mode, charge_id=charge_id),
-                                 physical_proof, phase='prepare')
-            if db.execute('SELECT count(*) FROM runtime_dataflow_gc').fetchone()[0] >= 100000:
-                raise RecoveryContractError('GC journal count exceeds budget')
-            db.execute('INSERT INTO runtime_dataflow_gc (' + ','.join(GC_FIELDS) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
-                (gc_id, store_id, digest, size, charge_id, *inode, 'prepared', mode,
-                 allocation_scope_id, root_revision, proof))
+                phase = {'prepared': 'prepare', 'quarantined': 'quarantine', 'done': 'finish'}[previous['status']]
+                physical(self, db, previous, physical_proof, phase=phase)
+            elif previous['device'] != inode[0] or previous['physical_proof'] != physical_proof:
+                raise RecoveryContractError('GC changed its original physical proof or device')
+            return gc_id
+        if checkpoint is not None:
+            from demiflow.execution.journal.checkpoint_gc import require_ready, require_retired_object
+            action_id, pause_id, bounds = checkpoint
+            purpose = require_ready(db, fence, action_id, pause_id, bounds)
+            require_retired_object(db, purpose, store_id=store_id, digest=digest, charge_id=charge_id)
+        obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                         (store_id, digest)).fetchone()
+        if obj != (size, charge_id):
+            raise RecoveryContractError('GC does not own this object allocation')
+        require_unowned(db, store_id, digest)
+        proof = None
+        if mode == 'chunk_object':
+            require_candidate(db, scope_id=allocation_scope_id, revision=root_revision,
+                              store_id=store_id, digest=digest, charge_id=charge_id)
+        elif mode == 'operator_object':
+            from .operator_gc import require_candidate as require_operator_candidate
+            require_operator_candidate(db, store_id=store_id, digest=digest, charge_id=charge_id)
+        if mode in ('chunk_object', 'operator_object'):
+            proof = physical(self, db, dict(gc_id=gc_id, store_id=store_id, digest=digest, bytes=size,
+                             inode=inode[1], allocation_scope_id=allocation_scope_id, mode=mode, charge_id=charge_id),
+                             physical_proof, phase='prepare')
+        if db.execute('SELECT count(*) FROM runtime_dataflow_gc').fetchone()[0] >= 100000:
+            raise RecoveryContractError('GC journal count exceeds budget')
+        db.execute('INSERT INTO runtime_dataflow_gc (' + ','.join(GC_FIELDS) + ') VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+            (gc_id, store_id, digest, size, charge_id, *inode, 'prepared', mode,
+             allocation_scope_id, root_revision, proof))
         return gc_id
 
     def confirm_dataflow_gc_quarantine(self, fence, gc_id, *, physical_proof=None):
+        with self.execution_guard(fence) as db:
+            self._confirm_dataflow_gc_quarantine_in_transaction(db, gc_id, physical_proof=physical_proof)
+
+    def confirm_operator_gc_quarantine_page(self, fence, items):
+        """Confirm a bounded page of actual quarantines before any unlink."""
+        from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
+        if (type(items) is not tuple or not 1 <= len(items) <= 8
+                or any(type(item) is not tuple or len(item) != 2 for item in items)):
+            raise RecoveryContractError('GC quarantine needs its bounded original object page')
+        for gc_id, _ in items:
+            identifier(gc_id)
+        with self.execution_guard(fence) as db:
+            for gc_id, proof in items:
+                self._confirm_dataflow_gc_quarantine_in_transaction(db, gc_id,
+                    physical_proof=proof, operator_only=True)
+
+    def _confirm_dataflow_gc_quarantine_in_transaction(self, db, gc_id, *, physical_proof=None,
+                                                      operator_only=False):
         from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, physical
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        with self.execution_guard(fence) as db:
-            row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
-            if row is None:
-                raise RecoveryContractError('GC lacks its original prepared intent')
-            item = intent(row)
-            if item['status'] == 'done':
-                return
-            if item['mode'] in ('chunk_object', 'operator_object'):
-                physical(self, db, item, physical_proof, phase='quarantine')
-            elif physical_proof is not None:
-                raise RecoveryContractError('Physical object proof cannot change the original GC mode')
-            db.execute("UPDATE runtime_dataflow_gc SET status='quarantined' WHERE gc_id=? AND status='prepared'", (gc_id,))
+        row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
+        if row is None:
+            raise RecoveryContractError('GC lacks its original prepared intent')
+        item = intent(row)
+        if operator_only and item['mode'] != 'operator_object':
+            raise RecoveryContractError('GC page requires its original operator purpose')
+        if item['status'] == 'done':
+            return
+        if item['mode'] in ('chunk_object', 'operator_object'):
+            physical(self, db, item, physical_proof, phase='quarantine')
+        elif physical_proof is not None:
+            raise RecoveryContractError('Physical object proof cannot change the original GC mode')
+        db.execute("UPDATE runtime_dataflow_gc SET status='quarantined' WHERE gc_id=? AND status='prepared'", (gc_id,))
 
     def finish_dataflow_gc(self, fence, gc_id, *, physical_proof=None):
         """Refund the original allocation once, after its actual physical removal."""

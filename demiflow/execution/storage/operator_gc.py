@@ -159,8 +159,19 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
             rows = gc_object_page(journal, after=cursor, mode='operator_object', action_id=action.action_id)
             if not rows:
                 result['next_cursor'] = ('', '')
-            for item in rows[:max_objects - scanned]:
+            rows = rows[:max_objects - scanned]
+            offset = 0
+            from .operator_gc_page import collect_new_page
+            while offset < len(rows):
                 _check_time(deadline)
+                consumed = collect_new_page(journal, fence, rows[offset:offset + 8],
+                    files=files, deadline=deadline, result=result,
+                    metadata_holding=metadata_holding, settle_removed=settle_removed)
+                if consumed:
+                    offset += consumed
+                    continue
+                item = rows[offset]
+                offset += 1
                 result['next_cursor'] = (item['store_id'], item['digest'])
                 try:
                     target = journal.directory / '.dataflow-store' / item['store_id'] / 'objects' / item['digest']

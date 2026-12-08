@@ -211,43 +211,57 @@ def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline,
 def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, physical_proof=None,
                         settle_removed=None):
     """Lock the same object through unlink, then close it before settlement."""
-    target, quarantine = gc_paths(journal, item)
     options = {} if physical_proof is None else {'physical_proof': physical_proof}
-
-    def verify(path):
-        _check_time(deadline)
-        if object_lease is None and not exclusive_here(journal.directory / '.dataflow-store'):
-            raise UnprovenGC('GC lost its original exclusive physical inode')
-        _verify_file(path, item, deadline=deadline, object_lease=object_lease)
-
     if item['status'] == 'prepared':
-        if target.exists():
-            if quarantine.exists():
-                raise UnprovenGC('GC target and quarantine both exist')
-            verify(target)
-            quarantine.parent.mkdir(exist_ok=True)
-            _no_symlink(quarantine.parent)
-            os.rename(target, quarantine)
-            _sync_directory(target.parent)
-            _sync_directory(quarantine.parent)
-            _fault('after_rename')
-        if not quarantine.exists():
-            # No verified quarantine fact: absence alone grants no refund.
-            raise UnprovenGC('Prepared GC object is missing without physical proof')
-        verify(quarantine)
+        _quarantine_physical(journal, item, deadline=deadline, object_lease=object_lease)
         journal.confirm_dataflow_gc_quarantine(fence, item['gc_id'], **options)
         _fault('after_quarantine')
+    return _remove_quarantined(journal, fence, item, deadline=deadline,
+        object_lease=object_lease, physical_proof=physical_proof, settle_removed=settle_removed)
+
+
+def _verify_physical(journal, path, item, *, deadline, object_lease):
+    _check_time(deadline)
+    if object_lease is None and not exclusive_here(journal.directory / '.dataflow-store'):
+        raise UnprovenGC('GC lost its original exclusive physical inode')
+    _verify_file(path, item, deadline=deadline, object_lease=object_lease)
+
+
+def _quarantine_physical(journal, item, *, deadline, object_lease):
+    """Move only an already prepared object, retaining its original EX."""
+    target, quarantine = gc_paths(journal, item)
+    if target.exists():
+        if quarantine.exists():
+            raise UnprovenGC('GC target and quarantine both exist')
+        _verify_physical(journal, target, item, deadline=deadline, object_lease=object_lease)
+        quarantine.parent.mkdir(exist_ok=True)
+        _no_symlink(quarantine.parent)
+        os.rename(target, quarantine)
+        _sync_directory(target.parent)
+        _sync_directory(quarantine.parent)
+        _fault('after_rename')
+    if not quarantine.exists():
+        # No verified quarantine fact: absence alone grants no refund.
+        raise UnprovenGC('Prepared GC object is missing without physical proof')
+    _verify_physical(journal, quarantine, item, deadline=deadline, object_lease=object_lease)
+
+
+def _remove_quarantined(journal, fence, item, *, deadline, object_lease, physical_proof,
+                        settle_removed):
+    """Unlink only after durable quarantine; close the actual FD before refund."""
+    target, quarantine = gc_paths(journal, item)
+    options = {} if physical_proof is None else {'physical_proof': physical_proof}
     if target.exists():
         raise UnprovenGC('Quarantined GC object was republished')
     if quarantine.exists():
-        verify(quarantine)
+        _verify_physical(journal, quarantine, item, deadline=deadline, object_lease=object_lease)
         quarantine.unlink()
         _sync_directory(quarantine.parent)
     if object_lease is not None:
         # An unlinked open FD still retains storage (and some shared filesystems
         # retain a physical link until close). End that actual lifetime before
         # refund, using the already durable quarantine fact and held root SH.
-        # verify() above still requires the original unique inode/link first.
+        # Verification above still requires the original unique inode/link.
         object_lease.close()
     # After a crash in unlink->finish, the original *verified quarantine* fact,
     # its unique owned path and this exclusive original inode prove removal.

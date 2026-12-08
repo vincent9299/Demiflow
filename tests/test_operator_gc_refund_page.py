@@ -24,11 +24,13 @@ def retired(tmp_path, monkeypatch):
         partial(dataflow.compile_physical_dataflow, _operator_checkpoints=False))
 
     @contextmanager
-    def prepare(count=10):
+    def prepare(count=10, *, payloads=None):
         with online_worker_store(tmp_path) as values:
             execution, ledger, candidate, _, _, store, _ = values
-            refs = tuple(store.put(iter((f'original material {i}'.encode(),)), max_bytes=256,
-                media_type='application/octet-stream') for i in range(count))
+            payloads = [f'original material {i}'.encode() for i in range(count)] if payloads is None else payloads
+            assert len(payloads) == count
+            refs = tuple(store.put(iter((raw,)), max_bytes=max(256, len(raw)),
+                media_type='application/octet-stream') for raw in payloads)
             cid, head, _ = persist(execution, ledger, saved_value(candidate))
             assert ledger.confirm(cid)
             ledger.finish(cid)
