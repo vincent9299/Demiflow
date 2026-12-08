@@ -320,6 +320,33 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds):
     return proof
 
 
+def dense_operator_output_bound(*, streams, segments, ranges, copies=6):
+    """Bound the existing dense output grammar without arbitrary JSON nodes.
+
+    Each stream has five scalar route fields, a cumulative prefix and a
+    segment array. 8192 resident bytes cover its keys, proxies and containers;
+    4096 encoded bytes cover its bounded ASCII identities and one int63 pair.
+    A segment adds at most eight fields and the five-field ArtifactRef:
+    16384 resident / 8192 encoded bytes include a 1024-character store key
+    (including six-byte JSON escapes), fixed media/schema, position range,
+    route start, table/proxy shells and traversal scratch. Its coverage and
+    selection arrays each have at most ``ranges`` pairs over the whole set.
+    3072 resident / 128 encoded bytes cover both copies of each int63 pair.
+
+    The producer must prove dense cumulative prefixes before using this
+    narrower format bound. This neither validates arbitrary output metadata
+    nor discounts aliasing. Old sealed owner proofs remain unchanged.
+    """
+    from .completion_bounds import CompletionFormatBound
+    if any(type(value) is not int or not 0 <= value < 2**63
+           for value in (streams, segments, ranges, copies)):
+        _fail('dense output proof requires finite original counts')
+    encoded = 4096 + 4096 * streams + 8192 * segments + 128 * ranges
+    resident = 4096 + 8192 * streams + 16384 * segments + 3072 * ranges
+    peak = copies * resident + 4 * encoded
+    return CompletionFormatBound(encoded, resident, peak, peak)
+
+
 def _output(value, budget, unit_id):
     _fields(value, ('stream', 'coverage', 'segments'))
     stream = _stream(value['stream'])

@@ -24,7 +24,9 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     original owner proofs; a missing chunk/shared adapter grants nothing.
     """
     from ..contracts.relational_region import interpret_region
-    from ..kernels.operator_image_budget import operator_image_memory, measured_operator_state, drained_stateless_calls
+    from ..kernels.operator_image_budget import (
+        operator_image_memory, measured_operator_state, drained_stateless_calls, streaming_group_state,
+    )
     from ..sources.chunk_metadata import (
         source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound,
     )
@@ -115,7 +117,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts
-    finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages)
+    finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
+        streaming_groups=True)
     from ..contracts.operator_replay_index import MAX_ROOTS
     # Replay intervals are disjoint, nonempty output selections. There cannot
     # be more intervals than original output ordinals. A binary forest has
@@ -205,7 +208,21 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # calls before admitting more; every call can contribute at most
             # one widest result, beside the preceding full output window.
             windows = node.kernel.configuration.get('concurrency', 1) + 1
-        if node.kernel.kind == 'reduce':
+        if streaming_group_state(node.kernel):
+            # One original push can evict retained groups, then emit its new
+            # group. Include a pre-existing partial output window as well.
+            # A nonempty group owns at least one original input; a proved
+            # finite input extent can only reduce the maximum retained count.
+            groups = node.kernel.configuration['max_groups']
+            if finite_counts[occurrence] is not None:
+                groups = min(groups, finite_counts[occurrence])
+            windows = groups + 2
+            if finite_outputs_count[occurrence] is not None:
+                # Every nonempty segment owns at least one emitted group.
+                # The complete original output extent also includes an older
+                # partial window; do not add that window's rows a second time.
+                windows = min(windows, max(1, finite_outputs_count[occurrence]))
+        elif node.kernel.kind == 'reduce':
             # The original user fold cannot snapshot its active Python
             # iterator or hidden callback state. Drain all outputs through
             # the existing finite spool before confirming its local version.
@@ -251,6 +268,15 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         dense = expansion_proof and all(exchange.routing in ('forward', 'broadcast')
             or len(exchange.consumer_partitions) == 1 for exchange in exchanges
             if any(edge.edge_id == exchange.edge_id and edge.producer == occurrence for edge in graph.edges))
+        output_ranges = 2 * (outgoing + (segments if dense else output_rows * segments)) if outgoing else 0
+        if streaming_group_state(node.kernel) and finite_outputs_count[occurrence] is not None:
+            # These newly admitted owners use dense route ordinals, while each
+            # segment contains at most output_rows selected positions. Coverage
+            # and selection are checked against separate ceilings. Their two
+            # simultaneous arrays are already charged by operator_unit_memory;
+            # multiplying the logical range ceiling by two double-counts them.
+            output_ranges = (outgoing + min(output_rows * segments,
+                finite_outputs_count[occurrence] * outgoing)) if outgoing else 0
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         finite_outputs = sum(exchange.mode == 'finite_sealed' and exchange.edge_id in
             {edge.edge_id for edge in graph.edges if edge.producer == occurrence} for exchange in exchanges)
@@ -317,7 +343,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 # Saved output-only windows coexist until this unit reaches
                 # its next state boundary. Every segment's route selections
                 # consume ranges, even when cumulative coverage is contiguous.
-                output_ranges=2 * (outgoing + (segments if dense else output_rows * segments)) if outgoing else 0,
+                output_ranges=output_ranges,
                 output_segments=segments,
                 row_bytes=body, row_codec_bytes=codec, image_bytes=image, image_workspace_bytes=image_workspace,
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
@@ -328,7 +354,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 replay_roots=max((root_counts[producer] for producer in
                     (*((occurrence,) if outgoing else ()), *remote_inputs[occurrence])), default=1)
                     if finite_replay_proof else None,
-                metadata_copies=5 if input_capacity_proof else 6)
+                metadata_copies=5 if input_capacity_proof else 6,
+                dense_output_metadata=streaming_group_state(node.kernel))
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
             if payload_proof:
@@ -379,6 +406,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 # their original cap; every live/captured owner stays charged.
                 value['image_workspace_bytes'] = max(value['image_workspace_bytes'],
                     min(value['save_bytes'], value['restore_workspace_bytes']))
+                if streaming_group_state(nodes[occurrence].kernel):
+                    from ..contracts.state_codec import measured_image_byte_bound
+                    # A group image contains many original rows, not just
+                    # one Record block. Use its already reserved image codec
+                    # window for that full image and charge the extra frozen
+                    # bytes in capture. No save/restore scratch is duplicated.
+                    image = min(bounds.max_state_bytes,
+                        measured_image_byte_bound(value['image_workspace_bytes']))
+                    value['capture_bytes'] += image - value['image_bytes']
+                    value['image_bytes'] = image
             config = nodes[occurrence].kernel.configuration
             credit = config.get('call_input_min_bytes')
             inputs = local_inputs[occurrence]

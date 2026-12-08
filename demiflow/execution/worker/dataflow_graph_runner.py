@@ -2232,7 +2232,8 @@ class WorkerGraphRunner:
             ready = getattr(kernel, 'poll_ready', None)
             if ready is not None and not ready(allow_batch=False):
                 continue
-            self._start_kernel(occurrence, kernel, allow_batch=False)
+            if not self._start_kernel(occurrence, kernel, allow_batch=False):
+                continue
             processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
             if self._active_kernel is not None:
                 return WorkerStep(processed, not bool(processed), False, ())
@@ -2744,7 +2745,8 @@ class WorkerGraphRunner:
                 ready = getattr(kernel, 'poll_ready', None)
                 if reservation is None and ready is not None and not ready(allow_batch=allow_batch):
                     continue
-                self._start_kernel(occurrence, kernel, allow_batch=allow_batch, reservation=reservation)
+                if not self._start_kernel(occurrence, kernel, allow_batch=allow_batch, reservation=reservation):
+                    continue
                 processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
                 if self._active_kernel is not None:
                     return WorkerStep(processed, not bool(processed), False, ())
@@ -4292,6 +4294,14 @@ class WorkerGraphRunner:
     def _start_kernel(self, occurrence, kernel, *, port=None, edge_id=None, allow_batch=True, reservation=None):
         if getattr(self, '_active_kernel', None) is not None:
             raise DataflowError('CAPACITY_PENDING', 'Original kernel iterator is still active')
+        unit = (getattr(self, '_operator_units', None) or {}).get(occurrence)
+        if unit is not None and kernel.spec.kind == 'StreamGroupBatchesOp':
+            # Timers and EOF can flush several groups in one continuation,
+            # just like push. Reuse its existing local admission boundary so
+            # that an earlier output-only spool is captured before more work.
+            with unit.slot.lock:
+                if not unit.ready_for_input():
+                    return False
         from demiflow.execution.contracts.record_codec import admit_workspace
         try:
             self._frame_call(admit_workspace, 4096, self.bounds)
@@ -4301,6 +4311,7 @@ class WorkerGraphRunner:
             if reservation is not None:
                 self._checkpoint_window.undo_empty(reservation)
             raise
+        return True
 
     def _advance_kernel(self, *, max_records, deadline):
         owner = self._active_kernel
@@ -5450,8 +5461,9 @@ class WorkerGraphRunner:
                             reservation = self._reserve_checkpoint_entry((occurrence, edge.input_port), finishing=True)
                             if reservation is None:
                                 continue
-                        self._start_kernel(occurrence, kernel, port=edge.input_port,
-                            edge_id=edge.edge_id, reservation=reservation)
+                        if not self._start_kernel(occurrence, kernel, port=edge.input_port,
+                                edge_id=edge.edge_id, reservation=reservation):
+                            continue
                         processed += self._advance_kernel(max_records=max_records-processed, deadline=deadline)
                         advanced = True
                         if self._active_kernel is not None or processed >= max_records or time.monotonic() >= deadline:

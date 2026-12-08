@@ -91,9 +91,16 @@ class OperatorUnitBinding:
         # transfer, so a safe new input cannot race the last available slot.
         pending = (limits['output_streams'] if task is not None
                    and task.state in ('output_saving', 'output_saved') else 0)
-        if limits.get('output_payload_bytes') and (spool.outputs or pending):
-            return False  # Keep this expansion's next original safe boundary.
-        return sum(len(value['segments']) for value in spool.outputs) + pending < limits['output_segments']
+        complete_continuation = (limits.get('output_payload_bytes')
+            or self.kernel is not None and self.kernel.spec.kind == 'StreamGroupBatchesOp')
+        if complete_continuation and (spool.outputs or pending):
+            return False  # Capture the prior expansion/group before starting another.
+        # A widest next result can require a fresh segment even when the
+        # current buffer is only partly full. Both that live partial window
+        # and already saved/in-flight windows belong to this same candidate.
+        # Reserve the next handoff before starting its original continuation.
+        return (sum(len(value['segments']) for value in spool.outputs) + pending
+            + len(self.outputs.streams) + limits['output_streams'] <= limits['output_segments'])
 
     def finish_activity(self, owner, *, completed):
         """Retire only the same physical continuation; cancellation confirms nothing."""

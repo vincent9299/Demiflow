@@ -879,6 +879,11 @@ class _Capture:
                 if count is not None and count > self.bounds.max_partitions:
                     raise _error('BUDGET_EXCEEDED', 'logical block count exceeds max_partitions')
             callable_spec = getattr(operation, "callable", None)
+            if type(operation) is ops.StreamGroupBatchesOp:
+                # pack_group describes the public row shape; the registered
+                # builtin owns grouping, materials and timers. It never calls
+                # that inherited MapBatches function in an executing Worker.
+                callable_spec = None
             if type(operation) is ops.WriteOp:
                 from demiflow.execution.compiler_support.dataflow_native import graph_write_declaration
                 callable_spec = graph_write_declaration(operation, target_kind=kernel.configuration['target_kind'])

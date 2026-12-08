@@ -587,7 +587,7 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
-def _finite_entry_counts(graph, *, bounds, stages=(), structural=False):
+def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streaming_groups=False):
     """Upper entry counts from sealed source extents and whole-call bounds.
 
     This does not read a source or infer its width from a sample. Unknown
@@ -625,6 +625,14 @@ def _finite_entry_counts(graph, *, bounds, stages=(), structural=False):
             # batch/timer flushes. Keeping the full vector is conservative for
             # partial batches and arbitrary bounded-many adapters alike.
             value = None if incoming is None or bound is None else incoming * bound[0]
+            if streaming_groups:
+                from ..kernels.operator_image_budget import streaming_group_state
+                if streaming_group_state(node.kernel):
+                    # Each nonempty emitted group removes its original members.
+                    # Timer, pressure and EOF never duplicate those rows or emit
+                    # empty groups. This is a whole-input bound, not a promise
+                    # that one push emits only one group. Old cut queries opt out.
+                    value = incoming
             if (structural and node.kernel.kind == 'RepartitionOp'
                     and node.kernel.configuration.get('num_blocks') == 1
                     and node.kernel.configuration.get('target_num_rows_per_block') is None

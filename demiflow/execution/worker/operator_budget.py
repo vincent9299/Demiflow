@@ -15,7 +15,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
                          extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False,
-                         replay_roots=None, metadata_copies=6):
+                         replay_roots=None, metadata_copies=6, dense_output_metadata=False):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -35,6 +35,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     if (type(source_window) is not bool or type(restore_proof) is not bool
             or type(bounded_replay_ranges) is not bool
             or type(metadata_copies) is not int or metadata_copies not in (5, 6)
+            or type(dense_output_metadata) is not bool
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
@@ -60,18 +61,37 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator metadata has no complete original workspace')
         return proof
 
-    # Each range is two int63 endpoints (<=43 encoded bytes). At most two
-    # range arrays per retained output/segment are live while merging. The
-    # extra incoming delta and its proposed merged copy coexist with old data.
-    coverage = control(4096 + 4096 * output_streams + 128 * output_ranges,
-                       32 + 32 * output_streams + 6 * output_ranges)
-    spool = control(coverage.encoded_bytes + 4096 * output_segments,
-                    32 + 32 * output_streams + 6 * output_ranges + 32 * output_segments)
-    metadata = control(8192 + 8192 * extra_state_refs + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
-        + (0 if source is None else source.encoded_bytes),
-        128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
-        + 32 * (output_segments + extra_state_refs) + cursor_nodes + (64 if source_window else 0),
-        copies=metadata_copies)
+    if dense_output_metadata:
+        from ..contracts.operator_checkpoint import dense_operator_output_bound
+        from ..contracts.completion_bounds import CompletionFormatBound
+        coverage = dense_operator_output_bound(streams=output_streams, segments=0, ranges=0)
+        spool = dense_operator_output_bound(streams=output_streams,
+            segments=output_segments, ranges=output_ranges, copies=metadata_copies)
+        # Candidate, input progress, runtime, source and extra state references
+        # retain their old proof. Replace only the closed output subtree.
+        base = control(8192 + 8192 * extra_state_refs + progress.encoded_bytes + cursor_bytes
+            + (0 if source is None else source.encoded_bytes),
+            128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs)
+            + 32 * extra_state_refs + cursor_nodes + (64 if source_window else 0),
+            copies=metadata_copies)
+        metadata = CompletionFormatBound(base.encoded_bytes + spool.encoded_bytes,
+            base.decoded_resident_bytes + spool.decoded_resident_bytes,
+            base.peak_bytes + spool.peak_bytes, base.peak_bytes + spool.peak_bytes)
+        if metadata.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Dense output metadata exceeds its original document limit')
+    else:
+        # Each range is two int63 endpoints (<=43 encoded bytes). At most two
+        # range arrays per retained output/segment are live while merging.
+        # Keep the exact original arithmetic for previously admitted owners.
+        coverage = control(4096 + 4096 * output_streams + 128 * output_ranges,
+                           32 + 32 * output_streams + 6 * output_ranges)
+        spool = control(coverage.encoded_bytes + 4096 * output_segments,
+                        32 + 32 * output_streams + 6 * output_ranges + 32 * output_segments)
+        metadata = control(8192 + 8192 * extra_state_refs + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
+            + (0 if source is None else source.encoded_bytes),
+            128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
+            + 32 * (output_segments + extra_state_refs) + cursor_nodes + (64 if source_window else 0),
+            copies=metadata_copies)
     # The current metadata decoder validates its private parse in place.
     # A merge can retain caller values, checked old/new values, the merged
     # shell, and the final mutable/frozen conversion: at most five complete
@@ -90,6 +110,14 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     control_bytes = 4096 + request.peak_bytes
     snapshot = 4096 + 2 * coverage.peak_bytes
     spool_bytes = 4096 + 2 * spool.peak_bytes
+    if dense_output_metadata:
+        # Old and incoming stream shells coexist, but their combined segment
+        # and range counts are admitted before writing. They do not each own
+        # another full segment allowance. Merging makes no JSON text buffer.
+        snapshot = 4096 + 12 * coverage.decoded_resident_bytes
+        merging = dense_operator_output_bound(streams=2 * output_streams,
+            segments=output_segments, ranges=output_ranges)
+        spool_bytes = 4096 + 6 * merging.decoded_resident_bytes
     # The output owner enforces both bytes and rows before retaining a Record.
     # Keep capacity for one largest legal row, with descriptors for the full
     # small-row window. The count is a ceiling, not a promise that all maximum

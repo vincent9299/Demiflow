@@ -36,7 +36,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     frame = row[0]
     from ..worker.checkpoint_budget import _finite_entry_counts
     inputs, outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages,
-        structural=True) if finite_tails else ({}, {})
+        structural=True, streaming_groups=True) if finite_tails else ({}, {})
     ordinary_tail = record_tail_storage_bound(bounds=bounds)
     def tail(node):
         # A live/frozen tail cannot contain more than all original rows of
@@ -54,6 +54,13 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             before = total
             limits = unit_limits[node.occurrence_id]
             rows = limits['output_rows'] * limits['output_segments']
+            from ..kernels.operator_image_budget import streaming_group_state
+            if streaming_group_state(node.kernel) and outputs.get(node.occurrence_id) is not None:
+                # Every original group is nonempty and removes its members.
+                # Separate byte-limited segments cannot multiply that complete
+                # output extent. Keep one full copy per logical route; neither
+                # sampling row sizes nor sharing native bodies is assumed.
+                rows = min(rows, outputs[node.occurrence_id] * limits['output_streams'])
             position_carrier = 16384 + 21 * limits['output_rows']
             if limits['output_segments'] and position_carrier > bounds.max_control_bytes:
                 return None

@@ -216,6 +216,34 @@ def test_actual_output_window_forces_flush_before_admitting_another_record(monke
         live.close()
 
 
+@pytest.mark.parametrize('saving', [False, True])
+def test_partial_live_output_keeps_a_segment_for_the_next_widest_record(saving):
+    from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+    from demiflow.execution.worker.operator_output import OperatorOutputBuffer
+    from test_runtime_v3_d import make_record
+    local = slot('a')
+    live = OperatorOutputBuffer(unit_id=local.unit_id, bounds=local.bounds,
+        max_rows=64, memory_bytes=65536,
+        limits=dict(output_segments=2, output_streams=1),
+        frame_call=lambda function, *args, **kwargs: function(*args, **kwargs))
+    unit = OperatorUnitBinding(slot=local,
+        inputs=SimpleNamespace(unit=local.unit, bounds=local.bounds, safe=True), outputs=live, kernel=None)
+    local.output_saver = SimpleNamespace(outputs=() if saving else ({'segments': ('saved',)},))
+    local.current = SimpleNamespace(state='output_saving') if saving else None
+    route = dict(producer_unit_id=local.unit_id, edge_id='edge', output_port='out',
+                 target_partition='p0', route_epoch=0)
+    try:
+        assert unit.ready_for_input()  # One fresh segment still fits.
+        live.append(make_record(0, {'original': 1}, local.bounds), streams=[route])
+        assert not live.needs_save  # A byte-full next row can still need a new segment.
+        assert not unit.ready_for_input()
+        local.current = None
+        local.output_saver.outputs = ()
+        assert unit.ready_for_input()
+    finally:
+        live.close()
+
+
 def test_dirty_memory_batch_wakes_only_for_first_tail_and_real_flush_eligibility(monkeypatch):
     now = clock(monkeypatch)
     owner, workspace, wake, saved = controller()

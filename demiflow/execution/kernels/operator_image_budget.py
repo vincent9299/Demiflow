@@ -110,6 +110,18 @@ def semantic_image_workspace(spec, *, bounds):
     return 65536 + 64 * bounds.max_state_bytes * instances
 
 
+def streaming_group_state(spec):
+    """Original online groups own copied rows, materials and a relative timer.
+
+    Accepted inputs are represented by this semantic state, not pending
+    callback tokens. The existing adapter emits one scalar Record per group
+    and keeps its full row/byte/group bounds during capture and restoration.
+    """
+    return (spec.kind == 'StreamGroupBatchesOp' and spec.implementation_ref is None
+        and spec.state == 'auto_json' and spec.effect == 'pure'
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental')
+
+
 def measured_operator_image(spec):
     """Existing local images that can use the complete measured codec window.
 
@@ -119,7 +131,7 @@ def measured_operator_image(spec):
     from .operator import _pure_image_spec, pure_fixed_batch_image
     from ..operator_bindings.checkpoint import pending_image_capability
     from ..outputs.write_batches import write_batch_checkpoint_capability
-    if measured_operator_state(spec):
+    if measured_operator_state(spec) or streaming_group_state(spec):
         return True
     facts = spec.configuration.get('execution_contract', {})
     return (spec.state == 'none' and facts.get('state_ownership') in ('none', None)
@@ -164,7 +176,7 @@ def operator_scalar_layout(spec):
     from ..outputs.write_batches import write_batch_checkpoint_capability
     # Streaming union yields each input record separately and drops only its
     # incoming block identity. Scalar inputs therefore remain scalar outputs.
-    if spec.kind == 'union' or finite_spool_state(spec):
+    if spec.kind == 'union' or finite_spool_state(spec) or streaming_group_state(spec):
         return True
     if write_batch_checkpoint_capability(spec) is not None:
         return True
@@ -273,6 +285,17 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
             for value in (occurrence_id, partition_id))
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
+    if streaming_group_state(spec):
+        # No static expansion by row_count * widest_row is needed: the
+        # original bounded group owner already has a complete v3 image.
+        # Admit its actual full codec before packing, just like semantic
+        # actor state. A legacy query without measured capacity stays closed.
+        if format_capacity_bytes is None:
+            return None
+        image, workspace = _image_capacity(bounds.max_state_bytes,
+            semantic_image_workspace(spec, bounds=bounds), bounds=bounds,
+            format_capacity_bytes=format_capacity_bytes)
+        return OperatorImageMemory(image, workspace, 0)
     if measured_operator_state(spec):
         workspace = semantic_image_workspace(spec, bounds=bounds)
         image = bounds.max_state_bytes

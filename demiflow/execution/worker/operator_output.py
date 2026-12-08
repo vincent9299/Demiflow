@@ -182,7 +182,9 @@ class OperatorOutputBuffer:
         """Admit new segment descriptors before any physical writer starts."""
         if self.limits is not None and (sum(len(value['segments']) for value in staged)
                 + len(self.streams) > self.limits['output_segments']):
-            raise DataflowError('BUDGET_EXCEEDED', 'Operator output save exceeds its sealed candidate segment window')
+            raise DataflowError('BUDGET_EXCEEDED', 'Operator output save exceeds its sealed candidate segment window',
+                context={'unit_id': self.unit_id, 'segments': sum(len(value['segments']) for value in staged),
+                         'streams': len(self.streams), 'maximum': self.limits['output_segments']})
 
     def accept(self, frozen):
         """Transfer roots once capture admission succeeds, under the unit lock."""

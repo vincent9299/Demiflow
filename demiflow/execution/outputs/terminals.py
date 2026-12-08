@@ -996,6 +996,13 @@ class TerminalSubscription:
                 if isinstance(record, PublishedArrowRows) else 1 for record in records))
             after_read(self)
             return tuple(records)
+        except BaseException:
+            # The failure traceback can outlive action cleanup. These rows
+            # were never returned to the consumer; retaining their native
+            # views here would make transport close wait on our own frame.
+            records.clear()
+            record = unit = arrow = raw = None
+            raise
         finally:
             if peer_group is not None:
                 # The group ends with this read; members it never opened keep
