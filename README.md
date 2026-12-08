@@ -27,7 +27,7 @@ Agents write the code, the platform keeps it in bounds, people verify the result
 
 More and more pipelines for training and evaluation data are written by AI coding assistants. The first version is not the hard part. What comes after is:
 
-- **Assistants have to maintain pipelines for the long run.** After thirty rounds and several assistants, they still need the real interfaces and the existing implementations. In the 2025 ELT-Bench benchmark, the best agent and model combination building ELT pipelines from scratch produced only [3.9% of the data models correctly](https://arxiv.org/abs/2504.04808).
+- **Assistants have to maintain pipelines for the long run.** After thirty rounds and several assistants, they still need the real interfaces and the operators and prompts that already exist, instead of rewriting everything each round.
 - **Model calls are expensive and nondeterministic.** They are billed per request and limited by quotas; recomputing after an interruption pays again, and a model asked again may no longer agree with the results already saved.
 - **Resources get out of hand easily.** Images and documents grow after decoding, slow consumers pile up memory, and scaling out multiplies external requests.
 
