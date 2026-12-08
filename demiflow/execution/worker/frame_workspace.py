@@ -312,6 +312,15 @@ class FrameWorkspace:
                 credit = min(captured, retained)
                 if credit > peak:
                     raise DataflowError('INVALID_CONTRACT', 'Capture credit overlaps the native codec basis')
+                if peak > self.limit:
+                    # This codec and its own immutable retained input alone
+                    # cannot fit, even after every business owner exits.
+                    # Waiting for a release would retry the same impossible
+                    # allocation until the action deadline. Native overlap
+                    # was removed above only from its explicit original basis.
+                    raise DataflowError('BUDGET_EXCEEDED',
+                        'Checkpoint codec exceeds the original physical workspace',
+                        context={'codec_workspace_bytes': peak, 'resident_limit_bytes': self.limit})
                 proposed = max(self._save_peak, peak - credit)
                 used = (max(self._business, self._business_peak) + captured + proposed
                         + self._queued + self._child_control + native)

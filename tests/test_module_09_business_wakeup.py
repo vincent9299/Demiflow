@@ -16,6 +16,7 @@ def test_no_progress_wait_survives_original_codec_retirement(external_notificati
     executor._cancel_event = threading.Event()
     executor._checkpoint_dirty = threading.Event()
     executor._checkpoint_memory_generation = 0
+    executor._operator_checkpoint_work = None
     executor._event = lambda *args, **kwargs: None
     executor._publish_work_started = lambda event: None
     executor._wake_storage = lambda: None
@@ -27,6 +28,7 @@ def test_no_progress_wait_survives_original_codec_retirement(external_notificati
     runner._work_binding = (SimpleNamespace(), 1)
     runner._drained_reason = runner._storage_pause_id = None
     runner._storage_pause_ready = False
+    runner._business_failed = False
     workspace = FrameWorkspace(32768, executor._wake_frame_workspace)
     steps, waited = [], []
     def step():
@@ -56,6 +58,7 @@ def test_original_saver_release_still_wakes_business_waiter():
     executor._work_condition = threading.Condition()
     executor._checkpoint_dirty = threading.Event()
     executor._checkpoint_memory_generation = 0
+    executor._operator_checkpoint_work = None
     runner = executor._runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     runner._condition = threading.Condition()
     runner._thread = threading.current_thread()
@@ -65,3 +68,26 @@ def test_original_saver_release_still_wakes_business_waiter():
         workspace.claim('save', 4096)
     assert runner._wake_generation == 1 and workspace.query() == 32768
     assert executor._checkpoint_dirty.is_set()
+
+
+def test_impossible_save_fails_without_waiting_but_temporary_business_overlap_retries():
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    workspace = FrameWorkspace(32768, lambda owner: None)
+    workspace.hold_capture('original', 4096)
+    with workspace.save_scope():
+        with pytest.raises(DataflowError) as impossible:
+            workspace.claim('save', 32769, retained=4096)
+        assert impossible.value.code == 'BUDGET_EXCEEDED'
+        assert not impossible.value.retryable
+        assert workspace._save_peak == 0
+        workspace.observe_business(16384)
+        with pytest.raises(DataflowError) as occupied:
+            workspace.claim('save', 24576, retained=4096)
+        assert occupied.value.code == 'CAPACITY_PENDING'
+        assert workspace._save_peak == 0
+        workspace.observe_business(0)
+        workspace.claim('save', 24576, retained=4096)
+        assert workspace.query() == 8192
+    assert workspace.query() == 32768 - 4096
+    workspace.release_capture('original')
+    assert workspace.query() == 32768
