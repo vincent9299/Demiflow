@@ -768,7 +768,21 @@ def _json_shape(value, maximum, *, depth=0, count=None):
     if depth > 32 or count[0] > 65536:
         _frame_budget_error('record metadata exceeds depth/node budget')
     kind = type(value)
-    if isinstance(value, Mapping):
+    # Most metadata nodes are exact scalar identities/counters. They cannot
+    # be mappings, so avoid a structural Mapping check at every leaf.
+    if kind is str:
+        if len(value) > maximum: _frame_budget_error('record metadata exceeds control byte budget')
+        size, resident = _string_size(value), sys.getsizeof(value)
+    elif kind is int:
+        if value.bit_length() > maximum * 4: _frame_budget_error('record integer exceeds byte budget')
+        size, resident = len(str(value)), sys.getsizeof(value)
+    elif kind is float:
+        size, resident = len(json.dumps(value, allow_nan=True)), sys.getsizeof(value)
+    elif kind is bool:
+        size, resident = (4 if value else 5), sys.getsizeof(value)
+    elif value is None:
+        size, resident = 4, 16
+    elif isinstance(value, Mapping):
         size, resident = 2 + max(0, len(value) - 1), 256 + 32 * len(value)
         for key, child in value.items():
             if type(key) is not str:
@@ -783,18 +797,6 @@ def _json_shape(value, maximum, *, depth=0, count=None):
             n, m = _json_shape(child, maximum, depth=depth + 1, count=count)
             size, resident = size + n, resident + m
             if size > maximum: _frame_budget_error('record metadata exceeds control byte budget')
-    elif kind is str:
-        if len(value) > maximum: _frame_budget_error('record metadata exceeds control byte budget')
-        size, resident = _string_size(value), sys.getsizeof(value)
-    elif kind is int:
-        if value.bit_length() > maximum * 4: _frame_budget_error('record integer exceeds byte budget')
-        size, resident = len(str(value)), sys.getsizeof(value)
-    elif kind is float:
-        size, resident = len(json.dumps(value, allow_nan=True)), sys.getsizeof(value)
-    elif kind is bool:
-        size, resident = (4 if value else 5), sys.getsizeof(value)
-    elif value is None:
-        size, resident = 4, 16
     else:
         raise DataflowError('INVALID_CONTRACT', 'record metadata must be data-only JSON')
     if size > maximum: _frame_budget_error('record metadata exceeds control byte budget')
