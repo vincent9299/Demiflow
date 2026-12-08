@@ -93,7 +93,17 @@ class _Reader:
             self.tokens += 1
             if self.tokens > 262144:
                 _budget('record frame structure exceeds codec workspace bound')
-        self.take()
+        # The checked punctuation is already in this admitted chunk. Advance
+        # it without allocating a one-byte slice; keep take's exact bounds and
+        # failure order, including the original token charge before refusal.
+        if self.line is not None and self.position + 1 - self.start > self.line:
+            _budget('record stream frame exceeds line bound')
+        if self.capture is not None and len(self.capture) + 1 > self.capture_limit:
+            _budget('record dependency metadata exceeds workspace')
+        self.offset += 1
+        self.position += 1
+        if self.capture is not None:
+            self.capture.append(actual)
 
     def whitespace(self):
         allowed = b' \t\r' if self.line is not None else b' \t\r\n'
