@@ -182,11 +182,13 @@ def test_multiple_file_cold_recovery_keeps_each_original_cursor(
 @pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json'])
 def test_native_file_cold_resume_reuses_confirmed_paid_rows(
-        tmp_path, monkeypatch, operator_store_capability, kind, default_resources, execution=None):
+        tmp_path, monkeypatch, operator_store_capability, kind, default_resources, execution=None,
+        fixed_width=False):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
-    expected = [dict(id=i, text='原值-' + str(i)) for i in range(9)]
+    expected = [dict(id=i, text=i * 3 if fixed_width else '原值-' + str(i))
+                for i in range(40 if fixed_width else 9)]
     source = file_source(tmp_path, kind, expected)
     audit = str(tmp_path / 'paid.jsonl')
     def paid(row):
@@ -215,11 +217,11 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     from test_operator_checkpoint_state import hold_source_after
     release_source = (hold_source_after(monkeypatch, 2, max_grant_rows=2)
-        if default_resources else lambda: None)
+        if default_resources or fixed_width else lambda: None)
     with pytest.raises(RuntimeError, match='confirmed original file results') as interrupted:
         with RunContext.start(tmp_path / 'run', limits={} if default_resources else limits(), execution=execution) as run:
             reference = run.ref
-            pipeline().take_all(max_rows=12, max_bytes=1048576)
+            pipeline().take_all(max_rows=len(expected) + 3, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(10)
@@ -234,7 +236,7 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
     with RunContext.resume(reference, execution=execution):
-        rows = pipeline().take_all(max_rows=12, max_bytes=1048576)
+        rows = pipeline().take_all(max_rows=len(expected) + 3, max_bytes=1048576)
     assert sorted((row['id'], row['text']) for row in rows) == [(row['id'], row['text']) for row in expected]
     after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
     for index in confirmed:

@@ -1786,6 +1786,32 @@ class FileReader(_BaseReader):
         self._close_stream()
 
 
+def _fixed_lance_batch_rows(query, schema, bounds, ordinary):
+    """Group fixed-width scan rows without assuming an average variable row.
+
+    Only the projected physical schema can tighten the original worst-row
+    estimate. Keep a small parent window, the original native/query row caps,
+    and the actual parent-buffer check before any row is exposed.
+    """
+    import pyarrow as pa
+
+    if any(schema.get_field_index(name) < 0 for name in query.columns):
+        return ordinary  # Let the original scanner report invalid columns.
+    fields = (schema.field(name) for name in query.columns) if query.columns else schema
+    width = 0
+    for field in fields:
+        kind = field.type
+        if not (pa.types.is_integer(kind) or pa.types.is_boolean(kind)
+                or pa.types.is_floating(kind) or pa.types.is_decimal(kind)
+                or pa.types.is_temporal(kind) or pa.types.is_fixed_size_binary(kind)):
+            return ordinary
+        # Round validity and bit-packed values upward for each individual row.
+        width += max(1, (kind.bit_width + 7) // 8) + 1
+    if not width or width > bounds.max_row_bytes:
+        return ordinary
+    return max(ordinary, min(256, min(8192, bounds.max_batch_bytes) // width))
+
+
 class LanceReader(_BaseReader):
     batch_carrier = 'original_scan_batches'
 
@@ -2044,7 +2070,7 @@ class LanceReader(_BaseReader):
     def _iter_rows(self) -> Iterator[tuple[int, int, Any]]:
         from dataclasses import replace
 
-        from demiflow.lance.model import LanceVectorSearchSpec
+        from demiflow.lance.model import LanceScanSpec, LanceVectorSearchSpec
         from demiflow.lance.read import _iter_scan, _iter_vector
         from demiflow.lance.storage import open_lance_dataset
 
@@ -2073,11 +2099,18 @@ class LanceReader(_BaseReader):
             # grant; do not inherit Lance's larger implicit prefetch window.
             exact = replace(exact, batch_readahead=1, fragment_readahead=1)
         batch_rows = max(1, min(256, self._services.bounds.max_batch_bytes // self._services.bounds.max_row_bytes))
+        ordinary_batch_rows = batch_rows
+        if type(exact) is LanceScanSpec and not exact.projection:
+            if dataset is None:
+                dataset = open_lance_dataset(exact.uri, self._version, exact.storage_options)
+            batch_rows = _fixed_lance_batch_rows(exact, dataset.schema, self._services.bounds, batch_rows)
         from demiflow.execution.scheduler.native_limits import limit_value
         batch_rows = limit_value(self._services, 'batch_rows', batch_rows)
         if getattr(exact, 'batch_size', None) is not None:
             exact = replace(exact, batch_size=min(exact.batch_size, batch_rows))
         self._arrow_scan_rows = getattr(exact, 'batch_size', None) or batch_rows
+        widened = self._arrow_scan_rows > ordinary_batch_rows
+        layout_target = min(8192, self._services.bounds.max_batch_bytes) if widened else None
         def rows(batch, fragment_id, start):
             if batch.get_total_buffer_size() > self._services.bounds.max_batch_bytes:
                 raise DataflowError('BUDGET_EXCEEDED', 'Lance decoded backing exceeds max_batch_bytes')
@@ -2088,7 +2121,7 @@ class LanceReader(_BaseReader):
                 batch = batch.select(columns)
             self._schema_ref = self._schemas.put(batch.schema)
             from demiflow.execution.sources.arrow_payload import native_source_rows
-            native = native_source_rows(batch, reader=self)
+            native = native_source_rows(batch, reader=self, layout_target_bytes=layout_target)
             if native is not None:
                 yield from native
                 return
@@ -2116,7 +2149,8 @@ class LanceReader(_BaseReader):
                     raise DataflowError('BUDGET_EXCEEDED', 'Lance row exceeds max_row_bytes')
                 yield fallback_row(batch, index)
         def scan_batches(fragments=None):
-            batches = _iter_scan(exact, batch_size=batch_rows, fragments=fragments, dataset=dataset)
+            batches = _iter_scan(exact, batch_size=batch_rows, fragments=fragments, dataset=dataset,
+                batch_bytes=self._services.bounds.max_batch_bytes if widened else None)
             try:
                 if self.batch_carrier == 'mapped_arrow.v1':
                     # A scanner may admit just one worst-case row per fetch. Group

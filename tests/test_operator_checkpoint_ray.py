@@ -68,6 +68,13 @@ def test_fused_join_restores_original_ports_and_partial_output_on_ray(tmp_path, 
         execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=1, partitions=1))
 
 
+def test_wider_fixed_scan_recovers_original_paid_results_on_ray(tmp_path, monkeypatch, ray_store):
+    from test_operator_checkpoint_file_sources import test_native_file_cold_resume_reuses_confirmed_paid_rows
+    test_native_file_cold_resume_reuses_confirmed_paid_rows(
+        tmp_path, monkeypatch, None, 'lance', True, fixed_width=True,
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1))
+
+
 def test_default_partial_batch_restores_members_on_ray(tmp_path, monkeypatch, ray_store):
     from test_operator_checkpoint_execution import test_partial_business_batch_restores_exact_members_before_final_tail
     test_partial_business_batch_restores_exact_members_before_final_tail(

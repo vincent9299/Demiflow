@@ -149,7 +149,7 @@ def fallback_row(batch, index):
 NATIVE_PENDING = object()
 
 
-def native_source_rows(batch, *, reader, extra_fields=()):
+def native_source_rows(batch, *, reader, extra_fields=(), layout_target_bytes=None):
     """Keep fixed Arrow parents in bounded, unbound native row layouts.
 
     None permits the original fallback for unsupported physical types. An
@@ -243,6 +243,11 @@ def native_source_rows(batch, *, reader, extra_fields=()):
         row_bytes = max(len(layout_bytes(row_template)), _walk_budget(row_template, bounds.max_depth)[1]) + 2
         count = min(512, (min(65536, bounds.max_nodes) - base_nodes) // row_count,
                     (min(1024 * 1024, bounds.max_control_bytes) - base_bytes) // row_bytes)
+        if layout_target_bytes is not None:
+            # A wider decoder batch need not give each row its whole layout.
+            # This is a grouping target; the original hard count still proves
+            # that even a single wide descriptor fits the control/node limits.
+            count = min(count, max(1, (layout_target_bytes - base_bytes) // row_bytes))
         if count < 1:
             raise DataflowError('BUDGET_EXCEEDED', 'Arrow source layout cannot fit one bounded row')
         base_memory = metadata_structure_bound(base)
