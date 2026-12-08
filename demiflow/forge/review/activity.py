@@ -2,9 +2,9 @@
 
 The review is static: it reads the candidate and runs nothing. Its sandbox has no project environment, but its shell
 can still start an interpreter, so the rule needs a record that can be checked. Every command the reviewer's tools run
-(codex ``commandExecution.command``, ACP ``rawInput.command``) is kept with the review, within bounds, and the commands
-that start an interpreter, a test runner, a package or build tool, or a script are named as code runs. The read-only
-``demiflow forge context`` and ``demiflow forge input`` queries the review is told to use are not code runs.
+(the ``rawInput.command`` or ``command`` of a normalized tool event) is kept with the review, within bounds, and the
+commands that start an interpreter, a test runner, a package or build tool, or a script are named as code runs. The
+read-only ``demiflow forge context`` and ``demiflow forge input`` queries the review is told to use are not code runs.
 """
 from __future__ import annotations
 
