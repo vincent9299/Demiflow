@@ -9,7 +9,8 @@ import pytest
 import demiflow
 
 from demiflow import data
-from demiflow.execution import RunContext, RecoveryContractError
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RecoveryContractError
 from demiflow.execution.seal.program_identity import describe
 
 

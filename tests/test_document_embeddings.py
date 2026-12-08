@@ -84,7 +84,7 @@ def test_text_import_preserves_unknown_time_and_raw_bytes(tmp_path):
     with pytest.raises(ValueError): normalize_material(request,max_bytes=1)
     library = DocumentLibrary(index_path=tmp_path/'index.sqlite',object_directory=tmp_path/'objects')
     from _document_write_fixtures import LIMITS, document_rows
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
         result = (document_rows(data.from_items([{'request':request}]), library, output='registration')
                   .materialize().take(1)[0]['registration'])

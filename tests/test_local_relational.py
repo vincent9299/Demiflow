@@ -263,7 +263,7 @@ def test_hot_key_cartesian_product_and_no_aliasing():
 @pytest.mark.parametrize('workers', [1, 2])
 def test_public_sort_preserves_equal_key_order(tmp_path, workers):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     rows = [{'k': i % 7, 'i': i} for i in range(64)]
     with RunContext.start(tmp_path/'run'), _local_execution(workers=workers, partitions=1):
         actual = data.from_items(rows).sort('k').take_all(max_rows=1_000_000, max_bytes=1024**3)
@@ -333,7 +333,7 @@ def test_native_join_results_with_wide_left_inputs(how, expected_rows):
 def test_wide_sort_writes_payload_once_across_merge_passes(
         tmp_path, monkeypatch, width, key_padding, rows, uses_offsets):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.storage.scratch import KernelScratch
     from demiflow.execution.kernels import ordering
 

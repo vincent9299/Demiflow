@@ -1,4 +1,6 @@
-"""Finite local fixtures shared by the three source wiring examples."""
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Finite local fixtures shared by the three source wiring examples."""
 import argparse
 from collections import Counter
 from contextlib import contextmanager

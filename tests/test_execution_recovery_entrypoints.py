@@ -6,7 +6,8 @@ from pathlib import Path
 import pytest
 from demiflow import data
 from demiflow.data.datasink import Datasink
-from demiflow.execution import RunContext, RecoveryContractError, UnresolvedCommit, current_run
+from demiflow.execution.pipeline.run_context import RunContext, current_run
+from demiflow.execution import RecoveryContractError, UnresolvedCommit
 from demiflow.execution.pipeline.run_context import current_action
 import demiflow
 from pathlib import Path

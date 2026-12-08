@@ -184,7 +184,7 @@ def test_fixed_lance_probe_filters_before_finite_port_and_preserves_right_multip
     import lance
     import pyarrow as pa
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.kernels.operator import _SpoolPort
     from demiflow.execution.contracts.relational_region import JOIN_PROBE_SUFFIX
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
@@ -233,7 +233,7 @@ def test_fixed_lance_join_rebuilds_filter_from_closed_right_after_source_cut(tmp
     import pytest
     import pyarrow as pa
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.action_driver.dataflow import DataflowExecution
 
     source = lance.write_dataset(pa.table({'k':range(80)}),str(tmp_path/'left.lance'))
@@ -268,7 +268,7 @@ def test_fixed_join_does_not_skip_unrepresentable_source_payloads(tmp_path):
     import pyarrow as pa
     import pytest
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
 
     uri = str(tmp_path/'left.lance')
     lance.write_dataset(pa.table({'k':[4,5], 'wide':pa.array([b'x'*8192]*2, type=pa.binary(8192))}),uri)
@@ -282,7 +282,7 @@ def test_early_close_fixed_join_can_read_complete_result_on_resume(tmp_path):
     import lance
     import pyarrow as pa
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from test_runtime_v3_terminal_replay_admission import InterruptedAfterAction
 
     count = 127
@@ -312,7 +312,7 @@ def test_fixed_join_take_completes_at_its_declared_limit(tmp_path):
     import lance
     import pyarrow as pa
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
 
     source = lance.write_dataset(pa.table({'seq':range(24),'k':[1]*24}),str(tmp_path/'left.lance'))
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30}, execution=ExecutionConfig(workers=2, partitions=1, worker_mode='thread', memory_bytes=1 << 30)) as run:
@@ -327,7 +327,7 @@ def test_fixed_join_honors_original_source_credit_once(tmp_path, right_key):
     import lance
     import pyarrow as pa
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.sources.source_readers import _encoded_size
 
     row = {'k':1, 'body':b'x'*512}

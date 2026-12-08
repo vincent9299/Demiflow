@@ -12,7 +12,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import DataflowExecution

@@ -138,4 +138,4 @@ def test_lance_scan_validation_precedes_native_options(tmp_path):
         with pytest.raises(ValueError, match='ray mapping'):
             construct(uri, version=1, backend_options=object())
 
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext

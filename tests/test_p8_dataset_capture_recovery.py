@@ -152,7 +152,7 @@ def test_whole_class_capture_published_results_still_readable(published, tmp_pat
     (tmp_path / 'historical_business.py').write_text(BUSINESS)
     write = """from historical_business import CountingMap, Dataset
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 with RunContext.start('run', limits={'checkpoint_rows': 8, 'checkpoint_interval_ms': 60000}):
     data.range(48).map(CountingMap(Dataset)).materialize()
 """

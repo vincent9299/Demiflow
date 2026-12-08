@@ -1,4 +1,6 @@
-"""Bounded local HTTP fixture, incremental producer and two native worker processes.
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Bounded local HTTP fixture, incremental producer and two native worker processes.
 
 python -B examples/raw_fetch_queue.py
 python -B examples/raw_fetch_queue.py --backend postgresql

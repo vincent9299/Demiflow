@@ -8,7 +8,8 @@ import pytest
 
 from demiflow import data
 from demiflow.data.runtime_contract import RuntimeContractError
-from demiflow.execution import RunContext, RecoveryContractError, current_run
+from demiflow.execution.pipeline.run_context import RunContext, current_run
+from demiflow.execution import RecoveryContractError
 from demiflow.planning.dataflow_policy import execution_limits
 from demiflow.execution.contracts.dataflow import BATCH_TARGET_BYTES
 from demiflow.planning.dataflow_policy import run_row_limit

@@ -12,7 +12,8 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, RunRef, UnresolvedCommit
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RunRef, UnresolvedCommit
 from demiflow.execution.journal.run_journal import RunJournal
 
 

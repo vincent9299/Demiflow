@@ -212,16 +212,18 @@ def test_progressive_disclosure_topics_and_flow_titles(tmp_path, reference):
     sdk_text = render_context(sdk_ctx)
     assert '## 当前版本 DemiFlow 原生 API' in sdk_text
     assert 'demiflow.execution' in sdk_ctx['sdk']['symbol_index']
-    assert 'RunContext' in sdk_ctx['sdk']['symbol_index']['demiflow.execution']
-    assert 'local_execution' in sdk_ctx['sdk']['symbol_index']['demiflow.data']
+    assert 'ExecutionConfig' in sdk_ctx['sdk']['symbol_index']['demiflow.execution']
+    assert 'RunContext' not in sdk_ctx['sdk']['symbol_index']['demiflow.execution']
+    assert 'local_execution' not in sdk_ctx['sdk']['symbol_index']['demiflow.data']
+    assert 'demiflow.data:Dataset.run' in {row['id'] for row in sdk_ctx['sdk']['apis']}
     assert 'Dataset.fit' in sdk_ctx['sdk']['symbol_index']['demiflow.data']
     assert 'LocalObjectStore' in sdk_ctx['sdk']['symbol_index']['demiflow.objects']
-    assert 'demiflow.execution' in sdk_text and 'RunContext' in sdk_text
+    assert 'demiflow.execution' in sdk_text and 'ExecutionConfig' in sdk_text
 
-    exec_ctx = build_context(tmp_path, api='demiflow.execution:RunContext', reference=reference)
-    assert exec_ctx['sdk']['apis'][0]['id'] == 'demiflow.execution:RunContext'
-    local_exec_ctx = build_context(tmp_path, api='demiflow.data:local_execution', reference=reference)
-    assert local_exec_ctx['sdk']['apis'][0]['id'] == 'demiflow.data:local_execution'
+    exec_ctx = build_context(tmp_path, api='demiflow.execution:ExecutionConfig', reference=reference)
+    assert exec_ctx['sdk']['apis'][0]['id'] == 'demiflow.execution:ExecutionConfig'
+    run_ctx = build_context(tmp_path, api='demiflow.data:Dataset.run', reference=reference)
+    assert run_ctx['sdk']['apis'][0]['id'] == 'demiflow.data:Dataset.run'
 
     rules_text = render_context(build_context(tmp_path, topic='rules', reference=reference))
     assert '## Forge 开发规范' in rules_text and 'DF-05' in rules_text
@@ -240,20 +242,21 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
     empty_proj.mkdir()
     empty_ctx = build_context(empty_proj, topic='sdk', reference=reference)
     data_syms = empty_ctx['sdk']['symbol_index']['demiflow.data']
-    assert 'Dataset.map_batches' in data_syms
+    assert 'demiflow.data:Dataset.map_batches' in {row['id'] for row in empty_ctx['sdk']['apis']}
     assert 'FitRef.select' in data_syms
     assert 'read_queue' not in data_syms and 'ModelSelection.predict' not in data_syms
     assert not any(s.startswith('MaterializedDataset.') for s in data_syms)
 
     summaries = {row['id']: row for row in empty_ctx['sdk'].get('flow_api_summaries', ())}
+    full_docs = {row['id']: row for row in empty_ctx['sdk']['apis']}
     for expected in (
         'demiflow.data:Dataset.fit',
         'demiflow.data:TrainingRecipe',
         'demiflow.data:Dataset.map_batches',
         'demiflow.data:Dataset.map_embeddings',
     ):
-        assert expected in summaries
-        assert summaries[expected]['summary']
+        assert expected in summaries or expected in full_docs
+        assert (summaries[expected]['summary'] if expected in summaries else full_docs[expected]['documentation'])
     assert not any('MaterializedDataset.' in sid for sid in summaries)
     empty_text = render_context(empty_ctx)
     assert '其余实时发现的原生流程 API 速览' in empty_text
@@ -476,7 +479,8 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
 
 
 def test_collect_project_facts_and_role_based_assemble_context(tmp_path, reference):
-    from demiflow import data
+    import lance
+    import pyarrow as pa
     from demiflow.forge.project import initialize_project
     from demiflow.forge.development.check import register_flow
 
@@ -486,19 +490,18 @@ def test_collect_project_facts_and_role_based_assemble_context(tmp_path, referen
     (proj / 'configs').mkdir()
     (proj / 'data').mkdir()
 
-    data.from_items([{'id': 1, 'label': 'ok'}, {'id': 2, 'label': 'bad'}]).write_lance(
-        str(proj / 'data' / 'items.lance'), mode='create'
-    )
+    lance.write_dataset(pa.Table.from_pylist([{'id': 1, 'label': 'ok'}, {'id': 2, 'label': 'bad'}]),
+        str(proj / 'data' / 'items.lance'), mode='create')
     ext_secret = tmp_path / 'ungranted_ext' / 'secret.lance'
     ext_secret.parent.mkdir(parents=True)
-    data.from_items([{'k': 9}]).write_lance(str(ext_secret), mode='create')
+    lance.write_dataset(pa.Table.from_pylist([{'k': 9}]), str(ext_secret), mode='create')
 
     (proj / 'flows' / 'main.py').write_text(
         '"""样本清洗主流程。"""\n'
         'from demiflow import data\n'
         'def run(*, source, external):\n'
         '    """清洗并统计有效样本。"""\n'
-        '    return data.read_lance(source["uri"], version=source["version"]).count()\n',
+        '    return data.read_lance(source["uri"], version=source["version"]).count().take_all(max_rows=1, max_bytes=65536)\n',
         encoding='utf-8',
     )
     (proj / 'configs' / 'main.json').write_text(

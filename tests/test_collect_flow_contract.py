@@ -121,7 +121,7 @@ def test_checked_native_collect_calls_use_real_actors(root, monkeypatch, family)
     context = NativeExecution(contract=report['native_contract'], nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
         operators=report['operators'], source_root=root,
         limits={**DEFAULT_LIMITS, 'memory_bytes': 1024**3}, record=lambda *a: None, check_stop=lambda: None)
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     # The implicit native context has a separate 256 MiB default. Bind the
     # same explicit finite budget as CheckedExecution, including image residency.
     with RunContext.start(root / 'native-run', limits={'memory_bytes': 1024**3}, execution=ExecutionConfig(workers=1, worker_mode='thread', partitions=1, memory_bytes=1024**3)):
@@ -190,7 +190,8 @@ def test_wiki_syntax_is_bounded_and_contains_no_template_policy():
 
 
 def test_image_fixed_residency_rejects_smaller_native_budget(root, monkeypatch):
-    from demiflow.execution import RunContext, RecoveryContractError
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution import RecoveryContractError
     from demiflow.execution.journal.run_journal import RunJournal
 
     report, _ = inspected(root, 'image', monkeypatch)

@@ -6,7 +6,7 @@ import lance
 import pyarrow as pa
 import pytest
 
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.run_context import current_run
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.lance.control import control_directory

@@ -693,4 +693,4 @@ def test_compressible_images_pack_by_decoded_pixels_not_encoded_bytes(server, tm
     assert sorted(r['id'] for r in out)==[0,1,2,3] and all(r['error'] is None for r in out)
     assert [r['call']['image_pixels'] for r in out]==[4096,4096,16384,4096]
 
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext

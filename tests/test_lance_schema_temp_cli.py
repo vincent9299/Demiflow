@@ -267,7 +267,7 @@ def _write_script(path: Path, body: str) -> str:
 
 
 def test_cli_command_stdin_stdout_fenced_json_and_replay(tmp_path):
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     counter = tmp_path / 'count.txt'
     script = _write_script(
         tmp_path / 'fake_cli.py',

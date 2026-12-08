@@ -327,7 +327,7 @@ def _materialized():
 
 
 def _diagnostics():
-    from demiflow.execution import current_run
+    from demiflow.execution.pipeline.run_context import current_run
     ds = _ds().map(_inc)
     _same([_inc(x) for x in ROWS], ds.take_all(max_rows=1_000_000, max_bytes=1024**3))
     report = current_run().report(detail='summary')
@@ -362,7 +362,7 @@ def _retired_attribute(symbol):
 
 def _write_read(kind,root):
     from demiflow import data
-    from demiflow.execution import current_run
+    from demiflow.execution.pipeline.run_context import current_run
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.lance.model import LanceWriteSpec
     target = root / ('output.'+kind)
@@ -798,7 +798,7 @@ def _register_document_batch(root):
 
 def _management_cases():
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     from test_training_dataset_action import recipe
     return [
@@ -825,7 +825,7 @@ def _management_cases():
 def _run_context_lifecycle(root):
     import pytest
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     class Interrupted(Exception):
         pass
@@ -858,7 +858,7 @@ def _run_context_lifecycle(root):
 
 def _run_context_cancel(root):
     import pytest
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.recovery_contract import RecoveryContractError
     with pytest.raises(RecoveryContractError, match='cancellation'):
         with RunContext.start(root/'run') as run:
@@ -870,7 +870,7 @@ def _run_context_cancel(root):
 
 def _bad_cancel(root):
     from dataclasses import replace
-    from demiflow.execution import current_run, RunContext
+    from demiflow.execution.pipeline.run_context import current_run, RunContext
     return RunContext.cancel(replace(current_run().ref, run_id='wrong-original-run'))
 
 

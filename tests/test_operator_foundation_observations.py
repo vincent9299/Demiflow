@@ -100,7 +100,7 @@ def test_historical_read_does_not_create_observation_table(tmp_path):
 
 def test_worker_metrics_match_real_expansion_and_filter(tmp_path, monkeypatch):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.action_driver.dataflow import DataflowExecution
 
     finished = []

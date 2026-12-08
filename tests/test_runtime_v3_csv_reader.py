@@ -339,7 +339,7 @@ def test_public_csv_runs_in_local_worker_with_datafusion_import_blocked(tmp_path
         from csv_worker_check import assert_isolated
         from demiflow import data
         from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
-        from demiflow.execution import RunContext
+        from demiflow.execution.pipeline.run_context import RunContext
 
         if __name__ == '__main__':
             file = Path.cwd() / 'input.csv'

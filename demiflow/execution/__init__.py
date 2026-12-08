@@ -1,4 +1,4 @@
-"""Execution facade with original exports resolved only on demand."""
+"""Public execution declarations; Dataset.run owns user run selection."""
 from importlib import import_module as _import_module
 
 _EXPORTS = {
@@ -15,7 +15,7 @@ _EXPORTS = {
     **{name: ('demiflow.execution.pipeline.package_loader', name) for name in (
         "BundlePackages", "RUNTIME_PACKAGE_PATH", "load_bundle_packages",
     )},
-    **{name: ('demiflow.execution.pipeline.run_context', name) for name in ("RunContext", "ExecutionConfig", "current_run")},
+    "ExecutionConfig": ('demiflow.execution.pipeline.execution_config', 'ExecutionConfig'),
     **{name: ('demiflow.execution.contracts.recovery_contract', name) for name in (
         "RunRef", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
     )},
@@ -56,7 +56,7 @@ def backend_for(bundle, execution_environment, target):
 
 
 __all__ = [
-    "RunContext", "ExecutionConfig", "RunRef", "current_run", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
+    "ExecutionConfig", "RunRef", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
     "BundlePackages", "RUNTIME_PACKAGE_PATH", "load_bundle_packages",
     "PipelineBackend", "PipelineBundleRef", "PipelineExecutionEnvironment",
     "PipelineRunObservation", "PipelineRunObserver", "PipelineRunReadiness", "PipelineRunRequest", "PipelineRunResult", "PipelineExecutionTarget", "PlatformRuntimeIdentity", "inspect_pipeline_run_readiness", "backend_for",

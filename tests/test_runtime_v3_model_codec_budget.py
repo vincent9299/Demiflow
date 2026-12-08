@@ -6,7 +6,7 @@ import lance
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_budget import _model_profile
 from demiflow.execution.journal.run_journal import RunJournal

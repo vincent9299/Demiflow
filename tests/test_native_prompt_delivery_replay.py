@@ -34,7 +34,8 @@ import demiflow
 from demiflow import data
 from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.lance.model import LanceWriteSpec
-from demiflow.execution import RunContext,RunRef
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RunRef
 from demiflow.execution.checkpoint import commit
 from demiflow.execution.journal.run_telemetry import CallMetrics
 from demiflow.operator_llm.parser import parse_prompt_pack

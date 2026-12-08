@@ -8,7 +8,7 @@ import sys
 import lance
 import pytest
 
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.contracts.dataflow import thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError

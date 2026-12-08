@@ -5,7 +5,7 @@ import json
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.operator_llm.client import create_async_operator_llm_client
 from demiflow.operator_llm.parser import parse_prompt_pack
 from test_codex_exec import PACK, fake_cli

@@ -5,7 +5,8 @@ import pytest
 @pytest.mark.parametrize("checkpoint_rows", [None, 2])
 def test_default_range_limit_executes_with_original_budget(tmp_path, monkeypatch, checkpoint_rows):
     from demiflow import data
-    from demiflow.execution import RunContext, ExecutionConfig
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
     init, windows = WorkerGraphRunner.__init__, []
     def initialized(runner, *args, **kwargs):

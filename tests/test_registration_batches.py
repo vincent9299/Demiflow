@@ -4,7 +4,7 @@ from dataclasses import replace
 import sqlite3
 import pytest
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from _document_write_fixtures import LIMITS as RUN_LIMITS, document_rows
 from demiflow.collect.document_library import DocumentLibrary
 from demiflow.collect.documents import read_document

@@ -9,7 +9,8 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, RunRef
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.lance.model import LanceWriteSpec

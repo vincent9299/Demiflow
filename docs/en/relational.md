@@ -1,6 +1,6 @@
 # Relational operations: join, group, sort
 
-A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `write_lance()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
+A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `run()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
 
 ## Joining: `join`
 
@@ -110,10 +110,10 @@ enriched = orders.lookup_lance(
 
 ## Together with streaming nodes
 
-Joins and grouping need complete inputs. When the upstream has a `map` with concurrency parameters, a `map_async` or a model call, `materialize()` first and then apply the relational operation:
+Joins and grouping need complete inputs. The planner connects their finite input boundaries to upstream concurrent nodes. Materialize explicitly when the same result will be reused:
 
 ```python
-scored = rows.map_async(score, concurrency=8).materialize()
+scored = rows.map(score, concurrency=8).materialize()
 scored.join(labels, on="id")
 ```
 
@@ -122,25 +122,24 @@ scored.join(labels, on="id")
 The platform puts memory, thread and temporary disk limits on every relational query and scales them with the container; when a limit is exceeded the query fails with an error instead of quietly switching algorithms. To tighten the budget:
 
 ```python
-from demiflow.execution import ExecutionConfig, RunContext
+from demiflow.execution import ExecutionConfig
 
-with RunContext.start(execution=ExecutionConfig(
-        memory_bytes=128 * 1024**2, native_resources={"threads": 2})):
-    result = users.join(orders, on="uid").take_all(max_rows=1000, max_bytes=8 * 1024**2)
+result = users.join(orders, on="uid").run(execution=ExecutionConfig(
+    memory_bytes=128 * 1024**2, native_resources={"threads": 2}))
 ```
 
-Settable items: `memory_bytes`, `max_rss_bytes`, `max_scratch_bytes`, `max_row_bytes`, `threads`, `partitions`, `batch_rows`, `timeout_s`, `admission_timeout_s`. They can only be lowered, never raised above the platform defaults.
+`ExecutionConfig` declares workers, partitions, batch size, memory and native resource settings. Row, scratch, time and admission ceilings belong to the deployment or managed run. Neither declaration expands an existing grant.
 
 Limits to be aware of:
 
 - These limits are safeguards, not a hard guarantee on the memory of the whole process; data with very large single rows can still exceed the budget and fail.
-- A query that fails, times out or is cancelled does not rerun your functions and does not get more memory automatically.
+- Resource limits never expand automatically. Standalone `Dataset.run()` may continue once after verified worker loss and cleanup; cancellation and business errors do not trigger that retry.
 
 ### When memory cannot hold maximum-size rows
 
-The platform first sizes `join` and `reduce_by_key` as if every row were as large as the row limit `max_row_bytes`: about one batch plus 6 rows for a join, and about 12 rows plus two copies of the state limit `max_state_bytes` for a reduce. When `RunContext.start(execution=ExecutionConfig(memory_bytes=...))` is too small for that:
+The platform first sizes `join` and `reduce_by_key` as if every row were as large as the row limit `max_row_bytes`: about one batch plus 6 rows for a join, and about 12 rows plus two copies of the state limit `max_state_bytes` for a reduce. When `Dataset.run(execution=ExecutionConfig(memory_bytes=...))` is too small for that:
 
 - If the row and batch limits (and, for a reduce, the state limit) are defaults, the join and reduce run by actual size: they first get one batch plus one row, the remaining memory is given back to them as far as it goes, and each row and group state is counted by its actual bytes. Ordinary rows run as usual; a row or group state that does not fit the memory the step received fails during the run with `BUDGET_EXCEEDED`, naming the memory it received and what maximum-size rows would need.
 - Such a plan logs a warning when it starts, naming the step, the memory it received and roughly the largest row it is sure to hold. The explicit run configuration and sealed plan retain the resource limits; `run.report()` reads existing evidence and never creates additional capacity.
-- If these limits are set explicitly in the run limits (`RunContext.start(limits=...)`), the platform still checks maximum-size rows and refuses the plan before it starts, without calling any of your functions. To know before spending anything that a run will finish, set `max_row_bytes` and `max_batch_bytes` (plus `max_state_bytes` for a reduce) explicitly.
+- If these limits are set explicitly in the run limits (declared by the deployment or managed run), the platform still checks maximum-size rows and refuses the plan before it starts, without calling any of your functions. To know before spending anything that a run will finish, set `max_row_bytes` and `max_batch_bytes` (plus `max_state_bytes` for a reduce) explicitly.
 - Plans that fit maximum-size rows are not affected.

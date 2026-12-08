@@ -94,7 +94,8 @@ def test_original_private_receipt_contradictions_and_bounds_are_not_admitted(ori
 @pytest.fixture(scope='module', params=['batch', 'whole'])
 def native_batch(tmp_path_factory, request):
     from demiflow import data
-    from demiflow.execution import ExecutionConfig, RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution import ExecutionConfig
     from demiflow.lance import LanceWriteSpec
     import pyarrow as pa
     from demiflow.planning.dataflow_policy import resolve_runtime_policy

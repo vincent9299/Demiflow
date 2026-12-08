@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 from demiflow import data
 from demiflow.execution.journal.run_journal import RunJournal
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])

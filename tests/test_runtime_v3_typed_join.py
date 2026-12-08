@@ -5,7 +5,7 @@ import pyarrow as pa
 import pyarrow.csv as pacsv
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX
 from demiflow.operators import typed_join
 from demiflow.execution.seal.sealed_plans import load_execution_plan

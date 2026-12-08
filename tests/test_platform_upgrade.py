@@ -121,7 +121,7 @@ def test_materialized_release_invalidates_aliases_and_keeps_other_cache(tmp_path
 
 def test_public_sort_consumes_nonrepeatable_input_only_once(tmp_path):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     seen = tmp_path/'visits'
 
     def rows():

@@ -40,7 +40,7 @@ ESSENTIAL = ('demiflow.data:read_lance', 'demiflow.data:from_items', 'demiflow.d
     )
 ))
 
-_CORE_MEMBER_OWNERS = frozenset({'Dataset', 'RunContext', 'LocalObjectStore', 'ObjectRef'})
+_CORE_MEMBER_OWNERS = frozenset({'Dataset', 'LocalObjectStore', 'ObjectRef'})
 _PROJECT_SCAN_DIRS = ('flows', 'operators')
 _PROJECT_SCAN_MAX_FILES = 64
 _PROJECT_SCAN_MAX_BYTES = 512 * 1024

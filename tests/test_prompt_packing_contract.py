@@ -8,7 +8,7 @@ from demiflow import data
 from demiflow.data.runtime_contract import RuntimeContractError
 from demiflow.execution.pipeline.managed_native import NativeExecution, capture_managed_pipeline
 from demiflow.execution.journal.dataflow_history import native_submission_view
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.forge.pipeline_policy import DEFAULT_LIMITS
 from demiflow.operator_llm.packing import PackPromptInputs

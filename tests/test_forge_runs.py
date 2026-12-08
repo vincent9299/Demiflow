@@ -227,7 +227,8 @@ def test_create_reconciliation_uses_marker_and_preserves_fixed_version(root, mon
     # This fault fixture has no live child; persist the stopped unit identity.
     (runs.directory(root,value['run_id'])/'unit-1.lock').touch()
     run.transition({'prepared'}, 'running')
-    from demiflow.execution import RunContext, SourcePosition
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution import SourcePosition
     from demiflow.execution.checkpoint.commit import CommitCoordinator
     from demiflow.execution.outputs.lance_sink import LanceSink
     from demiflow.execution.seal.program_identity import plan_identity

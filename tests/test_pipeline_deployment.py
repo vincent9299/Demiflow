@@ -171,7 +171,7 @@ def make_bundle(tmp_path, evidence, *, expected_provider='local', affinity=None)
     root = tmp_path/'bundle'; (root/'pipeline').mkdir(parents=True)
     (root/'pipeline/__init__.py').write_text('')
     body = '''from demiflow.pipeline import PipelineProgram
-from demiflow.execution import current_run
+from demiflow.execution.pipeline.run_context import current_run
 from demiflow.lance import LanceWriteSpec
 from demiflow.execution.seal.sealed_plans import load_execution_plan
 from pathlib import Path

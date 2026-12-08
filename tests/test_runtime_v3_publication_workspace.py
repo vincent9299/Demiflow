@@ -8,7 +8,7 @@ import pytest
 from _publication_window_fixtures import EXECUTION_BYTES
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 

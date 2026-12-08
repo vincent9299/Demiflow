@@ -14,7 +14,7 @@ from demiflow.forge.project_bindings import resolve_flow_resources
 
 def test_releasing_one_result_keeps_the_other_readable(tmp_path):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
 
     with RunContext.start(tmp_path / 'run'):
         first = data.from_items([{'value': 1}]).materialize()

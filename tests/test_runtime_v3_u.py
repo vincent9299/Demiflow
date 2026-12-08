@@ -593,7 +593,7 @@ def test_u030(lance_uri):
 # ---------------------------------------------------------------------------
 def test_u031(tmp_path):
     _bind()
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.dataflow import RunResult
     with pytest.raises(AttributeError):
         _ds().run_stream
@@ -808,7 +808,7 @@ def test_u045():
 # ---------------------------------------------------------------------------
 def test_u046(tmp_path):
     _bind()
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     with RunContext.start(tmp_path / 'run') as run:
         pass
     value = run.report(detail='summary')
@@ -822,7 +822,7 @@ def test_u046(tmp_path):
 # ---------------------------------------------------------------------------
 def test_u047(tmp_path, monkeypatch):
     _bind()
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     with RunContext.start(tmp_path / 'run') as run:
         pass
     before = (run.directory / 'run.sqlite').read_bytes()
@@ -874,7 +874,7 @@ def test_u049():
 def test_u050(tmp_path, monkeypatch):
     _bind()
     from demiflow.lance.model import LanceWriteSpec
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.contracts.recovery_contract import UnresolvedCommit
     from demiflow.execution.outputs.lance_sink import LanceSink
     # Leave the recording facade for an actual original ACK/native receipt.

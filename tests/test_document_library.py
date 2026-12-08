@@ -13,7 +13,7 @@ from demiflow.collect.contracts import DOCUMENT_RESULT
 from demiflow.collect.document_library import DocumentLibrary
 from demiflow.collect.documents import DocumentError,read_document,store_document
 from _document_write_fixtures import LIMITS, document_rows
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 URL='https://source.example/page'
 
 @pytest.fixture(autouse=True)

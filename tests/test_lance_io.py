@@ -53,7 +53,7 @@ def test_write_lance_append_schema_mismatch_is_indeterminate(tmp_path):
     # Keep the historical selector. A deterministic schema mismatch must now
     # fail in native prepare; it is not evidence of uncertain publication.
     import lance
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.journal.run_journal import RunJournal
     uri = str(tmp_path / "t.lance")
     consume_lance(ds([{"k": "a"}]), LanceWriteSpec(uri))

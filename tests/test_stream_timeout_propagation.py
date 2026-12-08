@@ -15,7 +15,7 @@ import pytest
 
 from demiflow import data
 from _worker_event_fixtures import emit, events
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 
 

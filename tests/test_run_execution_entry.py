@@ -4,7 +4,8 @@ import os
 import pytest
 
 from demiflow import data
-from demiflow.execution import ExecutionConfig, RunContext
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.seal.sealed_plans import load_execution_plan
 
 

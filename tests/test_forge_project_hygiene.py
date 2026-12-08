@@ -356,7 +356,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
     # Public SDK imports + stdlib + own-project imports must pass cleanly
     (root / 'operators' / 'clean_sdk.py').write_text(
         'from demiflow import data\n'
-        'from demiflow.execution import current_run\n'
+        'from demiflow.execution import ExecutionConfig\n'
         'from demiflow.objects import ObjectRef\n'
         '__demiflow_operators__ = ["ok"]\n'
         'def ok(row):\n'
@@ -365,7 +365,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         '        输入: {"id": 1}\n'
         '        输出: {"id": 1}\n'
         '    """\n'
-        '    return (data, current_run, ObjectRef, row)\n'
+        '    return (data, ExecutionConfig, ObjectRef, row)\n'
     )
     (root / 'tests' / 'test_own_pkg.py').write_text(
         'from pipelines.my_proj.operators import ops\n'

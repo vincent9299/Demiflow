@@ -6,7 +6,7 @@ import os
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, current_run
+from demiflow.execution.pipeline.run_context import RunContext, current_run
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.journal.run_journal import RunJournal
 

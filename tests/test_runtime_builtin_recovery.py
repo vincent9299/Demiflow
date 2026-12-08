@@ -18,7 +18,8 @@ import pytest
 
 from demiflow import data
 from demiflow.collect import FetchPolicy, LocalSource
-from demiflow.execution import RunContext, RecoveryContractError
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RecoveryContractError
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 from test_collect_flow_contract import document, picture
@@ -318,7 +319,7 @@ def test_fixed_batches_keep_original_groups_across_native_checkpoints_on_resume(
 
 
 async def cancel_batch(rows):
-    from demiflow.execution import current_run
+    from demiflow.execution.pipeline.run_context import current_run
 
     RunContext.cancel(current_run().ref)
     return rows

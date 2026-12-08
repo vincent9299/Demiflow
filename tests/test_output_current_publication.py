@@ -124,7 +124,7 @@ def test_internal_committed_or_unknown_publication_keeps_its_closure(tmp_path, s
 @pytest.mark.parametrize('state', ['published-before-marker', 'unknown-effect'])
 def test_native_failure_keeps_original_finite_input_after_effect_or_unknown(tmp_path, monkeypatch, state):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.local_kernel import local_execution
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.outputs.write_operator import GraphWriteService

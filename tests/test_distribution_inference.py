@@ -157,7 +157,7 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
 
 
 def test_stored_join_write_plan_keeps_logical_credit_and_physical_workspace_separate(tmp_path):
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.services import make_driver_services
     from demiflow.execution.contracts.dataflow import REF_CARRIER

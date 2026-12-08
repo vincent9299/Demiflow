@@ -6,7 +6,8 @@ import sys
 
 import lance
 
-from demiflow.execution import RunContext, RunRef
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.outputs.lance_sink import LanceSink
 import demiflow.execution.checkpoint.commit as protocol

@@ -4,7 +4,7 @@ import lance
 import pyarrow as pa
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 
 
 def _write_source(tmp_path, rows=8):

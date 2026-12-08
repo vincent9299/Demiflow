@@ -1,4 +1,6 @@
-"""Run: python -B examples/fetch_keywords.py [--workdir NEW_DIR]."""
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Run: python -B examples/fetch_keywords.py [--workdir NEW_DIR]."""
 from demiflow import data
 from demiflow.collect import SearchConfig
 from demiflow.collect.session import WebSession

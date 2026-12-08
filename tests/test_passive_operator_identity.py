@@ -245,7 +245,7 @@ def test_seal_operation_functions_have_only_the_approved_common_entry():
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_real_finite_operator_keeps_identity_and_state_on_both_carriers(tmp_path, mode):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
     root = tmp_path / mode
     execution = ExecutionConfig(workers=3, partitions=1, worker_mode=mode, memory_bytes=512*1024**2)

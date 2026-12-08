@@ -129,9 +129,9 @@ failed = [row for row in rows if row.get("error")]
 
 When another stage fails, the engine closes admission for new model requests. Calls already sent may finish within their request deadline and the run’s cleanup grace period. Their responses are recorded in the original journal for replay. The action reports the original failure.
 
-Inside a `RunContext`, progress is committed in batches at the downstream `materialize()`: on resume, confirmed inputs are skipped and their committed results returned; a batch that was not confirmed may call the model again. See "Resume where you stopped" in the README.
+Execute with `Dataset.run(directory=...)` and explicitly continue the same Dataset declaration with `run(resume=original_directory)`. Recovery reuses confirmed original results. Whether an unconfirmed call can be retried depends on its original recovery contract; an unknown outcome is not proof that a call never happened. See "Resume where you stopped" in the README.
 
-A plain `run_stream()` outside a `RunContext` has no durable progress, and running it again repeats the calls. Several actions on the same Dataset that was not materialized also repeat calls; `materialize()` first when results are to be reused.
+Omitting `resume` creates a new run; identical code does not select an older run. Multiple consumption actions on an unmaterialized Dataset may repeat model calls; use `materialize()` when reusing results. `take`, `take_all`, `materialize`, `iter_rows`, and `iter_batches` remain direct consumption actions without a user-managed run context.
 
 To reuse replies across runs, give the node a private cache:
 

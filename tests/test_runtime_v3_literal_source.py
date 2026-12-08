@@ -232,7 +232,7 @@ class InterruptedLiteral(Exception):
 
 def test_real_dataset_literal_original_ack_gc_and_resume(tmp_path,monkeypatch,*,execution=None,memory_bytes=64*1024**2):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts.dataflow import ArtifactRef

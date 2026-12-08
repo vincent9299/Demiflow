@@ -129,9 +129,9 @@ failed = [row for row in rows if row.get("error")]
 
 上游某一行失败时，引擎停止准入新的模型请求。已经发出的请求可以在原请求期限和运行清理期限内收完并记入原账本，供恢复时复用。该次操作仍会报告最初的失败。
 
-在 `RunContext` 里运行时，进度按批提交在下游的 `materialize()` 处：恢复时跳过已确认的输入，直接返回已提交的结果；尚未确认的一批可能重新调用模型。用法见 README 的“从中断处继续”。
+用 `Dataset.run(directory=...)` 执行，并用同一个 Dataset 声明和 `run(resume=原目录)` 显式继续。恢复复用已确认的原始结果；尚未确认的调用是否可以重试，取决于原调用的恢复契约，不能把结果未知视为没有发生。用法见 README 的“Resume where you stopped”。
 
-不在 `RunContext` 里直接 `run_stream()` 时没有持久进度，重复执行会重复调用。同一个未物化的 Dataset 上执行多个动作也会重复调用，需要复用结果时先 `materialize()`。
+不传 `resume` 会新建运行，不会因代码相同而自动续跑。同一个未物化的 Dataset 上执行多个消费动作可能重复调用，需要复用结果时先 `materialize()`。`take`、`take_all`、`materialize`、`iter_rows`、`iter_batches` 均可直接消费，不需要用户创建运行上下文。
 
 需要跨运行复用返回结果时，可以给节点一个私有缓存：
 

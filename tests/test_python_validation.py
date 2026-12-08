@@ -4,7 +4,8 @@ from pathlib import Path
 import pytest
 
 from demiflow import data
-from demiflow.execution import ExecutionConfig, RunContext
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import ExecutionConfig
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
 

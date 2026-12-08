@@ -3,7 +3,7 @@ from demiflow.execution.pipeline.local_kernel import local_execution as _local_e
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 
 
 def test_default_and_explicit_worker_ceilings_still_reject(tmp_path):

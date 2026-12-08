@@ -83,7 +83,7 @@ def test_oversized_local_receipt_is_never_truncated_into_a_different_receipt():
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_run_public_boundary_restores_the_original_domain_failure(tmp_path, mode):
     from demiflow import data
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.local_kernel import local_execution
     with pytest.raises(InvalidLanceRequest, match='original validation'):
         with RunContext.start(tmp_path/'run'), local_execution(worker_mode=mode):

@@ -14,7 +14,8 @@ import pytest
 from demiflow import data
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, LanceSource
-from demiflow.execution import ExecutionConfig, RunContext
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs, compile_inputs
 from demiflow.execution.contracts.dataflow import ActionExecutionInputs, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError

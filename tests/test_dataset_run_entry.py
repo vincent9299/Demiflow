@@ -13,6 +13,23 @@ from demiflow.execution.pipeline.run_context import RunContext, current_run
 from test_operator_checkpoint_execution import operator_store_capability
 
 
+def test_user_sdk_exposes_dataset_run_without_internal_context_lifecycle():
+    import demiflow.execution as execution
+    from demiflow.forge.runtime.context.sdk import build_reference, select_apis
+    from demiflow.forge.schema import ForgeError
+    for name in ('RunContext', 'current_run'):
+        assert name not in execution.__all__ and name not in dir(execution)
+        with pytest.raises(AttributeError):
+            getattr(execution, name)
+    reference = build_reference()
+    for name in ('run', 'take', 'take_all', 'materialize', 'iter_rows', 'iter_batches'):
+        selected, = select_apis(reference, api='demiflow.data:Dataset.' + name)
+        assert selected['documentation'].strip()
+    for name in ('RunContext', 'current_run'):
+        with pytest.raises(ForgeError):
+            select_apis(reference, api='demiflow.execution:' + name)
+
+
 @pytest.fixture
 def independent(monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow

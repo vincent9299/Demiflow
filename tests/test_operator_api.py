@@ -378,7 +378,7 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
         else {'api_calls': [], 'response': {'result': 'done'}})
     ds = data.from_items([{'q': 'one'}]).map_agent('enrich', config=cfg,
         inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call')
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     class InterruptedAfterOutput(Exception):
         pass
     with pytest.raises(InterruptedAfterOutput):

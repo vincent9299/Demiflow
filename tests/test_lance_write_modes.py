@@ -63,7 +63,7 @@ def test_overwrite_failure_preserves_current_version(tmp_path, expected):
         yield {'value': 2}
         raise RuntimeError('injected input failure')
 
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     # Source failure precedes native prepare in the unified engine; preserve
     # the original business exception, not a fabricated publication receipt.
     from demiflow.execution.journal.run_journal import RunJournal
@@ -174,7 +174,7 @@ def native_ray_executor():
 @pytest.mark.parametrize('mode', ['overwrite', 'merge'])
 def test_ray_direct_sink_submits_one_overwrite(tmp_path, native_ray_executor, empty, expected, mode):
     """Real Ray Core consumes the whole Dataset into one original native commit."""
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     uri = str(tmp_path / 'ray_sink.lance')
     lance.write_dataset(pa.table({'value': [-1]}), uri)
     version = lance.dataset(uri).version

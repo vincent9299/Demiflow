@@ -478,7 +478,7 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
     picture = 'data:image/png;base64,aGVsbG8='
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ pictures | numbered_image }}')
     ctx = DataAPI()
-    from demiflow.execution import RunContext
+    from demiflow.execution.pipeline.run_context import RunContext
     attempts = []
     def run():
         with RunContext.start(tmp_path / ('offline-run-' + str(len(attempts)))) as context:
