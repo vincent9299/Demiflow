@@ -570,14 +570,19 @@ def _index_bound(db, maximum):
         raise DataflowError('BUDGET_EXCEEDED', 'External dependency relations exceed the original artifact bound')
 
 
+def _drop_unheld_owner(db, member):
+    db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? '
+        'AND direct=0 AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
+        'WHERE digest=? AND store_id=? AND key=? AND owner=?) '
+        'AND NOT EXISTS (SELECT 1 FROM runtime_artifact_scope_members '
+        "WHERE digest=? AND store_id=? AND key=? AND owner=? AND status='live')",
+        (*member, *member, *member))
+
+
 def _drop_member(db, operation_id, member):
-    from .chunk_scopes import has_owner
     db.execute('DELETE FROM runtime_artifact_closure_members WHERE operation_id=? '
         'AND digest=? AND store_id=? AND key=? AND owner=?', (operation_id, *member))
-    if not has_owner(db, member):
-        db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? '
-            'AND direct=0 AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
-            'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
+    _drop_unheld_owner(db, member)
 
 
 def retire_owner(db, operation_id, release_operation_id, *, retirement=None):
@@ -616,11 +621,7 @@ def retirement_page(journal, db, operation_id):
             db.execute('UPDATE runtime_artifact_closure_members SET owner=? '
                 'WHERE operation_id=? AND digest=? AND store_id=? AND key=?',
                 (hold, operation_id, digest, store_id, key))
-            from .chunk_scopes import has_owner
-            if not has_owner(db, member):
-                db.execute('DELETE FROM artifact_owner WHERE digest=? AND store_id=? AND key=? AND owner=? '
-                    'AND direct=0 AND NOT EXISTS (SELECT 1 FROM runtime_artifact_closure_members '
-                    'WHERE digest=? AND store_id=? AND key=? AND owner=?)', (*member, *member))
+            _drop_unheld_owner(db, member)
         return
     db.execute("UPDATE runtime_artifact_closures SET closure_state='retiring' WHERE operation_id=?", (operation_id,))
     page = db.execute('SELECT digest,store_id,key,owner FROM runtime_artifact_closure_members '
