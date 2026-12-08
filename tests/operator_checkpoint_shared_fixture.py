@@ -31,6 +31,26 @@ class Counter:
         self.record('close', count=self.count)
 
 
+class HistoryCounter(Counter):
+    def __init__(self, log):
+        super().__init__(log)
+        self.visits = []
+
+    async def __call__(self, row, amount=1):
+        self.visits.append(row['id'])
+        return await super().__call__(row, amount)
+
+    def snapshot_state(self):
+        return {**super().snapshot_state(), 'visits': tuple(self.visits)}
+
+    def restore_state(self, value):
+        super().restore_state(value)
+        self.visits = list(value['visits'])
+
+    async def aclose(self):
+        self.record('close', count=self.count, visits=self.visits)
+
+
 async def identity(row):
     await asyncio.sleep(0)
     return row

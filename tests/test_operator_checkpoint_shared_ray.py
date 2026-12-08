@@ -8,8 +8,10 @@ from test_operator_checkpoint_shared import (
 )
 
 
-@pytest.mark.parametrize('fault', ['saved', 'confirmed'])
-def test_shared_atomic_state_on_original_ray_workers(tmp_path, monkeypatch, ray_store, fault):
+@pytest.mark.parametrize(('fault', 'default_resources'), [
+    ('saved', False), ('confirmed', False), ('saved', True), ('confirmed', True),
+])
+def test_shared_atomic_state_on_original_ray_workers(tmp_path, monkeypatch, ray_store, fault, default_resources):
     run_shared_recovery(tmp_path, monkeypatch, ray_store, mode='process', fault=fault,
         execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=1, partitions=1),
-        control_bytes=24 << 20)
+        control_bytes=24 << 20, default_resources=default_resources)

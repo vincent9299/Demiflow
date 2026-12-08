@@ -12,7 +12,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from test_operator_checkpoint_worker import controller, slot, receive
-from operator_checkpoint_shared_fixture import Counter, identity
+from operator_checkpoint_shared_fixture import Counter, HistoryCounter, identity
 
 
 def test_shared_commit_rolls_back_every_member_when_a_later_external_input_waits(tmp_path, monkeypatch):
@@ -212,10 +212,15 @@ def test_shared_owner_early_stop_keeps_original_demand_and_lifecycle(
     assert 6 <= events[-1]['count'] < 48
 
 
-@pytest.mark.parametrize('mode', ['thread', 'process'])
-@pytest.mark.parametrize('fault', ['saved', 'confirmed'])
+@pytest.mark.parametrize(('mode', 'fault', 'default_resources'), [
+    ('thread', 'saved', False), ('process', 'saved', False),
+    ('thread', 'confirmed', False), ('process', 'confirmed', False),
+    ('thread', 'saved', True), ('process', 'saved', True),
+    ('thread', 'confirmed', True), ('process', 'confirmed', True),
+])
 def test_shared_original_and_intermediate_node_restore_one_atomic_version(
-        tmp_path, monkeypatch, operator_store_capability, mode, fault, execution=None, control_bytes=16 << 20):
+        tmp_path, monkeypatch, operator_store_capability, mode, fault, default_resources, execution=None,
+        control_bytes=16 << 20):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
@@ -252,14 +257,17 @@ def test_shared_original_and_intermediate_node_restore_one_atomic_version(
         return result
     method = 'saved' if fault == 'saved' else 'confirm'
     monkeypatch.setattr(OperatorCheckpointJournal, method, interrupt)
+    # Default placement can stage the source before admitting this shared
+    # group. Its ordinary bounded output window forces nonfinal Actor saves;
+    # holding source grants here would prevent the group from starting.
     log = tmp_path / 'actor.jsonl'
     def pipeline():
-        actor = Counter(log)
+        actor = (HistoryCounter if default_resources else Counter)(log)
         return data.range(24).map(actor, concurrency=2, node_concurrency=2).map(
             identity, concurrency=2, node_concurrency=2).map(actor, concurrency=2, node_concurrency=2)
     config = execution or ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     with pytest.raises(DataflowError, match='CANCELLED'):
-        with RunContext.start(tmp_path / 'run', execution=config, limits={
+        with RunContext.start(tmp_path / 'run', execution=config, limits={} if default_resources else {
                 'memory_bytes': 1 << 30, 'max_scratch_bytes': 512 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': control_bytes,
                 'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
@@ -271,6 +279,19 @@ def test_shared_original_and_intermediate_node_restore_one_atomic_version(
         finalizer.join(timeout=10)
         assert not finalizer.is_alive()
     assert observed and stopped
+    if default_resources:
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert run.limits['memory_bytes'] == 256 << 20
+        group, = physical.operator_checkpoint['groups']
+        units = physical.operator_checkpoint['units']
+        # Only the two original fused handoffs can lower input credit. The
+        # external input retains its original independently decoded window.
+        assert sum(units[occ]['limits']['input_resident_bytes'] > 0 for occ in group) == 2
+        for occ in group:
+            limits = units[occ]['limits']
+            assert limits['format_capacity_bytes'] < limits['image_workspace_bytes']
+            assert limits['image_workspace_bytes'] <= min(limits['save_bytes'], limits['restore_workspace_bytes'])
     monkeypatch.setattr(OperatorCheckpointJournal, method, original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=config) as resumed:
@@ -280,4 +301,8 @@ def test_shared_original_and_intermediate_node_restore_one_atomic_version(
             assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
     events = [json.loads(line) for line in log.read_text().splitlines()]
     assert sum(event['event'] == 'restore' for event in events) == 1
-    assert events[-1] == {'event': 'close', 'count': 48}
+    if default_resources:
+        assert events[-1]['event'] == 'close' and events[-1]['count'] == 48
+        assert sorted(events[-1]['visits']) == sorted(list(range(24)) * 2)
+    else:
+        assert events[-1] == {'event': 'close', 'count': 48}

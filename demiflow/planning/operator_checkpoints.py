@@ -40,28 +40,38 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     while capacity >= 4096:
         capacities.append(capacity)
         capacity //= 2
-    # Rows and bytes describe retained buffers, never a save trigger.
-    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (64, 32, 16, 8, 4, 2, 1)):
-        if rows > bounds.max_pending_events:
-            continue
+    def fit(capacity, rows):
+        nonlocal failure
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows,
             expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True,
             format_capacity_bytes=capacity, state_capacity_proof=capacity is not None,
-            image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None)
+            image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
+            input_capacity_proof=capacity is not None)
         if limits is None:
-            continue
+            return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
             unit_counts={occ: len(stage.partitions) for stage in stages for occ in stage.occurrences})
         if operation is None:
-            continue
+            return None
         proposed = []
+        from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+        floor_kernels = {node.occurrence_id: node.kernel for node in floor_graph.nodes}
         for stage in stages:
+            saving, windows = 0, dict(stage.kernel_memory_bytes or {})
+            for occurrence in stage.occurrences:
+                kernel = floor_kernels[occurrence]
+                bounded = operator_input_capacity(kernel, limits[occurrence])
+                reduction = kernel.configuration.get('codec_min_bytes', 0) - bounded.configuration.get('codec_min_bytes', 0)
+                if reduction:
+                    windows[occurrence] = windows.get(occurrence, kernel.profile.requests['memory_bytes']) - reduction
+                    saving += reduction
             additional = sum(operator_checkpoint_stage_memory([limits[occ] for occ in stage.occurrences],
                 groups=_stage_group_indices(stage, groups)).values())
-            memory = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) + additional
+            memory = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) - saving + additional
             proposed.append(replace(stage, resident_bytes=memory,
-                work_buffer_bytes=stage.work_buffer_bytes + additional,
+                work_buffer_bytes=stage.work_buffer_bytes - saving + additional,
+                kernel_memory_bytes=windows or stage.kernel_memory_bytes,
                 profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))
         proposed = tuple(proposed)
         try:
@@ -87,7 +97,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
                 finite_tails=_uses_demand_proof(graph, limits))
             if storage is None:
-                continue
+                return None
             selected_exchanges = exchanges
             if any(edge.mode == 'finite_sealed' for edge in exchanges):
                 from demiflow.execution.compiler_support.capabilities import (checkpoint_business_minimum,
@@ -111,8 +121,31 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             failure = error
-            continue
+            return None
         return proposed, selected_exchanges, residency, limits, operation, storage
+    # Rows and bytes describe retained buffers, never a save trigger.
+    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (64, 32, 16, 8, 4, 2, 1)):
+        if rows > bounds.max_pending_events:
+            continue
+        selected = fit(capacity, rows)
+        if selected is None:
+            continue
+        if capacity is not None:
+            # Halving finds a feasible bracket cheaply, but can strand almost
+            # half the available codec window. Refine only this successful
+            # row count, to the original 4 KiB search granularity. Each trial
+            # repeats the full residency/storage proof; no runtime allocation
+            # or row/state ceiling changes. The finite capacity bounds the
+            # number of extra queries logarithmically.
+            low, high = capacity, min(2 * capacity, capacities[1])
+            while high - low > 4096:
+                middle = low + ((high - low) // 8192) * 4096
+                refined = fit(middle, rows)
+                if refined is None:
+                    high = middle
+                else:
+                    low, selected = middle, refined
+        return selected
     if failure is not None:
         raise failure
     raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent checkpoints lack complete original local owner proofs')
@@ -167,7 +200,7 @@ def bind_operator_checkpoint_spec(graph, physical, *, unit_limits, driver_worksp
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
     declaration = operator_checkpoint_declaration(graph, stages=physical.stages,
         chunk_policies=physical.chunk_policies, unit_limits=unit_limits,
-        driver_workspace_bytes=driver_workspace_bytes)
+        driver_workspace_bytes=driver_workspace_bytes, bounds=physical.bounds)
     if (physical.control_layout is None
             or driver_workspace_bytes > physical.control_layout['operation_bytes']):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification lacks its original serial driver workspace')
@@ -176,7 +209,7 @@ def bind_operator_checkpoint_spec(graph, physical, *, unit_limits, driver_worksp
     return replace(candidate, plan_id=compute_physical_digest(candidate))
 
 
-def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limits, driver_workspace_bytes):
+def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limits, driver_workspace_bytes, bounds):
     """Assemble passive unit/edge facts before sealing the final control layout.
 
     A v8 planning candidate can carry these owner declarations. It remains
@@ -184,7 +217,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     """
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA,
-        IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA)
+        IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA, INPUT_CAPACITY_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -198,9 +231,8 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
             groups=_stage_group_indices(stage, groups))
         # Kernel grants include fixed instances, already charged separately
         # from this work window by the original physical composition.
-        business = sum((stage.kernel_memory_bytes or {}).get(occ,
-            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences
-            ) - stage.instance_resident_bytes
+        business = _operator_business_bytes(nodes, stage, bounds=bounds,
+            shared_state=all('input_resident_bytes' in value for value in limits))
         if stage.work_buffer_bytes is None or business + sum(stage_limits[stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners do not fit beside their original business windows')
         for occurrence in stage.occurrences:
@@ -226,7 +258,10 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     finite_replay = all('replay_root_count' in unit['limits'] for unit in units.values())
     if finite_replay and not measured:
         raise DataflowError('INVALID_CONTRACT', 'Finite replay requires complete original image capacity')
-    return dict(schema=FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    bounded_input = all('input_resident_bytes' in unit['limits'] for unit in units.values())
+    if bounded_input and not finite_replay:
+        raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
+    return dict(schema=INPUT_CAPACITY_SCHEMA if bounded_input else FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -244,7 +279,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMAS,
-        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMA)
+        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMAS, INPUT_CAPACITY_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -262,7 +297,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] in CLOSE_SCHEMAS,
         format_capacity_bytes=next(iter(capacities)), state_capacity_proof=spec['schema'] in STATE_CAPACITY_SCHEMAS,
         image_capacity_proof=spec['schema'] in IMAGE_CAPACITY_SCHEMAS,
-        finite_replay_proof=spec['schema'] == FINITE_REPLAY_SCHEMA)
+        finite_replay_proof=spec['schema'] in FINITE_REPLAY_SCHEMAS,
+        input_capacity_proof=spec['schema'] == INPUT_CAPACITY_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
@@ -282,11 +318,32 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator verification lost its original driver workspace')
     nodes = {node.occurrence_id: node for node in graph.nodes}
     for stage in physical.stages:
-        business = sum((stage.kernel_memory_bytes or {}).get(occ,
-            nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences
-            ) - stage.instance_resident_bytes
+        business = _operator_business_bytes(nodes, stage, bounds=physical.bounds,
+            shared_state=spec['schema'] == INPUT_CAPACITY_SCHEMA)
         if stage.work_buffer_bytes is None or business + sum(spec['stages'][stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners cannot borrow their live business windows')
+
+
+def _operator_business_bytes(nodes, stage, *, bounds, shared_state):
+    business = sum((stage.kernel_memory_bytes or {}).get(occ,
+        nodes[occ].kernel.profile.requests.get('memory_bytes', 0)) for occ in stage.occurrences
+        ) - stage.instance_resident_bytes
+    if shared_state:
+        from demiflow.execution.contracts.dataflow import shared_binding
+        for occurrence in stage.occurrences:
+            kernel = nodes[occurrence].kernel
+            config = kernel.configuration
+            binding = shared_binding(config, occurrence)
+            # Match 04's original mandatory shared-actor co-location. Each
+            # callback keeps its input/output grant, but the same default
+            # mutable state allowance exists only once in this physical work.
+            # Explicit grants, auxiliary state and thread-borrowed state have
+            # no removable duplicate. Historical specifications keep theirs.
+            if (binding and occurrence != binding['state_owner'] and 'codec_min_bytes' in config
+                    and not config.get('shared_auxiliary_state', False)
+                    and kernel.state != 'none' and not config.get('thread_attempt')):
+                business -= bounds.max_state_bytes
+    return business
 
 
 def _stage_group_indices(stage, groups):

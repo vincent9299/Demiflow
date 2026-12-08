@@ -14,7 +14,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
-                               finite_replay_proof=False):
+                               finite_replay_proof=False, input_capacity_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -35,6 +35,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         raise DataflowError('INVALID_CONTRACT', 'Measured images require complete original state capacity')
     if type(finite_replay_proof) is not bool or finite_replay_proof and not image_capacity_proof:
         raise DataflowError('INVALID_CONTRACT', 'Finite replay requires complete original image capacity')
+    if type(input_capacity_proof) is not bool or input_capacity_proof and not finite_replay_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -325,7 +327,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 bounded_replay_ranges=format_capacity_bytes is not None,
                 replay_roots=max((root_counts[producer] for producer in
                     (*((occurrence,) if outgoing else ()), *remote_inputs[occurrence])), default=1)
-                    if finite_replay_proof else None)
+                    if finite_replay_proof else None,
+                metadata_copies=5 if input_capacity_proof else 6)
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
             if payload_proof:
@@ -355,9 +358,38 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         encoded = sum(8192 + value['output_streams'] * (4096 + 4096 * value.get('replay_root_count', MAX_ROOTS))
             + len(remote_inputs[occ]) * (8192 + 4096 * value.get('replay_root_count', MAX_ROOTS))
             for occ, value in result.items())
-        nodes = sum(64 + value['output_streams'] * (32 + 32 * value.get('replay_root_count', MAX_ROOTS))
+        carrier_nodes = sum(64 + value['output_streams'] * (32 + 32 * value.get('replay_root_count', MAX_ROOTS))
             + len(remote_inputs[occ]) * (64 + 32 * value.get('replay_root_count', MAX_ROOTS))
             for occ, value in result.items())
-        if encoded > min(bounds.max_control_bytes, bounds.max_state_bytes) or nodes > 65536:
+        if encoded > min(bounds.max_control_bytes, bounds.max_state_bytes) or carrier_nodes > 65536:
             return None
+    if input_capacity_proof:
+        from ..contracts.dataflow_kinds import record_call_kinds
+        record_calls = record_call_kinds()
+        local_inputs = {occurrence: [] for occurrence in result}
+        for edge in graph.edges:
+            local_inputs[edge.consumer].append(edge.producer)
+        for occurrence, value in result.items():
+            if value['image_bytes']:
+                # Capturing an image and physically saving it use the same
+                # serial Saver lane at different times. Its decode also fits
+                # this unit's separately proved restore lane. Reuse those
+                # existing scratch windows instead of limiting the codec to
+                # the small Record block size. Immutable image bytes keep
+                # their original cap; every live/captured owner stays charged.
+                value['image_workspace_bytes'] = max(value['image_workspace_bytes'],
+                    min(value['save_bytes'], value['restore_workspace_bytes']))
+            config = nodes[occurrence].kernel.configuration
+            credit = config.get('call_input_min_bytes')
+            inputs = local_inputs[occurrence]
+            # Only an original fused handoff preserves the identical Record
+            # and its complete native parents. Remote decoding and finite
+            # batch reconstruction need their own proof, not this allowance.
+            local = (nodes[occurrence].kernel.kind in record_calls and inputs
+                and all(by_occurrence[parent].stage_id == by_occurrence[occurrence].stage_id
+                for parent in inputs) and all(port.requirement == 'incremental'
+                    for port in nodes[occurrence].kernel.inputs))
+            value['input_resident_bytes'] = (min(credit, max(result[parent]['output_bytes'] for parent in inputs))
+                if local and type(credit) is int and 'call_output_min_bytes' in config
+                and 'codec_min_bytes' in config else 0)
     return result

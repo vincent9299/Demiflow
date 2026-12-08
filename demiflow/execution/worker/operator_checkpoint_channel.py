@@ -247,6 +247,9 @@ class OperatorCheckpointChannel:
                     continue
                 if reply.status != 'ok' or reply.payload_ref is not None:
                     request.phase = 'failed'
+                    if reply.status != 'ok' and reply.payload is not None and reply.payload_ref is None:
+                        from ..contracts.dataflow_failures import restore_failure
+                        raise restore_failure(reply.payload)
                     raise DataflowError(reply.error_code or 'UNKNOWN_EFFECT',
                                         'Original operator checkpoint request was not acknowledged')
                 receipt = request.receipt = decode_operator_checkpoint_reply(reply.payload, request.payload, bounds=self.bounds)

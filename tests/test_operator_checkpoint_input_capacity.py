@@ -1,0 +1,49 @@
+"""Local credit relies on full producer holdings, never a native slice size."""
+from dataclasses import replace
+
+import pytest
+
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+from test_runtime_v3_w import kernel
+
+
+def test_input_bound_preserves_output_state_and_concurrency_and_does_not_grant_memory():
+    original = replace(kernel(state='auto_json'), configuration=dict(
+        codec_min_bytes=3 << 20, call_input_min_bytes=1 << 20,
+        call_output_min_bytes=1 << 20, concurrency=4, node_concurrency=4))
+    actual = operator_input_capacity(original, {'input_resident_bytes': 65536})
+    assert actual.configuration['call_input_min_bytes'] == 65536
+    assert actual.configuration['codec_min_bytes'] == (2 << 20) + 65536
+    assert actual.profile == original.profile and actual.state == original.state
+    for name in ('call_output_min_bytes', 'concurrency', 'node_concurrency'):
+        assert actual.configuration[name] == original.configuration[name]
+    assert original.configuration['call_input_min_bytes'] == 1 << 20
+    assert operator_input_capacity(original, {}) is original
+    assert operator_input_capacity(original, {'input_resident_bytes': 0}) is original
+    for invalid in (-1, True, (1 << 20) + 1):
+        with pytest.raises(DataflowError, match='original default call credit'):
+            operator_input_capacity(original, {'input_resident_bytes': invalid})
+    with pytest.raises(DataflowError, match='original default call credit'):
+        operator_input_capacity(kernel(), {'input_resident_bytes': 65536})
+
+
+def test_small_native_row_cannot_cross_output_window_with_a_large_retained_parent():
+    from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+    from demiflow.execution.worker.operator_output import OperatorOutputBuffer
+    from test_runtime_v3_k import rec
+    from test_runtime_v3_x import make_bounds
+    from test_operator_checkpoint_output import stream
+    bounds = make_bounds()
+    tiny, large = rec({'body': b'x'}), rec({'body': b'y' * 30000}, sequence=1)
+    block = describe_buffer_block((tiny, large), bounds=bounds)
+    record = clone_record(tiny, inline=BufferRowRef(block, 0))
+    assert record.encoded_bytes < 4096 < block.resident_bytes
+    output = OperatorOutputBuffer(unit_id='a' * 64, bounds=bounds, memory_bytes=4096,
+        max_rows=1, frame_call=lambda function, *args, **kwargs: function(*args, **kwargs))
+    try:
+        with pytest.raises(DataflowError, match='independent save window'):
+            output.append(record, streams=[stream('p0')])
+        assert not output.rows and not output.next_positions and not output.holding.blocks
+    finally:
+        output.close()

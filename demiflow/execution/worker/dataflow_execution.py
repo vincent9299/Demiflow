@@ -575,7 +575,12 @@ class DataflowWorkerExecutor:
                 windows = assigned[node.occurrence_id].kernel_memory_bytes or {}
                 memory = windows.get(node.occurrence_id)
                 if memory is not None:
-                    node = replace(node, kernel=node.kernel.with_memory_bytes(memory, sealed_bounds=physical.bounds))
+                    kernel = node.kernel
+                    if physical.operator_checkpoint is not None:
+                        from ..contracts.operator_checkpoint_spec import operator_input_capacity
+                        kernel = operator_input_capacity(kernel,
+                            physical.operator_checkpoint['units'][node.occurrence_id]['limits'])
+                    node = replace(node, kernel=kernel.with_memory_bytes(memory, sealed_bounds=physical.bounds))
                 from .diagnostics import diagnostic_kernel_window
                 node = replace(node, kernel=diagnostic_kernel_window(node.kernel, node.occurrence_id,
                     getattr(self._instance_services, 'diagnostics', None)))

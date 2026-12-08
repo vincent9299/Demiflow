@@ -257,6 +257,33 @@ def test_async_request_has_one_bounded_owner_until_actual_reply():
     mailbox.close()
 
 
+@pytest.mark.parametrize('with_payload', [False, True])
+def test_checkpoint_reply_preserves_the_original_failure_diagnostic(with_payload):
+    from demiflow.execution.contracts.dataflow import PartitionWork
+    from demiflow.execution.contracts.dataflow_failures import failure_payload
+    bounds, candidate = make_bounds(), sample_candidate()
+    mailbox = ControlMailbox(bounds=bounds, check_stop=lambda: None)
+    work = PartitionWork('demiflow.partition_work.v1', candidate['origin']['work_id'],
+        'stage', candidate['unit']['partition_id'], (candidate['unit']['occurrence_id'],), ())
+    channel = OperatorCheckpointChannel(mailbox=mailbox, bounds=bounds, work=work,
+        make_event=lambda **kwargs: make_event(candidate, **kwargs), deadline=None)
+    channel.bind(SimpleNamespace(bounds=bounds, deadline=None, wake=lambda: None, registered=pytest.fail))
+    try:
+        channel.register(candidate)
+        event, = mailbox.drain(max_events=1)
+        error = DataflowError('BUDGET_EXCEEDED', 'kernel image requires 56329 bytes, available 53248')
+        mailbox.deliver(ControlReply(operation_id=event.operation_id, status='error',
+            payload=failure_payload(error) if with_payload else None,
+            payload_ref=None, error_code=error.code))
+        with pytest.raises(DataflowError, match='56329 bytes' if with_payload else 'not acknowledged') as caught:
+            channel.poll()
+        assert caught.value.code == error.code
+        assert all(value.phase == 'failed' and value.reply_consumed for value in channel.pending.values())
+    finally:
+        channel.retire_waiters()
+        mailbox.close()
+
+
 def test_async_reply_and_cancellation_wake_original_pump_without_an_outbox_event():
     bounds, woke = make_bounds(), threading.Event()
     wake = woke.set

@@ -2612,6 +2612,15 @@ class OperatorKernel:
         if capture_bytes is not None:
             maximum = min(maximum, capture_bytes)
             if getattr(self, '_operator_state_workspace', None) is not None:
+                # These v3 fields already decode to the same absent defaults.
+                # Keep actual worker state, timers, pending calls and the
+                # call-slot permutation; omit only unused optional wrappers.
+                # The private image has not escaped this capture boundary.
+                for name in ('worker_states', 'worker_calls', 'batch_remaining_ms', 'aggregate_state'):
+                    if image.get(name) is None:
+                        image.pop(name, None)
+                if image.get('inflight_calls') == []:
+                    del image['inflight_calls']
                 # One full admission owns the same original native parents,
                 # packed tree and encoded image. No second shape pass follows.
                 return state_codec.dumps(image, max_bytes=maximum,

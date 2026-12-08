@@ -15,7 +15,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
                          extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False,
-                         replay_roots=None):
+                         replay_roots=None, metadata_copies=6):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -34,6 +34,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
              state_capture_bytes, state_save_bytes, output_body_bytes)
     if (type(source_window) is not bool or type(restore_proof) is not bool
             or type(bounded_replay_ranges) is not bool
+            or type(metadata_copies) is not int or metadata_copies not in (5, 6)
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
@@ -52,8 +53,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     if source_window and source is None:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Source unit lacks its original grant metadata proof')
 
-    def control(encoded, nodes):
-        proof = control_value_format_bound(encoded_bytes=encoded, nodes=nodes)
+    def control(encoded, nodes, *, copies=6):
+        proof = control_value_format_bound(encoded_bytes=encoded, nodes=nodes, copies=copies)
         if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
                 or proof.peak_bytes > bounds.max_resident_bytes):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator metadata has no complete original workspace')
@@ -69,7 +70,14 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     metadata = control(8192 + 8192 * extra_state_refs + progress.encoded_bytes + spool.encoded_bytes + cursor_bytes
         + (0 if source is None else source.encoded_bytes),
         128 + 32 * (input_streams + output_streams) + 6 * (input_ranges + pending_inputs + output_ranges)
-        + 32 * (output_segments + extra_state_refs) + cursor_nodes + (64 if source_window else 0))
+        + 32 * (output_segments + extra_state_refs) + cursor_nodes + (64 if source_window else 0),
+        copies=metadata_copies)
+    # The current metadata decoder validates its private parse in place.
+    # A merge can retain caller values, checked old/new values, the merged
+    # shell, and the final mutable/frozen conversion: at most five complete
+    # trees. Encoding has only caller + checked + thawed trees; raw JSON text
+    # and bytes remain in the independent four-byte envelope. v1-v11 keep
+    # their six-copy arithmetic. Coverage/spool progress keeps its own proof.
     # Candidate, slot and one asynchronous RPC coexist until confirmation.
     # Registration embeds the original work wire as a JSON string; its worst
     # escape expansion is six. The closed candidate/event/ref grammar adds
@@ -140,7 +148,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
             # 1024 bytes per value, plus 512 fixed bytes. The common control
             # proof already has six node trees and 28 encoded-byte copies;
             # add the remaining 26 and fixed scratch before physical reads.
-            return proof.peak_bytes + 26 * proof.encoded_bytes + 4096
+            return 6 * proof.decoded_resident_bytes + 30 * proof.encoded_bytes + 4096
         # Installed values retain one head, runtime and carrier. SourceCursor
         # detaches its offset/pending refs; state/reference DTOs and lookup
         # shells also coexist. Bound those projections explicitly instead of

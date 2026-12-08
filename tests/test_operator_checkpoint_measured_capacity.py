@@ -4,7 +4,7 @@ import pytest
 from demiflow import data
 from demiflow.execution import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.contracts.operator_checkpoint_spec import FINITE_REPLAY_SCHEMA
+from demiflow.execution.contracts.operator_checkpoint_spec import INPUT_CAPACITY_SCHEMA
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_measured_fixture import mapped
@@ -27,7 +27,7 @@ def test_default_resources_run_unknown_udf_without_changing_data_limits(
         assert original['memory_bytes'] == 256 << 20
         physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         assert physical.bounds.max_row_bytes == original['max_row_bytes'] == 16 << 20
-        assert physical.operator_checkpoint['schema'] == FINITE_REPLAY_SCHEMA
+        assert physical.operator_checkpoint['schema'] == INPUT_CAPACITY_SCHEMA
         capacities = {unit['limits']['format_capacity_bytes']
             for unit in physical.operator_checkpoint['units'].values()}
         assert len(capacities) == 1 and 0 < capacities.pop() <= 32 << 20
@@ -41,6 +41,11 @@ def test_default_resources_run_unknown_udf_without_changing_data_limits(
         # only any remote input producers contribute its root allowance.
         for occurrence, unit in physical.operator_checkpoint['units'].items():
             assert unit['limits']['replay_root_count'] <= 3
+        changed = thaw_json(physical.operator_checkpoint)
+        for unit in changed['units'].values():
+            unit['limits']['input_resident_bytes'] += 1
+        with pytest.raises(DataflowError, match='original owner proofs'):
+            validate_operator_checkpoint_resources(sealed['graph'], replace(physical, operator_checkpoint=changed))
         changed = thaw_json(physical.operator_checkpoint)
         for unit in changed['units'].values():
             unit['limits']['replay_root_count'] += 1
@@ -165,7 +170,7 @@ def test_default_udf_iterator_close_preserves_confirmed_demand_on_reopen(
             finally:
                 iterator.close()
             physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
-            assert physical.operator_checkpoint['schema'] == FINITE_REPLAY_SCHEMA
+            assert physical.operator_checkpoint['schema'] == INPUT_CAPACITY_SCHEMA
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             raise RuntimeError('after original consumer-close publication')
     source, = [head for head in heads(run) if head['source_cursor']]
@@ -190,7 +195,7 @@ def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
     import json
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts.operator_checkpoint_spec import FINITE_REPLAY_SCHEMA
+    from demiflow.execution.contracts.operator_checkpoint_spec import INPUT_CAPACITY_SCHEMA
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from test_operator_checkpoint_state import hold_source_after
     from demiflow.execution.kernels import image_pack
@@ -249,7 +254,7 @@ def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
         assert not finalizer.is_alive()
     assert selected and run._lease is None
     sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
-    assert sealed['physical'].operator_checkpoint['schema'] == FINITE_REPLAY_SCHEMA
+    assert sealed['physical'].operator_checkpoint['schema'] == INPUT_CAPACITY_SCHEMA
     release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)

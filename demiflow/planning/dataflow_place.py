@@ -1325,8 +1325,11 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
             seen_occ[occ] = stage.stage_id
             window = (stage.kernel_memory_bytes or {}).get(occ)
             if window is not None:
-                nodes[occ].kernel.with_memory_bytes(window, sealed_bounds=physical.bounds)
                 kernel = nodes[occ].kernel
+                if physical.operator_checkpoint is not None:
+                    from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+                    kernel = operator_input_capacity(kernel, physical.operator_checkpoint['units'][occ]['limits'])
+                kernel.with_memory_bytes(window, sealed_bounds=physical.bounds)
                 if window < kernel.configuration.get('codec_min_bytes', kernel.profile.requests['memory_bytes']):
                     native_windows[occ] = window
     from .dataflow_transport_candidates import validate_native_windows
@@ -2677,6 +2680,16 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     operator_limits, operator_workspace = None, 0
     if _operator_checkpoints:
         stages, exchanges, residency, operator_limits, operator_workspace, checkpoint_bytes = checkpoint_fit(stages, exchanges)
+        from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+        bounded_nodes = []
+        for node in graph.nodes:
+            kernel = operator_input_capacity(node.kernel, operator_limits[node.occurrence_id])
+            reduction = node.kernel.configuration.get('codec_min_bytes', 0) - kernel.configuration.get('codec_min_bytes', 0)
+            if reduction:
+                kernel = kernel.with_memory_bytes(node.kernel.profile.requests['memory_bytes'] - reduction,
+                    sealed_bounds=bounds)
+            bounded_nodes.append(replace(node, kernel=kernel))
+        graph = replace(graph, nodes=tuple(bounded_nodes))
     else:
         from demiflow.execution.compiler_support.capabilities import checkpoint_storage_requirement
         from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
@@ -2843,7 +2856,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     if operator_limits is not None:
         from .operator_checkpoints import operator_checkpoint_declaration
         operator_declaration = operator_checkpoint_declaration(declared_graph, stages=stages,
-            chunk_policies={}, unit_limits=operator_limits, driver_workspace_bytes=operator_workspace)
+            chunk_policies={}, unit_limits=operator_limits, driver_workspace_bytes=operator_workspace, bounds=bounds)
     physical = PhysicalDataflow(
         schema="demiflow.physical_dataflow.v8", native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
         checkpoint_storage_bytes=checkpoint_bytes, operator_checkpoint=operator_declaration,

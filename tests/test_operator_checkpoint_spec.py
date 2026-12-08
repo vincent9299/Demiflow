@@ -15,13 +15,24 @@ from test_checkpoint_plan_storage import prepared, pure
 from test_runtime_v3_x import make_bounds
 
 
-def limits(bounds, *, image=4096, output_streams=1, source=False, replay_roots=None):
+def limits(bounds, *, image=4096, output_streams=1, source=False, replay_roots=None, metadata_copies=6):
     return operator_unit_memory(bounds=bounds, input_streams=0 if source else 1,
         input_ranges=0 if source else 8, pending_inputs=0 if source else 2,
         output_streams=output_streams, output_rows=4, output_ranges=8, output_segments=4,
         row_bytes=16384, row_codec_bytes=65536, image_bytes=image,
         image_workspace_bytes=4 * image, work_wire_bytes=4096, source_window=source,
-        replay_roots=replay_roots)
+        replay_roots=replay_roots, metadata_copies=metadata_copies)
+
+
+def test_metadata_lifetime_refinement_preserves_cold_decode_and_all_other_owners():
+    bounds = replace(make_bounds(), max_resident_bytes=128 << 20, max_state_bytes=16 << 20)
+    old, current = limits(bounds), limits(bounds, metadata_copies=5)
+    assert current['capture_bytes'] < old['capture_bytes']
+    assert current['save_bytes'] < old['save_bytes']
+    assert {key: value for key, value in current.items() if key not in ('capture_bytes', 'save_bytes')} == {
+        key: value for key, value in old.items() if key not in ('capture_bytes', 'save_bytes')}
+    with pytest.raises(DataflowError):
+        limits(bounds, metadata_copies=4)
 
 
 def test_finite_replay_reduces_only_restore_capacity_and_unknown_keeps_original_bound():
