@@ -294,7 +294,12 @@ def _layout_budget(layout, bounds):
                 _fail('buffer layout exceeds structural budget', budget=True)
             for value in item:
                 check(value, level + 1)
-    check(layout, 0)
+    try:
+        check(layout, 0)
+    finally:
+        # The recursive validator has no future consumer. Release its closure
+        # immediately on success or refusal, rather than awaiting cyclic GC.
+        check = None
     projection = _Projection(SimpleNamespace(max_control_bytes=maximum, max_depth=depth + 1), emit=False)
     try:
         projection.json(layout, 0)
@@ -771,7 +776,14 @@ def borrow_records(records, *, owner):
             if block is None:
                 block = _borrow_buffer_block(value.block, owner)
                 blocks[id(value.block)] = block
-            return BufferRowRef(block, value.row_index, value.field_map)
+            # The private block rebind shares this exact frozen layout. Its
+            # row coordinates and immutable field map were already admitted;
+            # only the actual reader owner changes, with its new charge above.
+            result = object.__new__(BufferRowRef)
+            object.__setattr__(result, 'block', block)
+            object.__setattr__(result, 'row_index', value.row_index)
+            object.__setattr__(result, 'field_map', value.field_map)
+            return result
         if isinstance(value, Mapping):
             return MappingProxyType({key: attach(child) for key, child in value.items()})
         if type(value) in (tuple, _FrozenRowList):

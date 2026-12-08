@@ -39,7 +39,9 @@ class Owner:
         self.values = values
 
 
-def test_borrow_preserves_frozen_layout_but_recomputes_actual_owner_charge(bounds):
+@pytest.mark.parametrize('fields', [None, (), (('array', 'renamed'),),
+                                  (('original', 'label'), ('array', 'data'))])
+def test_borrow_preserves_frozen_layout_but_recomputes_actual_owner_charge(bounds, fields):
     from demiflow.execution.contracts.buffer_layout import (
         borrow_record, buffer_block_holding_facts, _shared_backing_owner)
     from demiflow.execution.contracts.record_codec import encode_frame, _typed_shape
@@ -50,7 +52,11 @@ def test_borrow_preserves_frozen_layout_but_recomputes_actual_owner_charge(bound
     shared = BufferBlock(block.layout, block.buffers,
         _shared_backing_owner(block.owner, backing_bytes=block.resident_bytes, buffers=block.buffers),
         block.resident_bytes)
-    original = clone_record(source, inline=BufferRowRef(shared, 0))
+    value = BufferRowRef(shared, 0)
+    if fields is not None:
+        value = value.project(fields)
+    original = clone_record(source, inline=value,
+                            encoded_bytes=_typed_shape(value, bounds.max_row_bytes, need='encoded')[0])
     assert buffer_block_holding_facts(shared).body_charge == 0
     first, second = Owner(shared), Owner(shared)
     copies = [borrow_record(original, owner=owner) for owner in (first, second)]
@@ -61,6 +67,7 @@ def test_borrow_preserves_frozen_layout_but_recomputes_actual_owner_charge(bound
         facts = buffer_block_holding_facts(rebound)
         assert facts.body_charge == facts.backing_bytes == shared.resident_bytes
         assert facts.parent_spans == shared._retained_spans and facts.layout_bytes == shared._layout_resident_bytes
+        assert row.inline.row_index == value.row_index and row.inline.field_map == value.field_map
         assert encode_frame(row, bounds) == encode_frame(original, bounds)
         with pytest.raises(TypeError):
             rebound.layout['values'][0]['kind'] = 'changed'

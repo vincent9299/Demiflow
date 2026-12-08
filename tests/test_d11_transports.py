@@ -60,12 +60,20 @@ def test_local_view_blocks_release_and_retirement_until_last_child_dies(bounds):
     a.close(); b.close()
 
 
-def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borrow(bounds):
+@pytest.mark.parametrize('projected', [False, True])
+def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borrow(bounds, projected):
     a, b = pair(bounds, shared=True)
     source = tuple(replace(record({'array': np.arange(8) + index}), sequence=index)
                    for index in range(8))
     block = describe_buffer_block(source, bounds=bounds)
     native = restore_buffer_block(block.layout, block.buffers, owner=block.owner, bounds=bounds)
+    if projected:
+        projected_rows = []
+        for row in native:
+            value = row.inline.project((('array', 'renamed'),))
+            projected_rows.append(replace(row, inline=value,
+                encoded_bytes=_typed_shape(value, bounds.max_row_bytes, need='encoded')[0]))
+        native = tuple(projected_rows)
     locator = a.put(native, format='records', row_count=len(native),
         encoded_bytes=sum(row.encoded_bytes for row in native), carriers=('local_channel',), deadline_ms=500)
     first = second = child = None
@@ -85,7 +93,8 @@ def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borr
         identities = {row.inline.block._holding_identity for row in (first.body[0], second.body[0], native[0])}
         assert len(identities) == 3
         assert [row.sequence for row in first.body] == list(range(8))
-        child = first.body[-1].inline['array'][2:]
+        assert [row.inline.field_map for row in first.body] == [row.inline.field_map for row in native]
+        child = first.body[-1].inline['renamed' if projected else 'array'][2:]
         assert np.shares_memory(child, source[-1].inline['array']) and not child.flags.writeable
         first.close()
         second.close()
