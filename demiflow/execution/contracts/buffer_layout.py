@@ -273,13 +273,14 @@ def _layout_budget(layout, bounds):
     from .dataflow_codec import _Projection
     maximum = bounds.max_control_bytes if bounds is not None else 1024 * 1024
     depth = min(32, bounds.max_depth) if bounds is not None else 32
+    mapping_types, sequence_types = (dict, MappingProxyType), (tuple, list)
     count = 0
     def check(item, level):
         nonlocal count
         count += 1
         if count > 65536 or level > depth:
             _fail('buffer layout exceeds structural budget', budget=True)
-        if type(item) in (dict, MappingProxyType):
+        if type(item) in mapping_types:
             mapping = _plain_mapping(item)
             if mapping is None:
                 _fail('buffer layout requires a builtin mapping backing')
@@ -288,7 +289,7 @@ def _layout_budget(layout, bounds):
             for key, value in mapping.items():
                 check(key, level + 1)
                 check(value, level + 1)
-        elif type(item) in (tuple, list):
+        elif type(item) in sequence_types:
             if count + len(item) > 65536:
                 _fail('buffer layout exceeds structural budget', budget=True)
             for value in item:

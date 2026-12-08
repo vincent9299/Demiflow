@@ -75,6 +75,7 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 _IDENT = re.compile(r"[A-Za-z0-9_.:\-]{1,128}\Z")
 _JSON_MAX_DEPTH = 32
 _JSON_MAX_NODES = 65536
+_JSON_LEAF_TYPES = (type(None), bool, int, float, str)
 _ROW_MAX_DEPTH = 64
 
 # A fixed source is staged as native batches in its co-located terminal.
@@ -298,10 +299,15 @@ def _float_map(value, label: str) -> Mapping[str, float]:
 
 def thaw_json(value):
     """Return JSON containers for a contract's deep-frozen configuration."""
+    kind = type(value)
+    if kind in _JSON_LEAF_TYPES:
+        return value
+    if kind is dict or kind is MappingProxyType:
+        return {key: thaw_json(item) for key, item in value.items()}
+    if kind is tuple or kind is list:
+        return [thaw_json(item) for item in value]
     if isinstance(value, _RuntimeMapping):
         return {key: thaw_json(item) for key, item in value.items()}
-    if type(value) in (tuple, list):
-        return [thaw_json(item) for item in value]
     return value
 
 
