@@ -77,3 +77,60 @@ def test_concurrent_initializers_observe_only_one_original_birth(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(initialize) for _ in range(2)]
         assert [future.result(5) for future in futures] == [('ok',), ('ok',)]
+
+
+@pytest.mark.parametrize('historical', [False, True])
+def test_reservation_layout_preserves_replay_rollback_counts_and_original_table(tmp_path, historical):
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+
+    path = tmp_path / 'run.sqlite'
+    db = sqlite3.connect(path)
+    original_sql = ('CREATE TABLE runtime_reservations (name TEXT NOT NULL, '
+                    'reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, '
+                    'PRIMARY KEY(name,reservation_id))')
+    if historical:
+        db.execute(original_sql)
+        db.execute("INSERT INTO runtime_reservations VALUES ('tokens','original',10)")
+        db.execute('CREATE TABLE runtime_budgets (name TEXT PRIMARY KEY, consumed INTEGER NOT NULL, ceiling INTEGER NOT NULL)')
+        db.execute("INSERT INTO runtime_budgets VALUES ('tokens',10,100)")
+        db.commit()
+    RunJournal._initialize_connection(db)
+    reserve = RunJournal.reserve_budgets_in_transaction
+    if not historical:
+        with db:
+            reserve(db, 'original', {'tokens': (10, 100)})
+
+    def facts():
+        return (db.execute('SELECT name,reservation_id,amount,request_binding FROM runtime_reservations ORDER BY name,reservation_id').fetchall(),
+                db.execute('SELECT * FROM runtime_budgets ORDER BY name').fetchall(),
+                db.execute('SELECT items FROM runtime_reservation_count').fetchone())
+
+    with db:
+        assert reserve(db, 'request', {'tokens': (20, 100)}, request_binding='a' * 64) == {'tokens': 30}
+    expected = facts()
+    for _ in range(2):
+        with db:
+            assert reserve(db, 'request', {'tokens': (20, 100)}, request_binding='a' * 64) == {'tokens': 30}
+    with pytest.raises(RecoveryContractError, match='changed'), db:
+        reserve(db, 'request', {'tokens': (20, 100)}, request_binding='b' * 64)
+    with pytest.raises(ExecutionBudgetExceeded), db:
+        reserve(db, 'overdraw', {'tokens': (71, 100)})
+    with pytest.raises(RuntimeError, match='interrupted'), db:
+        reserve(db, 'rolled-back', {'tokens': (70, 100)})
+        db.execute("DELETE FROM runtime_reservations WHERE reservation_id='original'")
+        assert db.execute('SELECT items FROM runtime_reservation_count').fetchone() == (2,)
+        raise RuntimeError('interrupted before commit')
+    assert facts() == expected
+    db.close()
+    db = sqlite3.connect(path)
+    try:
+        RunJournal._initialize_connection(db)
+        assert facts() == expected
+        sql, = db.execute("SELECT sql FROM sqlite_master WHERE name='runtime_reservations'").fetchone()
+        assert ('WITHOUT ROWID' in sql) == (not historical)
+        if historical:
+            assert db.execute("SELECT rowid FROM runtime_reservations WHERE reservation_id='original'").fetchone() == (1,)
+        assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+    finally:
+        db.close()

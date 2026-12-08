@@ -272,6 +272,9 @@ class RunJournal:
         if born_empty:
             db.execute('CREATE TABLE runtime_worker_bindings ('
                        'allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)')
+        # Named reservations need only their composite key, not another rowid
+        # index on every admission/refund. IF NOT EXISTS preserves old tables;
+        # no existing journal is rebuilt or historical row order reinterpreted.
         execute_schema(db, '''
           CREATE TABLE IF NOT EXISTS manifest (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS stages (name TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, dataset_ref TEXT NOT NULL);
@@ -298,7 +301,7 @@ class RunJournal:
           CREATE TABLE IF NOT EXISTS runtime_commits (commit_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, sequence INTEGER NOT NULL, status TEXT NOT NULL, intent TEXT NOT NULL, prepared TEXT, UNIQUE(action_id,sequence));
           CREATE TABLE IF NOT EXISTS runtime_receipts (commit_id TEXT NOT NULL, sink_id TEXT NOT NULL, document TEXT NOT NULL, PRIMARY KEY(commit_id,sink_id));
           CREATE TABLE IF NOT EXISTS runtime_budgets (name TEXT PRIMARY KEY, consumed INTEGER NOT NULL, ceiling INTEGER NOT NULL);
-          CREATE TABLE IF NOT EXISTS runtime_reservations (name TEXT NOT NULL, reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, request_binding TEXT, PRIMARY KEY(name,reservation_id));
+          CREATE TABLE IF NOT EXISTS runtime_reservations (name TEXT NOT NULL, reservation_id TEXT NOT NULL, amount INTEGER NOT NULL, request_binding TEXT, PRIMARY KEY(name,reservation_id)) WITHOUT ROWID;
           CREATE TABLE IF NOT EXISTS artifact_owner (digest TEXT NOT NULL, store_id TEXT NOT NULL, key TEXT NOT NULL, owner TEXT NOT NULL, operation_id TEXT NOT NULL, direct INTEGER NOT NULL DEFAULT 1, worker_origin TEXT, PRIMARY KEY(digest,store_id,key,owner));
           CREATE TABLE IF NOT EXISTS runtime_artifact_closures (
               operation_id TEXT PRIMARY KEY, store_id TEXT NOT NULL, digest TEXT NOT NULL, key TEXT NOT NULL,
