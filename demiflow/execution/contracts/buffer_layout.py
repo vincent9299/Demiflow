@@ -337,7 +337,13 @@ def validate_buffer_layout(layout, buffers=None, *, bounds=None, row_count=None,
 With buffers present, offsets/null maps and Arrow children are validated too.
 Unbound source layouts are allowed only inside a process, before publication.
 """
-    _layout_budget(layout, bounds)
+    _validated_layout_bytes(layout, buffers, bounds=bounds, row_count=row_count,
+                            allow_unbound=allow_unbound, owner=owner)
+
+
+def _validated_layout_bytes(layout, buffers=None, *, bounds=None, row_count=None, allow_unbound=False, owner=None):
+    """Return the size measured by this same complete layout validation."""
+    encoded_bytes = _layout_budget(layout, bounds)
     _closed(layout, {'schema', 'records', 'values', 'buffers'}, 'buffer layout')
     if layout['schema'] not in (_SCHEMA, _EXTERNAL_SCHEMA):
         _fail('unsupported native buffer schema')
@@ -461,7 +467,7 @@ Unbound source layouts are allowed only inside a process, before publication.
             if layout['schema'] == _SCHEMA:
                 if any(ref.get('kind') == 'external_content' for ref in record['material_refs']):
                     _fail('External content requires buffer_layout.v2')
-    return None
+    return encoded_bytes
 
 
 def _validate_arrow_ranges(node, kind, values, lengths, buffers):
@@ -603,16 +609,21 @@ class BufferBlock:
         _int(self.resident_bytes, 'BufferBlock.resident_bytes')
         if self.owner is None:
             _fail('native block requires its backing owner')
-        validate_buffer_layout(self.layout, self.buffers, allow_unbound=True)
+        # Admit detachment first, then validate the actual immutable snapshot.
+        # Caller mutation between those steps cannot lend the old tree's
+        # validation or measured size to a different frozen descriptor.
+        _layout_budget(self.layout, None)
+        layout = _freeze_json(thaw_json(self.layout), 'BufferBlock.layout')
+        encoded_bytes = _validated_layout_bytes(layout, self.buffers, allow_unbound=True)
         spans = _retained_buffer_spans(self.buffers)
         if self.resident_bytes < sum(stop - start for start, stop in spans):
             _fail('native resident bytes omit retained buffers')
         object.__setattr__(self, '_holding_identity', _next_holding_identity())
         object.__setattr__(self, '_retained_spans', spans)
-        object.__setattr__(self, 'layout', _freeze_json(thaw_json(self.layout), 'BufferBlock.layout'))
+        object.__setattr__(self, 'layout', layout)
         # This immutable validated descriptor already has its bounded encoding.
         # Native row measurement must not re-encode it for every row/clone.
-        object.__setattr__(self, '_layout_resident_bytes', 3 * _layout_budget(self.layout, None))
+        object.__setattr__(self, '_layout_resident_bytes', 3 * encoded_bytes)
         # Immutable backing identity is proved once, not rescanned per row.
         object.__setattr__(self, '_transport_resident_charge', _buffer_block_resident_charge(self))
 

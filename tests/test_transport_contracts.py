@@ -86,6 +86,42 @@ def test_borrow_refuses_an_original_view_released_after_construction(bounds):
         borrow_record(original, owner=Owner(block))
 
 
+def test_buffer_block_facts_belong_to_frozen_snapshot_before_parent_observation(bounds, monkeypatch):
+    from demiflow.execution.contracts import buffer_layout as layouts
+    block = describe_buffer_block((record({'array': np.arange(8)}),), bounds=bounds)
+    mutable = thaw_json(block.layout)
+    original_index = mutable['records'][0]['value_index']
+    observe = layouts._retained_buffer_spans
+    def mutate_after_observation(buffers):
+        result = observe(buffers)
+        mutable['records'][0]['value_index'] = len(mutable['values'])
+        return result
+    monkeypatch.setattr(layouts, '_retained_buffer_spans', mutate_after_observation)
+    frozen = BufferBlock(mutable, block.buffers, block.owner, block.resident_bytes)
+    assert frozen.layout['records'][0]['value_index'] == original_index
+    assert validate_buffer_layout(frozen.layout, frozen.buffers, allow_unbound=True) is None
+    assert frozen._layout_resident_bytes == 3 * len(layout_bytes(frozen.layout))
+
+
+@pytest.mark.parametrize('changed_field', ['row', 'offset'])
+def test_buffer_block_rejects_invalid_snapshot_changed_during_detachment(bounds, monkeypatch, changed_field):
+    from demiflow.execution.contracts import dataflow
+    block = describe_buffer_block((record({'array': np.arange(8)}),), bounds=bounds)
+    mutable = thaw_json(block.layout)
+    detach = dataflow.thaw_json
+    def mutate_before_detachment(value):
+        if value is mutable:
+            if changed_field == 'row':
+                mutable['records'][0]['value_index'] = len(mutable['values'])
+            else:
+                node = next(node for node in mutable['values'] if node['kind'] == 'ndarray')
+                node['offset'] = 2**63 - 1
+        return detach(value)
+    monkeypatch.setattr(dataflow, 'thaw_json', mutate_before_detachment)
+    with pytest.raises(DataflowError, match='native row|backing buffer'):
+        BufferBlock(mutable, block.buffers, block.owner, block.resident_bytes)
+
+
 def peer(block, *, format='buffer_views'):
     layout = thaw_json(block.layout) if block is not None else None
     body = sum(view.nbytes for view in block.buffers) if block is not None else 64
