@@ -13,10 +13,11 @@ from test_operator_checkpoint_file_sources import limits
 from test_operator_checkpoint_remote import independent_unfused
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize(('kind', 'mode'), [('binary_files', 'thread'), ('images', 'process'),
     ('empty_binary', 'thread'), ('mixed_binary', 'process')])
 def test_confirmed_media_restores_original_backing_without_restarting_reader(
-        tmp_path, monkeypatch, operator_store_capability, kind, mode):
+        tmp_path, monkeypatch, operator_store_capability, kind, mode, default_resources):
     from demiflow.execution.action_driver import dataflow, operator_execution
     from demiflow.execution.sources import snapshots
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -47,7 +48,8 @@ def test_confirmed_media_restores_original_backing_without_restarting_reader(
     def interrupt(*args, **kwargs):
         raise RuntimeError('interrupt confirmed native media')
     with pytest.raises(RuntimeError, match='confirmed native media'):
-        with RunContext.start(tmp_path / 'run', execution=execution, limits=limits()) as run:
+        with RunContext.start(tmp_path / 'run', execution=execution,
+                limits={} if default_resources else limits()) as run:
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(operator_execution, '_publish', interrupt)
@@ -59,6 +61,12 @@ def test_confirmed_media_restores_original_backing_without_restarting_reader(
     assert run._lease is None
     physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
     assert physical.operator_checkpoint
+    if default_resources:
+        assert physical.bounds.max_resident_bytes == 256 << 20
+        assert physical.bounds.max_row_bytes == 16 << 20
+        if kind == 'mixed_binary':
+            assert len(physical.residency.simultaneous_groups) > 1
+            assert any(edge.mode in ('finite_sealed', 'durable_incremental') for edge in physical.exchanges)
     facts = physical.sources[0].immutable_identity
     assert facts.get('native_output_bound', facts.get('checkpoint_output_bound'))['backing_bytes'] > 0
     if kind in ('empty_binary', 'mixed_binary'):

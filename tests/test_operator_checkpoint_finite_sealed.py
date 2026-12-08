@@ -17,10 +17,11 @@ def independent_finite(graph, snapshots, splits, **kwargs):
     return compile_operator_checkpoint_dataflow(graph, snapshots, splits, **kwargs)
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize(('mode', 'workers', 'count', 'partitions'), [
     ('thread', 3, 24, 1), ('thread', 1, 0, 1), ('process', 1, 24, 1), ('thread', 4, 12, 2)])
 def test_original_finite_seal_is_consumed_without_an_independent_cut(
-        tmp_path, monkeypatch, operator_store_capability, mode, workers, count, partitions):
+        tmp_path, monkeypatch, operator_store_capability, mode, workers, count, partitions, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.seal.sealed_plans import load_execution_plan
@@ -34,11 +35,14 @@ def test_original_finite_seal_is_consumed_without_an_independent_cut(
         # A 64 MiB control envelope permits 192 MiB frames, which cannot fit
         # these concurrent original owners in this 2 GiB storage declaration.
         declared['max_control_bytes'] = 32 << 20
-    with RunContext.start(tmp_path / 'run', limits=declared,
+    with RunContext.start(tmp_path / 'run', limits={} if default_resources else declared,
             execution=ExecutionConfig(workers=workers, partitions=partitions, worker_mode=mode)) as run:
         assert data.range(count).sort('id', descending=True).take_all(max_rows=24, max_bytes=1048576) == [
             dict(id=i) for i in reversed(range(count))]
         sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
+        if default_resources:
+            assert sealed['physical'].bounds.max_resident_bytes == 256 << 20
+            assert sealed['physical'].bounds.max_row_bytes == 16 << 20
         assert any(spec.mode == 'finite_sealed' for spec in sealed['physical'].exchanges)
         with run.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
@@ -59,10 +63,11 @@ def test_original_finite_seal_is_consumed_without_an_independent_cut(
         assert all(not item['pending'] and item['represented'] == item['completed'] for item in sort['inputs'])
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize(('mode', 'workers', 'phase'), [
     ('thread', 3, 'producer'), ('thread', 3, 'consumer'), ('process', 1, 'consumer')])
 def test_finite_cold_restore_keeps_original_spool_and_borrowed_finish_cursor(
-        tmp_path, monkeypatch, operator_store_capability, mode, workers, phase):
+        tmp_path, monkeypatch, operator_store_capability, mode, workers, phase, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.kernels.operator import OperatorKernel
@@ -97,8 +102,11 @@ def test_finite_cold_restore_keeps_original_spool_and_borrowed_finish_cursor(
     execution = ExecutionConfig(workers=workers, partitions=1, worker_mode=mode)
     def pipeline():
         return data.range(24).sort('id', descending=True).take_all(max_rows=24, max_bytes=1048576)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = (hold_source_after(monkeypatch, 2, max_grant_rows=2)
+        if default_resources and phase == 'producer' else lambda: None)
     with pytest.raises(RuntimeError, match='independent finite material') as failure:
-        with RunContext.start(tmp_path / 'run', limits=declared, execution=execution) as run:
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else declared, execution=execution) as run:
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
@@ -107,6 +115,7 @@ def test_finite_cold_restore_keeps_original_spool_and_borrowed_finish_cursor(
     if finalizer is not None:
         finalizer.join(10)
     assert selected and run._lease is None, getattr(failure.value, '__notes__', ())
+    release_source()
     restored, restore = [], OperatorKernel.restore
     def observed(kernel, reference):
         result = restore(kernel, reference)
@@ -206,3 +215,44 @@ def test_finite_continuation_rejects_rewritten_original_frames_with_equal_counts
             verify_finite_spool_prefix(first, rewritten, store=store, bounds=store._bounds)
         with pytest.raises(DataflowError, match='moved backwards'):
             verify_finite_spool_prefix(valid, first, store=store, bounds=store._bounds)
+
+
+@pytest.mark.parametrize('phase', ['oversize', 'append', 'legacy'])
+def test_finite_capture_rejects_irreducible_metadata_before_copy_or_io(tmp_path, monkeypatch, phase):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.storage.segments import RecordBlocks
+    from demiflow.execution.worker.operator_finite import capture_operator_finite
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_c import bounds
+    with store_fixture(tmp_path) as (_, store, _):
+        limits = bounds(max_state_bytes=1 << 20)
+        live = RecordBlocks(store, limits, 'p', check_stop=None)
+        live.retain_columns(['x' * 8192])
+        if phase == 'append':
+            live._append_failed = True
+        spec = NS(mode='finite_sealed', edge_id='edge', channel_id='channel')
+        runner = NS(bounds=limits, services=NS(assignment=object()), _work_binding=(object(), 1),
+            _operator_units={'producer': NS(safe=lambda: True,
+                outputs=NS(limits={} if phase == 'legacy' else {'format_capacity_bytes': 4096}))},
+            _finite={'channel': live}, _finite_buffer=lambda _: live,
+            e=NS(_output_specs=[spec], _graph=NS(edges=[NS(edge_id='edge', producer='producer')]),
+                _channels=NS(routing=NS(values=lambda: {}))))
+        frozen = None
+        try:
+            def no_io(*args, **kwargs):
+                pytest.fail('Finite capture performed material I/O')
+            monkeypatch.setattr(store, 'read', no_io)
+            monkeypatch.setattr(store, 'put', no_io)
+            if phase == 'legacy':
+                frozen = capture_operator_finite(runner, 'producer')
+                assert frozen.blocks[0][1].retained_bytes > 4096
+            else:
+                with pytest.raises(DataflowError) as failure:
+                    capture_operator_finite(runner, 'producer')
+                assert failure.value.code == ('BUDGET_EXCEEDED' if phase == 'oversize' else 'CAPACITY_PENDING')
+            assert runner._capture_cleanup_roots == []
+        finally:
+            if frozen is not None:
+                frozen.close()
+            live.close()

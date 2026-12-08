@@ -10,6 +10,24 @@ from demiflow.execution.exchange.dataflow_transport import read_peer
 from test_d11_transports import bounds, pair, record
 
 
+@pytest.mark.parametrize('shared_parent', [False, True])
+def test_same_owner_does_not_alias_distinct_original_buffer_blocks(bounds, shared_parent):
+    from demiflow.execution.contracts.dataflow import restore_buffer_block
+    from demiflow.execution.contracts.buffer_layout import retained_buffer_bytes
+    owner = object()
+    originals = [describe_buffer_block((record({'array': np.arange(128)}),), bounds=bounds)]
+    originals.append(originals[0] if shared_parent else
+        describe_buffer_block((record({'array': np.arange(128) + 10}),), bounds=bounds))
+    rows = tuple(restore_buffer_block(block.layout, block.buffers, owner=owner, bounds=bounds)[0]
+                 for block in originals)
+    assert rows[0].inline.block is not rows[1].inline.block
+    assert rows[0].inline.block.owner is rows[1].inline.block.owner
+    combined = describe_buffer_block(rows, bounds=bounds)
+    assert combined.resident_bytes == retained_buffer_bytes(
+        tuple(view for block in originals for view in block.buffers))
+    assert combined.resident_bytes == originals[0].resident_bytes * (1 if shared_parent else 2)
+
+
 def test_snapshot_pins_full_parent_until_last_actual_borrow_exits(bounds):
     a, b = pair(bounds, shared=True)
     parent = np.arange(4096)

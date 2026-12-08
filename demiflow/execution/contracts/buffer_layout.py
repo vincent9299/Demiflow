@@ -564,6 +564,10 @@ def _retained_buffer_spans(buffers):
         except (TypeError, ValueError, BufferError):
             _fail('native backing must expose a complete contiguous buffer')
         spans.add((raw.address, raw.address + raw.size))
+    return _merge_buffer_spans(spans)
+
+
+def _merge_buffer_spans(spans):
     merged = []
     for start, stop in sorted(spans):
         if merged and start <= merged[-1][1]:
@@ -857,7 +861,7 @@ def describe_buffer_block(records: Sequence, *, bounds):
     if type(records) not in (tuple, list) or any(type(record) is not Record for record in records):
         _fail('native description requires a bounded sequence of Records')
     values, buffers, spans, rows, owners = [], [], [], [], []
-    backing, inherited_backings, inherited_owners = {}, set(), {}
+    backing, inherited_backings, inherited_blocks = {}, set(), {}
     def add_buffer(value):
         import pyarrow as pa
         view = value if type(value) is memoryview else memoryview(value)
@@ -900,8 +904,7 @@ def describe_buffer_block(records: Sequence, *, bounds):
             _fail('native description exceeds depth budget', budget=True)
         if type(value) is _Row:
             owners.append(value.block)
-            inherited_owners[id(value.block.owner)] = max(
-                inherited_owners.get(id(value.block.owner), 0), value.block.resident_bytes)
+            inherited_blocks[id(value.block)] = value.block
             memo, source = {}, dict(value._fields())
             fields = value.field_map if value.field_map is not None else tuple((name, name) for name in source)
             return add({'kind': 'mapping', 'fields': [[name, copy_node(value.block, source[original], memo)]
@@ -959,8 +962,17 @@ def describe_buffer_block(records: Sequence, *, bounds):
                                       for ref in record.material_refs) else _SCHEMA)
     layout = {'schema': schema, 'records': rows, 'values': values, 'buffers': spans}
     validate_buffer_layout(layout, tuple(buffers), bounds=bounds)
-    resident = (retained_buffer_bytes(tuple(view for index, view in enumerate(buffers) if index not in inherited_backings))
-                + sum(inherited_owners.values()))
+    # One reader/transport owner can retain several distinct allocations.
+    # Owner identity is therefore not an alias proof. Merge actual complete
+    # parents, including omitted columns still held by the original blocks.
+    # Opaque extra backing keeps its full charge for each distinct block.
+    from itertools import chain
+    parents = _merge_buffer_spans(chain(_retained_buffer_spans(
+        view for index, view in enumerate(buffers) if index not in inherited_backings),
+        *(block._retained_spans for block in inherited_blocks.values())))
+    resident = sum(stop - start for start, stop in parents)
+    resident += sum(block.resident_bytes - sum(stop - start for start, stop in block._retained_spans)
+                    for block in inherited_blocks.values())
     return BufferBlock(layout, tuple(buffers), (tuple(records), tuple(owners)), resident)
 
 

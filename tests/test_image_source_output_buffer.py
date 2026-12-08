@@ -12,6 +12,7 @@ from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.exchange.dataflow_transport import PeerBuffers, read_peer
 from test_d11_transports import bounds, pair, record, endpoint
+from test_operator_checkpoint_execution import operator_store_capability
 
 
 @pytest.mark.parametrize('mode', ['RGB', 'RGBA', 'L', '1', 'I', 'F', 'I;16'])
@@ -44,7 +45,8 @@ def test_image_native_output_has_original_pixels_and_one_physical_owner(tmp_path
     owner = row.block.owner
     locator = a.put(native, format='buffer_views', row_count=1, encoded_bytes=source.encoded_bytes,
         carriers=('shm', 'tcp'), deadline_ms=500)
-    assert a._buffers[locator['key']].adopted_output is owner._state
+    assert len(a._allocations) == 1
+    assert a._buffers[locator['key']].adopted_output is next(iter(a._allocations.values()))
     borrowed = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
         deadline_ms=500, on_released=lambda: None)
     imported = BufferRowRef(borrowed.body, 0)['image']
@@ -90,9 +92,10 @@ def test_image_budget_refuses_before_decoding_or_output_allocation(tmp_path, bou
         read_image_row(reader,str(path),display_path=str(path))
 
 
-def test_public_read_images_uses_work_port_and_original_record_lifecycle(tmp_path, monkeypatch):
+def test_public_read_images_uses_work_port_and_original_record_lifecycle(
+        tmp_path, monkeypatch, operator_store_capability):
     from demiflow import data
-    from demiflow.execution.pipeline.local_kernel import local_execution
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.execution.sources import image_rows
@@ -111,7 +114,8 @@ def test_public_read_images_uses_work_port_and_original_record_lifecycle(tmp_pat
         return result
     monkeypatch.setattr(DataflowWorkerExecutor,'_allocate_work_output',capture)
     monkeypatch.setattr(image_rows,'read_image_row',observed)
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':30}) as run, local_execution(workers=1,worker_mode='thread'):
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':30},
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
         rows=data.read_images(str(path)).take_all(max_rows=1_000_000,max_bytes=1024**3)
         assert len(rows)==1
         np.testing.assert_array_equal(rows[0]['image'], np.full((29,19,3),(7,11,13),dtype=np.uint8))

@@ -32,7 +32,17 @@ def capture_operator_finite(runner, occurrence):
     roots = getattr(runner, '_capture_cleanup_roots', None)
     if roots is None:
         roots = runner._capture_cleanup_roots = []
-    blocks = capture_finite_outputs(runner, capture_limit=None, captures=roots, occurrence=occurrence)
+    limits = unit.outputs.limits
+    capacity = None if limits is None else limits.get('format_capacity_bytes')
+    if capacity is not None:
+        capacity = min(capacity, runner.bounds.max_state_bytes)
+    try:
+        blocks = capture_finite_outputs(runner, capture_limit=capacity, captures=roots, occurrence=occurrence)
+    except DataflowError as error:
+        if capacity is not None and error.code == 'CAPACITY_PENDING' and 'capture_required_bytes' in error.context:
+            raise DataflowError('BUDGET_EXCEEDED', 'Finite forest exceeds its sealed capture capacity',
+                context=error.context) from error
+        raise
     result = OperatorFiniteCapture(blocks, runner.services.assignment, runner._work_binding[0])
     for _, frozen in blocks:
         roots.remove(frozen)

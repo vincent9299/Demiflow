@@ -54,6 +54,13 @@ def test_default_state_recovers_across_original_ray_workers(tmp_path, monkeypatc
         unfused=True)
 
 
+def test_default_native_file_restores_paid_results_across_ray_workers(tmp_path, monkeypatch, ray_store):
+    from test_operator_checkpoint_file_sources import test_native_file_cold_resume_reuses_confirmed_paid_rows
+    test_native_file_cold_resume_reuses_confirmed_paid_rows(
+        tmp_path, monkeypatch, None, 'lance', True,
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1))
+
+
 def test_ray_limit_closes_active_expansion_without_a_common_boundary(tmp_path, monkeypatch, ray_store):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator

@@ -1662,7 +1662,8 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, fini
 
 
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
-                              finite_spool_bound=None, source_domains=None, constants_ref=None, composition_graph=None):
+                              finite_spool_bound=None, source_domains=None, constants_ref=None, composition_graph=None,
+                              operator_checkpoint_splits=None):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Return selected stages, exchanges and residency together. Smaller activity
@@ -1697,7 +1698,19 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                     profile=replace(stage.profile, requests={**stage.profile.requests,
                         'memory_bytes': stage.profile.requests['memory_bytes'] + fixed})))
             solve_residency(tuple(charged), selected_exchanges, **arguments)
-        return solve_residency(candidate, selected_exchanges, **arguments)
+        result = solve_residency(candidate, selected_exchanges, **arguments)
+        if operator_checkpoint_splits is not None and len(selected_exchanges) == len(graph.edges):
+            from .operator_checkpoints import admit_operator_checkpoint_windows
+            # A live cohort must fit its independent checkpoint owners too.
+            # Feed that refusal into this same transport/replica search;
+            # otherwise a business-only winner masks a legal finite layout.
+            # Final composition still seals the complete chosen windows once.
+            admit_operator_checkpoint_windows(
+                composition_graph if composition_graph is not None else graph, graph,
+                candidate, selected_exchanges, hosts=hosts, bounds=bounds, policy=policy,
+                sources=snapshots, splits=operator_checkpoint_splits,
+                constants_ref=constants_ref, source_domains=source_domains)
+        return result
 
     def restore_independent_targets(selected_stages, selected_exchanges, residency):
         # Shrinking a failed live-memory cohort is only one placement attempt.
@@ -2595,7 +2608,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages, exchanges, residency = _select_budgeted_residency(
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
             finite_spool_bound=finite_spool_bound, source_domains=source_domains,
-            constants_ref=constants_ref if execution is not None else None, composition_graph=declared_graph)
+            constants_ref=constants_ref if execution is not None else None, composition_graph=declared_graph,
+            operator_checkpoint_splits=splits if _operator_checkpoints else None)
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,

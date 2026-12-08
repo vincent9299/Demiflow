@@ -42,9 +42,10 @@ def limits():
         checkpoint_unconfirmed_rows=2, checkpoint_unconfirmed_bytes=8192)
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize(('kind', 'mode'), [('csv', 'thread'), ('parquet', 'process'), ('lance', 'thread'), ('json', 'thread')])
 def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
-        tmp_path, monkeypatch, operator_store_capability, kind, mode):
+        tmp_path, monkeypatch, operator_store_capability, kind, mode, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.seal.sealed_plans import load_execution_plan
@@ -54,12 +55,17 @@ def test_native_files_keep_original_rows_and_confirm_independent_source_cursor(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     expected = [dict(id=i // 2, text='原值-' + str(i // 2)) for i in range(9)]
     source = file_source(tmp_path, kind, expected)
-    with RunContext.start(tmp_path / 'run', limits=limits(),
+    with RunContext.start(tmp_path / 'run', limits={} if default_resources else limits(),
             execution=ExecutionConfig(workers=3, partitions=1, worker_mode=mode)) as run:
         rows = source().select_columns(['id', 'text']).take_all(max_rows=12, max_bytes=1048576)
         assert Counter((row['id'], row['text']) for row in rows) == Counter(
             (row['id'], row['text']) for row in expected)
         physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        if default_resources:
+            assert run.limits['memory_bytes'] == 256 << 20
+            assert physical.bounds.max_row_bytes == run.limits['max_row_bytes'] == 16 << 20
+            assert all(unit['limits'].get('format_capacity_bytes')
+                for unit in physical.operator_checkpoint['units'].values())
         assert physical.operator_checkpoint and physical.sources[0].kind == ('lance' if kind == 'lance' else 'file')
         if kind != 'lance':
             assert physical.sources[0].immutable_identity['format'] == kind
@@ -173,9 +179,10 @@ def test_multiple_file_cold_recovery_keeps_each_original_cursor(
         assert opened[split].next_sequence >= sequence
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json'])
 def test_native_file_cold_resume_reuses_confirmed_paid_rows(
-        tmp_path, monkeypatch, operator_store_capability, kind):
+        tmp_path, monkeypatch, operator_store_capability, kind, default_resources, execution=None):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
@@ -191,14 +198,14 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
         return result
     def pipeline():
         return source().map(paid, concurrency=1, node_concurrency=1)
-    execution = ExecutionConfig(workers=3, partitions=1, worker_mode='process')
+    execution = execution or ExecutionConfig(workers=3, partitions=1, worker_mode='process')
     original, confirmed = dataflow.DataflowExecution._pump_once, set()
     def interrupt(owner, **kwargs):
         result = original(owner, **kwargs)
         with owner._action.context.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
-        head = next((head for head in heads if 'kernel' in head['state_refs']
+        head = next((head for head in heads if ('kernel' in head['state_refs'] or 'kernel' in head)
             and head['completion'] is None and any(item['completed'] for item in head['inputs'])), None)
         if head is not None:
             for item in head['inputs']:
@@ -206,8 +213,11 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
             raise RuntimeError('interrupt confirmed original file results')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = (hold_source_after(monkeypatch, 2, max_grant_rows=2)
+        if default_resources else lambda: None)
     with pytest.raises(RuntimeError, match='confirmed original file results') as interrupted:
-        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else limits(), execution=execution) as run:
             reference = run.ref
             pipeline().take_all(max_rows=12, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
@@ -216,6 +226,7 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
     assert run._lease is None, getattr(interrupted.value, '__notes__', ())
     before = [json.loads(line) for line in Path(audit).read_text().splitlines()]
     assert confirmed
+    release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     def forbidden(*args, **kwargs):
         raise AssertionError('Native file recovery requested a common cut or recompilation')
@@ -232,9 +243,10 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
         assert [row for row in after if row['id'] == index] == [saved]
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 @pytest.mark.parametrize('kind', ['csv', 'parquet', 'lance', 'json', 'text'])
 def test_native_file_reopens_its_unfinished_original_cursor(
-        tmp_path, monkeypatch, operator_store_capability, kind):
+        tmp_path, monkeypatch, operator_store_capability, kind, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.sources import snapshots
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -257,8 +269,11 @@ def test_native_file_reopens_its_unfinished_original_cursor(
             raise RuntimeError('interrupt unfinished original file cursor')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = (hold_source_after(monkeypatch, 2, max_grant_rows=2)
+        if default_resources else lambda: None)
     with pytest.raises(RuntimeError, match='unfinished original file cursor') as interrupted:
-        with RunContext.start(tmp_path / 'run', limits=limits(), execution=execution) as run:
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else limits(), execution=execution) as run:
             reference = run.ref
             source().select_columns(columns).take_all(max_rows=20, max_bytes=1048576)
     finalizer = getattr(run, '_drain_finalizer', None)
@@ -266,6 +281,7 @@ def test_native_file_reopens_its_unfinished_original_cursor(
         finalizer.join(10)
     assert run._lease is None, getattr(interrupted.value, '__notes__', ())
     assert selected and 0 < selected[0]['next_sequence'] < len(expected)
+    release_source()
     # Stop cleanup may finish another already captured local source version.
     # The true cold reader must receive an unfinished retained cursor at least
     # as new as the observed one, never an invented zero replay position.

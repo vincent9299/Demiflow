@@ -83,10 +83,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         return None
     frame, body, codec, _ = row
     if format_capacity_bytes is not None:
-        from .checkpoint_budget import _native_source_formats
-        if (_native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
-                or any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
-            return None  # Native source capture still needs its original full owner proof.
+        # Source handoff retains its original Record/native parent in this
+        # output owner before acknowledging the reader and becoming safe.
+        # A source capture then owns its cursor, not another pending body.
+        # Measure the complete retained parent and cold codec, just as for a
+        # UDF output; a small row never discounts a larger native allocation.
         body, codec = min(body, format_capacity_bytes), min(codec, format_capacity_bytes)
     wire_sizes = {}
     for stage in stages:
@@ -285,8 +286,9 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     pending = max(1, pending)
         if finite_outputs:
             # Each original unpartitioned producer forest is captured once.
-            # Reuse the conservative terminal forest bound; its extra manifest
-            # room also covers the smaller existing finite-spool descriptor.
+            # Reuse the terminal forest proof. Measured plans check each full
+            # forest against that same original capacity before copying it;
+            # its extra manifest room covers the finite-spool descriptor.
             state_capture += finite_outputs * terminal.capture_bytes
             state_save = max(state_save, terminal.save_bytes)
         try:
