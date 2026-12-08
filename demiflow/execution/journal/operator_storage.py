@@ -27,8 +27,6 @@ def migrate(db):
                '(operator_candidate_id) WHERE operator_candidate_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_staging_delivery ON runtime_dataflow_staging '
                '(operator_action_id,operator_delivery_id) WHERE operator_delivery_id IS NOT NULL')
-    db.execute('CREATE INDEX IF NOT EXISTS operator_transport_retired ON runtime_dataflow_staging '
-               '(operator_action_id,operator_writer_retired,reservation_id) WHERE operator_delivery_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS operator_transport_output ON runtime_dataflow_staging '
                '(operator_action_id,operator_output_stream,operator_output_through) '
                'WHERE operator_writer_retired=0 AND operator_output_stream IS NOT NULL')
@@ -36,8 +34,13 @@ def migrate(db):
                '(operator_action_id,operator_restore_id,operator_writer_retired) WHERE operator_restore_id IS NOT NULL')
     db.execute('CREATE INDEX IF NOT EXISTS settled_dataflow_object ON runtime_dataflow_settlements '
                '(store_id,digest,reservation_id)')
-    db.execute('CREATE INDEX IF NOT EXISTS operator_retired_staging ON runtime_dataflow_staging '
-               '(operator_action_id,operator_writer_retired,reservation_id) WHERE operator_candidate_id IS NOT NULL')
+    # All three writer purposes share the same ordered retirement scan. Keep
+    # live writers out of this index; eligibility still requires original
+    # settled custody and physical deletion before compaction or any refund.
+    db.execute('CREATE INDEX IF NOT EXISTS operator_retired_writer ON runtime_dataflow_staging '
+               '(operator_action_id,reservation_id) WHERE operator_writer_retired=1')
+    db.execute('DROP INDEX IF EXISTS operator_transport_retired')
+    db.execute('DROP INDEX IF EXISTS operator_retired_staging')
     db.execute('CREATE INDEX IF NOT EXISTS artifact_closure_original_owner ON runtime_artifact_closures(owner,operation_id)')
     db.execute('CREATE INDEX IF NOT EXISTS dataflow_gc_original_charge ON runtime_dataflow_gc(charge_id,status)')
     db.execute('CREATE INDEX IF NOT EXISTS dataflow_object_original_charge ON runtime_dataflow_objects(charge_id)')
