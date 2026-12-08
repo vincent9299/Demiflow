@@ -98,6 +98,16 @@ def _size(*values):
     return sum(len(value.encode('utf-8')) for value in values if value is not None)
 
 
+def plan_registered(journal, action_id):
+    """Select original preflight without interpreting heads or activating it."""
+    from ..contracts.recovery_contract import identifier
+    identifier(action_id)
+    with journal._connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runtime_operator_checkpoint_plans'").fetchone():
+            return False
+        return db.execute('SELECT 1 FROM runtime_operator_checkpoint_plans WHERE action_id=?', (action_id,)).fetchone() is not None
+
+
 class OperatorCheckpointJournal:
     """A driver view of an authenticated action's original journal transactions.
 

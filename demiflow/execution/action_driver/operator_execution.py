@@ -290,6 +290,30 @@ def _restore_owner(execution, work_id):
                      execution._attempt(), work_id])
 
 
+def require_final_live_result(execution):
+    """Permit code-only live-program checking after complete local results.
+
+    This reads no mutable callable and publishes nothing. Actual material and
+    native target recovery still run through prepare_recovery before delivery.
+    """
+    from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
+    from ..checkpoint.operator_publication import validate_final_inputs
+    size = execution._physical.operator_checkpoint['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Final live-result proof awaits its original operation workspace')
+    try:
+        with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
+                deadline=execution._preparation_deadline).scope() as memory:
+            heads = execution._operator_checkpoint.final_heads(workspace=memory)
+            if heads is None:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Attempt-only live program has no complete independent result')
+            with memory.holding(heads):
+                validate_final_inputs(heads, graph=execution._graph, bounds=execution._bounds)
+    finally:
+        hold.release()
+
+
 def prepare_recovery(execution):
     """Select local heads after old physical isolation and before new dispatch."""
     from ..checkpoint.operator_work_restore import prepare_operator_work_restore, retire_previous_operator_restore
@@ -330,6 +354,9 @@ def prepare_recovery(execution):
                 fact, satisfied = _publish(execution, heads, size)
                 _accept_publication(execution, fact, replay=True, satisfied=satisfied)
                 return True
+            if execution._physical.recovery == 'attempt_only':
+                raise DataflowError('INCOMPATIBLE_HISTORY',
+                    'Original attempt-only execution has no complete independent result; start a new run')
             for stage in execution._physical.stages:
                 for partition in stage.partitions:
                     work = execution._initial_work(stage, partition)

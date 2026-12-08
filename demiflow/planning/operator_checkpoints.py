@@ -74,7 +74,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             format_capacity_bytes=capacity, state_capacity_proof=capacity is not None,
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
-            value_dependency_proof=bool(graph.jobs) and capacity is not None)
+            value_dependency_proof=bool(graph.jobs) and capacity is not None,
+            attempt_only_proof=capacity is not None)
         if limits is None:
             return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -219,15 +220,19 @@ def validate_operator_checkpoint_topology(graph, physical):
     if spec is None:
         return
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    from demiflow.execution.contracts.operator_checkpoint_spec import VALUE_DEPENDENCY_SCHEMA
+    from demiflow.execution.contracts.operator_checkpoint_spec import VALUE_DEPENDENCY_SCHEMA, VALUE_DEPENDENCY_SCHEMAS, ATTEMPT_ONLY_SCHEMA
     from demiflow.execution.contracts.value_dependencies import reference_only_sources
     row_occurrences = set(nodes) - (reference_only_sources(graph)
-        if spec['schema'] == VALUE_DEPENDENCY_SCHEMA else set())
+        if spec['schema'] in VALUE_DEPENDENCY_SCHEMAS else set())
     if tuple(tuple(group) for group in spec.get('groups', ())) != shared_actor_groups(graph):
         raise DataflowError('FENCED', 'Atomic checkpoint groups differ from original shared actor ownership')
     if (set(spec['units']) != row_occurrences
-            or bool(graph.jobs) != (spec['schema'] == VALUE_DEPENDENCY_SCHEMA)):
+            or graph.jobs and spec['schema'] not in VALUE_DEPENDENCY_SCHEMAS
+            or not graph.jobs and spec['schema'] == VALUE_DEPENDENCY_SCHEMA):
         raise DataflowError('FENCED', 'Operator checkpoint specification omits original graph nodes')
+    opaque = any(node.kernel.state == 'nonrecoverable' for node in graph.nodes)
+    if opaque != (spec['schema'] == ATTEMPT_ONLY_SCHEMA) or opaque and physical.recovery != 'attempt_only':
+        raise DataflowError('FENCED', 'Opaque state progress cannot authorize resumable execution')
     chunk_members = {occ for policy in physical.chunk_policies.values() for occ in policy.occurrences}
     for occurrence, template in spec['units'].items():
         node = nodes[occurrence]
@@ -267,7 +272,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA,
         IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA, INPUT_CAPACITY_SCHEMA, SPOOL_INDEX_SCHEMA,
-        VALUE_DEPENDENCY_SCHEMA)
+        VALUE_DEPENDENCY_SCHEMA, ATTEMPT_ONLY_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     from demiflow.execution.contracts.value_dependencies import reference_only_sources
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes} - reference_only_sources(graph):
@@ -314,7 +319,10 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
         raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
     if graph.jobs and not (bounded_input and all('spool_index_roots' in unit['limits'] for unit in units.values())):
         raise DataflowError('INVALID_CONTRACT', 'Value dependencies require complete original local owner proofs')
-    return dict(schema=VALUE_DEPENDENCY_SCHEMA if graph.jobs else SPOOL_INDEX_SCHEMA if all('spool_index_roots' in unit['limits'] for unit in units.values()) else INPUT_CAPACITY_SCHEMA if bounded_input else FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    opaque = any(node.kernel.state == 'nonrecoverable' for node in graph.nodes)
+    if opaque and not all('spool_index_roots' in unit['limits'] for unit in units.values()):
+        raise DataflowError('INVALID_CONTRACT', 'Attempt-only progress requires complete original owner proofs')
+    return dict(schema=ATTEMPT_ONLY_SCHEMA if opaque else VALUE_DEPENDENCY_SCHEMA if graph.jobs else SPOOL_INDEX_SCHEMA if all('spool_index_roots' in unit['limits'] for unit in units.values()) else INPUT_CAPACITY_SCHEMA if bounded_input else FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -333,7 +341,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMAS,
         CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMAS,
-        INPUT_CAPACITY_SCHEMAS, SPOOL_INDEX_SCHEMAS, VALUE_DEPENDENCY_SCHEMA)
+        INPUT_CAPACITY_SCHEMAS, SPOOL_INDEX_SCHEMAS, VALUE_DEPENDENCY_SCHEMAS, ATTEMPT_ONLY_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -354,13 +362,14 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         finite_replay_proof=spec['schema'] in FINITE_REPLAY_SCHEMAS,
         input_capacity_proof=spec['schema'] in INPUT_CAPACITY_SCHEMAS,
         spool_index_proof=spec['schema'] in SPOOL_INDEX_SCHEMAS,
-        value_dependency_proof=spec['schema'] == VALUE_DEPENDENCY_SCHEMA)
+        value_dependency_proof=bool(graph.jobs) and spec['schema'] in VALUE_DEPENDENCY_SCHEMAS,
+        attempt_only_proof=spec['schema'] == ATTEMPT_ONLY_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
         unit_counts={occ: len(stage.partitions) for stage in physical.stages for occ in stage.occurrences},
         restore_memberships=(_restore_memberships(graph, physical.stages, physical.exchanges)
-            if spec['schema'] == VALUE_DEPENDENCY_SCHEMA else None))
+            if graph.jobs and spec['schema'] in VALUE_DEPENDENCY_SCHEMAS else None))
     storage = operator_checkpoint_storage_requirement(expected, graph=graph, stages=physical.stages,
         exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
         policy=physical.policy, bounds=physical.bounds, finite_tails=spec['schema'] in DEMAND_SCHEMAS)

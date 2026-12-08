@@ -93,8 +93,9 @@ def test_take_recovers_independently_confirmed_stop_before_other_units_finish(
             return source.limit(3).union(source).take_all(max_rows=50, max_bytes=1048576)
         source = data.range(30).select_columns(['id'])
         return source.take(3) if kind == 'take' else source.limit(3).take_all(max_rows=50, max_bytes=1048576)
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+    # The original authority exception is transported intact; a generic
+    # UNKNOWN_EFFECT is reserved for a reply without its original failure.
+    with pytest.raises(RuntimeError, match='injected lost checkpoint reply'):
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': (1536 if remote and kind != 'take' else 768) << 20,
                 'max_scratch_bytes':

@@ -259,6 +259,10 @@ class OperatorCheckpointWork:
         """
         if not self.ready or self.closed:
             return None
+        if (any(unit.kernel is not None and unit.kernel.spec.state == 'nonrecoverable'
+                for unit in self.units.values())
+                and any(not unit.slot.final for unit in self.units.values())):
+            return None  # Durable output progress is not resumable opaque state.
         from ..contracts.operator_checkpoint import operator_candidate_id
         heads = {}
         for unit in self.units.values():

@@ -1613,13 +1613,18 @@ class DataflowExecution:
 
         if completed_live_nodes:
             # A final result belongs to the original journal, not the released
-            # live registry. Authenticate that result through the SAME native
-            # coordinator before admitting a code-only check. No non-final
+            # live registry. Authenticate finality through its original native
+            # protocol before admitting a code-only check. No non-final
             # live program is resumed and no replacement actor is constructed.
-            image = self._checkpoint.recover(sinks=self._sinks)
-            if image is None or not image.cut.final:
-                raise DataflowError('INCOMPATIBLE_HISTORY',
-                                    'attempt-only live program has no final ACKed result')
+            image = None
+            if self._operator_checkpoint is not None:
+                from .operator_execution import require_final_live_result
+                require_final_live_result(self)
+            else:
+                image = self._checkpoint.recover(sinks=self._sinks)
+                if image is None or not image.cut.final:
+                    raise DataflowError('INCOMPATIBLE_HISTORY',
+                                        'attempt-only live program has no final ACKed result')
             from ..seal.plan import verify_completed_live_program
             current_declarations = replay_compiled.declarations
             declarations = {d.occurrence_id: d for d in current_declarations}

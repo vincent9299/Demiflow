@@ -47,3 +47,34 @@ def test_small_native_row_cannot_cross_output_window_with_a_large_retained_paren
         assert not output.rows and not output.next_positions and not output.holding.blocks
     finally:
         output.close()
+
+
+def test_limit_small_business_window_passes_original_large_native_parent_without_codec(monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.data.plan import LimitOp
+    from demiflow.planning.dataflow_budget import codec_window, default_profile
+    from demiflow.execution.contracts.dataflow import BufferRowRef, describe_buffer_block, clone_record
+    from demiflow.execution.kernels import dataflow
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    from test_runtime_v3_k import rec, spec, InputPort
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds()
+    operation = LimitOp(1)
+    declaration = spec('LimitOp', {'limit': 1}, [InputPort('main', 'incremental')],
+        profile=default_profile(operation, bounds=bounds))
+    window = codec_window(declaration, operation, bounds)
+    assert window.minimum == 65536
+    image = operator_image_memory(declaration, occurrence_id='f' * 128, partition_id='f' * 128,
+        bounds=bounds, record_bytes=bounds.max_row_bytes, record_memory_bytes=bounds.max_resident_bytes)
+    assert image.workspace_bytes < window.minimum
+    small, large = rec({'body': b'x'}), rec({'body': b'y' * 300000}, sequence=1)
+    block = describe_buffer_block((small, large), bounds=bounds)
+    record = clone_record(small, inline=BufferRowRef(block, 0))
+    assert block.resident_bytes > window.minimum
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Limit copied or decoded its original input')
+    monkeypatch.setattr(dataflow, '_materialize_row', forbidden)
+    monkeypatch.setattr(dataflow, '_output_record', forbidden)
+    result = list(dataflow.invoke_unary(declaration, record, instance=None,
+        services=SimpleNamespace(check_stop=lambda: None)))
+    assert len(result) == 1 and result[0] is record

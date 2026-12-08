@@ -836,7 +836,8 @@ def verify_completed_live_program(ref, *, expected_pin, declaration, store, boun
     """Check code/source bytes without loading a retired attempt-local value.
 
     This grants no executable program. The caller must independently recover an
-    original final ACKed cut before using it to read an already published result.
+    original final ACKed cut or independently final units before using it to
+    finish/read original output. This check cannot authorize more computation.
     Current declarations are inspected, never instantiated or invoked.
     """
     from .business_sources import MAX_SOURCES, source_media

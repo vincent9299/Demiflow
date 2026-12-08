@@ -136,6 +136,11 @@ def validate_selected_operator_manifest(reference, *, selection, unit_spec=None,
 
 def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, workspace, retired=None,
                                       graph=None, physical=None, authorize_demand=None, previous=None):
+    if node is not None and node.kernel.state == 'nonrecoverable':
+        from ..contracts.operator_checkpoint_spec import ATTEMPT_ONLY_SCHEMA
+        if (physical is None or physical.recovery != 'attempt_only'
+                or physical.operator_checkpoint['schema'] != ATTEMPT_ONLY_SCHEMA):
+            raise DataflowError('FENCED', 'Opaque state progress requires its original attempt-only plan')
     if unit_spec is not None:
         from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
         validate_operator_output_limits(value['outputs'], limits=unit_spec['limits'])

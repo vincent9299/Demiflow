@@ -15,7 +15,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                payload_proof=False, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
-                               value_dependency_proof=False):
+                               value_dependency_proof=False, attempt_only_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -44,6 +44,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         raise DataflowError('INVALID_CONTRACT', 'Indexed output requires complete original input capacity')
     if type(value_dependency_proof) is not bool or value_dependency_proof and not spool_index_proof:
         raise DataflowError('INVALID_CONTRACT', 'Value dependencies require complete original local owner proofs')
+    if type(attempt_only_proof) is not bool or attempt_only_proof and not spool_index_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Attempt-only progress requires its complete original owner proof')
+    opaque = any(node.kernel.state == 'nonrecoverable' for node in graph.nodes)
+    if opaque and not attempt_only_proof:
+        return None
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -345,9 +350,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 pending += 1
             elif demand_proof and has_demand:
                 from ..kernels.operator_image_budget import expanding_invocation_output
-                if expanding_invocation_output(node.kernel, bounds=bounds) is not None:
-                    # A synchronously stopped expansion has one actual input
-                    # whose iterator exited before exhaustion. Its final head
+                if opaque or expanding_invocation_output(node.kernel, bounds=bounds) is not None:
+                    # An early stop can interrupt one synchronous input at its
+                    # output yield, including an opaque owner's pure suffix.
+                    # Its iterator can exit before exhaustion. The final head
                     # must keep that token pending, without a resumable call.
                     # v1-v5 sealed owner arithmetic remains unchanged.
                     pending = max(1, pending)
@@ -382,10 +388,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     if finite_replay_proof else None,
                 metadata_copies=5 if input_capacity_proof else 6,
                 dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed
-                    or value_dependency_proof and dense,
+                    or (value_dependency_proof or opaque) and dense,
                 indexed_replay=occurrence in indexed or any(producer in indexed
                     for producer in remote_inputs[occurrence]))
-            if indexed or value_dependency_proof:
+            if indexed or value_dependency_proof or opaque:
                 result[occurrence]['spool_index_roots'] = MAX_ROOTS if occurrence in indexed else 0
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window

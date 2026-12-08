@@ -132,6 +132,16 @@ def streaming_group_state(spec):
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental')
 
 
+def attempt_only_state(spec):
+    """Existing opaque callback state: durable outputs, never partial resume."""
+    from ..contracts.dataflow_kinds import kinds_with
+    facts = spec.configuration.get('execution_contract', {})
+    return (spec.state == 'nonrecoverable' and spec.effect == 'pure'
+        and spec.kind in kinds_with('instance') and facts.get('snapshot_mode') == 'unsupported'
+        and facts.get('batch_membership') in ('row', 'fixed')
+        and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental')
+
+
 def measured_operator_image(spec):
     """Existing local images that can use the complete measured codec window.
 
@@ -141,7 +151,7 @@ def measured_operator_image(spec):
     from .operator import _pure_image_spec, pure_fixed_batch_image
     from ..operator_bindings.checkpoint import pending_image_capability
     from ..outputs.write_batches import write_batch_checkpoint_capability
-    if measured_operator_state(spec) or streaming_group_state(spec) or finite_spool_state(spec):
+    if attempt_only_state(spec) or measured_operator_state(spec) or streaming_group_state(spec) or finite_spool_state(spec):
         # Finite folds own keyed business state only inside their active
         # finish iterator. Its readiness gate excludes that entire interval;
         # legal images contain the original finite input spool, not a live
@@ -310,7 +320,9 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
             semantic_image_workspace(spec, bounds=bounds), bounds=bounds,
             format_capacity_bytes=format_capacity_bytes)
         return OperatorImageMemory(image, workspace, 0)
-    if measured_operator_state(spec):
+    if measured_operator_state(spec) or attempt_only_state(spec):
+        if attempt_only_state(spec) and format_capacity_bytes is None:
+            return None
         workspace = semantic_image_workspace(spec, bounds=bounds)
         image = bounds.max_state_bytes
         if format_capacity_bytes is not None:

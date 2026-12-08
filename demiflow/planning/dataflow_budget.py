@@ -547,6 +547,13 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
                 and kernel.configuration.get('concurrency', 1) == 1):
             control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
             minimum = min(minimum, bounds.max_resident_bytes - control)
+        if kernel.kind == 'LimitOp' and kernel.state == 'none' and kernel.effect == 'pure':
+            # Limit passes the identical Record before any row hydration or
+            # codec call. Input/output bodies remain charged to their existing
+            # transport/runner/checkpoint owners. Its own business workspace
+            # contains only the iterator, scalar counters and fixed image;
+            # reserving a second full row+batch here duplicates those bodies.
+            minimum = min(minimum, 65536)
     from ..execution.contracts.dataflow_kinds import record_call_kinds
     calls = kernel.configuration.get('concurrency', 1)
     call_input = call_output = None

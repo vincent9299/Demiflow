@@ -1704,17 +1704,21 @@ class OperatorKernel:
         if self._measured_task:
             self._admit_task_workspace(self._task_state_bytes() + self._restore_workspace_bytes())
         if self._spec.state != 'none':
+            from .operator_image_budget import attempt_only_state
             from demiflow.execution.compiler_support.operator_policy import classify_operator_state
             owner = self._state_owner(instance)
             policy = classify_operator_state(owner, phase='instance')
+            concurrency = 1 if self._worker_scope else self._concurrency
+            if policy.mode == 'auto_json' and vars(owner) and concurrency != 1:
+                raise _err('INVALID_CONTRACT', 'auto_json state requires concurrency 1; declare snapshot_state/restore_state for higher concurrency')
+            if self._operator_inputs and attempt_only_state(self._spec):
+                self._mark_recovery_restriction('Original callable has no resumable state')
+                return
             if policy.mode == 'function' and not self._measured_task:
                 state = self._snapshot_state(instance)
                 if state['mode'] == 'nonrecoverable':
                     self.recovery_restriction = state['reason']
                     self._services.journal.restrict_recovery(self._occurrence)
-            concurrency = 1 if self._worker_scope else self._concurrency
-            if policy.mode == 'auto_json' and vars(owner) and concurrency != 1:
-                raise _err('INVALID_CONTRACT', 'auto_json state requires concurrency 1; declare snapshot_state/restore_state for higher concurrency')
             if policy.mode == 'unsupported':
                 if self._operator_inputs:
                     raise _err('UNSUPPORTED_CAPABILITY', policy.reason or 'Operator lacks its semantic state adapter')
@@ -1967,8 +1971,9 @@ class OperatorKernel:
             raise _err('FENCED', 'Input protocol must bind before kernel start or restore')
         if state_workspace_bytes is not None:
             from .operator_image_budget import measured_operator_image
+            capture_bounds = getattr(self._services, 'sealed_bounds', None) or self._services.bounds
             if (type(state_workspace_bytes) is not int
-                    or not 0 < state_workspace_bytes <= self._services.bounds.max_resident_bytes
+                    or not 0 < state_workspace_bytes <= capture_bounds.max_resident_bytes
                     or not measured_operator_image(self._spec)):
                 raise _err('INVALID_CONTRACT', 'Measured image needs its original owner and codec window')
         self._operator_state_workspace = state_workspace_bytes
@@ -2602,9 +2607,15 @@ class OperatorKernel:
         The Worker owns the returned immutable bytes. Persistence may outlive
         this work and must never invoke the live kernel a second time.
         """
+        # Independent capture is charged to 09's separately admitted Saver.
+        # A small business window (e.g. identity Limit) does not cap that lane.
+        # The bound workspace must still match exactly in _snapshot_bytes;
+        # capture_admit enforces the actual live physical allowance.
+        capture_bounds = ((getattr(self._services, 'sealed_bounds', None) or self._services.bounds)
+            if self._operator_inputs else self._services.bounds)
         if (capture_bytes is None) != (capture_workspace is None) or capture_bytes is not None and (
                 type(capture_bytes) is not int or not 0 < capture_bytes <= self._services.bounds.max_state_bytes
-                or type(capture_workspace) is not int or not 0 < capture_workspace <= self._services.bounds.max_resident_bytes):
+                or type(capture_workspace) is not int or not 0 < capture_workspace <= capture_bounds.max_resident_bytes):
             raise _err('INVALID_CONTRACT', 'Kernel capture requires its complete original image and encoding windows')
         return self._snapshot_bytes(capture_bytes=capture_bytes, capture_workspace=capture_workspace, capture_admit=capture_admit)
 
@@ -2814,6 +2825,13 @@ class OperatorKernel:
         instance = instance if instance is not None else self._instance
         if instance is None or self._spec.state == "none":
             return None
+        from .operator_image_budget import attempt_only_state
+        if self._operator_inputs and attempt_only_state(self._spec):
+            # The v15 action is attempt-only. Preserve actual framework/input
+            # progress and output bytes through the ordinary image, explicitly
+            # recording that no mutable business state was captured. Neither
+            # cold recovery nor physical work parking may resume this marker.
+            return {'mode': 'nonrecoverable', 'reason': 'Original callable has no resumable state'}
         owner = self._state_owner(instance)
         from demiflow.execution.operator_bindings.state import freeze_state
         return freeze_state(owner, max_bytes=self._services.bounds.max_state_bytes,

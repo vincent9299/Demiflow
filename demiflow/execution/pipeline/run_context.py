@@ -1504,7 +1504,8 @@ class RunContext:
                         kind == 'take_all' and ('max_rows' not in arguments or 'max_bytes' not in arguments)):
                     raise RecoveryContractError('Retired Dataset consumption is available only as an original confirmed result')
             restriction = self.journal.source_binding(action_id + '-state-recovery-restriction')
-            if old is not None and old.get('result') is None and restriction is not None:
+            if (old is not None and old.get('result') is None and restriction is not None
+                    and not self.journal.operator_checkpoint_plan_registered(action_id)):
                 raise RecoveryContractError('Cannot resume attempt-only actor state; '
                                             'snapshot_state/restore_state is required')
             if self.journal.source_binding('queue-budget-authority') is not None:

@@ -1697,6 +1697,15 @@ class RunJournal:
         from .run_reader import native_recovery_commit_scope
         return native_recovery_commit_scope(self, fence, scope_id, bounds=bounds)
 
+    def operator_checkpoint_plan_registered(self, action_id):
+        """Whether original independent recovery owns this action's preflight.
+
+        This passive dispatch fact proves no final result and grants no work.
+        The original protocol must still verify complete heads and materials.
+        """
+        from .operator_checkpoints import plan_registered
+        return plan_registered(self, action_id)
+
     def native_recovery_material_page(self, fence, *, kind, bounds, after=(), limit=32):
         """Read original custody facts without inferring their recovery disposition."""
         from .run_reader import native_recovery_material_page
