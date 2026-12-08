@@ -338,11 +338,16 @@
             const check=result.pipeline_checks?.[key];if(!check||(key==='tests'&&check.status==='not_applicable'))continue;
             const diags=check.diagnostics||[];
             const onlyFl10=key==='native_flow'&&check.status==='incomplete'&&(check.inspected_count||0)>0&&diags.length>0&&diags.every(d=>d.rule==='FL-10');
-            const status=onlyFl10?'变更流通过（有未登记提示）':({passed:'通过',failed:'发现问题',incomplete:'待核对',not_applicable:'不适用'}[check.status]||'待核对');
+            // Skipped tests verified nothing: the test evidence names them with pytest's reasons and stays in view.
+            const skips=key==='tests'?(check.run?.skipped_tests||[]):[];
+            const skipTotal=key==='tests'?(check.run?.skipped||0)+(check.run?.xfailed||0):0;
+            const status=onlyFl10?'变更流通过（有未登记提示）':check.status==='passed'&&skipTotal?'通过（有跳过）':({passed:'通过',failed:'发现问题',incomplete:'待核对',not_applicable:'不适用'}[check.status]||'待核对');
             const details=diags.map(d=>[d.rule,d.path+(d.line?':'+d.line:''),d.detail].filter(Boolean).join(' · '));
             const omitted=check.diagnostic_count-details.length;if(omitted>0)details.push('另有 '+omitted+' 项诊断');
+            for(const s of skips)details.push([s.kind==='xfail'?'预期失败':'跳过',s.nodeid,s.reason||'未写原因'].join(' · '));
+            if(skipTotal>skips.length)details.push('另有 '+(skipTotal-skips.length)+' 项跳过');
             const item=system(event,label,[check.summary?status+' · '+check.summary:status,...details].join('\n'),null,'pipeline:'+key);
-            if((check.status==='failed'||(check.status==='incomplete'&&!onlyFl10))&&item.inProcess){
+            if((check.status==='failed'||(check.status==='incomplete'&&!onlyFl10)||skipTotal>0)&&item.inProcess){
               item.turn.answers.append(item.node);
               item.inProcess=false;item.turn.processCount--;paintTurn(item.turn);
               if(check.status==='failed')showDefault(item.row,true);

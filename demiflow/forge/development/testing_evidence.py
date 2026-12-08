@@ -4,11 +4,13 @@ The business Python of a development sandbox reports each finished pytest sessio
 (``forge/tests``; the sandbox shims install the reporting plugin however pytest is started). On arrival the host binds
 the record to the project source it observes at that moment. At the end of the turn the latest complete run on the
 final candidate is the turn's test evidence; without one the author is asked to run the whole suite after its last
-change. The platform never runs the tests itself.
+change. The platform never runs the tests itself. A skipped test verifies nothing, so the tests a run skipped or
+expected to fail, with pytest's reason for each, travel with the evidence to the author, the reviewer and the page.
 """
 from __future__ import annotations
 
 from fnmatch import fnmatch
+import json
 from pathlib import PurePosixPath
 import threading
 from typing import Any, Callable, Mapping
@@ -19,11 +21,15 @@ FORMAT = 'demiflow_forge_test_run_v1'
 MAX_RUNS = 32
 RULE = 'DF-07'
 OUTCOMES = ('passed', 'failed', 'errors', 'skipped', 'xfailed', 'xpassed')
+# A skipped test: ``skip`` (counted in ``skipped``) or ``xfail`` (expected to fail, counted in ``xfailed``).
+SKIP_KINDS = {'skip': 'skipped', 'xfail': 'xfailed'}
 # pytest's own defaults, used when a run did not report its settings.
 DEFAULT_PYTHON_FILES = ('test_*.py', '*_test.py')
 DEFAULT_NORECURSEDIRS = ('*.egg', '.*', '_darcs', 'build', 'CVS', 'dist', 'node_modules', 'venv', '{arch}')
 _TEXT = 300
 _SHOWN_FAILURES = 8
+_SHOWN_SKIPS = 8
+_SKIPS_BYTES = 1536
 
 
 def _invalid(field: str):
@@ -62,12 +68,21 @@ def normalize_record(params: Any) -> dict[str, Any]:
     outcomes = params.get('outcomes')
     if type(outcomes) is not dict or set(outcomes) != set(OUTCOMES):
         _invalid('outcomes')
+    counts = {key: count(outcomes[key], 'outcomes') for key in OUTCOMES}
     exitstatus = params.get('exitstatus')
     if type(exitstatus) is not int or not -1 <= exitstatus <= 255:
         _invalid('exitstatus')
     roots = strings('roots', 32)
     if any(root.startswith('/') or '..' in PurePosixPath(root).parts for root in roots):
         _invalid('roots')
+    skipped = params.get('skipped_tests', [])
+    if not isinstance(skipped, list) or len(skipped) > 20 or any(
+            type(item) is not dict or set(item) != {'nodeid', 'kind', 'reason'} or item['kind'] not in SKIP_KINDS
+            or any(not isinstance(item[key], str) or len(item[key]) > _TEXT for key in ('nodeid', 'reason'))
+            for item in skipped):
+        _invalid('skipped_tests')
+    if any(sum(item['kind'] == kind for item in skipped) > counts[key] for kind, key in SKIP_KINDS.items()):
+        _invalid('skipped_tests')
     return dict(
         pytest=text('pytest', 32),
         roots=roots,
@@ -82,9 +97,10 @@ def normalize_record(params: Any) -> dict[str, Any]:
         norecursedirs=strings('norecursedirs', 32),
         selected=count(params.get('selected', 0), 'selected'),
         ran=count(params.get('ran', 0), 'ran'),
-        outcomes={key: count(outcomes[key], 'outcomes') for key in OUTCOMES},
+        outcomes=counts,
         collect_errors=count(params.get('collect_errors', 0), 'collect_errors'),
         failing=strings('failing', 20),
+        skipped_tests=[dict(nodeid=item['nodeid'], kind=item['kind'], reason=item['reason']) for item in skipped],
         exitstatus=exitstatus,
         stopped=flag('stopped'),
     )
@@ -150,8 +166,25 @@ def outcome(record: Mapping[str, Any]) -> str:
     return 'passed'
 
 
+def _shown_skips(items: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The first skipped tests, shortened to fit a small budget: a turn's result document has a display budget."""
+    shown: list[dict[str, str]] = []
+    size = 0
+    for item in items[:_SHOWN_SKIPS]:
+        entry = dict(nodeid=item['nodeid'][:160], kind=item['kind'], reason=item['reason'][:120])
+        size += len(json.dumps(entry, ensure_ascii=False).encode('utf-8'))
+        if shown and size > _SKIPS_BYTES:
+            break
+        shown.append(entry)
+    return shown
+
+
 def run_summary(record: Mapping[str, Any]) -> dict[str, Any]:
-    """The counts a host shows and a reviewer reads, without anything that changes between identical runs."""
+    """The counts a host shows and a reviewer reads, without anything that changes between identical runs.
+
+    ``skipped_tests`` lists the first skipped or expected-to-fail tests with pytest's reason for each; ``skipped``
+    plus ``xfailed`` is how many there were in all.
+    """
     return dict(
         selected=record['selected'],
         ran=record['ran'],
@@ -159,6 +192,7 @@ def run_summary(record: Mapping[str, Any]) -> dict[str, Any]:
         collect_errors=record['collect_errors'],
         exitstatus=record['exitstatus'],
         failing=record['failing'][:_SHOWN_FAILURES],
+        skipped_tests=_shown_skips(record['skipped_tests']),
     )
 
 
@@ -173,6 +207,23 @@ def _counts_text(record: Mapping[str, Any]) -> str:
     return '，'.join(parts)
 
 
+def _skips_line(record: Mapping[str, Any]) -> str:
+    """One line naming the tests a run skipped or expected to fail, with pytest's reasons; empty when there are none."""
+    total = record['outcomes']['skipped'] + record['outcomes']['xfailed']
+    if not total:
+        return ''
+    head = '[Forge] 跳过或预期失败的测试（用例与原因随测试回执交给评审）：'
+    shown: list[str] = []
+    for item in record['skipped_tests']:
+        reason = ('预期失败：' if item['kind'] == 'xfail' else '') + (item['reason'][:80] or '未写原因')
+        entry = f"{item['nodeid'][:160]}（{reason}）"
+        if shown and len(head) + len('；'.join([*shown, entry])) > 340:
+            break
+        shown.append(entry)
+    rest = '' if len(shown) == total else ('；' if shown else '') + f'共 {total} 项'
+    return head + '；'.join(shown) + rest + '。'
+
+
 def _notice(record: Mapping[str, Any], reasons: list[str], result: str, bound: bool) -> str:
     if not bound:
         return '[Forge] 已收到本次测试结果，但运行期间源码在变化，无法对应到代码版本；交付前请在改动完成后完整运行一次 pytest。'
@@ -180,10 +231,13 @@ def _notice(record: Mapping[str, Any], reasons: list[str], result: str, bound: b
         return ('[Forge] 已记录：这次是部分运行（' + '；'.join(reasons[:2]) + '）。'
                 '交付前需要在最后一次改动之后完整运行一次 pytest。')
     if result == 'failed':
-        return f'[Forge] 已记录：完整测试未通过（{_counts_text(record)}），对应当前代码。修复后请再完整运行一次。'
-    if result == 'no_tests':
-        return '[Forge] 已记录：完整运行，但没有收集到测试。'
-    return f'[Forge] 已记录测试回执：完整测试，{_counts_text(record)}，对应当前代码。'
+        text = f'[Forge] 已记录：完整测试未通过（{_counts_text(record)}），对应当前代码。修复后请再完整运行一次。'
+    elif result == 'no_tests':
+        text = '[Forge] 已记录：完整运行，但没有收集到测试。'
+    else:
+        text = f'[Forge] 已记录测试回执：完整测试，{_counts_text(record)}，对应当前代码。'
+    skips = _skips_line(record)
+    return text + '\n' + skips if skips else text
 
 
 class RunLedger:
@@ -201,7 +255,7 @@ class RunLedger:
         self._runs: list[dict[str, Any]] = []
 
     def record(self, params: Any) -> dict[str, Any]:
-        """Bind one reported run to the current source; the answer (with a one-line notice) goes back to the runner."""
+        """Bind one reported run to the current source; the answer (with a short notice) goes back to the runner."""
         run = normalize_record(params)
         try:
             facts = self._snapshot()

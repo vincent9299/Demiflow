@@ -87,6 +87,38 @@ def test_every_way_of_starting_pytest_reports_the_sessions_own_results(turn):
     assert (evidence['status'], evidence['kind'], evidence['run']['passed']) == ('passed', 'passed', 3)
 
 
+def test_skipped_and_expected_failures_are_named_with_pytests_reasons(turn):
+    (turn.root / 'tests' / 'test_skips.py').write_text(
+        'import pytest\n\n'
+        '@pytest.mark.skip(reason="needs a GPU")\n'
+        'def test_gpu():\n    pass\n\n'
+        'def test_missing_data():\n    pytest.skip("sample data\\nnot present")\n\n'
+        '@pytest.mark.xfail(reason="known rounding bug")\n'
+        'def test_rounding():\n    assert round(2.675, 2) == 2.68\n')
+    (turn.root / 'tests' / 'test_optional.py').write_text(
+        'import pytest\n\nlib = pytest.importorskip("not_installed_xyz")\n\ndef test_lib():\n    pass\n')
+    code, output = turn.run('pytest -q')
+    assert code == 0, output
+    assert '[Forge] 已记录测试回执：完整测试，3 项通过，3 项跳过，1 项预期失败，对应当前代码。' in output, output
+    assert ('[Forge] 跳过或预期失败的测试（用例与原因随测试回执交给评审）：'
+            "tests/test_optional.py（could not import 'not_installed_xyz': No module named 'not_installed_xyz'）；"
+            'tests/test_skips.py::test_gpu（needs a GPU）；'
+            'tests/test_skips.py::test_missing_data（sample data not present）；'
+            'tests/test_skips.py::test_rounding（预期失败：known rounding bug）。') in output, output
+    (item,) = turn.ledger.runs
+    assert not item['reasons'] and item['outcome'] == 'passed'
+    evidence = turn.ledger.evidence(turn.facts())
+    assert (evidence['status'], evidence['run']['skipped'], evidence['run']['xfailed']) == ('passed', 3, 1)
+    assert evidence['run']['skipped_tests'] == [
+        dict(nodeid='tests/test_optional.py', kind='skip',
+             reason="could not import 'not_installed_xyz': No module named 'not_installed_xyz'"),
+        dict(nodeid='tests/test_skips.py::test_gpu', kind='skip', reason='needs a GPU'),
+        dict(nodeid='tests/test_skips.py::test_missing_data', kind='skip', reason='sample data not present'),
+        dict(nodeid='tests/test_skips.py::test_rounding', kind='xfail', reason='known rounding bug'),
+    ]
+    assert evidence['summary'] == '完整测试：3 项通过，3 项跳过，1 项预期失败（对应最终代码）'
+
+
 @pytest.mark.parametrize(('command', 'reason'), [
     ('pytest tests/test_one.py -q', '没有覆盖 1 个测试文件（如 tests/test_other.py）'),
     ('pytest -q -k two', '用 -k 筛选了测试'),

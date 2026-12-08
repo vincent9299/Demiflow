@@ -340,7 +340,8 @@ _PYTEST_PLUGIN = """\
 pytest loads this plugin through the pytest11 entry point the sandbox's business-Python site directory declares,
 so every pytest session there reports, however it was started (`pytest`, `python -m pytest`, `pytest.main`). It
 reads pytest's own results, never the command line text or the terminal output, and sends one bounded record over
-the turn's control channel. Without an active turn binding it does nothing, and it never changes a run's outcome.
+the turn's control channel. Skipped and expected-to-fail tests travel with the reason pytest recorded for them.
+Without an active turn binding it does nothing, and it never changes a run's outcome.
 '''
 import json
 import os
@@ -352,6 +353,7 @@ import pytest
 _BINDING = Path(__file__).resolve().parent.parent / 'py_binding.json'
 _NAME = 'demiflow-forge-test-run-recorder'
 _FAILING = 20
+_SKIPPED = 20
 _TEXT = 300
 
 
@@ -390,12 +392,27 @@ class _Recorder:
         self.collect_errors = 0
         self.outcomes = dict(passed=0, failed=0, errors=0, skipped=0, xfailed=0, xpassed=0)
         self.failing = []
+        self.skipped = []
         self.reported = set()
         self.answer = None
 
     def _failed(self, nodeid):
         if len(self.failing) < _FAILING:
             self.failing.append(str(nodeid)[:_TEXT])
+
+    def _skipped(self, report):
+        if len(self.skipped) >= _SKIPPED:
+            return
+        if hasattr(report, 'wasxfail'):
+            kind, reason = 'xfail', str(report.wasxfail or '')
+        else:
+            longrepr = report.longrepr
+            kind = 'skip'
+            reason = str(longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else longrepr or '')
+            if reason.startswith('Skipped: '):
+                reason = reason[len('Skipped: '):]
+        reason = ' '.join(reason.split())[:_TEXT]
+        self.skipped.append(dict(nodeid=str(report.nodeid)[:_TEXT], kind=kind, reason=reason))
 
     def pytest_deselected(self, items):
         self.deselected += len(items)
@@ -404,6 +421,9 @@ class _Recorder:
         if report.failed:
             self.collect_errors += 1
             self._failed(report.nodeid or '(collection)')
+        elif report.skipped:
+            self.outcomes['skipped'] += 1  # a whole module skipped while collecting; pytest counts it as one skip
+            self._skipped(report)
 
     def pytest_collection_finish(self, session):
         self.selected = len(session.items)
@@ -413,6 +433,8 @@ class _Recorder:
         if report.when == 'call':
             if hasattr(report, 'wasxfail'):
                 self.outcomes['xfailed' if report.skipped else 'xpassed'] += 1
+                if report.skipped:
+                    self._skipped(report)
             elif report.passed:
                 self.outcomes['passed'] += 1
             elif report.failed:
@@ -420,11 +442,13 @@ class _Recorder:
                 self._failed(report.nodeid)
             else:
                 self.outcomes['skipped'] += 1
+                self._skipped(report)
         elif report.failed:
             self.outcomes['errors'] += 1
             self._failed(report.nodeid)
         elif report.when == 'setup' and report.skipped:
             self.outcomes['xfailed' if hasattr(report, 'wasxfail') else 'skipped'] += 1
+            self._skipped(report)
 
     @pytest.hookimpl(tryfirst=True)
     def pytest_sessionfinish(self, session, exitstatus):
@@ -437,7 +461,8 @@ class _Recorder:
         notice = (self.answer or {}).get('notice')
         if isinstance(notice, str) and notice:
             try:
-                terminalreporter.write_line(notice[:400])
+                for line in notice.splitlines()[:4]:
+                    terminalreporter.write_line(line[:400])
             except Exception:
                 pass
 
@@ -485,6 +510,7 @@ class _Recorder:
             outcomes=dict(self.outcomes),
             collect_errors=self.collect_errors,
             failing=list(self.failing),
+            skipped_tests=list(self.skipped),
             exitstatus=int(exitstatus),
             stopped=bool(getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False)),
         )

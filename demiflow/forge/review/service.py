@@ -73,6 +73,9 @@ checks; this read-only workspace rooted at the candidate project has no project 
   this exact candidate source. Rely on them instead of re-running anything, and judge from the test source
   whether the tests would fail for a wrong implementation. A missing or partial `test_run` is enforced by the
   host, not a gap.
+- The tests that run skipped or expected to fail are in its `skipped_tests`, each with pytest's reason; they
+  verified nothing. When behaviour this goal changes is verified only by them, judge from the reason whether
+  the skip holds, and report one that does not under the `verification` topic.
 
 Gaps and runtime checks:
 - `gaps` lists only material this static review needs but cannot read (a file outside the readable scope,
@@ -110,12 +113,19 @@ Return exactly one JSON object (no surrounding prose or multiple JSON objects):
 def _basis_observations(observations: list[dict[str, str]]) -> list[Any]:
     """The host observations a verdict rests on: what the checks found, not the round they ran in.
 
-    The test-run record is left out: the host enforces the test evidence itself, and a rework round that only
-    runs the tests leaves the reviewed candidate as it was.
+    Of the test-run record only the skipped tests count: the host enforces the test evidence itself, and a rework
+    round that only runs the tests leaves the reviewed candidate as it was, unless that run skipped tests the
+    verdict has not weighed.
     """
     rows: list[Any] = []
     for row in observations:
         if row['source'] == 'test_run':
+            try:
+                run = json.loads(row['detail']).get('run') or {}
+            except (ValueError, AttributeError):
+                continue
+            if isinstance(run, dict) and run.get('skipped_tests'):
+                rows.append(dict(source='test_run', detail=dict(skipped_tests=run['skipped_tests'])))
             continue
         try:
             detail = json.loads(row['detail'])
