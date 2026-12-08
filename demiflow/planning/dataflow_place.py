@@ -2398,9 +2398,23 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     finite_candidate = (not graph.jobs and policy.durability != 'durable'
         and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
             for port in node.kernel.inputs) for node in graph.nodes))
+    def compile_whole(**overrides):
+        try:
+            return _compile_whole_physical(graph, snapshots, splits, **arguments, **overrides)
+        except DataflowError as error:
+            if (not (_operator_checkpoints and not graph.jobs and policy.fusion)
+                    or not any(node.kernel.inputs and all(port.requirement == 'finite_complete'
+                        for port in node.kernel.inputs) for node in graph.nodes)
+                    or error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED', 'UNSUPPORTED_CAPABILITY')):
+                raise
+            # Co-location is optional. A combined business grant may fit a
+            # host while its independent save/restore windows do not. Prove
+            # the original separate owners under exactly the same ceilings.
+            return _compile_whole_physical(graph, snapshots, splits, **arguments,
+                **overrides, _preserve_finite_suffix=True)
     whole, refusal = None, None
     try:
-        whole = _compile_whole_physical(graph, snapshots, splits, **arguments)
+        whole = compile_whole()
     except DataflowError as error:
         if not (_operator_checkpoints and finite_candidate and error.code in
                 ('UNSUPPORTED_CAPABILITY', 'RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED')):
@@ -2408,7 +2422,7 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         refusal = error
     if finite_candidate:
         try:
-            memory = _compile_whole_physical(graph, snapshots, splits, **arguments, _finite_memory=True)
+            memory = compile_whole(_finite_memory=True)
         except DataflowError as error:
             if (error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED')
                     and not (_operator_checkpoints and error.code == 'UNSUPPORTED_CAPABILITY')):
@@ -2481,7 +2495,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
-                      _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False) -> PhysicalDataflow:
+                      _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False,
+                      _preserve_finite_suffix=False) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2544,6 +2559,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
                                    source_domains=source_domains, preserve_occurrences=finite_memory)
     if not graph.jobs and independent_finite:
+        if not _preserve_finite_suffix:
+            from .dataflow_finite_fusion import fuse_finite_suffix
+            # Keep finite inputs on their original sealed owners. Only the
+            # finite kernel and its synchronous consumers share a Worker;
+            # each still has its own independent state/progress proof.
+            stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
+                source_domains=source_domains, preserve_occurrences=finite_memory)
         # Incremental suffix fusion preserves every original kernel owner;
         # only finite-region substitution lacks the independent adapter.
         from .dataflow_thread_fusion import fuse_thread_suffix
@@ -2643,7 +2665,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal,
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
                                  _finite_memory=_finite_memory, execution=execution,
-                                 _finite_finish_material=_finite_finish_material, _operator_checkpoints=_operator_checkpoints)
+                                 _finite_finish_material=_finite_finish_material, _operator_checkpoints=_operator_checkpoints,
+                                 _preserve_finite_suffix=_preserve_finite_suffix)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
@@ -2772,7 +2795,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
             _finite_memory=_finite_memory, execution=execution,
             _capture_preferences=_capture_preferences, _finite_finish_material=True,
-            _operator_checkpoints=_operator_checkpoints)
+            _operator_checkpoints=_operator_checkpoints, _preserve_finite_suffix=_preserve_finite_suffix)
     if checkpoint_bytes is None and not _ordered_finite:
         ordered = {node.occurrence_id for node in graph.nodes
                    if node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')}

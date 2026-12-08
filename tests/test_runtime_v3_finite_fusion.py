@@ -2,9 +2,8 @@
 from dataclasses import replace
 
 from demiflow import data
-from demiflow.execution.contracts.dataflow import ActionRequest, HostDescriptor
-from demiflow.execution.executors.dataflow_api import _CompileContext
-from demiflow.execution.pipeline.run_context import RunAction
+from demiflow.execution.contracts.dataflow import HostDescriptor
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_finite_fusion import fuse_finite_suffix
 from demiflow.planning.dataflow_place import partition_stages
@@ -18,13 +17,12 @@ HOSTS = (HostDescriptor(host_id='local', provider='local', runtime_revision='tes
 
 def compiled(*, asynchronous=False):
     ds = data.from_items([{'k': 1}]).join(data.from_items([{'k': 1, 'v': b'wide'}]), on='k')
-    ds = ds.map(lambda row: row, concurrency=1) if asynchronous else ds.map(lambda row: row)
-    action = RunAction(_CompileContext(), 'finite-fusion', {})
-    request = ActionRequest(kind='take_all', source=ds._source, plan=ds._plan,
-        arguments={}, sink=None, programs=(), provider='local', action=action)
+    ds = ds.map(lambda row: row, concurrency=1) if asynchronous else ds.select_columns(['k', 'v'])
+    request = CompileAction(kind='take_all', source=ds._source, plan=ds._plan,
+        arguments={'max_rows': 16, 'max_bytes': 65536}, action_id='finite-fusion')
     policy, bounds = resolve_runtime_policy({}, {}, provider='local')
     from demiflow.planning.dataflow_budget import minimum_workspace_graph
-    graph = minimum_workspace_graph(lower_action(request, bounds=bounds).graph, bounds)
+    graph = minimum_workspace_graph(lower_action(request, bounds=bounds, inputs=CompileInputs()).graph, bounds)
     return graph, partition_stages(graph, policy=policy, bounds=bounds), policy, bounds
 
 
@@ -34,7 +32,7 @@ def test_wide_finite_handoff_keeps_original_inputs_and_summed_grants():
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
     join = next(node.occurrence_id for node in graph.nodes if node.kernel.kind == 'join')
     stage = next(stage for stage in fused if join in stage.occurrences)
-    assert len(stage.occurrences) == 3  # Original join, map and terminal kernels.
+    assert len(stage.occurrences) == 3  # Original join, projection and terminal kernels.
     assert graph.terminals[0] in stage.occurrences
     assert not set(graph.sources) & set(stage.occurrences)
     assert len(fused) == 3
