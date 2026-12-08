@@ -265,8 +265,6 @@ def _skip_contiguous_container(reader, depth):
     native parser allocates it. All split/large/escaped-Unicode
     containers retain the streaming path and its exact surrogate validation.
     """
-    if reader.capture is not None:
-        return False
     raw, start = reader.chunk, reader.offset
     held = reader.reserve + 4 * len(raw)
     room = reader.resident - held - 4096
@@ -307,6 +305,7 @@ def _skip_contiguous_container(reader, depth):
     if (reader.line is not None and reader.position + length - reader.start > reader.line
             or reader.tokens + tokens > 262144
             or held + required > reader.resident
+            or reader.capture is not None and len(reader.capture) + length > reader.capture_limit
             or reader.line is not None and raw.find(b'\n', start, cursor) >= 0
             or raw.find(b'\\u', start, cursor) >= 0):
         return False
@@ -316,8 +315,11 @@ def _skip_contiguous_container(reader, depth):
     except (ValueError, UnicodeError, RecursionError):
         return False
     del decoded, value
-    # The complete extent and line limit were proved above; no capture is
-    # active. Advance without making a second, immediately discarded slice.
+    # The reserve includes retained metadata. A capture uses the same admitted
+    # copy allowance, after the temporary parsed tree has been released.
+    if reader.capture is not None:
+        reader.capture.extend(raw[start:cursor])
+    # The complete extent, capture and line limits were proved above.
     reader.offset += length
     reader.position += length
     reader.tokens += tokens

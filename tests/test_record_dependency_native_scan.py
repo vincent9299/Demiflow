@@ -36,11 +36,14 @@ def test_streaming_path_still_handles_small_windows_and_split_payloads(monkeypat
     assert source.peek() is None
 
 
+@pytest.mark.parametrize('capture', [False, True])
 @pytest.mark.parametrize('raw', [b'{"x":"\\ud800"}', b'{"x":"\\udc00"}',
                                b'{"x":"\\ud800\\u0000"}', b'{"x":"\xff"}',
                                b'{"x":NaN0}', b'{"x":01}', b'{"x":}', b'{"x":[1,]}'])
-def test_native_parser_cannot_accept_invalid_original_json(raw):
+def test_native_parser_cannot_accept_invalid_original_json(raw, capture):
     source = reader(raw)
+    if capture:
+        source.capture, source.capture_limit = bytearray(), len(raw)
     with pytest.raises(DataflowError):
         scan._skip(source)
 
@@ -150,3 +153,31 @@ def test_short_key_without_spare_workspace_keeps_streaming_path(monkeypatch):
         yield from original(value)
     monkeypatch.setattr(scan, '_string', streamed)
     assert scan._key(source, 9) == 'record_id' and calls == [source]
+
+
+@pytest.mark.parametrize('split', [None, 1, 7])
+def test_metadata_capture_preserves_original_bytes_and_existing_prefix(split):
+    raw = '{ "x": [1e2, NaN, "中😀", {"x":1,"x":2}], "x": -Infinity }'.encode()
+    source = reader(raw, split=split)
+    prefix = b'prior metadata:'
+    source.capture = bytearray(prefix)
+    source.capture_limit = len(prefix) + len(raw)
+    assert scan._skip(source) is False
+    assert source.capture == prefix + raw
+    assert source.position == len(raw) and source.peek() is None
+
+
+@pytest.mark.parametrize('field,value,message', [
+    ('capture_limit', 16, 'metadata'), ('line', 10, 'line bound'),
+    ('depth', 1, 'depth'), ('tokens', 262144, 'structure'),
+])
+def test_metadata_capture_refuses_overflow_before_native_parse(monkeypatch, field, value, message):
+    raw = b'{"outer":[1,2,3]}'
+    source = reader(raw)
+    source.capture, source.capture_limit = bytearray(b'prefix'), len(raw) + 6
+    setattr(source, field, value)
+    def forbidden(raw):
+        pytest.fail('Unadmitted metadata reached native parser')
+    monkeypatch.setattr(scan, '_OPAQUE_JSON', SimpleNamespace(decode=forbidden))
+    with pytest.raises(DataflowError, match=message):
+        scan._skip(source)
