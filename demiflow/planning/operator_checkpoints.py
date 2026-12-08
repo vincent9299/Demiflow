@@ -140,6 +140,11 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
                 finite_tails=_uses_demand_proof(graph, limits))
             if storage is None:
+                # Unit and verification owners already proved this candidate.
+                # A rejected storage window is a resource failure; preserve it
+                # so placement can try its other bounded transport layouts.
+                failure = DataflowError('RESOURCE_INFEASIBLE',
+                    'Independent checkpoint storage cannot fit its original candidate and completion bounds')
                 return None
             selected_exchanges = exchanges
             if any(edge.mode != 'memory_incremental' for edge in exchanges):
