@@ -714,12 +714,28 @@ def restore_buffer_block(layout, buffers, *, owner, bounds):
 
 def borrow_record(record, *, owner):
     """Make a reader shell whose extracted native arrays also retain owner."""
+    return borrow_records((record,), owner=owner)[0]
+
+
+def borrow_records(records, *, owner):
+    """Rebind each original native block once within this bounded borrow.
+
+    Separate calls never share rebound blocks: every extracted view must keep
+    the actual reader's owner alive, including independently borrowed copies
+    of the same producer body. The memo lives only during this construction.
+    """
     from .dataflow import Record, clone_record, _FrozenRowList
-    if type(record) is not Record:
-        _fail('borrowed row requires an exact original Record')
+    # The transport already admitted this original block and its row window.
+    if (type(records) not in (tuple, list)
+            or any(type(record) is not Record for record in records)):
+        _fail('borrowed rows require a sequence of original Records')
+    blocks, results = {}, []
     def attach(value):
         if type(value) is BufferRowRef:
-            block = BufferBlock(value.block.layout, value.block.buffers, owner, value.block.resident_bytes)
+            block = blocks.get(id(value.block))
+            if block is None:
+                block = BufferBlock(value.block.layout, value.block.buffers, owner, value.block.resident_bytes)
+                blocks[id(value.block)] = block
             return BufferRowRef(block, value.row_index, value.field_map)
         if isinstance(value, Mapping):
             return MappingProxyType({key: attach(child) for key, child in value.items()})
@@ -742,15 +758,19 @@ def borrow_record(record, *, owner):
                     offset=value.__array_interface__['data'][0] - raw.address, strides=value.strides)
         return value
     try:
-        result = clone_record(record, _transport_hold=owner)
-        if record.inline is not None:
-            # Only the exact already-frozen Record body reaches this shell.
-            object.__setattr__(result, 'inline', attach(record.inline))
-        return result
+        for record in records:
+            result = clone_record(record, _transport_hold=owner)
+            if record.inline is not None:
+                # Only the exact already-frozen Record body reaches this shell.
+                object.__setattr__(result, 'inline', attach(record.inline))
+            results.append(result)
+        return tuple(results)
     finally:
         # Recursive closure cells must not defer the borrow owner's exit until
         # an unrelated cyclic-GC pass while the dataflow waits for release.
         attach = None
+        blocks.clear()
+        results.clear()
 
 
 def native_row_shape(row, maximum, *, depth=0, count=None, need="all"):

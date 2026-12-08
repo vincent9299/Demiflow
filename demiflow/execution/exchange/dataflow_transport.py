@@ -29,7 +29,7 @@ import time
 import weakref
 
 from ..contracts.dataflow import BufferBlock, Record, TransportEndpoint, thaw_json
-from ..contracts.buffer_layout import (borrow_record, layout_bytes, retained_buffer_bytes,
+from ..contracts.buffer_layout import (borrow_records, layout_bytes, retained_buffer_bytes,
     validate_buffer_layout, buffer_transport_residency, _shared_backing_owner)
 from ..contracts.transport import endpoint_document, endpoint_from_document, validate_peer_locator, validate_probe_descriptor
 from ..contracts.record_codec import _typed_shape, record_material_resident_bytes
@@ -989,7 +989,7 @@ class PeerBuffers:
                 self._holding_changed()
                 self._account_native()
                 if format == 'records':
-                    value = tuple(borrow_record(record, owner=owner) for record in body)
+                    value = borrow_records(body, owner=owner)
                 elif format == 'buffer_views':
                     import pyarrow as pa
                     owned_views = tuple(memoryview(pa.foreign_buffer(pa.py_buffer(view).address, view.nbytes, base=owner)) for view in views)

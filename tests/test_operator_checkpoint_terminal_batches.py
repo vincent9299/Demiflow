@@ -15,17 +15,17 @@ def limits():
         checkpoint_unconfirmed_rows=64, checkpoint_unconfirmed_bytes=262144)
 
 
-def numpy_row(row):
-    import numpy as np
-    return dict(id=row['id'], body=np.arange(32, dtype='int64') + row['id'])
-
-
 @pytest.mark.parametrize('native', [False, True])
 def test_terminal_uses_original_bounded_blocks_and_contiguous_delivery_positions(
         tmp_path, monkeypatch, operator_store_capability, native):
     import numpy as np
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    # Pin this actual business callable without importing the test module's
+    # transitive fixture/pytest namespace as business dependencies.
+    def numpy_row(row):
+        import numpy as np
+        return dict(id=row['id'], body=np.arange(32, dtype='int64') + row['id'])
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
     # Exercise full/EOI flushing independently of machine speed. The original
     # latency path is covered by the same DeliveryBlocks clock tests.

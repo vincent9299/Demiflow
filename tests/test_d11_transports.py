@@ -60,6 +60,49 @@ def test_local_view_blocks_release_and_retirement_until_last_child_dies(bounds):
     a.close(); b.close()
 
 
+def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borrow(bounds):
+    a, b = pair(bounds, shared=True)
+    source = tuple(replace(record({'array': np.arange(8) + index}), sequence=index)
+                   for index in range(8))
+    block = describe_buffer_block(source, bounds=bounds)
+    native = restore_buffer_block(block.layout, block.buffers, owner=block.owner, bounds=bounds)
+    locator = a.put(native, format='records', row_count=len(native),
+        encoded_bytes=sum(row.encoded_bytes for row in native), carriers=('local_channel',), deadline_ms=500)
+    first = second = child = None
+    done = []
+    try:
+        first = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: done.append('first'))
+        second = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: done.append('second'))
+        first_shared = all(row.inline.block is first.body[0].inline.block for row in first.body)
+        second_shared = all(row.inline.block is second.body[0].inline.block for row in second.body)
+        assert first_shared and second_shared
+        assert first.body[0].inline.block is not second.body[0].inline.block
+        assert [row.sequence for row in first.body] == list(range(8))
+        child = first.body[-1].inline['array'][2:]
+        assert np.shares_memory(child, source[-1].inline['array']) and not child.flags.writeable
+        first.close()
+        second.close()
+        gc.collect()
+        assert b.drain_releases() == 1 and done == ['second']
+        np.testing.assert_array_equal(child, np.arange(2, 8) + 7)
+        assert b.retained_bytes > 0
+        child = None
+        gc.collect()
+        assert b.drain_releases() == 1 and done == ['second', 'first']
+        assert b.retained_bytes == 0
+    finally:
+        child = None
+        for borrowed in (first, second):
+            if borrowed is not None:
+                borrowed.close()
+        gc.collect()
+        b.drain_releases()
+        a.release(locator['key'])
+        b.close(); a.close()
+
+
 def test_nonblocking_retirement_keeps_existing_reader_and_wakes_on_its_real_exit(bounds):
     a, b = pair(bounds, shared=True)
     first = second = None
