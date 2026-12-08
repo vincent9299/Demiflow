@@ -266,10 +266,7 @@ class OperatorCheckpoints:
                     try:
                         self.workspace.claim('save', slot.capture_bytes)
                         task.handle = owner.capture(candidate)
-                        actual = getattr(task.handle, 'retained_bytes', None)
-                        if actual is not None and (type(actual) is not int or not 0 <= actual <= slot.capture_bytes):
-                            raise DataflowError('BUDGET_EXCEEDED', 'Operator capture exceeds its sealed holding proof')
-                        self.workspace.hold_capture(candidate_id, slot.capture_bytes, from_save=True)
+                        self._hold_capture(task)
                     except BaseException as error:
                         from .snapshot import _clear_error_stacks
                         _clear_error_stacks(error)
@@ -425,6 +422,20 @@ class OperatorCheckpoints:
             slot.lock.release()
         self.wake()
         return True
+
+    def _hold_capture(self, task):
+        """Keep the original frozen body's peak, including its metadata room."""
+        maximum = task.slot.capture_bytes
+        # Output-only saves retain their original full result-transfer window
+        # until poll adopts the saved descriptors. Full snapshots may narrow
+        # only their already frozen output/image bodies, never codec metadata.
+        holding = maximum if task.output_only else getattr(task.handle, 'capture_bytes', maximum)
+        actual = getattr(task.handle, 'retained_bytes', None)
+        if (type(holding) is not int or not 0 < holding <= maximum
+                or actual is not None and (type(actual) is not int or not 0 <= actual <= holding)):
+            label = 'Shared' if task.slot.group is not None else 'Operator'
+            raise DataflowError('BUDGET_EXCEEDED', label + ' capture exceeds its sealed holding proof')
+        self.workspace.hold_capture(task.candidate_id, holding, from_save=True)
 
     def _persist(self, task):
         from .snapshot import _clear_error_stacks

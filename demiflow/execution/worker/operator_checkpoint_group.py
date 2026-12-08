@@ -98,10 +98,7 @@ class OperatorCheckpointGroup:
                         retained_roots=lambda: task.handle is not None):
                     workspace.claim('save', slot.capture_bytes)
                     task.handle = slot.capture(task.candidate)
-                    actual = getattr(task.handle, 'retained_bytes', None)
-                    if actual is not None and (type(actual) is not int or not 0 <= actual <= slot.capture_bytes):
-                        raise DataflowError('BUDGET_EXCEEDED', 'Shared capture exceeds its original member proof')
-                    workspace.hold_capture(task.candidate_id, slot.capture_bytes, from_save=True)
+                    controller._hold_capture(task)
                 workspace.release_save_roots(task.candidate_id)
             # No live output is detached until every image was captured under
             # the same lock. A failure after transfer is fatal to this attempt.

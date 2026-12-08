@@ -64,6 +64,38 @@ def slot(name, *, capture=None, persist=None, close=None, safe=None, confirmed_v
         flush_delay_seconds=flush_delay_seconds)
 
 
+@pytest.mark.parametrize('shared', [False, True])
+def test_frozen_body_returns_unused_capacity_while_original_write_is_still_active(shared):
+    entered, release = threading.Event(), threading.Event()
+    owner, workspace, wake, saved = controller(size=4096)
+    def persist(handle, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        return handle.value
+    members = [slot(name, capture=lambda candidate: SimpleNamespace(
+        value=candidate['unit']['occurrence_id'], retained_bytes=256, capture_bytes=512), persist=persist)
+        for name in ('a', 'b')[:2 if shared else 1]]
+    for member in members:
+        owner.add(member)
+    if shared:
+        owner.add_group(tuple(member.unit_id for member in members))
+    try:
+        with members[0].mutation():
+            pass
+        assert owner.schedule() and entered.wait(2)
+        assert workspace.query() == workspace.limit - 512 * len(members)
+        # Fits only after unused frozen capacity was returned. The actual
+        # capture roots remain charged while physical I/O is still blocked.
+        with workspace.business_scope():
+            workspace.claim('business', workspace.limit - 512 * len(members))
+            with pytest.raises(DataflowError, match='Physical codec'):
+                workspace.claim('business', workspace.limit - 512 * len(members) + 1)
+    finally:
+        release.set()
+        owner.stop(deadline=owner.deadline)
+    assert workspace.query() == workspace.limit
+
+
 def test_registration_wait_and_capture_pressure_keep_same_candidate_without_holding_business_lock():
     requests, captures, state = [], [], [0]
     def register(candidate):

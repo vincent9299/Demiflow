@@ -342,8 +342,16 @@ class OperatorSnapshot:
                         or finite.work.work_id != candidate['origin']['work_id']
                         or finite.work.partition_id != candidate['unit']['partition_id']):
                     raise DataflowError('FENCED', 'Finite capture changed its original work')
+            captured = unit.slot.capture_bytes
+            if unit.outputs.limits is not None:
+                # Capture construction used the complete sealed peak. Once
+                # frozen, unused output/image capacity owns no bytes. Keep
+                # all original metadata, source/forest and save-copy room;
+                # only these immutable body sizes can narrow the held peak.
+                captured -= max(0, unit.outputs.memory_bytes - output.retained_bytes)
+                captured -= max(0, self.image_bytes - (0 if image is None else len(image)))
             return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
-                self.previous, coverage, completion, store, bounds, unit.slot.capture_bytes, 0,
+                self.previous, coverage, completion, store, bounds, captured, 0,
                 terminal=terminal, limits=unit.outputs.limits, demand=demand, finite=finite)
         except BaseException:
             if output is not None:

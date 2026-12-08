@@ -44,6 +44,17 @@ def test_small_rows_coalesce_in_a_fixed_byte_window_without_per_row_save_transac
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    from demiflow.execution.worker.operator_snapshot import OperatorSnapshot
+    capture, holdings = OperatorSnapshot.capture, []
+    def observed_capture(owner, candidate):
+        handle = capture(owner, candidate)
+        maximum = owner.unit.slot.capture_bytes
+        released = (max(0, owner.unit.outputs.memory_bytes - handle.output.retained_bytes)
+            + max(0, owner.image_bytes - (0 if handle.image is None else len(handle.image))))
+        assert handle.retained_bytes <= handle.capture_bytes == maximum - released
+        holdings.append((handle.capture_bytes, maximum))
+        return handle
+    monkeypatch.setattr(OperatorSnapshot, 'capture', observed_capture)
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent execution computed an old global checkpoint trigger')
     monkeypatch.setattr(dataflow.DataflowExecution, '_checkpoint_progress', forbidden)
@@ -62,6 +73,8 @@ def test_small_rows_coalesce_in_a_fixed_byte_window_without_per_row_save_transac
         assert data.range(64).select_columns(['id']).take_all(max_rows=200, max_bytes=1048576) == [
             {'id': index} for index in range(64)]
         assert max(extents) > 1
+        assert holdings and all(held <= maximum for held, maximum in holdings)
+        assert any(held < maximum for held, maximum in holdings)
         from demiflow.execution.seal.sealed_plans import load_execution_plan
         sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
         assert min(unit['limits']['output_rows'] for unit in sealed['physical'].operator_checkpoint['units'].values()) >= 8
