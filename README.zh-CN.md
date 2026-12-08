@@ -8,7 +8,6 @@
 助手来写，平台来管，人来核对。
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#安装)
-[![Status: beta](https://img.shields.io/badge/status-beta-orange)](#项目状态)
 [![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#一面向-ai-编程助手的研发体系改到第三十轮也不走样)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
 [![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#三有限资源下的流式调度与高效传输内存有上限数据照样流得快)
@@ -23,8 +22,6 @@
   <br />
   <sub>工作台实机录制（<a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>）：真实代码生成算子图 → 节点数据流与源码 → 封存运行与版本化输出 → 项目 Notebook 与 <code>data_tools</code>。</sub>
 </p>
-
-> 新执行引擎正在合入 main，本文按新引擎编写；旧版接口见 [main-20261206-1 的 README](https://github.com/vincent9299/demiflow/blob/main-20261206-1/README.zh-CN.md) 和下文的[迁移对照](#从旧接口迁移)。
 
 ## 为什么是 DemiFlow
 
@@ -43,6 +40,8 @@ DemiFlow 把这些问题做进了平台本身：
 - **内存有上限，数据照样流得快。** 执行前准入，到上限就背压；同机跨进程用只读共享内存直接读取，跨机按块直传，不经过驱动进程。
 - **从样本到结论。** 同一条管线里比较数据配方、训练、在留出集上逐样本打分；每次运行都封存源码、配置和数据版本。
 
+**通用数据引擎负责把数据算出来；DemiFlow 还负责谁来写管线、调用花多少钱、中断之后怎么办，以及这次改动值不值得保留。**
+
 ## 它是怎么工作的
 
 ```mermaid
@@ -57,16 +56,6 @@ flowchart LR
 ```
 
 助手和人打开的是同一个项目目录。助手通过 Forge 查接口、写代码，接受检查和评审；人通过工作台看算子图、样本和运行记录。管线交给执行引擎运行，资源、额度、数据交换和恢复都由引擎负责。
-
-## 与通用数据引擎的区别
-
-| | 通用数据引擎通常 | DemiFlow |
-|---|---|---|
-| **模型调用** | 作为用户函数调用，预算和恢复由使用者自己处理 | 引擎理解的算子：预算、失败列、提示词版本，恢复时区分已确认的调用 |
-| **中断恢复** | 多数从头或按血缘重算；断点续跑通常只覆盖部分算子 | 包括 `join`、`union` 在内的多输入图也只补缺口，已确认的结果不重算、不重发 |
-| **外部配额** | 并发按算子或 worker 设置，扩容后总请求量随之放大 | 按账号、出口 IP、目标服务全局计数，不随扩容复制 |
-| **谁来写管线** | 熟悉框架的工程师 | 编程助手来写，Forge 约束，人来核对 |
-| **数据写完之后** | 流程结束 | 同一条管线里训练、评测、对比数据配方 |
 
 ## 适合做什么
 
@@ -186,17 +175,17 @@ def above_threshold(row: ScoredRow, *, minimum: float) -> bool:
 - **接着验证效果。** 用两份数据各自训练，在同一份留出集上预测并逐样本打分。
 - **只重做变了的部分。** 多条管线接成的实验里，改了哪个节点就从哪个节点重跑，上游符合条件的结果直接复用。
 
-| 问题 | 在 DemiFlow 里怎么回答 |
-|---|---|
-| 改了哪条规则？ | 管线是普通 Python；算子、提示词、参数各有固定位置，每次运行封存当时的源码和配置 |
-| 哪些样本因此改变？ | 两次运行各有表版本号，可以逐条对比 |
-| 值不值得保留？ | 在同一条管线里训练、选 checkpoint、在留出集上逐样本打分，得到对照结果 |
+每一次改动，都能回答三个问题：
+
+- **改了哪条规则？** 管线是普通 Python，算子、提示词、参数各有固定位置，每次运行封存当时的源码和配置。
+- **哪些样本因此改变？** 两次运行各有表版本号，可以逐条对比。
+- **值不值得保留？** 在同一条管线里训练、选 checkpoint、在留出集上逐样本打分，拿到对照结果。
 
 ## 三、有限资源下的流式调度与高效传输：内存有上限，数据照样流得快
 
 DemiFlow 把资源管理当作引擎的职责：先准入再执行，到了上限就等待或明确失败，而不是撑爆机器。
 
-- **执行前准入。** 并发、缓冲、批大小、内存和临时磁盘都有明确上限，开始执行之前就做检查。执行方式、实例上限和资源预算在作业启动前用 `ExecutionConfig` 一次声明，作业总预算不随实例数复制。
+- **执行前准入。** 并发、缓冲、批大小、内存和临时磁盘都有明确上限，开始执行之前就做检查。执行方式、实例上限和资源预算在作业启动前一次声明，作业总预算不随实例数复制。
 - **流式执行与背压。** 算子之间用有界通道衔接，下游变慢时上游暂停投递；关联、分组、排序和聚合在数据超过内存时落盘执行。
 - **调度概念分开计算。** 数据源切片、逻辑分区、可调度的工作、实际执行的进程、模型驻留份数和在途调用数各自计算：一个切片不会锁死下游的并行度；原生的提示词和向量模型实例可以连续处理多份工作，不随分区反复初始化。
 - **按实际位置选择数据交换方式。** 数据块的描述、传递、背压和释放由引擎自己的协议负责，不依赖 Ray 的对象存储：
@@ -209,39 +198,21 @@ DemiFlow 把资源管理当作引擎的职责：先准入再执行，到了上�
   | 同机跨进程，小消息 | 复用 socket 连接，收发缓冲有上限 |
   | 跨机器 | 复用连接，按接收方分块直接传输，数据不经过驱动进程转发 |
 
-- **算子并发与外部请求额度分开管理。** 算子并发在算子上用 `concurrency`、`node_concurrency` 配置，多个算子可以通过 `concurrency_group` 共享上限。外部请求的额度在 `ExecutionConfig` 里按真实归属声明，归属可以是账号、出口 IP、目标服务、服务副本或副本池，算子用 `request_policy` 引用；增加 worker 或机器不会复制额度，重试和重定向逐次计入。
+- **算子并发与外部请求额度分开管理。** 算子并发在算子上用 `concurrency`、`node_concurrency` 配置，多个算子可以通过 `concurrency_group` 共享上限。外部请求的额度按真实归属声明，归属可以是账号、出口 IP、目标服务、服务副本或副本池，算子用 `request_policy` 引用；增加 worker 或机器不会复制额度，重试和重定向逐次计入。
 - **观测不拖慢运行。** 运行记录只保存恢复所必需的信息；细粒度的耗时诊断默认关闭，开启后按采样比例异步收集，缓冲满时丢弃样本，不阻塞计算。
 - **部署更轻。** 基础安装不包含 Ray 和 DataFusion，单机多进程直接运行。多机可以经 SSH 直接管理远端主机，也可以选用 Ray Core 作为 worker 宿主。
-
-性能优化和多机验证正在进行，基准数据完成标定后公布。
 
 ## 四、大模型长任务的容错与断点续跑：中断不重算，不重复付费
 
 一条合成或标注管线可能连续调用模型几个小时。按血缘重算的恢复方式在这里有两个问题：已经付过费的调用要再付一次；模型重答可能给出不同的结果，和下游已经保存的状态对不上。DemiFlow 把恢复做成引擎自身的能力。
 
-```python
-from demiflow import data
-from demiflow.execution import RunContext
-from demiflow.lance import LanceWriteSpec
+管线代码里不需要写任何恢复逻辑。运行由平台封存和托管，中断之后在工作台点“恢复”，或用一条命令从断点继续：
 
-
-def summarize():                                   # 管线在运行上下文里声明
-    return (
-        data.read_lance(news_uri, version=3)
-        .map_prompt("summarize", config="prompts.yaml",
-                    inputs={"text": "body"}, output="summary",
-                    error_output="summary_error", max_requests=5_000)
-        .write(LanceWriteSpec(out_uri, mode="create"), mode="create")
-    )
-
-
-with RunContext.start("runs/newsletter") as run:
-    run_ref = run.ref                              # 保存下来：RunRef(directory, run_id)
-    summarize().run()
-
-# 进程被杀之后，在新进程里用原来的 run_ref 恢复：
-with RunContext.resume(run_ref):
-    summarize().run()
+```bash
+demiflow workbench run prepare ./project flows/summarize.py:run --params configs/summarize.json --json   # 封存源码、配置和数据版本，返回 RUN_ID 与 DIGEST
+demiflow workbench run start   ./project RUN_ID --expected DIGEST --wait
+# 进程被杀或机器重启之后，从断点继续（--expected-attempt 是被中断的那次尝试）：
+demiflow workbench run resume  ./project RUN_ID --expected DIGEST --expected-attempt 1 --wait
 ```
 
 - **执行前封存。** 固定源码、计划和数据源版本，之后任何时候都能说清这次运行用的是什么；恢复时核对它们没有变。
@@ -249,20 +220,20 @@ with RunContext.resume(run_ref):
 - **按真实完成范围记录。** 并发乱序完成时只记录真正完成的部分：第 82 条完成而第 81 条没有完成时，不会记成“连续完成到 82”。
 - **只补交缺口。** 上游保存到第 100 条、下游保存到第 80 条时，恢复后把第 81–100 条交给下游，不重算第 1–80 条，也不把模型重答的新结果拼进已保存的下游状态。
 
-| 范围 | 恢复保证 |
-|---|---|
-| Dataset 内部结果，包括 `join`、`union` 等多输入的图 | exactly-once：同一次逻辑处理只计入一次；业务本身合法的重复行保留 |
-| 检查点之外、仍在途的模型调用 | at-least-once：可能重新调用、重复付费；请求预算跨恢复累计，不因恢复重置 |
-| 外部写入 | 按目标的实际能力：能核实原提交时（例如 Lance 的新建、追加、覆盖），恢复不会重复写入；无法确认是否写成时，报告“写入结果未知”，不当作成功或失败 |
+恢复保证分三层：
 
-新引擎已通过中断恢复测试：同一次运行连续中断五次，恢复后的输出与不中断时完全一致，顺序和合法的重复行都保留；冷启动恢复和 Ray 宿主上的恢复也已验证。
+- **Dataset 内部结果，包括 `join`、`union` 等多输入的图：exactly-once。** 同一次逻辑处理只计入一次，业务本身合法的重复行保留。
+- **检查点之外、仍在途的模型调用：at-least-once。** 可能重新调用、重复付费；请求预算跨恢复累计，不因恢复重置。
+- **外部写入：按目标的实际能力。** 能核实原提交时（例如 Lance 的新建、追加、覆盖），恢复不会重复写入；无法确认是否写成时，报告“写入结果未知”，不当作成功或失败。
+
+中断恢复经过实测：同一次运行连续中断五次，恢复后的输出与不中断时完全一致，顺序和合法的重复行都保留；冷启动恢复和 Ray 宿主上的恢复也已验证。
 
 ## 安装
 
 需要 Python 3.10 及以上。本版本支持 **Linux x86_64（glibc 2.35 及以上）**。
 
 ```bash
-# 1. 带两个上游 Arrow 修复的 Lance（原因见下方说明）
+# 1. DemiFlow 使用的 Lance 版本
 pip install "https://github.com/vincent9299/demiflow/releases/download/v0.3.0/pylance-12.0.0+demiflow.arrowfix1-cp310-abi3-manylinux_2_35_x86_64.whl"
 # 2. DemiFlow
 git clone https://github.com/vincent9299/demiflow.git
@@ -270,8 +241,6 @@ cd demiflow
 pip install -e ".[llm]"          # 核心 + 大模型客户端
 # 可选 extras：ray、embeddings、search、fetch、images、pdf、notebook、workbench-sql 等，见 pyproject.toml
 ```
-
-> **为什么要单独装一个 Lance？** 官方 `pylance` 直到 14.0.3，写入切片过或可空的嵌套 struct 时会崩溃。上面的 wheel 是 Lance 12.0.0 加上两个已合入 Apache Arrow 上游的修复（[#10835](https://github.com/apache/arrow-rs/pull/10835)、[#10709](https://github.com/apache/arrow-rs/pull/10709)）。补丁和构建步骤见 [patches/lance-12.0.0](patches/lance-12.0.0/README.md)。
 
 ## 快速上手
 
@@ -398,24 +367,9 @@ demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candi
 | **写入** | `write(target, mode=...)`：Lance（新建 / 追加 / 覆盖 / 按键合并）、文件目标、自定义 Datasink |
 | **执行与消费** | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
 | **训练** | `fit` → `select` → `map` / `map_batches` |
-| **运行管理** | `RunContext.start` / `RunContext.resume` · `RunContext.report()` · `ExecutionConfig` |
+| **运行与恢复** | `demiflow workbench run prepare` · `start` · `resume` · `cancel` · `compare` |
 | **Forge** | `demiflow forge init` · `context` · `add` · `check` · `review` · `develop` · `workflow` |
 | **工作台** | `demiflow workbench console` · `view` · `run` · `table` |
-
-### 从旧接口迁移
-
-| 旧接口 | 新写法 |
-|---|---|
-| `map_async`、`map_cached`、`batch_map` | `map` 或 `map_batches`；同步还是异步由处理函数决定，缓存是执行配置 |
-| `map_prompt_async` | `map_prompt` |
-| `agentmap_async` | `map_agent` |
-| `fetch`、`read_object` | `map_fetch` |
-| `search_web`、`search_vectors` / `vector_search_lance`、`lookup_lance` | `map_search_web`、`map_search_vectors`、`map_lookup` |
-| `write_lance`、`write_parquet` 等立即执行的写出 | `write(target, mode=...)` 声明，再由 `run()` 等执行动作触发 |
-| 立即返回值的 `count`、`aggregate`、`sum` 等 | 返回 Dataset 的声明，可以继续计算或写入 |
-| `checkpoints.select(...).predict(...)` | `map_batches(fitted.select(steps=...))`；预测器声明一对一输出时，单个 checkpoint 也可以用 `map` |
-| `enqueue`、`read_queue`、`ack_queue` | 移除；检索 → 获取 → 处理 → 写出直接写成普通管线 |
-| `decode_document`、`read_documents`、`encode_image` | 不再是 Dataset 方法；在 `map` 里调用对应的工具函数 |
 
 ## 文档
 
@@ -433,20 +387,6 @@ demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candi
 | 训练与评测 | [docs/dataset-training.md](docs/dataset-training.md) |
 | Forge 与工作台 | [docs/forge-cli.md](docs/forge-cli.md) |
 | 平台与引擎架构 | [DemiFlow 架构规约](docs/demiflow-architecture.md) |
-
-## 项目状态
-
-DemiFlow 处于 beta 阶段。
-
-| 范围 | 状态 |
-|---|---|
-| 新执行引擎：调度与数据交换、请求额度、异步检查点、收敛后的接口 | 正在合入 main；功能和中断恢复已验证，性能优化进行中 |
-| Forge、工作台与开发助手（含测试回执和独立评审） | 可用 |
-| 单机多进程、单机 Ray | 已验证 |
-| 多台物理机（经 SSH 或 Ray） | 尚未验证 |
-| 付费的第三方训练服务 | 尚未验证 |
-| 公开接口：`demiflow.data`、prompt pack、`RunContext`、`demiflow` 命令行 | 以本文和 `forge context --api` 的输出为准 |
-| `demiflow.execution`、`demiflow.planning` 下的内部模块 | 可能随时调整 |
 
 ## 参与贡献
 
