@@ -36,6 +36,10 @@ def _pairs(items):
 
 def validate(db, source_key, raw, size, *, max_bytes):
     """Validate the recorded wire through 16's existing closed DTO grammar."""
+    return _validate_fact(db, source_key, raw, size, max_bytes=max_bytes)[0]
+
+
+def _validate_fact(db, source_key, raw, size, *, max_bytes):
     from demiflow.execution.contracts.dataflow_codec import _frame_payload, _validate_payload, _construct_payload
     if type(size) is not int or not 0 < size <= bound(max_bytes) or raw is None:
         raise UnprovenGC('Original domain fact exceeds its bounded read')
@@ -59,7 +63,7 @@ def validate(db, source_key, raw, size, *, max_bytes):
             raise UnprovenGC('Domain proof differs from its original host, store or challenge')
     except (ValueError, TypeError, KeyError, RecursionError, DataflowError, RecoveryContractError) as exc:
         raise UnprovenGC('Original domain fact has invalid closed metadata') from exc
-    return value
+    return value, proof
 
 
 def scope_action(db, allocation_scope_id):
@@ -80,6 +84,11 @@ def scope_action(db, allocation_scope_id):
 
 def read(db, *, store_id, host_id, action_id=None, allocation_scope_id=None, max_bytes):
     """Read the same source fact inside a caller's original transaction."""
+    return _read_fact(db, store_id=store_id, host_id=host_id, action_id=action_id,
+                      allocation_scope_id=allocation_scope_id, max_bytes=max_bytes)[0]
+
+
+def _read_fact(db, *, store_id, host_id, action_id=None, allocation_scope_id=None, max_bytes):
     maximum = bound(max_bytes)
     if (action_id is None) == (allocation_scope_id is None):
         raise DataflowError('INVALID_CONTRACT', 'Domain fact needs exactly one original action or scope')
@@ -91,7 +100,7 @@ def read(db, *, store_id, host_id, action_id=None, allocation_scope_id=None, max
         'FROM runtime_sources WHERE action_id=?', (maximum, source_key)).fetchone()
     if row is None:
         raise UnprovenGC('Original action has no recorded host domain proof')
-    return validate(db, source_key, row[1], row[0], max_bytes=maximum)
+    return _validate_fact(db, source_key, row[1], row[0], max_bytes=maximum)
 
 
 def reclamation_binding(db, *, store_id):
@@ -115,17 +124,15 @@ def require_collector(journal, db, *, binding, store_id, host_id,
     """Recheck 14's actually held observation inside the original transaction."""
     from demiflow.execution.storage.lease import collector_fact_here, validate_reclamation_binding, journal_identity
     from demiflow.execution.contracts.dataflow import thaw_json
-    from demiflow.execution.contracts.dataflow_codec import _frame_payload, _construct_payload
     protocol = journal._dataflow_gc_protocol_row(db)
     if (binding is None or protocol is None or not protocol[2]
             or binding['root_identity']['root_v2'] != journal_identity(protocol)):
         raise DataflowError('FENCED', 'Collector lacks its original verified provider')
-    fact = read(db, store_id=store_id, host_id=host_id, action_id=action_id,
+    fact, domain = _read_fact(db, store_id=store_id, host_id=host_id, action_id=action_id,
                 allocation_scope_id=allocation_scope_id, max_bytes=65536)
     observed = collector_fact_here(journal.directory / '.dataflow-store', store_id=store_id, host_id=host_id)
     if thaw_json(observed) != fact:
         raise DataflowError('FENCED', 'Collector observation differs from its original transaction fact')
-    domain = _construct_payload(_frame_payload(fact['proof'], 'DomainProof'), 'DomainProof')
     if (not domain.durable or not domain.online_reclamation
             or domain.namespace_digest != identity([store_id, list(binding['root_identity']['root_v2'])])
             or validate_reclamation_binding(dict(reclamation_protocol=domain.reclamation_protocol,
