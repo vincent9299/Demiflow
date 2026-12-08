@@ -196,7 +196,16 @@ def _encode_value(value):
                 'v': base64.b64encode(value.tobytes(order='C')).decode('ascii')}
     _fail("INVALID_CONTRACT", "record payload carries a non-data object: " + kind.__name__)
 
-def _decode_value(node, _depth=0, _count=None):
+def _canonical_decoded_value(value, node, canonical):
+    # Only normalizing leaves and unordered containers need a reconstructed
+    # tagged value. Ordered containers and exact primitive leaves preserve
+    # their input representation by construction in the decoder below.
+    if canonical and not _same_codec_tree(_encode_value(value), node):
+        _fail('CORRUPT_ARTIFACT', 'record document bytes are not canonical')
+    return value
+
+
+def _decode_value(node, _depth=0, _count=None, *, _canonical=False):
     if _count is None:
         _count = [0]
     _count[0] += 1
@@ -225,9 +234,10 @@ def _decode_value(node, _depth=0, _count=None):
         if type(value) is not str:
             _fail("CORRUPT_ARTIFACT", "record codec bytes leaf malformed")
         try:
-            return base64.b64decode(value, validate=True)
+            decoded = base64.b64decode(value, validate=True)
         except ValueError as exc:
             raise DataflowError("CORRUPT_ARTIFACT", "record codec bytes are not base64") from exc
+        return _canonical_decoded_value(decoded, node, _canonical)
     if tag in ('numpy_scalar', 'numpy_array'):
         import numpy as np
         try:
@@ -243,15 +253,17 @@ def _decode_value(node, _depth=0, _count=None):
             if math.prod(shape) * dtype.itemsize != len(raw):
                 raise ValueError('NumPy shape differs from payload bytes')
             array = np.frombuffer(raw, dtype=dtype).reshape(shape)
-            return array[()] if tag == 'numpy_scalar' else array
+            value = array[()] if tag == 'numpy_scalar' else array
         except (ValueError, TypeError, OverflowError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Invalid NumPy data payload') from exc
+        return _canonical_decoded_value(value, node, _canonical)
     from demiflow.execution.contracts.scalar_values import SCALAR_TAGS, decode_scalar
     if tag in SCALAR_TAGS:
         try:
-            return decode_scalar(node)
+            value = decode_scalar(node)
         except (ValueError, TypeError, OverflowError) as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Invalid scalar data payload') from exc
+        return _canonical_decoded_value(value, node, _canonical)
     if tag in ("list", "tuple", "map", "set", "frozenset"):
         value = node.get("v")
         if type(value) is not list:
@@ -263,9 +275,11 @@ def _decode_value(node, _depth=0, _count=None):
                     _fail("CORRUPT_ARTIFACT", "record codec map entry malformed")
                 if pair[0] in result:
                     _fail("CORRUPT_ARTIFACT", "record codec map has duplicate keys")
-                result[pair[0]] = _decode_value(pair[1], _depth + 1, _count)
+                result[pair[0]] = _decode_value(pair[1], _depth + 1, _count, _canonical=_canonical)
             return result
-        children = [_decode_value(child, _depth + 1, _count) for child in value]
+        unordered = tag in ('set', 'frozenset')
+        children = [_decode_value(child, _depth + 1, _count,
+            _canonical=_canonical and not unordered) for child in value]
         if tag in ('set', 'frozenset'):
             try:
                 result = set(children) if tag == 'set' else frozenset(children)
@@ -273,7 +287,7 @@ def _decode_value(node, _depth=0, _count=None):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Unhashable set member') from exc
             if len(result) != len(children):
                 _fail('CORRUPT_ARTIFACT', 'Set payload has duplicate members')
-            return result
+            return _canonical_decoded_value(result, node, _canonical)
         return children if tag == "list" else tuple(children)
     _fail("CORRUPT_ARTIFACT", "record codec tag is unsupported")
 
@@ -502,22 +516,17 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
 
         _json_shape({**doc, 'p': None}, metadata_max_bytes)
     if doc["p"] is not None:
-        row = _decode_value(doc["p"])
+        row = _decode_value(doc["p"], _canonical=payload_max_bytes is not None)
         if row is None:
             _fail("CORRUPT_ARTIFACT", "record document payload must be a non-null data value")
         typed_workspace = None
         if payload_max_bytes is None:
             payload_raw = _encode_payload(row, max_bytes=payload_limit)
         else:
-            # Validate normalization without simultaneously retaining a second
-            # complete tagged tree AND both its JSON text/byte copies. Those
-            # are separate peaks inside the caller's original codec grant.
-
+            # The original decoder already checked canonical normalization
+            # while visiting each value. Do not construct and compare a second
+            # complete tagged tree for these same ordered containers/leaves.
             _, _, typed_workspace = _typed_shape(row, payload_limit, need='typed')
-            expected = _encode_value(row)
-            if not _same_codec_tree(expected, doc['p']):
-                _fail('CORRUPT_ARTIFACT', 'record document bytes are not canonical')
-            del expected
             payload_raw = _codec_dumps(doc['p'])
             if len(payload_raw) > payload_limit:
                 _fail('BUDGET_EXCEEDED', 'encoded payload exceeds max_row_bytes bound')
