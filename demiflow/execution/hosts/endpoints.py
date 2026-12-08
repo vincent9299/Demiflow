@@ -16,7 +16,7 @@ from dataclasses import asdict, replace
 from typing import TYPE_CHECKING
 
 from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, event_from_dict as _event_from_dict, reply_frame as _reply_frame
-from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow_errors import DataflowError, _WorkerConnectionLost
 from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.hosts.worker_bootstrap import LocalControlConnector
 from demiflow.execution.hosts.transport_identity import control_transport_endpoint
@@ -128,8 +128,11 @@ class DataflowLocalConnector(LocalControlConnector):
     def deliver_control_reply(self, allocation_id: str, reply: "ControlReply", *, deadline) -> None:
         from demiflow.execution.hosts.worker_bootstrap import send_message
         bounds = self._bounds_by_allocation[allocation_id]
-        with _socket_deadline(self.driver_socks[allocation_id], deadline):
-            send_message(self.driver_socks[allocation_id], _reply_frame(reply, bounds=bounds))
+        try:
+            with _socket_deadline(self.driver_socks[allocation_id], deadline):
+                send_message(self.driver_socks[allocation_id], _reply_frame(reply, bounds=bounds))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _WorkerConnectionLost('worker closed before receiving its original control reply') from exc
 
 
 @contextmanager
@@ -458,7 +461,9 @@ class _EndpointBase:
     def retire_receive_buffers(self, *, deadline_ms):
         """Drop only this endpoint's buffers after original physical cleanup.
 
-        In-flight K3/work/pull ownership must already be settled by finish_stop.
+        In-flight K3/work/pull ownership must already be settled. A killed local
+        process cannot send a cooperative stop receipt; its independently
+        confirmed physical exit still retires these local receive buffers.
         Events still queued here are discarded through 03's original public
         admission owner. Transferred events/holds stay with that owner; this
         endpoint never clears its maps or closes the shared receive budget.
@@ -466,7 +471,7 @@ class _EndpointBase:
         deadline = _startup_deadline(deadline_ms)
         if self._receive_buffers_retired:
             return
-        if not self._cleanup_completed or any(getattr(self,name,None) is not None for name in
+        if any(getattr(self,name,None) is not None for name in
                 ('_pending_k3_command','_pending_work_send','_pending_pull')):
             raise DataflowError('UNKNOWN_EFFECT','Original endpoint receive work remains in flight')
         observed=self._state.read_allocation(self._scope_id,self._allocation_id)
@@ -1389,7 +1394,7 @@ class _EndpointBase:
             self._begin_stop_until(kind, payload, deadline=deadline)
 
     def finish_stop(self, *, deadline: float, progress=None) -> None:
-        if self._stop_pending is None or self._cleanup_completed:
+        if self._stop_pending is None or self._cleanup_completed or self._receive_buffers_retired:
             return
         with self._transport_scope(deadline):
             self._finish_stop_until(self._stop_pending, deadline=deadline, progress=progress)
@@ -1470,8 +1475,11 @@ class LocalHostEndpoint(_EndpointBase):
     def _send_business_frames(self, frames, *, batch):
         from demiflow.execution.hosts.worker_bootstrap import _send_encoded_messages
 
-        with _socket_deadline(self._sock, self._operation_deadline()):
-            _send_encoded_messages(self._sock, (raw for _, raw in frames))
+        try:
+            with _socket_deadline(self._sock, self._operation_deadline()):
+                _send_encoded_messages(self._sock, (raw for _, raw in frames))
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _WorkerConnectionLost('worker business connection closed before confirmation') from exc
 
     def _transport_rpc(self, command, *, deadline):
         self._write_process_control({'type': 'dataflow_command', 'command': command}, deadline=deadline)
@@ -1483,7 +1491,7 @@ class LocalHostEndpoint(_EndpointBase):
             messages = self._read_control(max_messages=self._services.bounds.max_pending_events,
                                            deadline=deadline)
             if messages is None:
-                raise DataflowError('UNKNOWN_EFFECT', 'worker closed before transport acknowledgement')
+                raise _WorkerConnectionLost('worker closed before transport acknowledgement')
             response = None
             for message in messages:
                 if message.get('response_to') == command['operation_id']:
@@ -1545,7 +1553,7 @@ class LocalHostEndpoint(_EndpointBase):
                 # Preserve observed exit evidence only. EOF may precede process
                 # exit; it must not manufacture a signal or automatically retry.
                 context['worker_exit_code'] = process.poll()
-            return DataflowError("UNKNOWN_EFFECT", "local worker connection closed before registration",
+            return _WorkerConnectionLost("local worker connection closed before registration",
                                  context=context)
 
         try:
@@ -1583,7 +1591,7 @@ class LocalHostEndpoint(_EndpointBase):
             # proves whether its last operation completed; retain original
             # journal/ACK authority and never retry the unconfirmed command.
             # Framing, JSON, budget and timeout errors remain their own errors.
-            raise DataflowError("UNKNOWN_EFFECT", "worker control connection terminated before confirmation") from exc
+            raise _WorkerConnectionLost("worker control connection terminated before confirmation") from exc
 
     def _write_process_control(self, message, *, deadline):
         from demiflow.execution.hosts.worker_bootstrap import send_message
@@ -1594,6 +1602,8 @@ class LocalHostEndpoint(_EndpointBase):
         self._sock.settimeout(remaining if original is None else min(remaining, original))
         try:
             send_message(self._sock, message)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError) as exc:
+            raise _WorkerConnectionLost('worker control connection closed while sending') from exc
         finally:
             self._sock.settimeout(original)
 
@@ -1665,7 +1675,7 @@ class LocalHostEndpoint(_EndpointBase):
             _startup_remaining(deadline)
             try:
                 self.deliver_pending_journal_replies()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, _WorkerConnectionLost):
                 # A cancelled worker can send its stop receipt and exit before
                 # an already completed journal reply is delivered. Keep that
                 # reply with the original service until physical retirement,
@@ -1719,7 +1729,7 @@ class LocalHostEndpoint(_EndpointBase):
                 progress(self, deadline)
             messages = self._read_control(max_messages=self._services.bounds.max_pending_events, deadline=deadline)
             if messages is None:
-                raise DataflowError("UNKNOWN_EFFECT", "local worker closed before responding")
+                raise _WorkerConnectionLost("local worker closed before responding")
             response = None
             for message in messages:
                 from .lease_renewal import capture_reply
@@ -1766,7 +1776,7 @@ class LocalHostEndpoint(_EndpointBase):
             frames = self._read_control(max_messages=max_events - len(events),
                                         deadline=time.monotonic() + deadline_ms / 1000, polling=True)
             if frames is None:
-                raise DataflowError("UNKNOWN_EFFECT", "worker connection closed during execution")
+                raise _WorkerConnectionLost("worker connection closed during execution")
             for frame in frames:
                 if self._capture_stop_reply(frame):
                     continue
@@ -1867,7 +1877,7 @@ class NativeHostEndpoint(LocalHostEndpoint):
         while time.monotonic() < deadline:
             frames = self._read_control(max_messages=1, deadline=deadline)
             if frames is None:
-                raise DataflowError('UNKNOWN_EFFECT', 'native worker closed before registration')
+                raise _WorkerConnectionLost('native worker closed before registration')
             if frames:
                 register = frames[0]
                 if register.get('kind') != 'Register':

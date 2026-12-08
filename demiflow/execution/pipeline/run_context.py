@@ -394,6 +394,7 @@ class RunContext:
         self.explicit_limits = declared_limit_keys(limits, explicit_limits)
         self.unconfirmed_window = 'hard'
         self.resuming = resume
+        self._resume_expected_state = None
         self.training_project_root = None
         self.training = training
         if worker_host_ref is not None:
@@ -528,7 +529,7 @@ class RunContext:
 
     @classmethod
     def resume(cls, reference, *, entry_identity=None, limits=None, training=None,
-               execution=None):
+               execution=None, _expected_state=None):
         """Continue an original RunRef under its saved identity and total limits.
 
         The returned context checks physical cleanup on entry. Actions still
@@ -538,6 +539,12 @@ class RunContext:
         """
         if not isinstance(reference, RunRef):
             raise TypeError("Resume requires the original platform RunRef")
+        if _expected_state is not None and (
+                type(_expected_state) is not tuple or len(_expected_state) != 3
+                or type(_expected_state[0]) is not int or not 1 <= _expected_state[0] < 32
+                or type(_expected_state[1]) is not int or not 0 <= _expected_state[1] < 2**63
+                or _expected_state[2] != 'failed'):
+            raise ValueError('Automatic continuation requires its exact failed attempt')
         # Unified history admission before any business start: the run must carry a
         # unified recovery contract with an understood durable protocol. The
         # original RunRef is preserved; per-action code/source/state/sink/cursor
@@ -554,6 +561,7 @@ class RunContext:
         context = cls(reference.directory, entry_identity=entry_identity, limits=limits, resume=True,
                       training=training, execution=execution)
         context.expected_run_id = reference.run_id
+        context._resume_expected_state = _expected_state
         return context
 
     @staticmethod
@@ -1119,6 +1127,9 @@ class RunContext:
                     self.journal.transition({None}, "prepared")
                 else:
                     state = self.journal.execution_status()
+                    if (self._resume_expected_state is not None
+                            and (state['attempt'], state['revision'], state['status']) != self._resume_expected_state):
+                        raise RecoveryContractError('Original failed attempt changed before automatic continuation')
                     if state["status"] in {"running", "starting", "stopping", "prepared"}:
                         self.journal.transition({state["status"]}, "interrupted")
                         state = self.journal.execution_status()

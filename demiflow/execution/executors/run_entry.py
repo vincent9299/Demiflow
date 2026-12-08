@@ -34,7 +34,7 @@ def _selection(spec):
     return directory, resume
 
 
-def _resume_context(selection, execution):
+def _resume_context(selection, execution, expected_state=None):
     from demiflow.execution.journal.run_journal import RunJournal
     from demiflow.execution.pipeline.run_context import RunContext
 
@@ -55,11 +55,12 @@ def _resume_context(selection, execution):
         if (entry is not None or rows != [('action-1',)]
                 or journal.execution_action('action-1')['declaration'].get('kind') != 'run'):
             raise RecoveryContractError('Resume the owning managed entry for this run')
-    return RunContext.resume(reference, entry_identity=entry, execution=execution)
+    return RunContext.resume(reference, entry_identity=entry, execution=execution,
+                             _expected_state=expected_state)
 
 
 @contextmanager
-def dataset_run_scope(executor, spec):
+def dataset_run_scope(executor, spec, *, expected_state=None):
     """Choose one existing lifecycle; pure capture grants no run authority."""
     from .plan_capture import CompileContext, current_capture
     from demiflow.execution.pipeline.run_context import RunContext, current_run
@@ -92,7 +93,7 @@ def dataset_run_scope(executor, spec):
     # saved configuration selects the original run-owned default port instead.
     borrow = selection is None and (spec.execution is None or spec.execution == executor.execution_config)
     execution = executor.execution_config if borrow else spec.execution
-    context = (_resume_context(selection, execution) if selection is not None else
+    context = (_resume_context(selection, execution, expected_state) if selection is not None else
                RunContext.start(directory, entry_identity=_ENTRY, execution=execution))
     entered = False
     try:
@@ -103,5 +104,50 @@ def dataset_run_scope(executor, spec):
     except BaseException as failure:
         if entered:
             failure.run_ref = context.ref
+            failure._dataset_run_attempt = context.attempt
             failure.add_note('Dataset run reference: ' + repr(context.ref))
         raise
+
+
+def execute_dataset_run(executor, spec, execute):
+    """At most one continuation after original driver-observed worker loss.
+
+    The existing recovery gate still proves cleanup, code, inputs, state and
+    paid outcomes. It may refuse continuation; no command or business failure
+    is retried here. Managed entries retain their existing outer supervisor.
+    """
+    from dataclasses import replace
+    from pathlib import Path
+    from .plan_capture import current_capture
+    from demiflow.execution.contracts.dataflow_errors import _WorkerConnectionLost
+    from demiflow.execution.journal.run_journal import RunJournal
+    from demiflow.execution.pipeline.run_context import current_run
+
+    owned = current_run() is None and current_capture() is None
+    expected, reference = None, None
+    for continuation in (False, True):
+        try:
+            with dataset_run_scope(executor, spec, expected_state=expected) as selected:
+                return execute(selected, spec, observation_executor=executor)
+        except BaseException as failure:
+            if reference is not None and not hasattr(failure, 'run_ref'):
+                failure.run_ref = reference
+                failure.add_note('Dataset run reference: ' + repr(reference))
+            if (continuation or not owned or type(failure) is not _WorkerConnectionLost
+                    or type(getattr(failure, 'run_ref', None)) is not RunRef
+                    or spec.cancellation is not None and spec.cancellation.requested
+                    or spec.stop_file is not None and Path(spec.stop_file).exists()):
+                raise
+            reference = failure.run_ref
+            try:
+                state = RunJournal(reference.directory).execution_status()
+            except Exception as inspection:
+                failure.add_note('Original recovery status could not be inspected')
+                raise failure from inspection
+            if (state['status'] != 'failed'
+                    or state['attempt'] >= 32
+                    or state['attempt'] != getattr(failure, '_dataset_run_attempt', None)):
+                raise
+            expected = (state['attempt'], state['revision'], state['status'])
+            spec = replace(spec, directory=None, resume=reference)
+            _LOG.warning('Worker lost in run %s; checking original recovery for one continuation', reference.run_id)

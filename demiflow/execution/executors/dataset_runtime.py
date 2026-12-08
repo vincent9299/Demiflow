@@ -232,9 +232,8 @@ class _ScopedDeliveryIterator:
 
 
 def _run(executor: actions.ExecutionPort, spec: actions.Run):
-    from .run_entry import dataset_run_scope
-    with dataset_run_scope(executor, spec) as selected:
-        return _run_action(selected, spec, observation_executor=executor)
+    from .run_entry import execute_dataset_run
+    return execute_dataset_run(executor, spec, _run_action)
 
 
 def _run_action(executor: actions.ExecutionPort, spec: actions.Run, *, observation_executor=None):

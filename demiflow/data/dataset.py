@@ -639,6 +639,11 @@ class Dataset:
         Dataset declaration; changed code or inputs are rejected. A completed
         run cannot resume. Directory and resume are mutually exclusive.
 
+        If a worker connection is lost, a standalone run may automatically
+        continue once after the original recovery checks succeed. Cancellation,
+        business errors and unknown external results do not request this retry.
+        If the calling process itself exits, restart it and explicitly resume.
+
         Inside managed execution, the action reuses its existing run. Run
         selection belongs to that host. Outside it, failures after admission
         retain their original exception type and expose ``error.run_ref``.

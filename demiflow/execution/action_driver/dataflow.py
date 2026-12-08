@@ -4972,6 +4972,7 @@ class DataflowExecution:
         can close. This path neither dispatches new rows nor reads the current
         endpoint's socket, whose K3 response belongs to the waiting call.
         """
+        from ..contracts.dataflow_errors import _WorkerConnectionLost
         if self._terminal is not None:
             self._terminal.drain_releases()
         self._settle_polled_controls()
@@ -4991,7 +4992,7 @@ class DataflowExecution:
                 continue
             try:
                 endpoint.deliver_pending_journal_replies()
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, _WorkerConnectionLost):
                 # Its own stop reader still authenticates any buffered receipt;
                 # only later confirmed physical retirement discards the reply.
                 continue

@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 import sys
 from .endpoints import _EndpointBase, _startup_deadline, _startup_remaining
-from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow_errors import DataflowError, _WorkerConnectionLost
 
 try:
     import ray
@@ -202,8 +202,11 @@ class DataflowRayConnector(_RayControlConnector):
 
     def deliver_control_reply(self, allocation_id: str, reply: "ControlReply", *, deadline) -> None:
         _startup_remaining(deadline)
-        ray.get(self._actor(allocation_id).deliver_control_reply.remote(reply),
-                timeout=_startup_remaining(deadline) / 1000)
+        try:
+            ray.get(self._actor(allocation_id).deliver_control_reply.remote(reply),
+                    timeout=_startup_remaining(deadline) / 1000)
+        except RayActorError as error:
+            raise _WorkerConnectionLost('Ray worker lost before receiving its original control reply') from error
 
 class RayHostEndpoint(_EndpointBase):
     _entrypoint = "demiflow-worker-actor"
@@ -223,6 +226,65 @@ class RayHostEndpoint(_EndpointBase):
         self._pull_started = 0.0
         self._pending_k3_command = None
 
+    def _transport_exit_observation(self, *, deadline):
+        """Reuse the provider's original actor/unit cleanup proof, without RPC."""
+        _startup_remaining(deadline)
+        found = self._state.read_allocation(self._scope_id, self._allocation_id)
+        if found is None or found.get('cleanup') != 'CONFIRMED':
+            return None
+        original = self._transport_endpoint
+        placement = found.get('placement') or {}
+        unit = placement.get('process_unit') or {}
+        from demiflow.resources.process_observation import transport_process_identity
+        birth, visible = transport_process_identity(original.process_key)
+        if (found.get('boot_id') != original.boot_id or original.boot_id != self._boot_id
+                or unit.get('process') != birth or unit.get('host_id') != original.host_id
+                or unit.get('host_boot_id') != visible['boot_id']
+                or unit.get('pid_namespace') != visible['pid_namespace']
+                or not found.get('evidence_ref')):
+            raise DataflowError('FENCED', 'Ray cleanup differs from its original transport birth')
+        return dict(phase='TERMINATED', observation='FRESH', physical_identity=birth,
+                    worker_boot_id=self._boot_id, evidence_ref=found['evidence_ref'])
+
+    def retire_receive_buffers(self, *, deadline_ms):
+        """Retire terminal original receives after independently proved exit.
+
+        A dead actor has no cooperative stop ACK. Its completed RPC references
+        (including errors) may be dropped after physical cleanup, without
+        fetching new payloads, inventing results or replaying any command.
+        """
+        if self._receive_buffers_retired:
+            return
+        deadline = _startup_deadline(deadline_ms)
+        stop = self._stop_pending
+        if (self._pending_pull is not None or self._pending_work_send is not None
+                or self._pending_k3_command is not None or stop is not None and stop.get('future') is not None):
+            observed = self._state.read_allocation(self._scope_id, self._allocation_id)
+            if (observed is None or observed.get('cleanup') != 'CONFIRMED'
+                    or observed.get('boot_id') not in (None, self._boot_id)):
+                raise DataflowError('UNKNOWN_EFFECT', 'Original Ray receives require confirmed physical exit')
+            def settle(future):
+                if future is not None:
+                    ready, unfinished = ray.wait([future], timeout=_startup_remaining(deadline) / 1000)
+                    if not ready:
+                        raise DataflowError('UNKNOWN_EFFECT', 'Original Ray receive has not actually ended')
+            settle(self._pending_pull)
+            self._pending_pull = None
+            if self._pending_work_send is not None:
+                settle(self._pending_work_send[0])
+                self._pending_work_send = None
+            for pending in (self._pending_k3_command, stop):
+                if pending is not None:
+                    settle(pending.get('future'))
+                    pending['future'] = None
+                    if pending.get('result') is not None:
+                        self._finish_control_frame(pending['result'])
+                        pending['result'] = None
+                    if pending.get('admission') is not None:
+                        pending['admission'].drained(0)
+            self._pending_k3_command = None
+        super().retire_receive_buffers(deadline_ms=_startup_remaining(deadline))
+
     def _transport_rpc(self, command, *, deadline):
         from demiflow.execution.contracts.transport import validate_transport_result
         actor = self._connector._actor(self._allocation_id)
@@ -241,7 +303,8 @@ class RayHostEndpoint(_EndpointBase):
             try:
                 return ray.get(method.remote(*args), timeout=max(.001, deadline - time.monotonic()))
             except (RayActorError, GetTimeoutError) as error:
-                raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
+                raise (_WorkerConnectionLost('Ray transport response is not confirmed') if isinstance(error, RayActorError)
+                    else DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed')) from error
         import json
         from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, document
         admission = residency.frame_admission(object())
@@ -253,7 +316,8 @@ class RayHostEndpoint(_EndpointBase):
         except (RayActorError, GetTimeoutError) as error:
             # The submitted original operation may have taken effect. Keep
             # its pending receive hold for actual control cleanup; never retry.
-            raise DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed') from error
+            raise (_WorkerConnectionLost('Ray transport response is not confirmed') if isinstance(error, RayActorError)
+                    else DataflowError('UNKNOWN_EFFECT', 'Ray transport response is not confirmed')) from error
         if type(raw) is not bytes or len(raw) > MAX_DOCUMENT_BYTES:
             raise DataflowError('INVALID_CONTRACT', 'Ray transport response exceeded its original raw window')
         del pending
@@ -322,7 +386,8 @@ class RayHostEndpoint(_EndpointBase):
                 self._pending_pull = self._connector._actor(self._allocation_id).pull_events.remote(
                     self._pull_limit, **options)
             except (RayActorError, GetTimeoutError) as exc:
-                raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
+                raise (_WorkerConnectionLost('Ray worker became unreachable') if isinstance(exc, RayActorError)
+                    else DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable')) from exc
         timeout = self._services.policy.control_timeout_ms / 1000
         remaining = timeout - (time.monotonic() - self._pull_started)
         if deadline is not None:
@@ -337,7 +402,8 @@ class RayHostEndpoint(_EndpointBase):
             events = ray.get(pending, timeout=max(0, remaining))
             self._pending_pull = None
         except (RayActorError, GetTimeoutError) as exc:
-            raise DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable') from exc
+            raise (_WorkerConnectionLost('Ray worker became unreachable') if isinstance(exc, RayActorError)
+                    else DataflowError('UNKNOWN_EFFECT', 'Ray worker became unreachable')) from exc
         if getattr(self, '_frame_admission', None) is not None:
             from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
             if type(events) is not bytes or len(events) > MAX_DOCUMENT_BYTES:
@@ -688,7 +754,8 @@ class RayHostEndpoint(_EndpointBase):
                 elif time.monotonic() - started >= self._services.policy.control_timeout_ms / 1000:
                     raise DataflowError('UNKNOWN_EFFECT', 'Ray work dispatch exceeded its deadline')
             except (RayActorError, GetTimeoutError) as exc:
-                raise DataflowError('UNKNOWN_EFFECT', 'Ray work dispatch became unreachable') from exc
+                raise (_WorkerConnectionLost('Ray work dispatch became unreachable') if isinstance(exc, RayActorError)
+                    else DataflowError('UNKNOWN_EFFECT', 'Ray work dispatch became unreachable')) from exc
         events = []
         while self._events and len(events) < max_events:
             events.append(self._events.popleft())

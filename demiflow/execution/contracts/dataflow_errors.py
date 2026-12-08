@@ -171,6 +171,18 @@ class DataflowRecoveryError(DataflowError, RecoveryContractError):
     """A native recovery rejection, preserving both old and v3 catch surfaces."""
 
 
+class _WorkerConnectionLost(DataflowError):
+    """Driver-observed transport loss, eligible only for whole-run recovery.
+
+    The command's effect remains unknown and non-retryable. The local marker
+    deliberately does not survive the ordinary error codec or pickle: a
+    worker/business exception cannot request a new run attempt through it.
+    """
+
+    def __init__(self, message, *, context=None):
+        super().__init__('UNKNOWN_EFFECT', message, context=context)
+
+
 def _reconstruct_unresolved(message, context):
     return DataflowUnresolvedCommit(message, context=context)
 
