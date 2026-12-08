@@ -8,7 +8,6 @@ Collection, labeling, synthesis, training and evaluation in one Dataset API and 
 Agents write the code, the platform keeps it in bounds, people verify the results.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![Status: beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
 [![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#1-a-development-system-for-ai-coding-assistants-still-on-track-at-round-thirty)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
 [![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#3-streaming-scheduling-and-efficient-transfer-under-bounded-resources-memory-stays-bounded-data-keeps-moving)
@@ -23,8 +22,6 @@ Agents write the code, the platform keeps it in bounds, people verify the result
   <br />
   <sub>The Workbench, recorded live on <a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>: operator graph from real code → node dataflow and source → sealed run and versioned outputs → project Notebook and <code>data_tools</code>.</sub>
 </p>
-
-> The new execution engine is being merged into main, and this README describes it. For the previous API, see the [README at main-20261206-1](https://github.com/vincent9299/demiflow/blob/main-20261206-1/README.md) and the [migration table](#migrating-from-the-previous-api) below.
 
 ## Why DemiFlow
 
@@ -43,6 +40,8 @@ DemiFlow builds the answers into the platform:
 - **Bounded memory, fast data movement.** Admission comes before execution and limits trigger backpressure; across processes on one machine, data is read in place from read-only shared memory, and across machines it moves in blocks directly, never through the driver.
 - **From samples to conclusions.** Compare data recipes, train, and score every holdout sample in the same pipeline; every run seals its source, configuration and data versions.
 
+**General-purpose engines compute the data. DemiFlow also takes care of who writes the pipeline, what the calls cost, what happens after an interruption, and whether a change is worth keeping.**
+
 ## How it works
 
 ```mermaid
@@ -57,16 +56,6 @@ flowchart LR
 ```
 
 Agents and people open the same project directory. Agents look up interfaces and write code through Forge, and their changes are checked and reviewed; people inspect operator graphs, samples and run records in the Workbench. The execution engine runs the pipelines and owns resources, quotas, data exchange and recovery.
-
-## How DemiFlow differs from general-purpose data engines
-
-| | General-purpose data engines usually | DemiFlow |
-|---|---|---|
-| **Model calls** | Called as user functions; budgets and recovery are left to the user | Operators the engine understands: budgets, failure columns, prompt versions, and recovery that knows which calls were confirmed |
-| **Recovery after interruption** | Mostly recompute from the start or from lineage; resumable checkpoints usually cover only some operators | Fills only the gap, including graphs with several inputs such as `join` and `union`; confirmed results are neither recomputed nor resent |
-| **External quotas** | Concurrency is set per operator or worker, so total requests grow with scale | Counted globally per account, egress IP and target service, never multiplied by scaling out |
-| **Who writes the pipelines** | Engineers who know the framework | Coding agents write, Forge keeps them in bounds, people verify |
-| **After the data is written** | The job is done | Training, evaluation and recipe comparison continue in the same pipeline |
 
 ## What it is for
 
@@ -186,17 +175,17 @@ A general data engine stops once the table is written. Teams that build data als
 - **Then verify the effect.** Train on each dataset, predict on the same holdout set and score each sample.
 - **Redo only what changed.** In an experiment built from several pipelines, rerun from the node that changed; eligible upstream results are reused.
 
-| Question | How DemiFlow answers it |
-|---|---|
-| Which rule changed? | Pipelines are plain Python with fixed places for operators, prompts and parameters, and every run seals its source and configuration |
-| Which samples changed because of it? | Each run has its own table version, so results can be compared row by row |
-| Is it worth keeping? | Train, select checkpoints and score each holdout sample in the same pipeline to get a controlled comparison |
+Every change can answer three questions:
+
+- **Which rule changed?** Pipelines are plain Python with fixed places for operators, prompts and parameters, and every run seals its source and configuration.
+- **Which samples changed because of it?** Each run has its own table version, so results can be compared row by row.
+- **Is it worth keeping?** Train, select checkpoints and score each holdout sample in the same pipeline to get a controlled comparison.
 
 ## 3. Streaming scheduling and efficient transfer under bounded resources: memory stays bounded, data keeps moving
 
 DemiFlow treats resource management as the engine's job: admit before executing, and at a limit either wait or fail clearly instead of exhausting the machine.
 
-- **Admission before execution.** Concurrency, buffers, batch sizes, memory and temporary disk all have explicit limits, checked before execution starts. The execution mode, instance limit and resource budget are declared once in an `ExecutionConfig` before the job starts, and the job's total budget is not multiplied by the number of instances.
+- **Admission before execution.** Concurrency, buffers, batch sizes, memory and temporary disk all have explicit limits, checked before execution starts. The execution mode, instance limit and resource budget are declared once before the job starts, and the job's total budget is not multiplied by the number of instances.
 - **Streaming with backpressure.** Operators are connected by bounded channels; when a consumer slows down, its producers pause. Joins, grouping, sorting and aggregation spill to disk when the data exceeds memory.
 - **Scheduling quantities counted separately.** Source splits, logical partitions, schedulable units of work, actual worker processes, resident model copies and in-flight calls are each counted on their own: one split does not lock in downstream parallelism, and native prompt and embedding model instances can process several units of work in a row instead of being initialized again for every partition.
 - **Data exchange chosen by actual location.** The engine's own protocol describes, delivers, backpressures and releases data blocks, independent of Ray's object store:
@@ -209,39 +198,22 @@ DemiFlow treats resource management as the engine's job: admit before executing,
   | Same machine, different processes, small messages | Reused socket connections with bounded send and receive buffers |
   | Different machines | Reused connections carry blocks grouped by receiver directly; data is never relayed through the driver |
 
-- **Operator concurrency and external request quotas managed apart.** Operator concurrency is set on the operator with `concurrency` and `node_concurrency`, and several operators can share a limit through `concurrency_group`. External request quotas are declared in the `ExecutionConfig` by their real owner, which can be an account, an egress IP, a target service, a service replica or a replica pool, and operators refer to them with `request_policy`. Adding workers or machines does not duplicate a quota, and every retry and redirect counts.
+- **Operator concurrency and external request quotas managed apart.** Operator concurrency is set on the operator with `concurrency` and `node_concurrency`, and several operators can share a limit through `concurrency_group`. External request quotas are declared by their real owner, which can be an account, an egress IP, a target service, a service replica or a replica pool, and operators refer to them with `request_policy`. Adding workers or machines does not duplicate a quota, and every retry and redirect counts.
 - **Observation that does not slow the run.** Run records keep only what recovery needs. Fine-grained timing diagnostics are off by default; when enabled they are sampled and collected asynchronously, and a full buffer drops samples instead of blocking computation.
 - **Lighter deployment.** The base installation includes neither Ray nor DataFusion, and multi-process execution on one machine runs directly. Multi-machine runs can manage remote hosts directly over SSH, or use Ray Core as the worker host.
-
-Performance tuning and multi-machine validation are in progress; benchmark figures will be published once they are calibrated.
 
 ## 4. Fault tolerance and resume for long LLM jobs: no recomputation, no repeat payments
 
 A synthesis or labeling pipeline may call models for hours. Lineage-based recovery has two problems here: calls that were already paid for are paid for again, and a model asked again may answer differently, so its result no longer matches downstream state that was already saved. DemiFlow makes recovery a capability of the engine itself.
 
-```python
-from demiflow import data
-from demiflow.execution import RunContext
-from demiflow.lance import LanceWriteSpec
+Pipeline code contains no recovery logic. The platform seals and manages each run; after an interruption, click Resume in the Workbench or continue from the stopping point with one command:
 
-
-def summarize():                                   # the pipeline is declared inside the run context
-    return (
-        data.read_lance(news_uri, version=3)
-        .map_prompt("summarize", config="prompts.yaml",
-                    inputs={"text": "body"}, output="summary",
-                    error_output="summary_error", max_requests=5_000)
-        .write(LanceWriteSpec(out_uri, mode="create"), mode="create")
-    )
-
-
-with RunContext.start("runs/newsletter") as run:
-    run_ref = run.ref                              # keep this: RunRef(directory, run_id)
-    summarize().run()
-
-# After the process was killed, resume in a new process with the original run_ref:
-with RunContext.resume(run_ref):
-    summarize().run()
+```bash
+demiflow workbench run prepare ./project flows/summarize.py:run --params configs/summarize.json --json   # seals source, configuration and data versions; returns RUN_ID and DIGEST
+demiflow workbench run start   ./project RUN_ID --expected DIGEST --wait
+# After the process was killed or the machine restarted, continue from the stopping point
+# (--expected-attempt names the interrupted attempt):
+demiflow workbench run resume  ./project RUN_ID --expected DIGEST --expected-attempt 1 --wait
 ```
 
 - **Sealed before execution.** Source, plan and data source versions are fixed, so it is always possible to say what a run used, and resuming verifies that they have not changed.
@@ -249,20 +221,20 @@ with RunContext.resume(run_ref):
 - **Only truly completed ranges are recorded.** When work completes out of order, only what actually finished counts: if item 82 is done and item 81 is not, progress is not recorded as complete through 82.
 - **Only the gap is redelivered.** If the upstream operator saved through item 100 and the downstream one through item 80, recovery hands items 81–100 downstream. Items 1–80 are not recomputed, and new model answers are never spliced into downstream state that was already saved.
 
-| Scope | Recovery guarantee |
-|---|---|
-| Results inside a Dataset, including graphs with several inputs such as `join` and `union` | Exactly-once: each logical piece of processing counts once; duplicate rows that are legitimate in the business data are kept |
-| Model calls in flight outside a checkpoint | At-least-once: they may be called again and paid for again; request budgets accumulate across recovery and are not reset by it |
-| External writes | As strong as the target allows: when the original commit can be verified (for example Lance create, append and overwrite), recovery does not write twice; when it cannot be determined whether a write took effect, the outcome is reported as unknown rather than as success or failure |
+Recovery guarantees come in three tiers:
 
-The new engine has passed interruption-recovery tests: after five consecutive interruptions of one run, the recovered output matched an uninterrupted run exactly, including order and legitimate duplicate rows; cold-start recovery and recovery on a Ray host have also been verified.
+- **Results inside a Dataset, including graphs with several inputs such as `join` and `union`: exactly-once.** Each logical piece of processing counts once, and duplicate rows that are legitimate in the business data are kept.
+- **Model calls in flight outside a checkpoint: at-least-once.** They may be called again and paid for again; request budgets accumulate across recovery and are not reset by it.
+- **External writes: as strong as the target allows.** When the original commit can be verified (for example Lance create, append and overwrite), recovery does not write twice; when it cannot be determined whether a write took effect, the outcome is reported as unknown rather than as success or failure.
+
+Recovery has been tested: after five consecutive interruptions of one run, the recovered output matched an uninterrupted run exactly, including order and legitimate duplicate rows; cold-start recovery and recovery on a Ray host have also been verified.
 
 ## Installation
 
 Python 3.10 or later is required. This release supports **Linux x86_64 (glibc 2.35 or later)**.
 
 ```bash
-# 1. Lance with two upstream Arrow fixes (see the note below)
+# 1. The Lance build DemiFlow uses
 pip install "https://github.com/vincent9299/demiflow/releases/download/v0.3.0/pylance-12.0.0+demiflow.arrowfix1-cp310-abi3-manylinux_2_35_x86_64.whl"
 # 2. DemiFlow
 git clone https://github.com/vincent9299/demiflow.git
@@ -270,8 +242,6 @@ cd demiflow
 pip install -e ".[llm]"          # core + LLM clients
 # Optional extras: ray, embeddings, search, fetch, images, pdf, notebook, workbench-sql and more; see pyproject.toml
 ```
-
-> **Why a separate Lance build?** Official `pylance` up to 14.0.3 crashes when writing sliced or nullable nested structs. The wheel above is Lance 12.0.0 plus two fixes already merged into Apache Arrow upstream ([#10835](https://github.com/apache/arrow-rs/pull/10835), [#10709](https://github.com/apache/arrow-rs/pull/10709)). Patches and build steps are in [patches/lance-12.0.0](patches/lance-12.0.0/README.md).
 
 ## Quick start
 
@@ -398,24 +368,9 @@ The repository's multimodal controlled experiment asks: **for the same question,
 | **Writing** | `write(target, mode=...)`: Lance (create / append / overwrite / keyed merge), file targets, custom Datasinks |
 | **Execution and consumption** | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
 | **Training** | `fit` → `select` → `map` / `map_batches` |
-| **Run management** | `RunContext.start` / `RunContext.resume` · `RunContext.report()` · `ExecutionConfig` |
+| **Runs and recovery** | `demiflow workbench run prepare` · `start` · `resume` · `cancel` · `compare` |
 | **Forge** | `demiflow forge init` · `context` · `add` · `check` · `review` · `develop` · `workflow` |
 | **Workbench** | `demiflow workbench console` · `view` · `run` · `table` |
-
-### Migrating from the previous API
-
-| Previous API | New form |
-|---|---|
-| `map_async`, `map_cached`, `batch_map` | `map` or `map_batches`; whether work is synchronous or asynchronous follows from the function, and caching is an execution setting |
-| `map_prompt_async` | `map_prompt` |
-| `agentmap_async` | `map_agent` |
-| `fetch`, `read_object` | `map_fetch` |
-| `search_web`, `search_vectors` / `vector_search_lance`, `lookup_lance` | `map_search_web`, `map_search_vectors`, `map_lookup` |
-| `write_lance`, `write_parquet` and other writers that ran immediately | A `write(target, mode=...)` declaration, executed by an action such as `run()` |
-| `count`, `aggregate`, `sum` and similar that returned values immediately | Declarations that return a Dataset and can be computed further or written |
-| `checkpoints.select(...).predict(...)` | `map_batches(fitted.select(steps=...))`; when the predictor declares one-to-one output, a single checkpoint also works with `map` |
-| `enqueue`, `read_queue`, `ack_queue` | Removed; search → fetch → process → write is an ordinary pipeline |
-| `decode_document`, `read_documents`, `encode_image` | No longer Dataset methods; call the corresponding tool functions inside `map` |
 
 ## Documentation
 
@@ -435,20 +390,6 @@ The repository's multimodal controlled experiment asks: **for the same question,
 | Platform and engine architecture (in Chinese) | [DemiFlow architecture specification](docs/demiflow-architecture.md) |
 
 > Every guide has a Chinese version under [docs/](docs/) with the same file name.
-
-## Project status
-
-DemiFlow is in beta.
-
-| Scope | Status |
-|---|---|
-| New execution engine: scheduling and data exchange, request quotas, asynchronous checkpoints, the converged API | Being merged into main; functionality and interruption recovery verified, performance tuning in progress |
-| Forge, the Workbench and the development assistant (including test receipts and independent review) | Available |
-| Multi-process on one machine, single-machine Ray | Validated |
-| Multiple physical machines (over SSH or Ray) | Not yet validated |
-| Paid third-party training services | Not yet validated |
-| Public interfaces: `demiflow.data`, prompt packs, `RunContext`, the `demiflow` command line | As described here and reported by `forge context --api` |
-| Internal modules under `demiflow.execution` and `demiflow.planning` | May change at any time |
 
 ## Contributing
 
