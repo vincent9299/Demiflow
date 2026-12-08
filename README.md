@@ -2,46 +2,81 @@
 
 # DemiFlow
 
-**A compute engine and development platform for AI data production.**
+**Reliable AI data pipelines, written by coding agents.**
 
-Collection, cleaning, machine labeling, data synthesis, recipe comparison, training and evaluation, in one Dataset API and one project.<br>
-Pipelines are written by AI coding assistants, constrained by the platform, and verified by people through samples and controlled experiments.
+Collection, labeling, synthesis, training and evaluation in one Dataset API and one project.<br>
+Agents write the code, the platform keeps it in bounds, people verify the results.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
 [![Status: beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
-[![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#1-a-development-system-for-ai-coding-assistants)
+[![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#1-a-development-system-for-ai-coding-assistants-still-on-track-at-round-thirty)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
-[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#3-streaming-scheduling-and-efficient-transfer-under-bounded-resources)
+[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#3-streaming-scheduling-and-efficient-transfer-under-bounded-resources-memory-stays-bounded-data-keeps-moving)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
 **English** · [简体中文](README.zh-CN.md)
 
 </div>
 
----
+<p align="center">
+  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow Workbench walkthrough: operator DAG from real Python, node dataflow & source inspection, sealed run & outputs, versioned Data tables, Notebook, and semantic data tools" width="100%" />
+  <br />
+  <sub>The Workbench, recorded live on <a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>: operator graph from real code → node dataflow and source → sealed run and versioned outputs → project Notebook and <code>data_tools</code>.</sub>
+</p>
+
+> The new execution engine is being merged into main, and this README describes it. For the previous API, see the [README at main-20261206-1](https://github.com/vincent9299/demiflow/blob/main-20261206-1/README.md) and the [migration table](#migrating-from-the-previous-api) below.
 
 ## Why DemiFlow
 
-Producing training and evaluation data differs from ordinary data processing in three ways:
+More and more pipelines for training and evaluation data are written by AI coding assistants. The first version is not the hard part. What comes after is:
 
-- **Mixed computation.** One pipeline combines web search and downloads, multimodal decoding, LLM and agent calls, joins and grouping, followed by training and evaluation.
-- **Expensive, nondeterministic calls.** Model calls are billed per request and limited by external quotas; the same input can return a different answer when run again.
-- **Code iterated by coding assistants.** Pipelines often go through dozens of rounds and several assistants. Every round has to find the real interfaces, reuse what already exists, and leave a change that people can understand.
+- **Assistants have to maintain pipelines for the long run.** After thirty rounds and several assistants, they still need the real interfaces and the existing implementations. In the 2025 ELT-Bench benchmark, the best agent and model combination building ELT pipelines from scratch produced only [3.9% of the data models correctly](https://arxiv.org/abs/2504.04808).
+- **Model calls are expensive and nondeterministic.** They are billed per request and limited by quotas; recomputing after an interruption pays again, and a model asked again may no longer agree with the results already saved.
+- **Resources get out of hand easily.** Images and documents grow after decoding, slow consumers pile up memory, and scaling out multiplies external requests.
 
-General-purpose data engines mostly assume that computation is deterministic, that a failure is fixed by recomputing, that a model call is just another user function, and that the code is written by engineers who know the framework. DemiFlow makes different choices in four directions:
+DemiFlow builds the answers into the platform:
 
-| Direction | Problem | What DemiFlow does |
+- **Agents find the real interfaces, and every change gets verified.** `forge context --api` returns the signature and semantics of the installed version; every round of changes goes through checks, an independent review and test receipts bound to the code version.
+- **Model calls are first-class.** The engine owns budgets, failure columns and prompt versions: failed rows stay with their reason, an exceeded budget is a clear error, and nothing is swallowed silently.
+- **No recomputation, no repeat payments.** Checkpoints are saved asynchronously in the background; recovery fills only the gap and reuses confirmed results. After five consecutive interruptions of one run, the output matched an uninterrupted run exactly.
+- **Scaling out never multiplies a quota.** External requests are counted globally per account, egress IP and target service; adding workers or machines does not duplicate a quota.
+- **Bounded memory, fast data movement.** Admission comes before execution and limits trigger backpressure; across processes on one machine, data is read in place from read-only shared memory, and across machines it moves in blocks directly, never through the driver.
+- **From samples to conclusions.** Compare data recipes, train, and score every holdout sample in the same pipeline; every run seals its source, configuration and data versions.
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["Coding agent"] -->|look up APIs · edit code| F["Forge<br/>checks · review · test receipts"]
+    H["People"] -->|graphs · samples · run comparisons| W["Workbench"]
+    F --> P["Project<br/>flows · operators · prompts · configs"]
+    W --> P
+    P --> E["Execution engine<br/>admission · backpressure · exchange · checkpoints"]
+    E --> M["Models and external services<br/>quotas by real owner"]
+    E --> T["Versioned tables<br/>Lance"]
+```
+
+Agents and people open the same project directory. Agents look up interfaces and write code through Forge, and their changes are checked and reviewed; people inspect operator graphs, samples and run records in the Workbench. The execution engine runs the pipelines and owns resources, quotas, data exchange and recovery.
+
+## How DemiFlow differs from general-purpose data engines
+
+| | General-purpose data engines usually | DemiFlow |
 |---|---|---|
-| [1. A development system for AI coding assistants](#1-a-development-system-for-ai-coding-assistants) | Assistants guess interfaces, miss existing implementations, and produce changes that are hard to verify | A queryable semantic API; Forge conventions, test receipts and independent review; the Workbench |
-| [2. First-class capabilities for AI workloads](#2-first-class-capabilities-for-ai-workloads) | Models, agents and search are treated as opaque functions; nobody owns budgets and failures; the effect of a data change is never measured | AI operators the engine understands, with explicit budgets and failure columns; ablations, training and evaluation in the same pipeline |
-| [3. Streaming scheduling and efficient transfer under bounded resources](#3-streaming-scheduling-and-efficient-transfer-under-bounded-resources) | Decoded data grows, slow consumers pile up memory, and scaling out multiplies external requests | Admission before execution, hard limits and backpressure; data exchange chosen by location; request quotas counted by their real owner |
-| [4. Fault tolerance and resume for long LLM jobs](#4-fault-tolerance-and-resume-for-long-llm-jobs) | Recomputation pays for calls again, and new model answers no longer match saved downstream state | Sealed runs; asynchronous checkpoints; tiered recovery guarantees |
+| **Model calls** | Called as user functions; budgets and recovery are left to the user | Operators the engine understands: budgets, failure columns, prompt versions, and recovery that knows which calls were confirmed |
+| **Recovery after interruption** | Mostly recompute from the start or from lineage; resumable checkpoints usually cover only some operators | Fills only the gap, including graphs with several inputs such as `join` and `union`; confirmed results are neither recomputed nor resent |
+| **External quotas** | Concurrency is set per operator or worker, so total requests grow with scale | Counted globally per account, egress IP and target service, never multiplied by scaling out |
+| **Who writes the pipelines** | Engineers who know the framework | Coding agents write, Forge keeps them in bounds, people verify |
+| **After the data is written** | The job is done | Training, evaluation and recipe comparison continue in the same pipeline |
 
-> **Version note:** This README describes the new execution engine. It rewrites scheduling, data exchange and checkpointing, converges the public API, and is being merged into main; performance tuning and multi-machine validation are still in progress (see [Project status](#project-status)). The previous API is documented in the [README at tag main-20261206-1](https://github.com/vincent9299/demiflow/blob/main-20261206-1/README.md); [Migrating from the previous API](#migrating-from-the-previous-api) maps old calls to new ones.
+## What it is for
 
-## 1. A development system for AI coding assistants
+- **Machine labeling:** a decision model filters cheaply → a reasoning model labels against a JSON Schema → an agent checks against documents.
+- **Data synthesis:** search and fetch material → generate text or images from templates → quality checks and deduplication.
+- **Evaluation sets and model comparison:** a fixed-version question table → several models or configurations answer → per-sample scoring and comparison.
+- **Multimodal data cleaning:** decode, filter and embed images and documents as a stream, within a memory limit.
+- **Recipe ablations:** register several configurations of one pipeline, keep every result as a version, then confirm the effect with training and evaluation.
 
-Writing the first version of a pipeline is easy for an assistant. Round thirty is hard: can a new assistant still find the real interfaces and the existing implementations, change only what should change, and can people tell what the round changed? DemiFlow addresses this at three levels: the API, the engineering tools and the user interface.
+## 1. A development system for AI coding assistants: still on track at round thirty
 
 ### 1.1 One explicit, queryable API
 
@@ -64,14 +99,13 @@ labeled = (
 result = labeled.run()                              # runs here and returns the run identity and write receipts
 ```
 
-- **No hidden behaviour.** The platform never retries, truncates input or switches models silently. An exceeded budget or an invalid input is a clear error.
-- **Consistent parameters.** `inputs`, `output`, `error_output`, `concurrency` and `max_requests` mean the same on model, agent, vector, search and fetch operators; learn one and you know them all.
-- **Declaration separate from execution.** Transforms, aggregations and writes are declarations; actions such as `run()`, `take()`, `take_all()` and `iter_rows()` execute the pipeline. A write adds compatible new fields automatically and never drops columns or changes types implicitly.
-- **A queryable interface.** Every public interface is registered with its signature, description and semantics: what data it reads and writes, whether it uses the network, whether it is lazy or streaming. Assistants query the installed version with `forge context --api` instead of relying on what their training data remembers.
+- **Learn one, know them all.** `inputs`, `output`, `error_output`, `concurrency` and `max_requests` mean the same on model, agent, vector, search and fetch operators.
+- **Behaviour is stated in the open.** The platform never retries, truncates input or switches models silently. Transforms, aggregations and writes are declarations; actions such as `run()`, `take_all()` and `iter_rows()` execute the pipeline. A write only adds compatible new fields and never drops columns or changes types implicitly.
+- **A queryable interface.** Every public interface is registered with its signature, description and semantics: what data it reads and writes, whether it uses the network, whether it is lazy or streaming. Assistants query the installed version, not what their training data remembers.
 
 ### 1.2 Forge: engineering tools that keep assistants on track
 
-Forge is a set of command-line tools shared by people and assistants. It does not depend on the Workbench and runs on its own in a terminal or in CI.
+Forge is a set of command-line tools shared by people and assistants, usable on its own in a terminal or in CI.
 
 | What the assistant needs to know | What Forge provides |
 |---|---|
@@ -83,7 +117,7 @@ Forge is a set of command-line tools shared by people and assistants. It does no
 | What was missed? | `forge review`: a separate model session reviews the change read-only, with findings tied to files and lines |
 | How does a round finish? | `forge develop`: the assistant changes the project inside a restricted sandbox, and check and review findings go back to it for rework |
 
-A passing check means the wiring is valid and the execution plan resolves. It does not mean the business result is correct; the project's own tests verify behaviour. In Workbench development sessions, the platform records a receipt for every test run at the pytest layer and binds it to the code version of that moment. A round that changed code is complete only when a full test run follows the last change.
+Checks guarantee valid wiring and a plan that resolves; the project's own tests verify behaviour. In Workbench development sessions, the platform records a receipt for every test run at the pytest layer and binds it to the code version of that moment: a round that changed code is complete only when a full test run follows the last change.
 
 ### 1.3 Operators that document themselves
 
@@ -112,13 +146,7 @@ This docstring has three readers: the next assistant uses it to find and reuse t
 
 ### 1.4 The Workbench: an interface for people to verify
 
-<p align="center">
-  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow Workbench walkthrough: operator DAG from real Python, node dataflow & source inspection, sealed run & outputs, versioned Data tables, Notebook, and semantic data tools" width="100%" />
-  <br />
-  <sub>Recorded live on <a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>: operator DAG from real code → node dataflow, examples and source → pipeline source side by side → sealed run and versioned outputs → project Notebook and semantic <code>data_tools</code>.</sub>
-</p>
-
-The Workbench is a browser interface that opens the same project directory as Forge; there is no second copy of state.
+The Workbench (the recording at the top) is a browser interface that opens the same project directory as Forge; there is no second copy of state.
 
 - **The operator graph comes from real code.** Open a node to see the fields it reads and writes, its actual parameters, its source and any problems the check found.
 - **Runs and tracking.** Choose a configuration, check, submit and follow the logs; cancel, or resume from an interruption, when needed. Every run seals the graph, source, configuration, input versions and output versions of that moment, so two runs can be compared directly.
@@ -126,7 +154,7 @@ The Workbench is a browser interface that opens the same project directory as Fo
 - **Development assistant.** Ask a coding assistant to change the project in conversation. After every round of changes, the platform runs the Forge check and an independent review, and checks the test receipts.
 - **Safe defaults.** The service listens on the local machine only and requires a token. It is read-only by default; runs must be enabled both when a project is registered and when the service starts.
 
-## 2. First-class capabilities for AI workloads
+## 2. First-class AI capabilities: the engine owns budgets, failures and versions
 
 In DemiFlow, model calls, agents, search and fetching are operators the engine understands, not opaque functions wrapped in `map`. The engine can therefore rate-limit them, count them, record their failures and, during recovery, tell which calls were already confirmed.
 
@@ -146,7 +174,7 @@ In DemiFlow, model calls, agents, search and fetching are operators the engine u
 
 Every labeling or generation step carries a prompt version, reply-format validation, a request budget and a failure column. For any batch of machine labels or synthetic data you can find out afterwards which prompt version and which model produced it, which rows failed and why.
 
-A common combination: a decision model cheaply filters out most samples, a reasoning model or an agent handles the rest carefully, and search and fetching supply material where needed. Search → fetch → process → write is an ordinary pipeline: the runtime handles queuing, backpressure and any necessary durable hand-off, so the project does not orchestrate task queues itself.
+Search → fetch → process → write is an ordinary pipeline: the runtime handles queuing, backpressure and any necessary durable hand-off, so the project does not orchestrate task queues itself.
 
 ### 2.2 Recipe ablations, training and evaluation in one loop
 
@@ -164,9 +192,9 @@ A general data engine stops once the table is written. Teams that build data als
 | Which samples changed because of it? | Each run has its own table version, so results can be compared row by row |
 | Is it worth keeping? | Train, select checkpoints and score each holdout sample in the same pipeline to get a controlled comparison |
 
-## 3. Streaming scheduling and efficient transfer under bounded resources
+## 3. Streaming scheduling and efficient transfer under bounded resources: memory stays bounded, data keeps moving
 
-Resource pressure in AI data pipelines comes from several places: images and documents grow after decoding; when a downstream model slows down, upstream data piles up in memory; when the job scales out, external requests multiply. DemiFlow treats resource management as the engine's job: admit before executing, and at a limit either wait or fail clearly instead of exhausting the machine.
+DemiFlow treats resource management as the engine's job: admit before executing, and at a limit either wait or fail clearly instead of exhausting the machine.
 
 - **Admission before execution.** Concurrency, buffers, batch sizes, memory and temporary disk all have explicit limits, checked before execution starts. The execution mode, instance limit and resource budget are declared once in an `ExecutionConfig` before the job starts, and the job's total budget is not multiplied by the number of instances.
 - **Streaming with backpressure.** Operators are connected by bounded channels; when a consumer slows down, its producers pause. Joins, grouping, sorting and aggregation spill to disk when the data exceeds memory.
@@ -187,7 +215,7 @@ Resource pressure in AI data pipelines comes from several places: images and doc
 
 Performance tuning and multi-machine validation are in progress; benchmark figures will be published once they are calibrated.
 
-## 4. Fault tolerance and resume for long LLM jobs
+## 4. Fault tolerance and resume for long LLM jobs: no recomputation, no repeat payments
 
 A synthesis or labeling pipeline may call models for hours. Lineage-based recovery has two problems here: calls that were already paid for are paid for again, and a model asked again may answer differently, so its result no longer matches downstream state that was already saved. DemiFlow makes recovery a capability of the engine itself.
 
