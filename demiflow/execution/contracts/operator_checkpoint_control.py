@@ -84,30 +84,47 @@ def validate_operator_checkpoint_control(value, *, identity=None):
 
 def decode_operator_checkpoint_control(value, *, bounds, identity=None):
     """Detach a bounded request; do not grant work, memory, storage or commit."""
+    return decode_operator_checkpoint_request(value, bounds=bounds, identity=identity)[0]
+
+
+def decode_operator_checkpoint_request(value, *, bounds, identity=None):
+    """Return the same admitted request and its already decoded original work."""
     value = _Budget(bounds, durable=False).copy(value)
     validate_operator_checkpoint_control(value, identity=identity)
     # The complete request was already detached and byte/shape-admitted.
     # Validate its private nested candidate in place; another full copy adds
     # no protection against mutation or a different runtime bound.
     candidate = _candidate(value['candidate'])
+    work = None
     if value['phase'] == 'register':
         from .dataflow_codec import decode_wire
         work = decode_wire(value['work_wire'].encode(), type_name='PartitionWork', bounds=bounds)
         if (work.work_id != candidate['origin']['work_id']
                 or work.partition_id != candidate['unit']['partition_id']):
             raise DataflowError('FENCED', 'Operator registration changed its original work')
-    return _freeze(value)
+    return _freeze(value), work
+
+
+def operator_checkpoint_receipt(*, operation_id, candidate_id, phase, status):
+    """Build a small receipt from identities of an already admitted request.
+
+    This pure value grants nothing. The receiver still checks it against its
+    complete original request; no candidate or work is reconstructed here.
+    """
+    _digest(operation_id); _digest(candidate_id)
+    allowed = {'register': {'registered'}, 'captured': {'captured'},
+               'saved': {'saved', 'waiting', 'confirmed'}, 'confirm': {'waiting', 'confirmed'}}
+    if (type(phase) is not str or phase not in allowed
+            or type(status) is not str or status not in allowed[phase]):
+        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
+    return dict(schema=CONTROL_SCHEMA, operation_id=operation_id, candidate_id=candidate_id, status=status)
 
 
 def operator_checkpoint_reply(request, status, *, bounds):
     """Return a small exact-candidate receipt, including explicit dependency wait."""
     request = decode_operator_checkpoint_control(request, bounds=bounds)
-    allowed = {'register': {'registered'}, 'captured': {'captured'},
-               'saved': {'saved', 'waiting', 'confirmed'}, 'confirm': {'waiting', 'confirmed'}}
-    if type(status) is not str or status not in allowed[request['phase']]:
-        raise DataflowError('INVALID_CONTRACT', 'Operator checkpoint reply has another phase')
-    return dict(schema=CONTROL_SCHEMA, operation_id=request['operation_id'],
-                candidate_id=document_identity(thaw_json(request['candidate'])), status=status)
+    return operator_checkpoint_receipt(operation_id=request['operation_id'],
+        candidate_id=document_identity(thaw_json(request['candidate'])), phase=request['phase'], status=status)
 
 
 def decode_operator_checkpoint_reply(value, request, *, bounds):

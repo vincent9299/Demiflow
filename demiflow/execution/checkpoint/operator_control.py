@@ -9,11 +9,10 @@ import math
 import time
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
-from demiflow.execution.contracts.dataflow_codec import decode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id, operator_unit_id
 from demiflow.execution.contracts.operator_checkpoint_control import (
-    decode_operator_checkpoint_control, operator_checkpoint_reply,
+    decode_operator_checkpoint_request, operator_checkpoint_receipt,
 )
 from demiflow.execution.contracts.recovery_contract import document, identity
 
@@ -56,16 +55,17 @@ class OperatorCheckpointControl:
             deadline = min(deadline, self.deadline)
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Operator control reached its original action deadline')
-        request = decode_operator_checkpoint_control(request, bounds=self.bounds)
+        request, work = decode_operator_checkpoint_request(request, bounds=self.bounds)
         candidate = request['candidate']
         if candidate['unit']['action_id'] != self.action.action_id:
             raise DataflowError('FENCED', 'Operator control belongs to another action')
-        candidate_id = operator_candidate_id(candidate, bounds=self.bounds)
+        # This private immutable candidate just passed complete request and
+        # nested admission. Hash that value without copying/validating it again.
+        candidate_id = identity(thaw_json(candidate))
         from .operator_workspace import OperatorVerificationWorkspace
         with workspace(self.workspace_bytes), self.store.access_scope(), OperatorVerificationWorkspace(capacity=self.workspace_bytes,
                 bounds=self.bounds, deadline=deadline).scope() as verification:
             if request['phase'] == 'register':
-                work = decode_wire(request['work_wire'].encode(), type_name='PartitionWork', bounds=self.bounds)
                 self.ledger.register(candidate, work=work)
                 status = 'registered'
             elif request['phase'] == 'captured':
@@ -99,7 +99,8 @@ class OperatorCheckpointControl:
                     self._gc_cursor = self.last_gc_result['next_cursor']
                     self.ledger.compact_retired_metadata(deadline=deadline)
                 status = 'confirmed' if confirmed else 'waiting'
-        return operator_checkpoint_reply(request, status, bounds=self.bounds)
+        return operator_checkpoint_receipt(operation_id=request['operation_id'],
+            candidate_id=candidate_id, phase=request['phase'], status=status)
 
     def _saved(self, candidate, candidate_id, reference, *, workspace):
         if self.ledger.saved_receipt(candidate, reference=reference):

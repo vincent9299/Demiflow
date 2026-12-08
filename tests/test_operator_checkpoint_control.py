@@ -51,6 +51,68 @@ def request(candidate, *, sequence=1, phase='confirm', **extra):
     return make_event(candidate, payload=value)
 
 
+def test_registration_reuses_decoded_work_and_keeps_original_fences(tmp_path, monkeypatch):
+    from demiflow.execution.contracts import dataflow_codec
+    from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_reply
+    with prepared(tmp_path, data.range(1)) as (execution, _):
+        ledger, members = participants(execution)
+        candidate, work = members['source']
+        event = request(candidate, phase='register',
+            work_wire=encode_wire(work, type_name='PartitionWork', bounds=execution._bounds).decode())
+        control = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
+            workspace_bytes=1 << 20, deadline=None)
+        @contextmanager
+        def workspace(size):
+            yield size
+        original, decoded = dataflow_codec.decode_wire, []
+        def decode(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if kwargs.get('type_name') == 'PartitionWork':
+                decoded.append(result)
+            return result
+        monkeypatch.setattr(dataflow_codec, 'decode_wire', decode)
+        reply = control.dispatch(event.payload, workspace=workspace)
+        assert decoded == [work]
+        assert decode_operator_checkpoint_reply(reply, event.payload, bounds=execution._bounds)['status'] == 'registered'
+        wrong = replace(work, partition_id='foreign')
+        forged = thaw_json(event.payload)
+        forged['work_wire'] = encode_wire(wrong, type_name='PartitionWork', bounds=execution._bounds).decode()
+        with pytest.raises(DataflowError, match='original work'):
+            control.dispatch(forged, workspace=workspace)
+        forged = thaw_json(event.payload)
+        forged['candidate']['origin']['assignment_epoch'] += 1
+        with pytest.raises(DataflowError, match='FENCED'):
+            control.dispatch(forged, workspace=workspace)
+        forged = thaw_json(event.payload)
+        forged['candidate']['expected_version'] = forged['candidate']['version']
+        with pytest.raises(DataflowError, match='predecessor'):
+            control.dispatch(forged, workspace=workspace)
+        control.bounds = replace(execution._bounds, max_control_bytes=128)
+        with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
+            control.dispatch(event.payload, workspace=workspace)
+
+
+def test_compact_receipt_still_authenticates_exact_request_and_phase():
+    from demiflow.execution.contracts.operator_checkpoint_control import (
+        decode_operator_checkpoint_reply, operator_checkpoint_receipt, operator_checkpoint_reply,
+    )
+    bounds, event = make_bounds(), request(sample_candidate())
+    reply = operator_checkpoint_reply(event.payload, 'waiting', bounds=bounds)
+    assert decode_operator_checkpoint_reply(reply, event.payload, bounds=bounds)['status'] == 'waiting'
+    for field in ('operation_id', 'candidate_id'):
+        with pytest.raises(DataflowError, match='FENCED'):
+            decode_operator_checkpoint_reply(dict(reply, **{field: 'f' * 64}), event.payload, bounds=bounds)
+    for phase, status in [('confirm', 'registered'), ('register', 'confirmed'), ('foreign', 'waiting')]:
+        with pytest.raises(DataflowError, match='another phase'):
+            operator_checkpoint_receipt(operation_id=reply['operation_id'], candidate_id=reply['candidate_id'],
+                phase=phase, status=status)
+    for field in ('operation_id', 'candidate_id'):
+        values = {key: reply[key] for key in ('operation_id', 'candidate_id')}
+        values[field] = 'invalid'
+        with pytest.raises(DataflowError):
+            operator_checkpoint_receipt(**values, phase='confirm', status='waiting')
+
+
 def test_original_verification_workspace_refuses_oversize_before_recording_saved_head(tmp_path, monkeypatch):
     from dataclasses import asdict
     from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
