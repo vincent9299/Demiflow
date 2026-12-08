@@ -663,8 +663,14 @@
       if (latestChecks.tests && latestChecks.tests.status !== 'not_applicable') {
         const c = latestChecks.tests;
         const lines = (c.diagnostics || []).map(d => [d.rule, d.path + (d.line ? ':' + d.line : ''), d.detail].filter(Boolean).join(' · '));
-        items.push({key: 'tests', short: '测试', label: '测试回执', text: checkLabel(c.status), tone: checkTone(c.status),
-          lines: [c.summary || '平台记录的完整测试运行结果。', ...lines]});
+        // Skipped tests are shown with pytest's reasons; they are not diagnostics, so a rework does not carry them.
+        const skips = (c.run && c.run.skipped_tests) || [];
+        const skipTotal = c.run ? (c.run.skipped || 0) + (c.run.xfailed || 0) : 0;
+        const notes = skips.map(s => [s.kind === 'xfail' ? '预期失败' : '跳过', s.nodeid, s.reason || '未写原因'].join(' · '));
+        if (skipTotal > skips.length) notes.push('另有 ' + (skipTotal - skips.length) + ' 项跳过');
+        items.push({key: 'tests', short: '测试', label: '测试回执',
+          text: c.status === 'passed' && skipTotal ? '通过（有跳过）' : checkLabel(c.status), tone: checkTone(c.status),
+          lines: [c.summary || '平台记录的完整测试运行结果。', ...lines], notes});
       }
       if (latestChecks.review) {
         const r = latestChecks.review;
@@ -718,7 +724,7 @@
         headBtns.append(closeDetail);
         head.append(headBtns);
         const list = node('ul', 'dev-forge-detail-list');
-        for (const line of selected.lines) list.append(node('li', null, line));
+        for (const line of [...selected.lines, ...(selected.notes || [])]) list.append(node('li', null, line));
         forgeDetail.append(head, list);
         forgeDetail.hidden = false;
       } else {
