@@ -22,7 +22,9 @@ from ..platform_environment import read_bounded
 from ..project import ASSET_DIRS
 from ..project_io import _CONTROL_FILES
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
+from ..review.activity import ReviewActivity, tool_command
 from ..runtime import session as _session_mod
+from ..runtime.env import redact_dependency_urls
 from ..runtime.session import (
     ManagedSession,
     SessionCallbacks,
@@ -845,12 +847,18 @@ def build_session_reviewer(
         if not cfg:
             raise ForgeError('独立评审缺少代理配置。', code='inspection_incomplete')
 
+        # Every command the reviewer's tools run is kept with the review (`activity`), with or without a listener.
+        activity = ReviewActivity()
+
         def _forward_review_event(ev: AgentEvent) -> None:
+            payload = ev.payload or {}
+            activity.observe(ev.kind, payload)
             if on_event is None:
                 return
-            payload = ev.payload or {}
             if ev.kind in {'tool.started', 'tool.completed', 'item.updated'}:
-                title = str(payload.get('title') or payload.get('name') or payload.get('command') or '').strip()
+                title = (tool_command(ev.kind, payload)
+                         or str(payload.get('title') or payload.get('name') or payload.get('command') or '').strip())
+                title = redact_dependency_urls(title)
                 detail = f'{REVIEW_PROGRESS_TEXT}（{title[:96]}）' if title else REVIEW_PROGRESS_TEXT
                 on_event({
                     'type': 'review.progress',
@@ -890,16 +898,19 @@ def build_session_reviewer(
             turn_timeout_seconds=eff_timeout,
             direct_network=False,
         )
-        review_cb = SessionCallbacks(
-            on_event=_forward_review_event if on_event is not None else None,
-            check_cancel=check_cancel,
-        )
-        res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb, lease_fd=lease_fd)
+        review_cb = SessionCallbacks(on_event=_forward_review_event, check_cancel=check_cancel)
+        try:
+            res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb, lease_fd=lease_fd)
+            report = extract_json_report(res.output_text)
+        except Exception as exc:
+            exc.review_activity = activity.summary()  # what the reviewer ran before the call failed
+            raise
         return {
             'provider': res.agent_name or selected_agent,
             'model': res.model or str(cfg.get('model') or 'reviewer'),
             'session_id': res.session_id or ('review-' + uuid4().hex[:16]),
-            'report': extract_json_report(res.output_text),
+            'report': report,
+            'activity': activity.summary(),
         }
 
     return _reviewer

@@ -28,7 +28,7 @@ def test_review_subpackage_enforces_zero_subprocess_and_zero_client_hardcoding()
         'demiflow.forge.schema',
     )
     py_files = sorted(REVIEW_DIR.glob('*.py'))
-    assert {p.name for p in py_files} == {'__init__.py', 'service.py', 'evidence.py', 'citations.py'}
+    assert {p.name for p in py_files} == {'__init__.py', 'service.py', 'evidence.py', 'citations.py', 'activity.py'}
 
     for path in py_files:
         source = path.read_text(encoding='utf-8')
