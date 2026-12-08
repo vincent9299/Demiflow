@@ -200,9 +200,9 @@ def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution,
                                          constants_ref, source_domains=None, finite_spool_bound=None, node_groups=None):
     """Compile an explicit independent-protocol plan through original placement.
 
-    This internal entry supports protocol integration before the SDK default
-    changes. It has no runtime flag, alternate allocator or dual checkpoint
-    authority. Unsupported owner adapters fail before any execution starts.
+    This explicit internal entry shares the ordinary compiler default. It has
+    no user runtime flag, alternate allocator or dual checkpoint authority.
+    Unsupported owner adapters fail before any execution starts.
     """
     from .dataflow_place import compile_physical_dataflow
     return compile_physical_dataflow(graph, snapshots, splits, execution=execution, policy=policy,

@@ -22,6 +22,9 @@ def test_sort_uses_its_original_inputs_and_finishes_without_a_common_cut(
         def forbidden(*args, **kwargs):
             raise AssertionError('Finite operator requested a common cut')
         monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     declared = {**limits(), 'max_batch_bytes': 256 << 20, 'max_state_bytes': 2 << 20}
     with RunContext.start(tmp_path / 'run', limits=declared,
             execution=ExecutionConfig(workers=3, partitions=1, worker_mode='thread')) as run:

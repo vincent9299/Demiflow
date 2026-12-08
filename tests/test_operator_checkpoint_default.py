@@ -10,11 +10,10 @@ from demiflow.execution.seal.sealed_plans import load_execution_plan
 
 @pytest.fixture(autouse=True)
 def independent(monkeypatch):
-    from demiflow.execution.action_driver import dataflow
-    from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from test_operator_checkpoint_finite_kernels import forbid_cuts
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
-    forbid_cuts(monkeypatch)
+    forbidden = forbid_cuts(monkeypatch)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, '__init__', forbidden)
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
@@ -29,6 +28,16 @@ def test_ordinary_run_requires_no_new_store_declaration(tmp_path, mode):
     with journal._connection() as db:
         assert db.execute('SELECT count(*) FROM runtime_sources WHERE checkpoint_cut_key IS NOT NULL').fetchone() == (0,)
         assert db.execute('SELECT count(*) FROM runtime_commits').fetchone() == (1,)
+
+
+def test_default_owner_refusal_cannot_fall_back_to_a_global_cut(tmp_path, monkeypatch):
+    from demiflow.execution.compiler_support import capabilities
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    monkeypatch.setattr(capabilities, 'operator_checkpoint_unit_limits', lambda *args, **kwargs: None)
+    with pytest.raises(DataflowError, match='original local owner proofs') as failed:
+        data.range(1).run(directory=tmp_path / 'run',
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'))
+    assert failed.value.code == 'UNSUPPORTED_CAPABILITY'
 
 
 @pytest.mark.parametrize('count, downstream', [(3, False), (65, False), (65, True)])
@@ -181,3 +190,12 @@ def test_confirmed_opaque_output_is_not_permission_to_resume_mutable_state(tmp_p
         with RunContext.resume(reference, execution=config):
             pipeline(after)
     assert after == []
+
+
+def test_original_round_trigger_settings_cannot_start_a_new_cut(tmp_path):
+    with RunContext.start(tmp_path / 'run',
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
+            limits={'checkpoint_rows': 1, 'checkpoint_interval_ms': 1, 'timeout_s': 45}) as run:
+        result = data.range(33).select_columns(['id']).run()
+        assert result.committed_output_rows == 33
+        assert len(run.journal.execution_commits('action-1')) == 1

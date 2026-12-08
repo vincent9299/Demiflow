@@ -195,6 +195,9 @@ def test_shared_owner_early_stop_keeps_original_demand_and_lifecycle(
         def forbidden(*args, **kwargs):
             raise AssertionError('Shared early stop requested a global cut')
         monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     log = tmp_path / 'early.jsonl'
     actor = Counter(log)
     with RunContext.start(tmp_path / 'run',

@@ -1231,6 +1231,20 @@ class ItemsReader(_BaseReader):
 class RangeReader(_BaseReader):
     """Range shard determined by split start/end; no full expansion."""
 
+    def measured_row_size(self, row):
+        shared = getattr(self, '_shared_frame_call', None)
+        if self._measure_row_copies and shared is not None:
+            from demiflow.execution.contracts.record_codec import admit_row_copies, admit_workspace
+            bounds = self._services.bounds
+            # The fixed integer row must fit its own source grant. The shared
+            # check also retains every other live Worker owner; those owners
+            # must not be charged against this small source-local window.
+            # Range has no native parent or decoder buffer to alias/deduct.
+            native = admit_row_copies(row, bounds, resident_bytes=bounds.max_resident_bytes)
+            shared(admit_workspace, 2 * native, getattr(self._services, 'sealed_bounds', bounds))
+            return _encoded_size(row, max_bytes=bounds.max_row_bytes)
+        return super().measured_row_size(row)
+
     def _setup(self, split: SourceSplit) -> None:
         plan = _source_plan(self._snapshot, self._services)
         if not isinstance(plan, RangeSource):

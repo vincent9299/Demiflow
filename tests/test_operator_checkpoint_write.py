@@ -45,6 +45,9 @@ def test_stateful_write_reuses_selection_after_durable_target_receipt(
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     if independent:
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     target, trace = declaration(tmp_path), tmp_path / 'selection.calls'
     execution = ExecutionConfig(workers=4, partitions=1, worker_mode=mode)
     interrupted = []
@@ -124,6 +127,9 @@ def test_fixed_write_keeps_original_batches_receipts_and_completion(
     from demiflow.execution.outputs.write_batches import GraphWriteBatches
     if independent:
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', independent_unfused)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     def forbidden(*args, **kwargs):
         raise AssertionError('Fixed write requested a global checkpoint')
     if independent:

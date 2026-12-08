@@ -197,6 +197,9 @@ def test_default_group_execution_preserves_pressure_eviction_and_typed_rows(
     if protocol == 'independent':
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
         forbid_cuts(monkeypatch)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     rows = [{'key': str(i % 4), 'id': i, 'value': b'x' * 600} for i in range(20)]
     def execute():
         return data.from_items(rows).group_batches('key', max_rows=8, flush_interval=30,

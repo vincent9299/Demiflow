@@ -2926,7 +2926,14 @@ class WorkerGraphRunner:
             notify_done = (done and quiet and not self._done_sent
                            and (self._work_binding is None or self._closed_inputs_drained())
                            and not any(k.pending_calls for k in self.e._kernels.values()))
-            notify_idle = quiet and (self._paused or done) and not self._idle_sent
+            # A non-source cohort can exhaust the input currently available
+            # from an absent upstream without filling its output window. Once
+            # its real calls drain, report that same authenticated quiet point
+            # so the existing residency scheduler can run the upstream again.
+            # New input invalidates this generation through the ordinary path.
+            waiting_input = (self._park_mode and getattr(self, '_park_wait_authorized', False)
+                             and not self._source_splits)
+            notify_idle = quiet and (self._paused or done or waiting_input) and not self._idle_sent
             operator = getattr(self.e, '_operator_checkpoint_work', None)
             # Independent idle must still hand off output custody while the
             # original completion is pending. Its completion hint distinguishes

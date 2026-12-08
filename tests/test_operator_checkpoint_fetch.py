@@ -42,6 +42,9 @@ def test_fetch_confirmed_material_replays_without_another_download(
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
         monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
         monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    else:
+        from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+        select_legacy_checkpoint(monkeypatch)
     policy = FetchPolicy(max_object_bytes=1024, max_receipt_bytes=4096,
         http=HttpSource(allow_private=True))
     def pipeline():

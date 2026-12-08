@@ -71,3 +71,35 @@ def test_payload_query_does_not_open_a_reader_or_measure_unknown_sources(monkeyp
     assert source_inline_payload_bound(replace(snapshot, immutable_identity={
         **snapshot.immutable_identity, 'opaque': 'unknown grammar'}), bounds=services.bounds) is None
     assert source_inline_payload_bound(snapshot, bounds=replace(services.bounds, max_row_bytes=1)) is None
+
+
+def test_small_range_window_composes_with_other_worker_owners_without_losing_either_limit():
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    snapshot, split, services = fixture(RangeSource(CONTROL_INT_MAX))
+    services.sealed_bounds = services.bounds
+    services.bounds = replace(services.bounds, max_resident_bytes=65536)
+    services.measured_workspace = True
+    cursor = SourceCursor(split.split_id, {'next': CONTROL_INT_MAX - 1},
+                          CONTROL_INT_MAX - 1, False, None, ())
+    reader = snapshots.open_source_reader(snapshot, split, cursor=cursor, services=services,
+                                         register_opening=register_opening)
+    retained = 80000  # Other Worker owners already exceed this source's grant.
+    calls = []
+    def shared(function, *args, **kwargs):
+        calls.append(function)
+        return function(*args, resident_bytes=128 << 10, retained=retained, **kwargs)
+    reader.bind_frame_call(shared)
+    try:
+        assert reader.next_record().record.inline['id'] == CONTROL_INT_MAX - 1
+        assert calls
+        retained = (128 << 10) - 1
+        with pytest.raises(DataflowError, match='resident budget'):
+            reader.measured_row_size({'id': CONTROL_INT_MAX - 1})
+        retained = 0
+        services.bounds = replace(services.bounds, max_resident_bytes=1)
+        before = len(calls)
+        with pytest.raises(DataflowError, match='resident budget'):
+            reader.measured_row_size({'id': CONTROL_INT_MAX - 1})
+        assert len(calls) == before
+    finally:
+        reader.close()

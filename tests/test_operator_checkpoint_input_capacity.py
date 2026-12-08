@@ -78,3 +78,25 @@ def test_limit_small_business_window_passes_original_large_native_parent_without
     result = list(dataflow.invoke_unary(declaration, record, instance=None,
         services=SimpleNamespace(check_stop=lambda: None)))
     assert len(result) == 1 and result[0] is record
+
+
+def test_range_floor_covers_maximum_scalar_and_preserves_other_source_and_sealed_grants():
+    from demiflow.planning.dataflow_budget import codec_window, default_profile
+    from demiflow.execution.contracts.record_codec import _typed_shape, admit_row_copies
+    from test_runtime_v3_k import spec
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds()
+    original = spec('range', {'count': 2**63 - 1}, [],
+        profile=default_profile(None, bounds=bounds))
+    window = codec_window(original, None, bounds)
+    assert window.minimum == 65536
+    row = {'id': 2**63 - 2}
+    admit_row_copies(row, bounds, resident_bytes=window.minimum)
+    assert 2 * _typed_shape(row, bounds.max_row_bytes)[1] < window.minimum
+    unknown = replace(original, kind='items', configuration={})
+    assert codec_window(unknown, None, bounds).minimum > window.minimum
+    sealed = replace(original, configuration={**original.configuration, 'codec_min_bytes': 1 << 20})
+    assert codec_window(sealed, None, bounds).minimum == 1 << 20
+    explicit = replace(original, profile=replace(original.profile,
+        requests={**original.profile.requests, 'memory_bytes': 128 << 20}))
+    assert codec_window(explicit, None, bounds) is None

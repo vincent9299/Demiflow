@@ -1999,10 +1999,12 @@ def compile_physical_dataflow(
     node_groups=None,
     source_domains=None,
     execution=None,
-    _operator_checkpoints=False,
+    _operator_checkpoints=True,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
 
+    New plans use independent operator checkpoints. The private legacy switch
+    exists for historical-protocol verification; recovery loads the sealed plan.
     ``node_groups`` is the frozen run table supplied by the driver. A failed
     execution proof never retries with fewer partitions or a different handoff.
     """

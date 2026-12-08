@@ -1445,7 +1445,8 @@ class DataflowExecution:
                 node_groups=execution_config.node_groups if execution_config is not None else {})
             from ..contracts.relational_region import JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX
             context = self._action.context
-            if (any(s.stage_id.endswith((KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX)) for s in physical.stages)
+            if (physical.operator_checkpoint is None
+                    and any(s.stage_id.endswith((KEY_BATCH_ARROW_SUFFIX, JOIN_PROBE_SUFFIX)) for s in physical.stages)
                     and 'checkpoint_rows' not in context.explicit_limits
                     and self._policy.checkpoint_rows == context.limits['checkpoint_rows']
                     and self._policy.checkpoint_rows < context.limits['checkpoint_unconfirmed_rows']):

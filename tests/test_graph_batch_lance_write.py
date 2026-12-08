@@ -1,5 +1,5 @@
 """Normal Dataset writes over the fixed original batch protocol."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from pathlib import Path
 
 import pyarrow as pa
@@ -13,9 +13,17 @@ lance = pytest.importorskip('lance')
 _SCHEMA = pa.schema([('id', pa.int64())])
 
 
+@pytest.fixture(autouse=True)
+def legacy_checkpoint_history(monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def _check_batch(row, *, uri):
+    import lance
     visible = lance.dataset(uri).to_table().column('id').to_pylist()
-    assert row['id'] in visible
+    if row['id'] not in visible:
+        raise AssertionError('Original batch must be visible before downstream delivery')
     return row
 
 
@@ -34,10 +42,10 @@ def _receipt(fact):
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_create_prefix_uses_one_cas_per_fixed_batch(tmp_path, worker_mode):
     uri = str(tmp_path / 'table.lance')
-    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
-            workers=3, worker_mode=worker_mode, batch_rows=2, memory_bytes=512*1024**2):
-        graph = data.range(5).write(spec, mode='create', commit_scope='batch')
+    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}, execution=ExecutionConfig(
+            workers=3, worker_mode=worker_mode, batch_rows=2, memory_bytes=512*1024**2)) as run:
+        graph = data.range(5).write(spec, mode='create')
         assert not Path(uri).exists()
         if worker_mode == 'thread':
             graph = graph.map(_check_batch, fn_kwargs={'uri': uri})
@@ -62,10 +70,10 @@ def test_empty_and_initial_overwrite_keep_the_original_scope(tmp_path, mode, cou
     uri = str(tmp_path / 'table.lance')
     if mode != 'create':
         lance.write_dataset(pa.table({'id': [100]}), uri)
-    spec = LanceWriteSpec(uri, mode=mode, schema=_SCHEMA, expected_version=None if mode == 'create' else 1)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
-            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2):
-        assert data.range(count).write(spec, mode=mode, commit_scope='batch').take_all(
+    spec = LanceWriteSpec(uri, mode=mode, schema=_SCHEMA, expected_version=None if mode == 'create' else 1, commit_scope='batch')
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512*1024**2}, execution=ExecutionConfig(
+            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2)) as run:
+        assert data.range(count).write(spec, mode=mode).take_all(
             max_rows=count, max_bytes=65536) == [{'id': value} for value in range(count)]
         scopes = _commit_scopes(run)
     current = lance.dataset(uri)
@@ -83,9 +91,9 @@ def test_empty_and_initial_overwrite_keep_the_original_scope(tmp_path, mode, cou
 
 def test_zero_take_leaves_the_batch_target_untouched(tmp_path):
     uri = str(tmp_path / 'table.lance')
-    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
-    with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=2, worker_mode='thread'):
-        assert data.range(5).write(spec, mode='create', commit_scope='batch').take(0) == []
+    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
+        assert data.range(5).write(spec, mode='create').take(0) == []
         with run.journal._connection() as db:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone()
     assert not Path(uri).exists()
@@ -103,7 +111,7 @@ def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, mo
     from demiflow.operator_llm.journal import request_key
 
     uri = str(tmp_path / 'table.lance')
-    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
+    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
     original = GraphWriteService.request
     observed = []
 
@@ -142,9 +150,9 @@ def test_finished_write_allows_exact_repeat_but_rejects_new_ordinal(tmp_path, mo
         return reply
 
     monkeypatch.setattr(GraphWriteService, 'request', try_new_ordinal)
-    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512 * 1024**2}) as run, _local_execution(
-            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2):
-        assert data.range(count).write(target, mode='create', commit_scope='batch').take_all(
+    with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 512 * 1024**2}, execution=ExecutionConfig(
+            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2)) as run:
+        assert data.range(count).write(target, mode='create').take_all(
             max_rows=count + 1, max_bytes=65536) == [{'id': number} for number in range(count)]
     assert observed == [(count // 2 + 1, max(1, count // 2), count != 0)]
 
@@ -173,10 +181,10 @@ def test_selected_batch_recovery_keeps_no_effect_and_native_chain(tmp_path, monk
         lance.write_dataset(pa.Table.from_pylist([{'id': 99, 'kept': 'old'}], schema=original_schema), uri)
     schema = original_schema if mode == 'append' else _SCHEMA
     spec = LanceWriteSpec(uri, mode=mode, schema=schema,
-                         expected_version=None if mode == 'create' else 1)
+                         expected_version=None if mode == 'create' else 1, commit_scope='batch')
 
     def plan():
-        return data.range(4).write(spec, mode=mode, commit_scope='batch',
+        return data.range(4).write(spec, mode=mode,
             when=lambda row: selected and row['id'] % 2 == 1, output_ref='snapshot')
 
     def fail(where, commit_id):
@@ -190,14 +198,13 @@ def test_selected_batch_recovery_keeps_no_effect_and_native_chain(tmp_path, monk
         if item is not None and json.loads(item[0])['request']['ordinal'] == 2:
             raise RuntimeError('selected original batch interrupted')
 
-    with pytest.raises(RuntimeError, match='selected original batch'), RunContext.start(tmp_path / 'run') as run, \
-            _local_execution(workers=2, worker_mode='thread', batch_rows=1):
+    with pytest.raises(RuntimeError, match='selected original batch'), RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(commit, 'fault_point', fail)
             plan().take_all(max_rows=4, max_bytes=65536)
     before = _commit_scopes(run)
-    with RunContext.resume(ref) as run, _local_execution(workers=2, worker_mode='thread', batch_rows=1):
+    with RunContext.resume(ref, execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
         result = plan().take_all(max_rows=4, max_bytes=65536)
     assert [row['id'] for row in result] == list(range(4))
     assert [('snapshot' in row) for row in result] == [False, selected, False, selected]
@@ -222,7 +229,7 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
 
     uri = str(tmp_path / 'table.lance')
     lines = tmp_path / 'calls'
-    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
+    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
     limits = dict(memory_bytes=512*1024**2, checkpoint_rows=2, checkpoint_interval_ms=60000)
     original = DataflowCheckpointCoordinator.commit
 
@@ -231,7 +238,7 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
 
     def plan():
         return data.range(16).map(_slow_trace_row, fn_kwargs={'path': str(lines)}).write(
-            spec, mode='create', commit_scope='batch')
+            spec, mode='create')
 
     def stop_at_original_boundary(coordinator, *args, **kwargs):
         image = original(coordinator, *args, **kwargs)
@@ -247,16 +254,16 @@ def test_resume_on_original_cut_uses_confirmed_batch_prefix(tmp_path, monkeypatc
                         raise Interrupted('original parent cut covers a written batch')
         return image
 
-    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
-            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+    with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run', limits=limits, execution=ExecutionConfig(
+            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes'])) as run:
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowCheckpointCoordinator, 'commit', stop_at_original_boundary)
             plan().take_all(max_rows=16, max_bytes=65536)
     before = lance.dataset(uri).to_table().column('id').to_pylist()
     assert 0 < len(before) < 16
-    with RunContext.resume(ref) as run, _local_execution(
-            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+    with RunContext.resume(ref, execution=ExecutionConfig(
+            workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes'])) as run:
         assert plan().take_all(max_rows=16, max_bytes=65536) == [{'id': value} for value in range(16)]
         scopes = _commit_scopes(run)
         assert all(fact['status'] == 'acked' for fact in scopes)
@@ -273,12 +280,13 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
 
     uri = str(tmp_path / 'table.lance')
     lines = tmp_path / 'calls'
-    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
-    limits = dict(memory_bytes=512*1024**2, checkpoint_rows=1000, checkpoint_interval_ms=60000)
+    spec = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
+    # Residency must yield on a real input wait, before the old 60s trigger.
+    limits = dict(memory_bytes=512*1024**2, checkpoint_rows=1000, checkpoint_interval_ms=60000, timeout_s=45)
 
     def plan():
         return data.range(5).map(_trace_row, fn_kwargs={'path': str(lines)}).write(
-            spec, mode='create', commit_scope='batch')
+            spec, mode='create')
 
     def fail(where, commit_id):
         if where == 'after_prepared':
@@ -291,8 +299,8 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
                 raise RuntimeError('fault before second original publication')
 
     with pytest.raises(RuntimeError, match='fault before second original publication'), RunContext.start(
-            tmp_path / 'run', limits=limits) as run, _local_execution(
-                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+            tmp_path / 'run', limits=limits, execution=ExecutionConfig(
+                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes'])) as run:
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(commit, 'fault_point', fail)
@@ -303,8 +311,8 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
     if competing_write:
         lance.write_dataset(pa.table({'id': [100]}), uri, mode='append')
     if competing_write:
-        with pytest.raises(DataflowError) as failure, RunContext.resume(ref) as run, _local_execution(
-                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+        with pytest.raises(DataflowError) as failure, RunContext.resume(ref, execution=ExecutionConfig(
+                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes'])) as run:
             plan().take_all(max_rows=5, max_bytes=65536)
         assert failure.value.code == 'UNKNOWN_EFFECT'
         assert lines.read_bytes() == before
@@ -312,8 +320,8 @@ def test_failed_next_batch_reuses_original_publication_and_rejects_foreign_effec
         assert [fact['status'] for fact in _commit_scopes(run)] == ['acked', 'prepared']
     else:
         original = _commit_scopes(run)
-        with RunContext.resume(ref) as run, _local_execution(
-                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes']):
+        with RunContext.resume(ref, execution=ExecutionConfig(
+                workers=2, worker_mode='thread', batch_rows=2, memory_bytes=limits['memory_bytes'])) as run:
             assert plan().take_all(max_rows=5, max_bytes=65536) == [{'id': i} for i in range(5)]
         final = _commit_scopes(run)
         # D14 permits upstream recomputation outside a parent cut. The original
@@ -334,14 +342,19 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.outputs.lance_sink import _BatchSink
-    from test_runtime_v3_public_budgets import _require_separate_stages
+    from dataclasses import replace
+    from demiflow.execution.scheduler import native_limits
 
     class Interrupted(Exception):
         pass
 
-    _require_separate_stages(monkeypatch)
+    resolve = native_limits.resolve_runtime_policy
+    def unfused(*args, **kwargs):
+        policy, bounds = resolve(*args, **kwargs)
+        return replace(policy, fusion=False), bounds
+    monkeypatch.setattr(native_limits, 'resolve_runtime_policy', unfused)
     uri = str(tmp_path / 'table.lance')
-    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA)
+    target = LanceWriteSpec(uri, mode='create', schema=_SCHEMA, commit_scope='batch')
     scope = dict(workers=10, worker_mode='thread', batch_rows=2, memory_bytes=512 * 1024**2)
     first = []
     accepted = DataflowExecution._accept_work_completion
@@ -358,8 +371,15 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
         return complete_inputs(runner, **kwargs)
 
     def pipeline():
-        return data.range(6).write(target, mode='create', commit_scope='batch').map(
-            _check_batch, fn_kwargs={'uri': uri}, execution='inline')
+        # A local callback loads only its original business dependencies;
+        # the containing pytest module is not an inline business program.
+        def check_batch(row, *, uri):
+            import lance
+            if row['id'] not in lance.dataset(uri).to_table().column('id').to_pylist():
+                raise AssertionError('Original batch must be visible before downstream delivery')
+            return row
+        return data.range(6).write(target, mode='create').map(
+            check_batch, fn_kwargs={'uri': uri}, execution='inline')
 
     def write_occurrence(execution):
         return next(node.occurrence_id for node in execution._graph.nodes if node.kernel.kind == 'WriteOp')
@@ -386,8 +406,7 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
         return finished(execution, image)
 
     with pytest.raises(Interrupted), RunContext.start(tmp_path / 'run',
-            limits={'memory_bytes': scope['memory_bytes'], 'checkpoint_interval_ms': 60000, 'timeout_s': 45}) as run, \
-            _local_execution(**scope):
+            limits={'memory_bytes': scope['memory_bytes'], 'checkpoint_interval_ms': 60000, 'timeout_s': 45}, execution=ExecutionConfig(**scope)) as run:
         ref = run.ref
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_accept_work_completion', observe_completion)
@@ -405,50 +424,43 @@ def test_cold_resume_keeps_an_acknowledged_finished_write_while_other_work_conti
     def no_write(*args, **kwargs):
         pytest.fail('An already confirmed Write must not prepare or publish a second time')
 
-    if damage is not None:
-        if damage == 'receipt':
-            import json
-            fact = original[0]
-            marker = tmp_path / 'run' / 'materializations' / fact['action_id'] / 'lance' / (
-                    fact['commit_id'] + '.receipt.json')
-            saved = json.loads(marker.read_bytes())
-            saved['data']['input_rows'] += 1
-            marker.write_text(json.dumps(saved))
-            expected_code, recorded = 'CORRUPT_ARTIFACT', original
-        else:
-            import sqlite3
-            index = 1 if damage == 'prepared_batch' else len(original) - 1
-            fact = original[index]
-            with sqlite3.connect(tmp_path / 'run' / 'run.sqlite') as db:
-                db.execute("UPDATE runtime_commits SET status='prepared' WHERE commit_id=?", (fact['commit_id'],))
-            recorded = [dict(item, status='prepared') if i == index else item for i, item in enumerate(original)]
-            expected_code = 'UNKNOWN_EFFECT'
-        original_inspect = _BatchSink.inspect
-
-        def inspect_confirmed_only(sink, prepared, context):
-            if damage != 'receipt':
-                assert context.commit_id != fact['commit_id'], 'An unacknowledged completed scope must not be inspected'
-            return original_inspect(sink, prepared, context)
-
-        with pytest.raises(DataflowError) as corrupt, RunContext.resume(ref) as run, _local_execution(**scope):
+    recorded = original
+    if damage == 'receipt':
+        import json
+        fact = original[0]
+        marker = tmp_path / 'run' / 'materializations' / fact['action_id'] / 'lance' / (
+                fact['commit_id'] + '.receipt.json')
+        saved = json.loads(marker.read_bytes())
+        saved['data']['input_rows'] += 1
+        marker.write_text(json.dumps(saved))
+        with pytest.raises(DataflowError) as corrupt, RunContext.resume(
+                ref, execution=ExecutionConfig(**scope)) as run:
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, '_prepare_launch', no_write)
                 patch.setattr(_BatchSink, 'prepare', no_write)
                 patch.setattr(_BatchSink, 'commit', no_write)
-                patch.setattr(_BatchSink, 'inspect', inspect_confirmed_only)
                 pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
-        assert corrupt.value.code == expected_code
-        assert _commit_scopes(run) == recorded and lance.dataset(uri).version == 3
+        assert corrupt.value.code == 'CORRUPT_ARTIFACT'
+        assert _commit_scopes(run) == original and lance.dataset(uri).version == 3
         return
+    if damage is not None:
+        # A prepared scope with an original native receipt must reconcile
+        # before parent recovery. Inspection does not repeat the write.
+        import sqlite3
+        index = 1 if damage == 'prepared_batch' else len(original) - 1
+        fact = original[index]
+        with sqlite3.connect(tmp_path / 'run' / 'run.sqlite') as db:
+            db.execute("UPDATE runtime_commits SET status='prepared' WHERE commit_id=?", (fact['commit_id'],))
+        recorded = [dict(item, status='prepared') if i == index else item for i, item in enumerate(original)]
 
-    with RunContext.resume(ref) as run, _local_execution(**scope):
+    with RunContext.resume(ref, execution=ExecutionConfig(**scope)) as run:
         old = _commit_scopes(run)
-        assert old == original and len(old) == 4 and _receipt(old[-1])['no_effect']['reason'] == 'finish'
+        assert old == recorded and len(old) == 4 and _receipt(old[-1])['no_effect']['reason'] == 'finish'
         with monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_prepare_launch', verify_launch)
             patch.setattr(_BatchSink, 'prepare', no_write)
             patch.setattr(_BatchSink, 'commit', no_write)
             rows = pipeline().take_all(max_rows=128, max_bytes=256 * 1024)
         assert [row['id'] for row in rows] == list(range(6))
-        assert _commit_scopes(run) == old
+        assert _commit_scopes(run) == original
     assert lance.dataset(uri).version == 3

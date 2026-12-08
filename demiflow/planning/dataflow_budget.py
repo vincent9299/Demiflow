@@ -554,6 +554,17 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
             # contains only the iterator, scalar counters and fixed image;
             # reserving a second full row+batch here duplicates those bodies.
             minimum = min(minimum, 65536)
+        if (kernel.kind == 'range' and not kernel.inputs and kernel.state == 'none'
+                and kernel.effect == 'pure' and type(kernel.configuration.get('count')) is int
+                and 0 <= kernel.configuration['count'] < 2**63):
+            # RangeReader emits one {'id': signed-64-bit integer} at a time;
+            # its position/cursor are single integers, with no prefetch, native
+            # batch, variable strings or user code. 64 KiB covers the current
+            # row/copies and fixed reader bookkeeping. Output retention and
+            # capture/restore codecs have separate, unchanged owner budgets.
+            # A second generic maximum row+batch reservation here can force
+            # a finite handoff and read the whole range before its first row.
+            minimum = min(minimum, 65536)
     from ..execution.contracts.dataflow_kinds import record_call_kinds
     calls = kernel.configuration.get('concurrency', 1)
     call_input = call_output = None

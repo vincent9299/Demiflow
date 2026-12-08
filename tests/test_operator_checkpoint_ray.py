@@ -198,7 +198,9 @@ def test_original_ray_workers_restore_independent_results(
         assert [row for row in after if row['id'] == index] == [original]
 
 
-def test_legacy_ray_early_stop_retires_the_same_original_owners(tmp_path, ray_store):
+def test_legacy_ray_early_stop_retires_the_same_original_owners(tmp_path, monkeypatch, ray_store):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 1536 << 20, 'max_scratch_bytes': 384 << 20,
@@ -332,3 +334,16 @@ def test_ray_consumer_close_finishes_original_independent_units(tmp_path, monkey
         assert source['completion']['reason'] == 'demand_satisfied'
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     assert run._lease is None
+
+
+def test_ordinary_ray_run_defaults_to_independent_protocol(tmp_path, monkeypatch, ray_store):
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Ordinary Ray run constructed the old cut coordinator')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, '__init__', forbidden)
+    result = data.range(6).select_columns(['id']).run(directory=tmp_path / 'run',
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=1, partitions=1))
+    assert result.committed_output_rows == 6
+    sealed = load_execution_plan(result.run_ref.directory, result.action_id, purpose='confirmed_results')
+    assert sealed['physical'].operator_checkpoint is not None
