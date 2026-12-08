@@ -25,8 +25,8 @@ WINDOWED_PROTOCOL = 'demiflow.operator_checkpoints.v2'
 
 def _protocol_document(*, run_id, action_id, physical, facts, maximum):
     """Bind windowed storage only when the sealed plan proves indexed spools."""
-    from ..contracts.operator_checkpoint_spec import SPOOL_INDEX_SCHEMA
-    windowed = physical.operator_checkpoint is not None and physical.operator_checkpoint['schema'] == SPOOL_INDEX_SCHEMA
+    from ..contracts.operator_checkpoint_spec import SPOOL_INDEX_SCHEMAS
+    windowed = physical.operator_checkpoint is not None and physical.operator_checkpoint['schema'] in SPOOL_INDEX_SCHEMAS
     return document(dict(schema=WINDOWED_PROTOCOL if windowed else PROTOCOL,
         run_id=run_id, action_id=action_id, plan_id=physical.plan_id,
         plan_revision=physical.plan_revision, seal_digest=identity(facts)), maximum).decode()
@@ -789,7 +789,7 @@ class OperatorCheckpointJournal:
                     or not operator_ranges_contain(output['coverage'], coverage, bounds=self.bounds)):
                 _fail('output custody lacks its exact retained original range')
 
-    def final_heads(self, *, read_only=False, bounds=None, workspace=None):
+    def final_heads(self, *, read_only=False, bounds=None, workspace=None, occurrences=None):
         """Read independently confirmed final units, or report unfinished work.
 
         Membership comes from the sealed whole plan. This query requests no
@@ -804,7 +804,11 @@ class OperatorCheckpointJournal:
             _fail('final head reads exceed original sealed bounds')
         if self.physical.chunk_policies:
             _fail('chunk completion requires its original frontier adapter', 'UNSUPPORTED_CAPABILITY')
-        expected = set()
+        selected = None if occurrences is None else frozenset(occurrences)
+        inventory = {occ for stage in self.physical.stages for occ in stage.occurrences}
+        if selected is not None and (read_only or not selected or not selected <= inventory):
+            _fail('partial final heads require original active row membership')
+        expected, requested = set(), set()
         for stage in self.physical.stages:
             for occurrence in stage.occurrences:
                 node = self.nodes[occurrence]
@@ -813,10 +817,13 @@ class OperatorCheckpointJournal:
                           for index, split in enumerate(splits)) if node.kind == 'source' else (
                           (partition, 'partition', partition) for partition in stage.partitions)
                 for partition, kind, scope in scopes:
-                    expected.add(operator_unit_id(dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'],
+                    unit_id = operator_unit_id(dict(schema=UNIT_SCHEMA, run_id=self.run['run_id'],
                         action_id=self.action_id, plan_revision=self.physical.plan_revision,
                         occurrence_id=occurrence, partition_id=partition, scope_kind=kind, scope_id=scope),
-                        bounds=self.bounds))
+                        bounds=self.bounds)
+                    expected.add(unit_id)
+                    if selected is None or occurrence in selected:
+                        requested.add(unit_id)
         connection = self.journal._connection if read_only else lambda: self.journal._execution_read(self.fence)
         with connection() as db:
             self._check(db, unfinished=not read_only)
@@ -827,10 +834,10 @@ class OperatorCheckpointJournal:
                                                 (self.action_id,))}
             if not ids <= expected:
                 _fail('completed units exceed original sealed membership')
-            if ids != expected:
+            if not requested <= ids:
                 return None
             heads, remaining = [], min(self.metadata_limit, bounds.max_control_bytes, bounds.max_state_bytes)
-            for unit_id in sorted(expected):
+            for unit_id in sorted(requested):
                 row = _row(db, unit_id)
                 if row['status'] != 'idle' or row['head'] is None:
                     return None

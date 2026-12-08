@@ -58,7 +58,7 @@ def terminal_heads(heads, *, graph, sink_id):
     return tuple(head for head in heads if head['candidate']['unit']['occurrence_id'] in occurrences)
 
 
-def validate_final_inputs(heads, *, graph, bounds):
+def validate_final_inputs(heads, *, graph, bounds, partial=False):
     """Require every produced original range to be completed before publishing.
 
     Independently final versions need not have matching numbers or times.
@@ -70,6 +70,7 @@ def validate_final_inputs(heads, *, graph, bounds):
     from ..contracts.operator_checkpoint import operator_unit_id, operator_stream_id, operator_ranges_contain
     edges = {edge.edge_id: edge for edge in graph.edges}
     units = {operator_unit_id(head['candidate']['unit'], bounds=bounds): head['candidate']['unit'] for head in heads}
+    occurrences = {unit['occurrence_id'] for unit in units.values()}
     produced, consumed, withdrawn = {}, {}, set()
     for head in heads:
         unit = head['candidate']['unit']
@@ -83,6 +84,8 @@ def validate_final_inputs(heads, *, graph, bounds):
             for item in head[direction]:
                 stream = item['stream']
                 edge, producer = edges.get(stream['edge_id']), units.get(stream['producer_unit_id'])
+                if partial and direction == 'outputs' and edge is not None and edge.consumer not in occurrences:
+                    continue  # An unrelated consumer is not a dependency of this fixed input.
                 if (edge is None or producer is None or edge.producer != producer['occurrence_id']
                         or edge.output_port != stream['output_port']
                         or direction == 'outputs' and producer != unit

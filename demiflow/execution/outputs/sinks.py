@@ -663,7 +663,7 @@ def chunk_terminal_supported(graph, *, occurrences=None):
     return end.kind == 'terminal' and end.kernel.kind in _CHUNK_CONSUMERS
 
 
-def publication_storage_bound(graph, stages, *, bounds, terminal_tail_bytes=None):
+def publication_storage_bound(graph, stages, *, bounds, terminal_tail_bytes=None, fixed_inputs=False):
     """Bound new publication bytes from one immutable capture of every terminal.
 
     Original output bodies remain under their existing owners. Native targets
@@ -688,6 +688,11 @@ def publication_storage_bound(graph, stages, *, bounds, terminal_tail_bytes=None
     terminals = [node for node in graph.nodes if node.kind == 'terminal']
     ordinary = {'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'aggregate',
                 'schema', 'columns', 'size_bytes', 'materialize', 'run_stream', 'run'}
+    if fixed_inputs:
+        # Independently completed training inputs use the same TerminalBlocks
+        # writer and partition manifest. Their native Lance commit remains
+        # under the existing target owner, outside checkpoint storage P.
+        ordinary.add('fixed_dataset')
     # Publication serializes the same bounded Record/material-reference
     # grammar for every upstream adapter. External bodies keep their original
     # material owner; 09 separately requires a complete upstream shape proof.

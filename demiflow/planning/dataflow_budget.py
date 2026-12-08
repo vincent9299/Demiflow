@@ -503,6 +503,19 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         return CodecWindow(floor, target) if target > floor else None
     if kernel.kind == 'exclude_keys':
         return None  # The native anti join owns its explicit key/copy working set.
+    if kernel.kind == 'AggregateOp':
+        # The aggregate owns its accumulator inside finish(), so its kernel
+        # state field is 'none', while compile_aggregate correctly includes
+        # accumulator RAM in the business profile. Match that same profile
+        # instead of mistaking optional codec slack for a fixed user grant.
+        expected = default_profile(operation, bounds=bounds, state='auto_json')
+        control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
+        expected = replace(expected, requests={**expected.requests,
+            'memory_bytes': min(expected.requests['memory_bytes'], bounds.max_resident_bytes - control)})
+        minimum = default_profile(operation, bounds=bounds, state='auto_json',
+            codec_workspace=False).requests['memory_bytes']
+        target = kernel.profile.requests['memory_bytes']
+        return CodecWindow(minimum, target) if kernel.profile == expected and target > minimum else None
     if kernel.kind in {'prompt', 'embedding', 'agent', 'fetch', 'document'}:
 
         concurrency = kernel.configuration.get('concurrency', 1)

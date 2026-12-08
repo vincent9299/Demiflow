@@ -15,7 +15,7 @@ from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.lance.model import LanceScanSpec
 from demiflow.planning.dataflow_compile import capture_graph, compile_kernel_spec
-from demiflow.planning.dataflow_place import compile_physical_dataflow, validate_physical_dataflow
+from demiflow.planning.dataflow_place import validate_physical_dataflow
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
@@ -51,6 +51,9 @@ def capture(ds):
 
 
 def place(graph):
+    # Assert passive topology before executable sealing: these fixture source
+    # identities and programs intentionally have no actual material proofs.
+    from demiflow.planning.dataflow_place import _compile_whole_physical
     policy, bounds = resolve_runtime_policy({}, {}, provider="local")
     host = HostDescriptor("node", "local", "test", (policy.store_id,),
                           {"cpu": 64, "memory_bytes": 1 << 46}, ())
@@ -60,7 +63,7 @@ def place(graph):
     }, True, "seek", None) if "fixed_dataset_source" in nodes[n].kernel.configuration
         else SourceSnapshot(n, "source", {}, True, "seek", None) for n in graph.sources)
     ref = ArtifactRef("a" * 64, 1, "local", "a", "application/json")
-    return compile_physical_dataflow(graph, snapshots, _driver_splits(snapshots), policy=policy,
+    return _compile_whole_physical(graph, snapshots, _driver_splits(snapshots), policy=policy,
                                      hosts=(host,), bounds=bounds, constants_ref=ref)
 
 

@@ -12,11 +12,13 @@ from demiflow.execution.outputs.training_publication import confirm_table_consum
 
 
 class FitDependencies:
-    def __init__(self, *, action, services, graph, physical, sealed, scheduler, check_stop, deadline):
+    def __init__(self, *, action, services, graph, physical, sealed, scheduler, check_stop, deadline,
+                 independent_input=None):
         self.action, self.services = action, services
         self.graph, self.physical, self.sealed = graph, physical, sealed
         self.scheduler, self.check_stop = scheduler, check_stop
         self.deadline = deadline
+        self.independent_input = independent_input
         self._check_deadline()
         self.deployment = resolve_training_deployment(action.context)
         _, _, code = load_sealed_dataflow(sealed, action_id=action.action_id,
@@ -71,7 +73,8 @@ class FitDependencies:
             if key not in self.fixed:
                 self.fixed[key] = fix_input(edge.producer, schema, graph=self.graph, physical=self.physical,
                         action=self.action, image=image, services=self.services, check_stop=self.check_stop,
-                        media=media, media_roots=self.deployment.binding.provider_options.get('media_roots', ()))
+                        media=media, media_roots=self.deployment.binding.provider_options.get('media_roots', ()),
+                        independent_input=self.independent_input)
             fixed[edge.input_port] = self.fixed[key]
         budget = conf['semantics']['budget']
         if 'max_epochs' in budget:
@@ -115,7 +118,12 @@ class FitDependencies:
                    if edge.kind == 'fixed_dataset' and edge.producer not in self.sources):
                 continue
             if key not in self.controls:
-                self.controls[key] = self._control(job, edges, image)
+                try:
+                    self.controls[key] = self._control(job, edges, image)
+                except DataflowError as error:
+                    if error.code != 'CAPACITY_PENDING' or self.independent_input is None:
+                        raise
+                    return False
             result = self.controls[key].advance()
             if result is None:
                 return False
@@ -140,10 +148,14 @@ class FitDependencies:
         return {**(thaw_record_value(image.model_bindings) if image and image.model_bindings else {}),
                 **{occ: identity(model) for occ, model in self.bindings.items()}}
 
-    def verify_completed(self, image):
+    def verify_completed(self, image, *, completed_occurrences=None):
         edges = [e for e in self.graph.value_edges if e.input_port == 'model']
-        recovered = thaw_record_value(image.model_bindings) if image.model_bindings else {}
-        if set(recovered) != {e.consumer for e in edges}:
+        recovered = (thaw_record_value(image.model_bindings) if image.model_bindings else {}) if image else None
+        if recovered is None:
+            if (self.physical.operator_checkpoint is None or completed_occurrences is None
+                    or not {e.consumer for e in edges} <= completed_occurrences):
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Final prediction lacks its original completed row units')
+        elif set(recovered) != {e.consumer for e in edges}:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Final checkpoint prediction membership differs')
         confirmed = {}
         for edge in edges:
@@ -154,7 +166,7 @@ class FitDependencies:
             digest = consumed_model_digest(result,manifest,edge.step,identity(self.pins[edge.consumer]))
             original = self.action.context.journal.source_binding(
                 identity(['prediction',self.action.action_id,edge.consumer]))
-            if original != {'model_digest': digest} or recovered[edge.consumer] != digest:
+            if original != {'model_digest': digest} or recovered is not None and recovered[edge.consumer] != digest:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Final checkpoint model binding differs')
 
     def retain_table(self, uri, *, receipt=None):
@@ -260,7 +272,8 @@ class FitDependencies:
             raise failure
 
 
-def fix_input(occurrence, columns, *, graph, physical, action, image, services, check_stop, media, media_roots):
+def fix_input(occurrence, columns, *, graph, physical, action, image, services, check_stop, media, media_roots,
+              independent_input=None):
     from demiflow.execution.sources.training_inputs import source_proof, direct_training_input, prove_lance
     from demiflow.execution.checkpoint.fit_inputs import publish_training_input
     source = next((s for s in physical.sources if s.source_id == occurrence), None)
@@ -270,7 +283,8 @@ def fix_input(occurrence, columns, *, graph, physical, action, image, services, 
         return direct_training_input(source, columns,
             declaration=node.kernel.configuration.get('fixed_dataset_source'), proof=proof, bounds=services.bounds,
             check_stop=check_stop, media=media, media_roots=media_roots)
-    uri, version = publish_training_input(occurrence, proof, action=action, image=image,
-        services=services, check_stop=check_stop)
+    uri, version = (independent_input(occurrence, proof) if independent_input is not None else
+        publish_training_input(occurrence, proof, action=action, image=image,
+            services=services, check_stop=check_stop))
     return prove_lance(uri, version, columns, source_digest=proof, bounds=services.bounds,
         check_stop=check_stop, media=media, media_roots=media_roots)

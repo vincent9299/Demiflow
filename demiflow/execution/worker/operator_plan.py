@@ -14,7 +14,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
-                               finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False):
+                               finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
+                               value_dependency_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -41,6 +42,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
     if type(spool_index_proof) is not bool or spool_index_proof and not input_capacity_proof:
         raise DataflowError('INVALID_CONTRACT', 'Indexed output requires complete original input capacity')
+    if type(value_dependency_proof) is not bool or value_dependency_proof and not spool_index_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Value dependencies require complete original local owner proofs')
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -49,11 +52,18 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             or type(output_segments) is not int or not 0 < output_segments <= bounds.max_pending_events):
         raise DataflowError('INVALID_CONTRACT', 'Operator output capacity requires finite original windows')
     nodes = {node.occurrence_id: node for node in graph.nodes}
+    if value_dependency_proof:
+        from ..contracts.value_dependencies import reference_only_sources
+        nodes = {occ: node for occ, node in nodes.items() if occ not in reference_only_sources(graph)}
     close_proof = close_proof and any(node.kernel.kind in ('iter_rows', 'iter_batches') for node in graph.nodes)
-    if (graph.jobs or not stages
+    if (graph.jobs and not value_dependency_proof or not stages
             or {occ for stage in stages for occ in stage.occurrences} != set(nodes)
             or any(interpret_region(graph, stage) is not None for stage in stages)):
         return None
+    if value_dependency_proof:
+        from ..contracts.value_dependencies import row_resource_graph
+        graph = row_resource_graph(graph)
+        sources = tuple(source for source in sources if source.source_id in nodes)
     from ..contracts.operator_routes import require_operator_incremental, operator_route_producers, operator_route_targets
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
     if any(nodes[edge.consumer].kernel.kind == 'WriteOp'
@@ -80,7 +90,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     for split in splits:
         split_map.setdefault(split.source_id, []).append(split)
     if any(len(split_map.get(node.occurrence_id, ())) != len(by_occurrence[node.occurrence_id].partitions)
-           for node in graph.nodes if node.kind == 'source'):
+           for node in nodes.values() if node.kind == 'source'):
         return None
     # The original source owner proves complete cursor, native-parent and
     # Record formats below. Do not replace that proof with a scalar-kind list.
@@ -118,9 +128,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         wire_sizes[stage.stage_id] = max(sizes)
     from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
-    from .checkpoint_budget import _finite_entry_counts
+    from .checkpoint_budget import _finite_entry_counts, materialized_source_counts
     finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
-        streaming_groups=True)
+        streaming_groups=True, source_counts=materialized_source_counts(sources) if value_dependency_proof else None,
+        fixed_predictions=value_dependency_proof)
     from ..contracts.operator_replay_index import MAX_ROOTS
     # Replay intervals are disjoint, nonempty output selections. There cannot
     # be more intervals than original output ordinals. A binary forest has
@@ -182,7 +193,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             return None
         demands[stage.stage_id] = proof
     result = {}
-    for node in graph.nodes:
+    for node in nodes.values():
         occurrence = node.occurrence_id
         stage = by_occurrence[occurrence]
         incoming = sum(edge.consumer == occurrence and edge.producer in stage.occurrences
@@ -308,11 +319,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             arguments = dict(occurrence_id=occurrence,
                 partition_id=max(stage.partitions, key=len), bounds=bounds,
                 record_bytes=frame, record_memory_bytes=body + codec)
+            borrowed_only = all(any(exchange.mode == 'finite_sealed' and exchange.edge_id == edge.edge_id
+                for exchange in exchanges) for edge in graph.edges if edge.consumer == occurrence)
+            # A complete borrowed-input image holds fixed descriptors and a
+            # finish cursor, with no inline business rows. Its original full
+            # metadata proof must fit even when Record blocks are tiny. v14
+            # charges that proof before placement; old sealed limits stay exact.
             memory = (finite_operator_image_memory(node.kernel, **arguments,
-                input_rows=0 if all(any(exchange.mode == 'finite_sealed' and exchange.edge_id == edge.edge_id
-                    for exchange in exchanges) for edge in graph.edges if edge.consumer == occurrence)
-                    else finite_counts[occurrence],
-                format_capacity_bytes=format_capacity_bytes if image_capacity_proof else None,
+                input_rows=0 if borrowed_only else finite_counts[occurrence],
+                format_capacity_bytes=format_capacity_bytes if image_capacity_proof
+                    and not (value_dependency_proof and borrowed_only) else None,
                 borrowed_ports={edge.input_port: len(exchange.producer_partitions)
                     for edge in graph.edges if edge.consumer == occurrence for exchange in exchanges
                     if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}) if finite_spool_state(node.kernel)
@@ -365,10 +381,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     (*((occurrence,) if outgoing else ()), *remote_inputs[occurrence])), default=1)
                     if finite_replay_proof else None,
                 metadata_copies=5 if input_capacity_proof else 6,
-                dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed,
+                dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed
+                    or value_dependency_proof and dense,
                 indexed_replay=occurrence in indexed or any(producer in indexed
                     for producer in remote_inputs[occurrence]))
-            if indexed:
+            if indexed or value_dependency_proof:
                 result[occurrence]['spool_index_roots'] = MAX_ROOTS if occurrence in indexed else 0
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window

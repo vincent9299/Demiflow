@@ -587,7 +587,19 @@ def pending_capture_limits(graph, stages, bounds):
         ingress=quota, codec=16 * quota))
 
 
-def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streaming_groups=False):
+def materialized_source_counts(sources):
+    """Exact extents already authenticated by the materialized source owner."""
+    result = {}
+    for source in sources:
+        count = source.immutable_identity.get('row_count')
+        if (source.kind in ('materialized', 'MaterializedSource') and source.finite
+                and type(count) is int and 0 <= count < 2**63):
+            result[source.source_id] = count
+    return result
+
+
+def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streaming_groups=False, source_counts=None,
+                         fixed_predictions=False):
     """Upper entry counts from sealed source extents and whole-call bounds.
 
     This does not read a source or infer its width from a sample. Unknown
@@ -601,6 +613,7 @@ def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streamin
         parents[edge.consumer].append(edge.producer)
     outputs, inputs, visiting = {}, {}, set()
     partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
+    source_counts = {} if source_counts is None else source_counts
     def count(occ):
         if occ in outputs:
             return outputs[occ]
@@ -612,6 +625,8 @@ def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streamin
             cfg = node.kernel.configuration
             value = (cfg.get('rows') if node.kernel.kind == 'items'
                      else cfg.get('row_count', cfg.get('count')))
+            if occ in source_counts:
+                value = source_counts[occ]
             if type(value) is not int or not 0 <= value < 2**63:
                 value = None
             inputs[occ] = value
@@ -625,6 +640,15 @@ def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streamin
             # batch/timer flushes. Keeping the full vector is conservative for
             # partial batches and arbitrary bounded-many adapters alike.
             value = None if incoming is None or bound is None else incoming * bound[0]
+            if fixed_predictions:
+                config = node.kernel.configuration
+                if (node.kernel.kind == 'union' or node.kernel.kind == 'MapBatchesOp'
+                        and config.get('predict_step') is not None
+                        and config.get('execution_contract', {}).get('output_cardinality') == 'one'):
+                    # The original predictor validates complete one-to-one
+                    # membership before yielding; the step union concatenates
+                    # those rows. Neither proof relies on a sampled callback.
+                    value = incoming
             if streaming_groups:
                 from ..kernels.operator_image_budget import streaming_group_state
                 if streaming_group_state(node.kernel):

@@ -8,7 +8,8 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
                                     output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                     payload_proof=False, demand_proof=False, close_proof=False,
                                     format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
-                                    finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False):
+                                    finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
+                                    value_dependency_proof=False):
     """Read complete original state/format owner limits without running them."""
     from demiflow.execution.worker.operator_plan import operator_checkpoint_limits
     return operator_checkpoint_limits(graph, stages=stages, exchanges=exchanges, sources=sources,
@@ -17,7 +18,8 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
         demand_proof=demand_proof, close_proof=close_proof,
         format_capacity_bytes=format_capacity_bytes, state_capacity_proof=state_capacity_proof,
         image_capacity_proof=image_capacity_proof, finite_replay_proof=finite_replay_proof,
-        input_capacity_proof=input_capacity_proof, spool_index_proof=spool_index_proof)
+        input_capacity_proof=input_capacity_proof, spool_index_proof=spool_index_proof,
+        value_dependency_proof=value_dependency_proof)
 
 
 def operator_checkpoint_stage_memory(units, *, groups=()):
@@ -26,10 +28,11 @@ def operator_checkpoint_stage_memory(units, *, groups=()):
     return operator_stage_memory(units, groups=groups)
 
 
-def operator_checkpoint_verification_memory(unit_limits, *, bounds, unit_counts=None):
+def operator_checkpoint_verification_memory(unit_limits, *, bounds, unit_counts=None, restore_memberships=None):
     """Read 13's immutable verification peak for the original serial O lane."""
     from demiflow.execution.checkpoint.operator_validation import operator_verification_memory
-    return operator_verification_memory(unit_limits, bounds=bounds, unit_counts=unit_counts)
+    return operator_verification_memory(unit_limits, bounds=bounds, unit_counts=unit_counts,
+        restore_memberships=restore_memberships)
 
 
 def operator_checkpoint_storage_requirement(unit_limits, **kwargs):

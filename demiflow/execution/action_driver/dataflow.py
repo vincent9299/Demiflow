@@ -1601,9 +1601,12 @@ class DataflowExecution:
             self._graph_write.start()
         if graph.jobs:
             from .fit import FitDependencies
+            from ..checkpoint.fit_inputs import publish_independent_training_input
             self._fit = FitDependencies(action=self._action, services=self._services, graph=graph,
                     physical=physical, sealed=sealed, scheduler=self._scheduler, check_stop=self._check_stop,
-                    deadline=self._began_at + self._bounds.timeout_ms / 1000)
+                    deadline=self._began_at + self._bounds.timeout_ms / 1000,
+                    independent_input=(partial(publish_independent_training_input, self)
+                        if self._operator_checkpoint is not None else None))
             if self._graph_write is not None:
                 self._graph_write.retain_output = self._fit.retain_graph_output
                 self._graph_write.confirm_output = self._fit.confirm_graph_output
@@ -3391,6 +3394,9 @@ class DataflowExecution:
 
     def _confirmed_stage_ids(self):
         """Whole value dependencies need an entire original acknowledged input."""
+        if self._operator_checkpoint is not None:
+            return frozenset(stage.stage_id for stage in self._physical.stages
+                if all(self._work_completed(stage, partition) for partition in stage.partitions))
         image = self._restore_image
         if image is None:
             return frozenset()

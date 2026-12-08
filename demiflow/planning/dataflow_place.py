@@ -2645,7 +2645,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
-        protected_edges=ordered_material, source_snapshots=snapshots)
+        protected_edges=ordered_material, source_snapshots=snapshots, checkpoint_fit=checkpoint_fit)
     from .dataflow_graph_adapter import pack_graph_residency
     exchanges, residency = pack_graph_residency(graph, stages, exchanges, residency,
         requested=graph_requested_exchanges, hosts=hosts, bounds=bounds, policy=policy, source_domains=source_domains, source_snapshots=snapshots)
@@ -2683,7 +2683,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
         bounded_nodes = []
         for node in graph.nodes:
-            kernel = operator_input_capacity(node.kernel, operator_limits[node.occurrence_id])
+            kernel = (operator_input_capacity(node.kernel, operator_limits[node.occurrence_id])
+                if node.occurrence_id in operator_limits else node.kernel)
             reduction = node.kernel.configuration.get('codec_min_bytes', 0) - kernel.configuration.get('codec_min_bytes', 0)
             if reduction:
                 kernel = kernel.with_memory_bytes(node.kernel.profile.requests['memory_bytes'] - reduction,

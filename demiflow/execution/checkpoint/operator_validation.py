@@ -29,7 +29,7 @@ def _read_value(reference, *, store, bounds, decoder, workspace, maximum=None, *
     return decoder(raw, bounds=bounds, **decode_options)
 
 
-def operator_verification_memory(unit_limits, *, bounds, unit_counts=None):
+def operator_verification_memory(unit_limits, *, bounds, unit_counts=None, restore_memberships=None):
     """Compose the original serial verifier's complete immutable material peak.
 
     The current and previous heads may coexist while runtime/terminal prefixes
@@ -62,9 +62,15 @@ def operator_verification_memory(unit_limits, *, bounds, unit_counts=None):
     if any('restore_metadata_bytes' in value for value in unit_limits.values()):
         # Selection keeps all chosen heads, one growing carrier/forest and one
         # serial page codec. The original O lane remains the sole workspace.
-        peak = max(peak, sum(counts[key] * value['restore_metadata_bytes'] for key, value in unit_limits.items())
-            + max(max(value['restore_workspace_bytes'] for value in unit_limits.values()),
-                  sum(counts[key] * value['restore_carrier_workspace_bytes'] for key, value in unit_limits.items())))
+        memberships = (counts,) if restore_memberships is None else restore_memberships
+        if not memberships or any(not member or not set(member) <= set(counts)
+                or any(type(count) is not int or not 0 < count <= counts[key] for key, count in member.items())
+                for member in memberships):
+            raise DataflowError('FENCED', 'Recovery workspace requires exact original work and upstream membership')
+        for member in memberships:
+            peak = max(peak, sum(count * unit_limits[key]['restore_metadata_bytes'] for key, count in member.items())
+                + max(max(unit_limits[key]['restore_workspace_bytes'] for key in member),
+                      sum(count * unit_limits[key]['restore_carrier_workspace_bytes'] for key, count in member.items())))
     if type(peak) is not int or not 0 < peak <= bounds.max_resident_bytes:
         return None
     return peak

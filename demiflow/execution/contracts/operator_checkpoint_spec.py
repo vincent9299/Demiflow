@@ -19,7 +19,9 @@ IMAGE_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v10'
 FINITE_REPLAY_SCHEMA = 'demiflow.operator_checkpoint_spec.v11'
 INPUT_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v12'
 SPOOL_INDEX_SCHEMA = 'demiflow.operator_checkpoint_spec.v13'
-INPUT_CAPACITY_SCHEMAS = (INPUT_CAPACITY_SCHEMA, SPOOL_INDEX_SCHEMA)
+VALUE_DEPENDENCY_SCHEMA = 'demiflow.operator_checkpoint_spec.v14'
+SPOOL_INDEX_SCHEMAS = (SPOOL_INDEX_SCHEMA, VALUE_DEPENDENCY_SCHEMA)
+INPUT_CAPACITY_SCHEMAS = (INPUT_CAPACITY_SCHEMA, *SPOOL_INDEX_SCHEMAS)
 FINITE_REPLAY_SCHEMAS = (FINITE_REPLAY_SCHEMA, *INPUT_CAPACITY_SCHEMAS)
 IMAGE_CAPACITY_SCHEMAS = (IMAGE_CAPACITY_SCHEMA, *FINITE_REPLAY_SCHEMAS)
 STATE_CAPACITY_SCHEMAS = (STATE_CAPACITY_SCHEMA, *IMAGE_CAPACITY_SCHEMAS)
@@ -136,7 +138,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'replay_root_count')
         if value['schema'] in INPUT_CAPACITY_SCHEMAS:
             fields = (*fields, 'input_resident_bytes')
-        if value['schema'] == SPOOL_INDEX_SCHEMA:
+        if value['schema'] in SPOOL_INDEX_SCHEMAS:
             fields = (*fields, 'spool_index_roots')
         _fields(limits, fields)
         for name, count in limits.items():

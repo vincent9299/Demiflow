@@ -183,6 +183,11 @@ def _publish(execution, heads, capacity):
     deadline = time.monotonic() + execution._bounds.timeout_ms / 1000
     with OperatorVerificationWorkspace(capacity=capacity, bounds=execution._bounds, deadline=deadline).scope() as memory:
         with memory.holding(heads), ExitStack() as retained:
+            if execution._fit is not None:
+                completed = frozenset(head['candidate']['unit']['occurrence_id'] for head in heads)
+                with memory.holding(completed):
+                    execution._fit.verify_completed(None, completed_occurrences=completed)
+                del completed
             if execution._graph_write is not None:
                 completed = frozenset(head['candidate']['unit']['occurrence_id'] for head in heads)
                 with memory.holding(completed):
@@ -235,6 +240,9 @@ def _accept_publication(execution, fact, *, replay=False, satisfied=False):
     receipts = confirmed_write_receipts(execution._action.context.journal,
         execution._action.action_id, {node.occurrence_id: node.kernel.configuration['commit_scope']
             for node in execution._graph.nodes if node.kernel.kind == 'WriteOp'}, bounds=execution._bounds)
+    if execution._fit is not None:
+        for occurrence, receipt in receipts.items():
+            execution._fit.confirm_graph_output(occurrence, receipt)
     execution._terminal_result = published_result(execution._request.kind, publication,
         result_ref=reference, write_receipts=receipts, completion=completion)
     execution._confirmed_rows = rows

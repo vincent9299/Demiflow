@@ -21,9 +21,16 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     from ..storage.block_capture import forest_seal_storage_bound
     from ..storage.staging import staging_growth_step
     from ..outputs.sinks import publication_storage_bound, completion_business_minimum
-    if (not stages
-            or set(unit_limits) != {node.occurrence_id for node in graph.nodes}):
+    from ..contracts.value_dependencies import reference_only_sources
+    refs = reference_only_sources(graph)
+    value_dependencies = bool(graph.jobs)
+    nodes = tuple(node for node in graph.nodes if node.occurrence_id not in refs)
+    if (not stages or set(unit_limits) != {node.occurrence_id for node in nodes}):
         return None
+    if refs or value_dependencies:
+        from ..contracts.value_dependencies import row_resource_graph
+        graph = row_resource_graph(graph)
+        sources = tuple(source for source in sources if source.source_id not in refs)
     from ..worker.checkpoint_budget import checkpoint_closed_payload_bound
     payloads = {value.get('row_payload_bytes') for value in unit_limits.values()}
     if len(payloads) != 1:
@@ -37,9 +44,11 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     if row is None:
         return None
     frame = row[0]
-    from ..worker.checkpoint_budget import _finite_entry_counts
+    from ..worker.checkpoint_budget import _finite_entry_counts, materialized_source_counts
     inputs, outputs = _finite_entry_counts(graph, bounds=bounds, stages=stages,
-        structural=True, streaming_groups=True) if finite_tails else ({}, {})
+        structural=True, streaming_groups=True,
+        source_counts=materialized_source_counts(sources) if value_dependencies else None,
+        fixed_predictions=value_dependencies) if finite_tails else ({}, {})
     ordinary_tail = record_tail_storage_bound(bounds=bounds)
     def tail(node):
         # A live/frozen tail cannot contain more than all original rows of
@@ -53,9 +62,15 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
     has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     try:
-        for node in graph.nodes:
+        for node in nodes:
             before = total
             limits = unit_limits[node.occurrence_id]
+            # v14's measured source/image owners bound these local runtime
+            # and manifest documents before capture. Two copies of the full
+            # global state ceiling are not two new local documents. Native
+            # terminal/index material retains its separate bound below.
+            local_document = (min(document, max(limits['capture_bytes'], limits['save_bytes']))
+                if value_dependencies else document)
             rows = limits['output_rows'] * limits['output_segments']
             from ..kernels.operator_image_budget import streaming_group_state
             if streaming_group_state(node.kernel) and outputs.get(node.occurrence_id) is not None:
@@ -86,7 +101,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # One typed position carrier per segment, one runtime carrier and
             # one local manifest. Store.put can retain its next staging extent.
             total += material + limits['output_segments'] * position_carrier
-            total += 2 * document + limits['image_bytes'] + extent
+            total += 2 * local_document + limits['image_bytes'] + extent
             if limits.get('spool_index_roots', 0):
                 # One leaf and a binary carry write at most the original
                 # six-copy forest/tail metadata allowance. Older pages remain
@@ -101,13 +116,18 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             elif node.kind == 'terminal':
                 # The live terminal owns old bodies. Only its frozen tail and
                 # newly sealed original index/manifest are candidate material.
-                total += (2 * tail(node)
+                # The frozen prefix borrows the already charged business
+                # scratch. Store.put creates one new staged inode and settles
+                # that same charge into the durable object atomically. It
+                # does not allocate another copy at publication. Preserve the
+                # old sealed reservation arithmetic outside the v14 proof.
+                total += ((1 if value_dependencies else 2) * tail(node)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                     + bounds.max_control_bytes + extent)
             for exchange in exchanges:
                 if (exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
                         and edge.producer == node.occurrence_id for edge in graph.edges)):
-                    total += (2 * tail(node)
+                    total += ((1 if value_dependencies else 2) * tail(node)
                         + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                         + bounds.max_control_bytes + extent)
             # Each original partition may own a candidate concurrently.
@@ -116,7 +136,8 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             if node.kind == 'terminal' and node.occurrence_id in stage.occurrences)
             for stage in stages if any(node.kind == 'terminal' and node.occurrence_id in stage.occurrences
                                        for node in graph.nodes)} if finite_tails else None
-        publication = publication_storage_bound(graph, stages, bounds=bounds, terminal_tail_bytes=terminal_tails)
+        publication = publication_storage_bound(graph, stages, bounds=bounds, terminal_tail_bytes=terminal_tails,
+            fixed_inputs=value_dependencies)
         if publication is None:
             return None
         # v4 keeps the original natural-completion/publication workspace

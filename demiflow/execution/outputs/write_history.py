@@ -48,6 +48,18 @@ def confirmed_private_artifact_reference(artifact, *, declaration, commit, bound
             or set(intent['sinks']) != set(prepared['sinks'])
             or set(receipts) != set(prepared['sinks'])):
         corrupt('Confirmed private output lost its original sink participants')
+    if declaration.get('kind') == 'fixed_dataset':
+        from pathlib import PurePosixPath
+        target = declaration.get('target')
+        if (set(declaration) != {'kind', 'input', 'target', 'source'}
+                or any(type(declaration.get(key)) is not str or len(declaration[key]) != 64
+                    or any(ch not in '0123456789abcdef' for ch in declaration[key]) for key in ('input', 'source'))
+                or type(target) is not str or not PurePosixPath(target).is_absolute()
+                or '..' in PurePosixPath(target).parts
+                or PurePosixPath(target).parts[-3:] != ('materializations', 'fixed-datasets', declaration['input'])
+                or intent.get('position') != dict(source_id=declaration['source'], next_ordinal=1)
+                or set(prepared['sinks']) != {'lance'}):
+            corrupt('Confirmed training input changed its original fixed publication')
     for sink_id, value in prepared['sinks'].items():
         identifier(sink_id)
         from .object_sink import is_object_write_preparation
@@ -150,9 +162,14 @@ def _confirmed_lance_preparation(artifact, *, declaration, prepared, receipt,
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     target = declaration.get('target')
     scope = declaration.get('request', {}).get('scope')
-    if (declaration.get('schema') != 'demiflow.write.v1'
+    fixed_input = declaration.get('kind') == 'fixed_dataset'
+    if fixed_input:
+        scope = 'whole'
+    elif (declaration.get('schema') != 'demiflow.write.v1'
             or not isinstance(target, Mapping) or target.get('type') != 'demiflow.lance.model.LanceWriteSpec'
-            or scope not in ('batch', 'whole') or not isinstance(prepared, Mapping)):
+            or scope not in ('batch', 'whole')):
+        return None
+    if not isinstance(prepared, Mapping):
         return None
     if scope == 'batch' and (set(prepared) != {'native', 'no_effect', 'reference', 'request_key'}
             or prepared['no_effect'] is not None):
@@ -191,13 +208,13 @@ def _confirmed_lance_preparation(artifact, *, declaration, prepared, receipt,
             or type(native['rows']) is not int or native['rows'] < 0
             or data.get('input_rows') != native['rows'] or data.get('schema_hash') != native['schema_hash']
             or data.get('input_schema_hash') != native['input_schema_hash']
-            or data.get('uri') != target.get('fields', {}).get('uri')):
+            or data.get('uri') != (target if fixed_input else target.get('fields', {}).get('uri'))):
         raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance preparation differs from its original ACK')
-    from demiflow.lance.model import LanceWriteReceipt
+    from demiflow.lance.model import LanceWriteReceipt, LanceWriteSpec
     from .lance_sink import spec_from_identity
     try:
         parsed = LanceWriteReceipt.from_dict(data)
-        spec = spec_from_identity(target)
+        spec = LanceWriteSpec(target, mode='create') if fixed_input else spec_from_identity(target)
     except (ValueError, TypeError, KeyError) as error:
         raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed Lance receipt has an invalid native format') from error
     if (parsed.status != 'committed' or parsed.request_hash != spec.content_hash

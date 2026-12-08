@@ -4,9 +4,10 @@ from collections.abc import Mapping
 
 from ..data.native_options import parse_native_options
 from ..data.plan import CallableSpec, MapBatchesOp
-from ..execution.contracts.dataflow import FitJobNode, FitJobStage, InputPort, KernelSpec, ProgramDeclaration, ValueEdge
+from ..execution.contracts.dataflow import FitJobNode, FitJobStage, InputPort, KernelSpec, ProgramDeclaration, ValueEdge, thaw_json
 from ..execution.contracts.dataflow_errors import DataflowError
-from .dataflow_budget import default_profile
+from ..execution.contracts.value_dependencies import reference_only_sources
+from .dataflow_budget import default_profile, terminal_budget
 from .dataflow_configuration import fixed_dataset_source
 
 
@@ -37,10 +38,15 @@ def _fixed_input(capture, source, plan, path):
         kernel = KernelSpec("fixed_dataset", None, {"kind": "fixed_dataset"}, (InputPort("main", "incremental", "none", None),),
                             "none", "journaled", "io", default_profile(None, bounds=capture.bounds),
                             capture.bounds.max_row_bytes, False)
+        budget = terminal_budget(kernel, capture.nodes, child, bounds=capture.bounds,
+            semantic={'kind': 'fixed_dataset'})
+        kernel = replace(kernel, configuration=budget.configuration, profile=budget.profile)
         index = capture._add_node("terminal", kernel, {"kind": "fixed_dataset"}, {}, {}, None)
+        if budget.codec_window is not None:
+            capture.codec_windows[index] = budget.codec_window
         node = capture.nodes[index]
         capture.nodes[index] = replace(node, kernel=replace(node.kernel, configuration={
-            **node.kernel.configuration, "sink_id": node.occurrence_id}))
+            **thaw_json(node.kernel.configuration), "sink_id": node.occurrence_id}))
         capture._add_edge(child, "main", index, "main")
         capture.fixed_inputs[child] = node.occurrence_id
     return capture.fixed_inputs[child]
@@ -253,13 +259,6 @@ def validate_values(graph, nodes):
             raise DataflowError('INVALID_CONTRACT', 'Prediction model format differs from its fit producer')
 
 
-def reference_only_sources(graph):
-    """Declared direct sources supply a fixed reference, with zero row participants."""
-    fixed = {edge.producer for edge in graph.value_edges if edge.kind == "fixed_dataset"}
-    row_sources = {edge.producer for edge in graph.edges}
-    return (fixed & set(graph.sources)) - row_sources
-
-
 def physical_values(graph, stages):
     jobs = tuple(FitJobStage("fit-" + job.occurrence_id, job.occurrence_id) for job in graph.jobs)
     owner = {occ: stage.stage_id for stage in stages for occ in stage.occurrences}
@@ -283,7 +282,7 @@ def validate_model_delivery(physical):
 
 
 def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds, hosts, source_domains,
-                          protected_edges=(), source_snapshots=()):
+                          protected_edges=(), source_snapshots=(), checkpoint_fit=None):
     """Prove model readiness separately from ordinary incremental row delivery.
 
     The original scheduler's passive dependency calculation detects a model
@@ -323,11 +322,14 @@ def relax_model_exchanges(graph, stages, exchanges, residency, *, policy, bounds
                 source_domains=source_domains, max_active_workers=policy.max_active_workers,
                 max_cpu_millis=sealed_execution_ceilings(graph).get('cpu_millis'),
                 publication_reservation=PublicationReservation(graph, stages, bounds), source_snapshots=source_snapshots)
+            proposed_stages = _seal_whole_replica_targets(stages, placed, source_snapshots=source_snapshots)
+            if checkpoint_fit is not None:
+                checkpoint_fit(proposed_stages, proposed)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
         else:
-            stages = _seal_whole_replica_targets(stages, placed, source_snapshots=source_snapshots)
+            stages = proposed_stages
             exchanges, residency = proposed, placed
     return stages, exchanges, residency
 
