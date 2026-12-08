@@ -882,6 +882,7 @@ def describe_buffer_block(records: Sequence, *, bounds):
         _fail('native description requires a bounded sequence of Records')
     values, buffers, spans, rows, owners = [], [], [], [], []
     backing, inherited_backings, inherited_blocks = {}, set(), {}
+    node_memos = {}
     def add_buffer(value):
         import pyarrow as pa
         view = value if type(value) is memoryview else memoryview(value)
@@ -925,7 +926,11 @@ def describe_buffer_block(records: Sequence, *, bounds):
         if type(value) is _Row:
             owners.append(value.block)
             inherited_blocks[id(value.block)] = value.block
-            memo, source = {}, dict(value._fields())
+            # Immutable nodes belong to the exact original block, not its
+            # opaque owner. Rows of one Arrow parent share its array nodes;
+            # distinct blocks with the same indices remain independent.
+            memo = node_memos.setdefault(id(value.block), {})
+            source = dict(value._fields())
             fields = value.field_map if value.field_map is not None else tuple((name, name) for name in source)
             return add({'kind': 'mapping', 'fields': [[name, copy_node(value.block, source[original], memo)]
                                                      for name, original in fields]})
@@ -975,6 +980,7 @@ def describe_buffer_block(records: Sequence, *, bounds):
         return None
     finally:
         copy_node = describe = None
+        node_memos.clear()
     if not buffers:
         return None
     from .dataflow import ExternalContent

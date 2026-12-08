@@ -117,6 +117,34 @@ def test_native_measurement_does_not_materialize_binary_or_array_fields(bounds, 
     assert actual == expected and native >= block.resident_bytes
 
 
+def test_description_shares_original_nodes_without_aliasing_distinct_blocks(bounds, monkeypatch):
+    from demiflow.execution.contracts.record_codec import _typed_shape, encode_frame
+    originals = tuple(record({'array': np.arange(8) + offset, 'omitted': np.arange(64)})
+                      for offset in (0, 100))
+    owner = Owner(originals)
+    parents = tuple(describe_buffer_block((row,), bounds=bounds) for row in originals)
+    native = tuple(restore_buffer_block(parent.layout, parent.buffers, owner=owner, bounds=bounds)[0]
+                   for parent in parents)
+    members = []
+    for index in range(8):
+        original = native[index % 2]
+        projected = original.inline.project((('array', 'payload'),))
+        members.append(clone_record(original, inline=projected, sequence=index,
+            source_position={'offset': index}, encoded_bytes=_typed_shape(projected, bounds.max_row_bytes)[0]))
+    expected = tuple(encode_frame(row, bounds) for row in members)
+    with monkeypatch.context() as patch:
+        patch.setattr(BufferRowRef, '__getitem__', lambda *args: pytest.fail('description hydrated a value'))
+        described = describe_buffer_block(tuple(members), bounds=bounds)
+    # The two blocks have the same owner and node indices but different data.
+    # Repeated references to each original node need one wire description.
+    assert sum(node['kind'] == 'ndarray' for node in described.layout['values']) == 2
+    assert described.resident_bytes >= sum(parent.resident_bytes for parent in parents)
+    restored = restore_buffer_block(described.layout, described.buffers, owner=described.owner, bounds=bounds)
+    assert tuple(encode_frame(row, bounds) for row in restored) == expected
+    for index, row in enumerate(restored):
+        np.testing.assert_array_equal(row.inline['payload'], np.arange(8) + (100 if index % 2 else 0))
+
+
 def test_native_routing_has_no_document_encoding_and_failed_target_keeps_ordinal(bounds, monkeypatch):
     from test_runtime_v3_c import make
     from demiflow.execution.contracts.record_codec import _typed_shape
