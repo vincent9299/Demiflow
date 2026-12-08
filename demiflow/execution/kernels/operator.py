@@ -1320,6 +1320,7 @@ class OperatorKernel:
         self._port_order = tuple(port.name for port in spec.inputs)
         self._batch: list[Record] = []
         self._operator_inputs = False
+        self._operator_state_workspace = None
         self._batch_input_tokens = []
         self._batch_holding = _SpoolHolding(services.bounds, getattr(services, 'native_workspace', None))
         self._invoking_batches = []
@@ -1954,7 +1955,7 @@ class OperatorKernel:
             return True
         return next((name for name in self._port_order if not self._ports[name].eoi), None) == port
 
-    def bind_operator_inputs(self):
+    def bind_operator_inputs(self, *, state_workspace_bytes=None):
         """Bind exact input-position tracking before this kernel starts.
 
         The Worker supplies one original stream/ordinal token per push. The
@@ -1963,6 +1964,13 @@ class OperatorKernel:
         """
         if self._started or self._restored or self._closed:
             raise _err('FENCED', 'Input protocol must bind before kernel start or restore')
+        if state_workspace_bytes is not None:
+            from .operator_image_budget import measured_operator_state
+            if (type(state_workspace_bytes) is not int
+                    or not 0 < state_workspace_bytes <= self._services.bounds.max_resident_bytes
+                    or not measured_operator_state(self._spec)):
+                raise _err('INVALID_CONTRACT', 'Measured state needs its original drained owner and codec window')
+        self._operator_state_workspace = state_workspace_bytes
         self._operator_inputs = True
 
     def pending_input_tokens(self):
@@ -2602,6 +2610,11 @@ class OperatorKernel:
     def _encode_snapshot(self, image, *, maximum, capture_bytes, capture_workspace, capture_admit, admit=None):
         if capture_bytes is not None:
             maximum = min(maximum, capture_bytes)
+            if getattr(self, '_operator_state_workspace', None) is not None:
+                # One full admission owns the same original native parents,
+                # packed tree and encoded image. No second shape pass follows.
+                return state_codec.dumps(image, max_bytes=maximum,
+                    occurrence=self._occurrence, workspace_bytes=capture_workspace, admit=capture_admit)
             try:
                 state_codec.measure(image, max_bytes=maximum, workspace_bytes=capture_workspace)
             except Exception as exc:
@@ -2623,6 +2636,10 @@ class OperatorKernel:
         self._require_started()
         if not self.checkpoint_ready:
             raise _err('INVALID_CONTRACT', 'Checkpoint requires drained non-native invocations')
+        state_workspace = getattr(self, '_operator_state_workspace', None)
+        if state_workspace is not None and (capture_bytes is None or capture_workspace != state_workspace):
+            raise _err('FENCED', 'Measured state capture lost its sealed codec window')
+        detach_state = state_workspace is None
         positions = dict(output_cursor=self._emitted, batch_ordinal=self._batch_ordinal,
             call_ordinal=self._instance.native_call_ordinal if isinstance(self._instance, AsyncInstance)
                          else self._task_call_ordinal,
@@ -2674,7 +2691,7 @@ class OperatorKernel:
             self._task_state_bytes(copy=True)
         if capture_bytes is not None:
             from .operator_image_budget import measured_operator_state, semantic_image_workspace
-            if self._operator_inputs and measured_operator_state(self._spec):
+            if self._operator_inputs and detach_state and measured_operator_state(self._spec):
                 copying = semantic_image_workspace(self._spec, bounds=self._services.bounds)
                 if copying > capture_workspace:
                     raise _err('BUDGET_EXCEEDED', 'Semantic state lacks its original capture window')
@@ -2696,7 +2713,7 @@ class OperatorKernel:
                 raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
             if capture_admit is not None:
                 capture_admit(1024 * (descriptors + 1))
-        worker_states = [self._snapshot_state(instance) if instance is not None else None for instance in self._instances] if self._worker_scope else None
+        worker_states = [self._snapshot_state(instance, detach=detach_state) if instance is not None else None for instance in self._instances] if self._worker_scope else None
         completed_task = bool(self._shared_actor is None and self._task_rows and self._task_origin and self._task_frontier and self._task_frontier % self._task_rows == 0)
         image = {
             "schema_version": IMAGE_VERSION,
@@ -2705,7 +2722,10 @@ class OperatorKernel:
             "partition_id": self._partition_id,
             "native_work_id": self._work_binding[0].work_id,
             "config_digest": _hash_id([_canonical(self._spec.configuration)]),
-            "state": None if completed_task else (worker_states[0] if worker_states else self._snapshot_state()),
+            # Worker slots already own every semantic image. The measured
+            # format need not encode slot zero a second time as stage state.
+            "state": None if completed_task or worker_states and not detach_state else (
+                worker_states[0] if worker_states else self._snapshot_state(detach=detach_state)),
             "ports": {name: port._capture_image() for name, port in self._ports.items()},
             "batch": list(self._batch),
             "batch_ordinal": self._batch_ordinal,
@@ -2779,7 +2799,7 @@ class OperatorKernel:
             return target._fn, declaration.call_args, declaration.call_kwargs
         return self._state_owner(instance, retain_partial=True), (), {}
 
-    def _snapshot_state(self, instance=None) -> Any:
+    def _snapshot_state(self, instance=None, *, detach=True) -> Any:
         instance = instance if instance is not None else self._instance
         if instance is None or self._spec.state == "none":
             return None
@@ -2789,7 +2809,7 @@ class OperatorKernel:
             occurrence=self._occurrence, resolve=instance.resolve,
             function_slots=lambda: self._function_slots(instance),
             mark_restriction=self._mark_recovery_restriction,
-            require_recoverable=self._operator_inputs,
+            require_recoverable=self._operator_inputs, detach=detach,
             shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
             shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
 
@@ -2876,10 +2896,15 @@ class OperatorKernel:
         limit = self._services.bounds.max_state_bytes
         from demiflow.execution.storage.streams import read_kernel_image
         admit = None
+        state_workspace = getattr(self, '_operator_state_workspace', None)
         if self._measured_task:
             retained = self._task_state_bytes()
             def admit(size):
                 self._admit_task_workspace(retained + size)
+        if state_workspace is not None:
+            from ..contracts.record_codec import admit_workspace
+            def admit(size):
+                admit_workspace(size, self._services.bounds, resident_bytes=state_workspace)
         data = read_kernel_image(self._services.store, ref, self._services.bounds,
                                  occurrence=self._occurrence, partition=self._partition_id, admit=admit)
         if self._operator_inputs:
@@ -2887,7 +2912,8 @@ class OperatorKernel:
             if measured_operator_state(self._spec):
                 from ..contracts.record_codec import admit_workspace
                 admit_workspace(state_codec.image_decode_workspace(data), self._services.bounds,
-                    resident_bytes=semantic_image_workspace(self._spec, bounds=self._services.bounds))
+                    resident_bytes=state_workspace if state_workspace is not None else
+                        semantic_image_workspace(self._spec, bounds=self._services.bounds))
         if self._measured_task:
             from demiflow.execution.contracts.record_codec import raw_workspace
             self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
@@ -3171,10 +3197,12 @@ class OperatorKernel:
             self._finish_cursor = dict(cursor)
             self._skip = cursor['emitted']
         from demiflow.execution.operator_bindings.state import validate_state_image
-        validate_state_image(self._state_owner(self._instance), image['state'], spec=self._spec,
+        semantic_state = image['worker_states'][0] if self._worker_scope else image['state']
+        validate_state_image(self._state_owner(self._instance), semantic_state, spec=self._spec,
             progressed=bool(self._emitted or image.get('call_ordinal') or image.get('inflight_calls')))
+        adopt_state = getattr(self, '_operator_state_workspace', None) is not None
         if not self._worker_scope:
-            self._restore_state(image["state"])
+            self._restore_state(image["state"], adopt=adopt_state)
         if self._worker_scope:
             states, calls = image.get('worker_states'), image.get('worker_calls')
             if not isinstance(states, list) or not isinstance(calls, list) or len(states) != len(self._instances) or len(calls) != len(states):
@@ -3184,7 +3212,7 @@ class OperatorKernel:
                     raise _err('CORRUPT_ARTIFACT', 'Invalid worker invocation cursor')
                 if state is not None or ordinal or self._instances[slot] is not None:
                     instance = self._slot_instance(slot)
-                    self._restore_state(state, instance)
+                    self._restore_state(state, instance, adopt=adopt_state)
                     instance.native_call_ordinal = ordinal
 
         inflight = image.get('inflight_calls', [])
@@ -3203,7 +3231,7 @@ class OperatorKernel:
             raise _err('INCOMPATIBLE_HISTORY', 'Pending calls have no invocation slots')
         self._image = None
 
-    def _restore_state(self, state: Any, instance=None) -> None:
+    def _restore_state(self, state: Any, instance=None, *, adopt=False) -> None:
         if self._shared_actor is not None:
             self._shared_actor.validate_restore(self._occurrence, state)
         if state is None:
@@ -3213,7 +3241,7 @@ class OperatorKernel:
         owner = self._state_owner(instance)
         if mode == "nonrecoverable":
             raise _err("INCOMPATIBLE_HISTORY", "actor state cannot resume: " + state["reason"])
-        if self._measured_task and mode in ('plain_json', 'function_slots_v1'):
+        if self._measured_task and not adopt and mode in ('plain_json', 'function_slots_v1'):
             from demiflow.execution.contracts.record_codec import json_copy_workspace
             fields = state['value']['fields'] if mode == 'plain_json' else state['value']
             self._admit_task_workspace(self._restore_workspace_bytes() + self._task_state_bytes()
@@ -3221,7 +3249,7 @@ class OperatorKernel:
         from demiflow.execution.operator_bindings.state import restore_state
         restore_state(owner, state, max_bytes=self._services.bounds.max_state_bytes,
             occurrence=self._occurrence, resolve=instance.resolve,
-            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows,
+            function_slots=lambda: self._function_slots(instance), task_rows=self._task_rows, adopt=adopt,
             shared_adapter=None if self._shared_actor is None else self._shared_actor.state_adapter,
             shared_binding=None if self._shared_actor is None else self._shared_actor.binding)
         if self._shared_actor is not None:

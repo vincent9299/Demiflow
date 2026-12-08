@@ -218,7 +218,7 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
 
 
 def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
-                          record_bytes, record_memory_bytes):
+                          record_bytes, record_memory_bytes, format_capacity_bytes=None):
     """Prove a closed kernel image at its own legal boundary, or return None.
 
     Record bounds describe the complete escaped v3 Record fragment and its
@@ -233,18 +233,32 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
     )
     from ..operator_bindings.checkpoint import pending_image_capability
     from ..outputs.write_batches import write_batch_checkpoint_capability
+    if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
+            or not 0 < format_capacity_bytes <= bounds.max_resident_bytes):
+        raise DataflowError('INVALID_CONTRACT', 'State image requires its sealed positive codec window')
     if (any(type(value) is not str or not 0 < len(value) <= 256
             for value in (occurrence_id, partition_id))
             or any(type(value) is not int or value <= 0 for value in (record_bytes, record_memory_bytes))):
         raise DataflowError('INVALID_CONTRACT', 'Operator image proof requires complete original identities and Record bounds')
     if measured_operator_state(spec):
         workspace = semantic_image_workspace(spec, bounds=bounds)
+        image = bounds.max_state_bytes
+        if format_capacity_bytes is not None:
+            # v9 borrows drained state only until the full image is encoded
+            # under its unit lock. No intermediate detached JSON copy exists.
+            # Encoding and cold reconstruction must fit this same window;
+            # the original business state ceiling remains unchanged.
+            workspace = min(workspace, format_capacity_bytes)
+            # Encoding already needs ten wire-sized text/buffer copies.
+            # Reserving a full workspace-sized immutable image again would
+            # charge bytes that this very codec can never admit.
+            image = min(image, state_codec.measured_image_byte_bound(workspace))
         members = (spec.configuration['batch_size']
             if spec.configuration['execution_contract']['batch_membership'] == 'fixed' else 1)
         pending = (spec.configuration.get('concurrency', 1) + 1) * members
         if workspace > bounds.max_resident_bytes or pending > bounds.max_pending_events:
             return None
-        return OperatorImageMemory(bounds.max_state_bytes, workspace, pending)
+        return OperatorImageMemory(image, workspace, pending)
     facts = spec.configuration.get('execution_contract', {})
     if (spec.state != 'none' or facts.get('state_ownership') not in ('none', None)
             or spec.configuration.get('callable_scope') == 'worker'):

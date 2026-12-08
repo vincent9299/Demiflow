@@ -12,7 +12,7 @@ from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTota
     ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal, WorkerTotal)
 
 
-def hold_source_after(monkeypatch, rows):
+def hold_source_after(monkeypatch, rows, *, max_grant_rows=None):
     """Keep a real prefix nonfinal until the original async save is observed.
 
     Use ordinary source backpressure, not a shorter flush delay or a sleep in
@@ -29,7 +29,8 @@ def hold_source_after(monkeypatch, rows):
             if key not in issued and granted[0] >= rows:
                 return ShareWait('capacity')
             result = original(owner, source_binding, operation_id=operation_id,
-                desired_rows=desired_rows, desired_bytes=desired_bytes)
+                desired_rows=desired_rows if max_grant_rows is None else min(desired_rows, max_grant_rows),
+                desired_bytes=desired_bytes)
             if isinstance(result, SourceWindowGrant) and key not in issued:
                 issued.add(key)
                 granted[0] += result.rows
@@ -38,15 +39,15 @@ def hold_source_after(monkeypatch, rows):
     return lambda: monkeypatch.setattr(ExecutionShareState, 'lease_source_window', original)
 
 
-@pytest.mark.parametrize(('mode', 'phases', 'actor'), [
-    ('thread', False, RunningTotal), ('process', True, RunningTotal),
-    ('thread', False, WideTotal),
-    ('process', False, HookTotal), ('thread', False, TypedHookTotal),
-    ('thread', False, ConcurrentHookTotal), ('process', False, total_function),
-    ('process', False, WorkerTotal),
+@pytest.mark.parametrize(('mode', 'phases', 'actor', 'default_resources'), [
+    ('thread', False, RunningTotal, False), ('process', True, RunningTotal, False),
+    ('thread', False, WideTotal, False),
+    ('process', False, HookTotal, False), ('thread', False, TypedHookTotal, False),
+    ('thread', False, ConcurrentHookTotal, False), ('process', False, total_function, False),
+    ('process', False, WorkerTotal, False), ('process', False, WorkerTotal, True),
 ])
 def test_plain_state_and_consumed_prefix_restore_together(
-        tmp_path, monkeypatch, operator_store_capability, mode, phases, actor):
+        tmp_path, monkeypatch, operator_store_capability, mode, phases, actor, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from test_operator_checkpoint_remote import independent_unfused
@@ -69,10 +70,22 @@ def test_plain_state_and_consumed_prefix_restore_together(
                 "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
         if found:
             selected.append(json.loads(found[0]))
+            if actor is WorkerTotal and default_resources:
+                from demiflow.execution.contracts import state_codec
+                from demiflow.execution.contracts.dataflow import ArtifactRef
+                from demiflow.execution.storage.streams import read_kernel_image
+                head = selected[-1]
+                raw = read_kernel_image(owner._store, ArtifactRef(**head['state_refs']['kernel']),
+                    owner._bounds, occurrence=head['candidate']['unit']['occurrence_id'],
+                    partition=head['candidate']['unit']['partition_id'])
+                saved = state_codec.loads(raw, max_bytes=owner._bounds.max_state_bytes)
+                assert saved['state'] is None
+                assert len(saved['worker_states']) == 2 and any(saved['worker_states'])
             raise RuntimeError('interrupt after independent semantic state')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-    release_source = hold_source_after(monkeypatch, 2) if not phases else lambda: None
+    release_source = (hold_source_after(monkeypatch, 2,
+        max_grant_rows=2 if default_resources else None) if not phases else lambda: None)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     # A small, already sealed phase can finish within the local coalescing
     # delay. Exceed the maximum original output window to force a real
@@ -84,7 +97,7 @@ def test_plain_state_and_consumed_prefix_restore_together(
             concurrency=concurrency, node_concurrency=concurrency,
             callable_scope='worker' if actor is WorkerTotal else 'stage')
     with pytest.raises(RuntimeError, match='interrupt after independent semantic state'):
-        with RunContext.start(tmp_path / 'run', limits={
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else {
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
                 'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 120,
@@ -148,12 +161,13 @@ def test_plain_image_budget_covers_original_codec_and_detached_copy():
         assert state_codec.loads(raw, max_bytes=limit)['state']['value']['fields'] == fields
 
 
-@pytest.mark.parametrize(('mode', 'cut', 'actor', 'flush'), [
-    ('thread', 'pending', BatchTotal, None), ('process', 'completed', BatchTotal, None),
-    ('thread', 'completed', SilentFirstBatchTotal, None), ('thread', 'completed', ConcurrentBatchTotal, None),
-    ('thread', 'pending', BatchTotal, 60)])
+@pytest.mark.parametrize(('mode', 'cut', 'actor', 'flush', 'default_resources'), [
+    ('thread', 'pending', BatchTotal, None, False), ('process', 'completed', BatchTotal, None, False),
+    ('thread', 'completed', SilentFirstBatchTotal, None, False), ('thread', 'completed', ConcurrentBatchTotal, None, False),
+    ('thread', 'pending', BatchTotal, 60, False), ('thread', 'pending', BatchTotal, None, True),
+    ('process', 'completed', BatchTotal, None, True)])
 def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
-        tmp_path, monkeypatch, operator_store_capability, mode, cut, actor, flush):
+        tmp_path, monkeypatch, operator_store_capability, mode, cut, actor, flush, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
@@ -180,10 +194,11 @@ def test_stateful_fixed_batch_restores_state_membership_and_original_tail(
     count = 35 if actor is ConcurrentBatchTotal else 11
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-    release_source = (hold_source_after(monkeypatch, 2 if cut == 'pending' else 6)
+    release_source = (hold_source_after(monkeypatch, 2 if cut == 'pending' else 6,
+        max_grant_rows=2 if default_resources else None)
         if actor is not ConcurrentBatchTotal else lambda: None)
     with pytest.raises(RuntimeError, match='interrupt original stateful batch'):
-        with RunContext.start(tmp_path / 'run', execution=config, limits={
+        with RunContext.start(tmp_path / 'run', execution=config, limits={} if default_resources else {
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 384 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
                 'max_row_bytes': 4096,
@@ -270,17 +285,19 @@ def test_independent_capture_rejects_unpaired_and_reserved_hooks_before_call():
                 function_slots=pytest.fail, mark_restriction=pytest.fail, require_recoverable=True)
 
 
-def test_measured_hook_image_rejects_large_native_parent_before_packing(monkeypatch):
+@pytest.mark.parametrize('measured', [False, True])
+def test_measured_hook_image_rejects_large_native_parent_before_packing(monkeypatch, measured):
     from demiflow.execution.contracts import state_codec
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.kernels.operator import OperatorKernel
     from types import SimpleNamespace
     import numpy as np
-    owner = SimpleNamespace(_operator_inputs=True, _occurrence='actor')
+    owner = SimpleNamespace(_operator_inputs=True, _occurrence='actor',
+        _operator_state_workspace=65536 if measured else None)
     image = {'state': {'mode': 'hooks', 'value': np.zeros(1 << 20, dtype='uint8')[:1]}}
     def forbidden(*args, **kwargs):
         pytest.fail('An unadmitted native parent reached the packing allocation')
-    monkeypatch.setattr(state_codec, 'dumps', forbidden)
+    monkeypatch.setattr(state_codec, '_encode_value', forbidden)
     with pytest.raises(DataflowError, match='budget|window|workspace'):
         OperatorKernel._encode_snapshot(owner, image, maximum=4096,
             capture_bytes=4096, capture_workspace=65536, capture_admit=None)

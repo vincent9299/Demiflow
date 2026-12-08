@@ -74,7 +74,8 @@ def _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes):
 
 
 def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
-                 function_slots, mark_restriction, shared_adapter=None, shared_binding=None, require_recoverable=False):
+                 function_slots, mark_restriction, shared_adapter=None, shared_binding=None,
+                 require_recoverable=False, detach=True):
     """Return the original bounded semantic image, invoking a hook only once.
 
     ``resolve`` runs on the owner's existing loop. The worker keeps the safe
@@ -82,8 +83,10 @@ def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
     a hook's mutable return value is not a detached background checkpoint.
     ``require_recoverable`` rejects missing or reserved adapters before calling
     a hook. The caller separately reserves and measures the complete image.
+    ``detach=False`` borrows plain fields only until the caller encodes the
+    complete immutable image under that same safe boundary.
     """
-    if type(require_recoverable) is not bool:
+    if type(require_recoverable) is not bool or type(detach) is not bool:
         raise DataflowError('INVALID_CONTRACT', 'Recovery requirement must be boolean')
     shared_owner = _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes)
     if shared_owner is not None and occurrence != shared_owner:
@@ -106,7 +109,7 @@ def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
         from demiflow.execution.kernels.task_scope import snapshot_resident_function
         target, args, kwargs = function_slots()
         state = snapshot_resident_function(target, call_args=args, call_kwargs=kwargs,
-                                            max_bytes=max_bytes, occurrence=occurrence)
+                                            max_bytes=max_bytes, occurrence=occurrence, detach=detach)
         if state['mode'] == 'nonrecoverable':
             if require_recoverable:
                 raise DataflowError('UNSUPPORTED_CAPABILITY', state['reason'])
@@ -121,7 +124,7 @@ def freeze_state(state_owner, *, max_bytes, occurrence, resolve,
         return {'mode': 'hooks', 'value': resolve(state_owner.snapshot_state())}
     if policy.mode == 'auto_json':
         return {'mode': 'plain_json', 'value': snapshot_auto_state(
-            state_owner, max_bytes=max_bytes, occurrence=occurrence)}
+            state_owner, max_bytes=max_bytes, occurrence=occurrence, detach=detach)}
     reason = policy.reason or 'state adapter missing'
     mark_restriction(reason)
     return {'mode': 'nonrecoverable', 'reason': reason}
@@ -139,13 +142,17 @@ def validate_state_image(state_owner, state, *, spec, progressed):
 
 
 def restore_state(state_owner, value, *, max_bytes, occurrence, resolve,
-                  function_slots, task_rows=False, shared_adapter=None, shared_binding=None):
+                  function_slots, task_rows=False, shared_adapter=None, shared_binding=None, adopt=False):
     """Restore only semantic state on the original owner after image validation.
 
     The caller admits simultaneous restore memory first and restores invocation
     ordinals and input/output windows separately. This port cannot restart work,
     reconstruct a bill, or turn an unsupported old state into a fresh run.
+    ``adopt=True`` consumes fields from the caller's private decoded image;
+    no live callback or external observer may still own that tree.
     """
+    if type(adopt) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'State adoption must be boolean')
     shared_owner = _shared_state_member(shared_adapter, shared_binding, occurrence, max_bytes)
     if shared_owner is not None and occurrence != shared_owner:
         if value != {'mode': 'shared_owner', 'owner': shared_owner}:
@@ -158,12 +165,12 @@ def restore_state(state_owner, value, *, max_bytes, occurrence, resolve,
         raise DataflowError('INCOMPATIBLE_HISTORY', 'actor state cannot resume: ' + value['reason'])
     if mode == 'plain_json':
         from demiflow.execution.kernels.operator_state import restore_auto_state
-        restore_auto_state(state_owner, value['value'], max_bytes=max_bytes, occurrence=occurrence)
+        restore_auto_state(state_owner, value['value'], max_bytes=max_bytes, occurrence=occurrence, adopt=adopt)
     elif mode == 'function_slots_v1':
         from demiflow.execution.kernels.task_scope import restore_resident_function
         target, args, kwargs = function_slots()
         restore_resident_function(target, value, call_args=args, call_kwargs=kwargs,
-                                  max_bytes=max_bytes, occurrence=occurrence)
+                                  max_bytes=max_bytes, occurrence=occurrence, adopt=adopt)
     elif mode == 'task_function' and task_rows:
         from demiflow.execution.kernels.task_scope import restore_function
         restore_function(state_owner, value, max_bytes=max_bytes, occurrence=occurrence)

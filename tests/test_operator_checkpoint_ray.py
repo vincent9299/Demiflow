@@ -43,6 +43,17 @@ def ray_store(tmp_path, private_ray):
         yield
 
 
+@pytest.mark.parametrize('typed', [False, True])
+def test_default_state_recovers_across_original_ray_workers(tmp_path, monkeypatch, ray_store, typed):
+    from operator_checkpoint_state_fixture import RunningTotal, TypedHookTotal
+    from test_operator_checkpoint_measured_capacity import (
+        test_default_state_capacity_recovers_original_state_and_consumed_prefix)
+    test_default_state_capacity_recovers_original_state_and_consumed_prefix(
+        tmp_path, monkeypatch, None, 'thread', TypedHookTotal if typed else RunningTotal,
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1),
+        unfused=True)
+
+
 def test_ray_limit_closes_active_expansion_without_a_common_boundary(tmp_path, monkeypatch, ray_store):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator

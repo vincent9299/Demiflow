@@ -1316,6 +1316,10 @@ def encode_document(record, bounds, *, resident_bytes=None, payload_limit=None, 
                                     payload_max_bytes=maximum)
 
 _JSON_TOKENS = re.compile(rb'["{}\[\],:]')
+# Consume ordinary quoted spans in C. Escapes retain the original constant
+# space scan: a repeated-regex group could allocate a large backtracking stack
+# before admission. Decoding still owns grammar validation, including EOF.
+_JSON_SPANS = re.compile(rb'"[^"\\]*("|\Z)|["{}\[\],:]')
 
 def raw_workspace(raw, *, typed=True):
     """Bound JSON parse/reconstruction before loading any attacker-sized tree."""
@@ -1340,7 +1344,7 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
     extra = 0
     cursor = 0
     while cursor < len(raw):
-        token = _JSON_TOKENS.search(raw, cursor)
+        token = _JSON_SPANS.search(raw, cursor)
         if token is None: break
         start = cursor
         while start < token.start() and raw[start] in b' \t\r\n': start += 1
@@ -1348,17 +1352,20 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
             numbers += 1
             number_bytes += token.start() - start
         byte = raw[token.start()]
-        cursor = token.end()
+        cursor = token.start() + 1
         if byte == 34:
             strings += 1
             start = cursor
-            while True:
-                end = raw.find(b'"', cursor)
-                if end < 0: end = len(raw); break
-                slash = end - 1
-                while slash >= start and raw[slash] == 92: slash -= 1
-                if (end - slash - 1) % 2 == 0: break
-                cursor = end + 1
+            if token.start(1) >= 0:
+                end = token.start(1)
+            else:
+                while True:
+                    end = raw.find(b'"', cursor)
+                    if end < 0: end = len(raw); break
+                    slash = end - 1
+                    while slash >= start and raw[slash] == 92: slash -= 1
+                    if (end - slash - 1) % 2 == 0: break
+                    cursor = end + 1
             string_bytes += end - start
             if ascii_only:
                 decoded_span = end - start

@@ -146,6 +146,20 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
             image = value['state_refs']['kernel']
             if image['media_type'] != IMAGE_MEDIA_TYPE or image['size_bytes'] > unit_spec['limits']['image_bytes']:
                 raise DataflowError('BUDGET_EXCEEDED', 'Operator state exceeds its sealed image format or limit')
+            if 'format_capacity_bytes' in unit_spec['limits']:
+                from ..contracts.state_codec import image_decode_workspace
+                from ..contracts.record_codec import admit_workspace
+                from ..storage.streams import read_kernel_image
+                capacity = unit_spec['limits']['image_workspace_bytes']
+                def admit_image(size):
+                    admit_workspace(size, bounds, resident_bytes=capacity)
+                unit = value['candidate']['unit']
+                raw = read_kernel_image(store, ArtifactRef(**image), bounds,
+                    occurrence=unit['occurrence_id'], partition=unit['partition_id'], admit=admit_image)
+                # Prove reconstruction without creating a second business
+                # state tree. Only a fully readable image can advance a head.
+                admit_image(image_decode_workspace(raw))
+                del raw
     if 'kernel' in value:
         from ..kernels.operator import _pure_image_spec
         from ..contracts.state_codec import measure

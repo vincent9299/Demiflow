@@ -11,14 +11,17 @@ class OperatorUnitBinding:
     unsafe even when it temporarily releases the lock to hand off an output.
     """
 
-    def __init__(self, *, slot, inputs, outputs, kernel, source_window=None):
+    def __init__(self, *, slot, inputs, outputs, kernel, source_window=None, state_workspace_bytes=None):
         if (inputs.unit != slot.unit or inputs.bounds != slot.bounds
                 or outputs.unit_id != slot.unit_id or outputs.bounds != slot.bounds
                 or slot.current is not None or slot.dirty
                 or source_window is not None and slot.unit['scope_kind'] != 'source'):
             raise DataflowError('FENCED', 'Operator binding differs from its original admitted unit')
         if kernel is not None:
-            kernel.bind_operator_inputs()
+            if state_workspace_bytes is None:
+                kernel.bind_operator_inputs()
+            else:
+                kernel.bind_operator_inputs(state_workspace_bytes=state_workspace_bytes)
         self.slot, self.inputs, self.outputs, self.kernel = slot, inputs, outputs, kernel
         self.source_window = source_window
         self.active = None

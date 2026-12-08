@@ -8,6 +8,7 @@ from demiflow.execution.contracts.operator_checkpoint_spec import CAPACITY_SCHEM
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_measured_fixture import mapped
+from operator_checkpoint_state_fixture import RunningTotal, HookTotal, TypedHookTotal, total_function
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
@@ -169,3 +170,133 @@ def test_default_udf_iterator_close_preserves_confirmed_demand_on_reopen(
         recovered = [row for batch in values for row in batch.to_pylist()] if batches else values
         assert 0 < len(recovered) <= position < 4096
         assert recovered == [mapped({'id': i}) for i in range(len(recovered))]
+
+
+@pytest.mark.parametrize(('mode', 'actor'), [
+    ('thread', RunningTotal), ('process', total_function),
+    ('thread', HookTotal), ('process', TypedHookTotal)])
+def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
+        tmp_path, monkeypatch, operator_store_capability, mode, actor, execution=None, unfused=False):
+    import json
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.contracts.operator_checkpoint_spec import STATE_CAPACITY_SCHEMA
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from test_operator_checkpoint_state import hold_source_after
+    from demiflow.execution.kernels import image_pack
+    original_images = image_pack.snapshot_kernel_images
+    def no_duplicate_state(images, **kwargs):
+        assert not images, 'Physical release must reuse independent final state authority'
+        return original_images(images, **kwargs)
+    monkeypatch.setattr(image_pack, 'snapshot_kernel_images', no_duplicate_state)
+    from test_operator_checkpoint_remote import independent_unfused
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
+        independent_unfused if unfused else compile_operator_checkpoint_dataflow)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Independent state recovery requested a common cut or recompilation')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    original, selected = dataflow.DataflowExecution._pump_once, []
+    def interrupt(owner, **kwargs):
+        result = original(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            found = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
+                "json_extract(head,'$.state_refs.kernel') IS NOT NULL "
+                "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
+        if found:
+            selected.append(json.loads(found[0]))
+            raise RuntimeError('interrupt confirmed default semantic state')
+        return result
+    def pipeline():
+        return data.range(11).map(actor() if actor is total_function else actor,
+            concurrency=1, node_concurrency=1, callable_scope='stage').take_all(
+                max_rows=12, max_bytes=1 << 20)
+    config = execution or ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    with pytest.raises(RuntimeError, match='interrupt confirmed default semantic state'):
+        with RunContext.start(tmp_path/'run', execution=config) as run:
+            reference = run.ref
+            assert run.limits['memory_bytes'] == 256 << 20
+            assert run.limits['max_state_bytes'] == 16 << 20
+            pipeline()
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(timeout=10)
+        assert not finalizer.is_alive()
+    assert selected and run._lease is None
+    sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
+    assert sealed['physical'].operator_checkpoint['schema'] == STATE_CAPACITY_SCHEMA
+    release_source()
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(reference, execution=config):
+        assert pipeline() == [dict(id=i, total=i*(i+1)//2, count=i+1) for i in range(11)]
+
+
+def test_borrowed_state_becomes_detached_once_in_the_complete_image():
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
+    from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
+    limit = 1 << 20
+    owner = RunningTotal()
+    owner({'id': 3})
+    borrowed = snapshot_auto_state(owner, max_bytes=limit, detach=False)
+    expected = snapshot_auto_state(owner, max_bytes=limit)
+    raw = state_codec.dumps(borrowed, max_bytes=limit)
+    assert state_codec.loads(raw, max_bytes=limit) == expected
+    owner({'id': 7})
+    restored = state_codec.loads(raw, max_bytes=limit)
+    target = RunningTotal()
+    restore_auto_state(target, restored, max_bytes=limit, adopt=True)
+    assert target({'id': 2}) == dict(id=2, total=5, count=2)
+    assert owner.seen == [3, 7]
+    assert state_codec.loads(raw, max_bytes=limit) == expected
+    function = total_function()
+    function({'id': 3})
+    original = snapshot_resident_function(function, max_bytes=limit)
+    raw = state_codec.dumps(snapshot_resident_function(function, max_bytes=limit, detach=False), max_bytes=limit)
+    function({'id': 7})
+    recovered = total_function()
+    restore_resident_function(recovered, state_codec.loads(raw, max_bytes=limit), max_bytes=limit, adopt=True)
+    assert recovered({'id': 2}) == dict(id=2, total=5, count=2)
+    assert function({'id': 0}) == dict(id=0, total=10, count=3)
+    assert state_codec.loads(raw, max_bytes=limit) == original
+
+
+def test_semantic_image_must_fit_cold_reconstruction_before_confirmation(tmp_path):
+    from dataclasses import asdict
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.operator_checkpoint import (
+        INLINE_MANIFEST_SCHEMA, encode_operator_manifest, operator_manifest_media, operator_unit_id)
+    from demiflow.execution.contracts.operator_runtime import compact_operator_runtime
+    from demiflow.execution.checkpoint.operator_validation import validate_saved_operator_manifest
+    from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE, _fixed_batch_image_template
+    from test_operator_checkpoint_storage import worker_store
+    from test_operator_checkpoint_journal import saved_value
+    from test_operator_checkpoint_compact import runtime
+    with worker_store(tmp_path) as (execution, ledger, candidate, work, client, store, wire):
+        bounds = execution._bounds
+        image = _fixed_batch_image_template()
+        image['state'] = {'mode': 'hooks', 'value': [None]*3000}
+        raw = state_codec.dumps(image, max_bytes=bounds.max_state_bytes)
+        peak = state_codec.image_decode_workspace(raw)
+        assert peak > 2*len(raw)
+        image_ref = store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
+        value = saved_value(candidate, states={'kernel': asdict(image_ref)})
+        value.update(schema=INLINE_MANIFEST_SCHEMA, runtime=compact_operator_runtime(
+            runtime(), finished=False, bounds=bounds))
+        encoded = encode_operator_manifest(value, bounds=bounds)
+        reference = store.put(iter((encoded,)), max_bytes=len(encoded), media_type=operator_manifest_media(value))
+        spec = dict(state_adapter='kernel', limits=dict(output_streams=1, output_ranges=1,
+            output_segments=1, output_rows=1, format_capacity_bytes=1 << 20,
+            image_bytes=len(raw), image_workspace_bytes=2*len(raw)))
+        with pytest.raises(DataflowError) as failed:
+            validate_saved_operator_manifest(reference, store=store, bounds=bounds, unit_spec=spec)
+        assert failed.value.code == 'BUDGET_EXCEEDED'
+        spec['limits']['image_workspace_bytes'] = peak
+        assert validate_saved_operator_manifest(reference, store=store, bounds=bounds,
+            unit_spec=spec)['state_refs']['kernel'] == asdict(image_ref)
+        assert ledger.head(operator_unit_id(candidate['unit'], bounds=bounds)) is None

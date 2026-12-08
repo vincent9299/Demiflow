@@ -13,6 +13,18 @@ from demiflow.execution.contracts.record_codec import _encode_value, _decode_val
 RECORD_LIST_PREFIX = b'["demiflow.kernel-state.v3",["list",['
 RECORD_LIST_SUFFIX = b']]]'
 
+# The measured encoder owns its original tree plus this complete text/wire
+# peak. The same constants bound immutable bytes retained after encoding.
+_MEASURED_WIRE_COPIES = 10
+_MEASURED_FIXED_BYTES = 1024
+
+
+def measured_image_byte_bound(workspace_bytes):
+    """Largest image the original complete measured workspace can admit."""
+    if type(workspace_bytes) is not int or workspace_bytes <= _MEASURED_FIXED_BYTES:
+        raise DataflowError('INVALID_CONTRACT', 'Measured image needs its original encoding workspace')
+    return (workspace_bytes - _MEASURED_FIXED_BYTES) // _MEASURED_WIRE_COPIES
+
 
 def size_error(message, limit, *, actual=None, occurrence=None):
     context = {'limit_bytes': limit}
@@ -127,7 +139,7 @@ def measure(value, *, max_bytes, workspace_bytes):
     def peak():
         # JSON may hold encoder chunks plus a four-byte Unicode result.
         # The UTF-8 encoding and later base64 scalar fit this same window.
-        return native + tree + 10 * wire + 1024
+        return native + tree + _MEASURED_WIRE_COPIES * wire + _MEASURED_FIXED_BYTES
 
     def add(size, held, temporary):
         nonlocal wire, native, tree
@@ -238,7 +250,13 @@ def image_decode_workspace(raw, *, unpack=True):
     return _raw_workspace(raw, typed=unpack, max_depth=128, max_structure=len(raw))
 
 
-def dumps(value, *, max_bytes, occurrence=None, admit=None):
+def dumps(value, *, max_bytes, occurrence=None, admit=None, workspace_bytes=None):
+    """Encode once after admitting either the exact packed tree or full image.
+
+    A measured caller supplies its original workspace, so ``measure`` proves
+    native parents, packed descriptors and encoded bytes together. It replaces
+    the second shape traversal; it never bypasses pre-allocation admission.
+    """
     from .record_codec import _typed_shape, json_encoding_shape
     def document(array, literal):
         def pair(tag, item):
@@ -260,13 +278,14 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None):
             if isinstance(v, (tuple, list)):
                 return pair('tuple' if isinstance(v, tuple) else 'list',
                             array(len(v), (pack(x, depth + 1) for x in v)))
-            try:
-                _typed_shape(v, max_bytes, need='encoded')
-            except DataflowError as exc:
-                if exc.code != 'BUDGET_EXCEEDED':
-                    raise
-                raise size_error('kernel value exceeds state byte budget or structural limit',
-                                 max_bytes, occurrence=occurrence) from exc
+            if workspace_bytes is None:
+                try:
+                    _typed_shape(v, max_bytes, need='encoded')
+                except DataflowError as exc:
+                    if exc.code != 'BUDGET_EXCEEDED':
+                        raise
+                    raise size_error('kernel value exceeds state byte budget or structural limit',
+                                     max_bytes, occurrence=occurrence) from exc
             return pair('value', literal(_encode_value(v)))
 
         return pair('demiflow.kernel-state.v3', pack(value))
@@ -288,14 +307,21 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None):
 
     # Byte admission is mandatory even when the caller has no resident hook.
     # Fold the SAME format one child at a time before allocating its packed tree.
-    resident, encoded, width = document(array_shape, json_encoding_shape)
-    if encoded > max_bytes:
-        raise size_error('kernel image exceeds state byte budget', max_bytes, actual=encoded,
-                         occurrence=occurrence)
-    if admit is not None:
-        # C JSON encoding builds text chunks, then their joined string, then
-        # the UTF-8 image. Encoded length bounds the character count.
-        admit(resident + max(2 * width, width + 1) * encoded)
+    if workspace_bytes is None:
+        resident, encoded, width = document(array_shape, json_encoding_shape)
+        if encoded > max_bytes:
+            raise size_error('kernel image exceeds state byte budget', max_bytes, actual=encoded,
+                             occurrence=occurrence)
+        if admit is not None:
+            # C JSON encoding builds text chunks, then their joined string,
+            # then UTF-8 bytes. Encoded length bounds the character count.
+            admit(resident + max(2 * width, width + 1) * encoded)
+    else:
+        if type(workspace_bytes) is not int or workspace_bytes <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Kernel encoding requires a positive workspace')
+        _, peak = measure(value, max_bytes=max_bytes, workspace_bytes=workspace_bytes)
+        if admit is not None:
+            admit(peak)
 
     def array(count, parts):
         result = [None] * count

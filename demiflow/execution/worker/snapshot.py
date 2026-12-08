@@ -471,8 +471,16 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         raise DataflowError('CAPACITY_PENDING', 'Natural whole completion still owns replay input')
     if any(not kernel.checkpoint_ready for kernel in e._kernels.values()):
         raise DataflowError('CAPACITY_PENDING', 'Natural whole completion awaits original kernel state')
+    independent = getattr(e, '_operator_checkpoint_work', None)
+    if independent is not None and not independent.finalized():
+        raise DataflowError('CAPACITY_PENDING', 'Physical completion awaits original final unit receipts')
+    # Independent heads already own the immutable state and its exact input
+    # positions. 13 checks every final receipt before accepting this physical
+    # release. Re-snapshotting here would call hooks again and save a second,
+    # potentially different state version with no recovery purpose.
+    kernels = {} if independent is not None else e._kernels
     image_bounds = {key[0]: kernel_image_bound(kernel.spec, bounds=bounds)
-                    for key, kernel in e._kernels.items()}
+                    for key, kernel in kernels.items()}
     window = getattr(runner, '_checkpoint_window', None)
     dynamic = None if window is None else window.spec.capture_limits
     encoding_workspace = 0
@@ -489,14 +497,14 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
     # Static capture windows reserve the passive maximum. Quiescent whole
     # completion admits each actual image and its encoding before allocation;
     # a general image's format ceiling is not its current retained size.
-    fixed = (sum(image_bounds[key[0]] for key, kernel in e._kernels.items()
+    fixed = (sum(image_bounds[key[0]] for key, kernel in kernels.items()
                  if not measured_finite_capture(kernel.spec)) if dynamic is not None else 0)
     runner._frame_call(admit_workspace, fixed + encoding_workspace, bounds)
     images = {}
     def admit_image(workspace):
         runner._frame_call(admit_workspace, workspace, bounds,
                           _frame_retained=sum(len(raw) for raw in images.values()))
-    for key, kernel in e._kernels.items():
+    for key, kernel in kernels.items():
         raw = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
                     capture_workspace=encoding_workspace if dynamic is not None else e._frame_workspace.business_limit,
                     capture_admit=admit_image))

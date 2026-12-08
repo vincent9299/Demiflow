@@ -167,8 +167,13 @@ class OperatorCheckpointWork:
                 self._hold(limits['source_window_bytes'])
                 source_window = SourceWindowUse(bounds=self.bounds,
                     admit=partial(_source_metadata, limit=limits['source_window_bytes']))
+            from ..contracts.operator_checkpoint_spec import STATE_CAPACITY_SCHEMA
+            from ..kernels.operator_image_budget import measured_operator_state
+            state_workspace = (limits['image_workspace_bytes'] if kernel is not None
+                and self.spec['schema'] == STATE_CAPACITY_SCHEMA
+                and measured_operator_state(self.executor._node_specs[occurrence].kernel) else None)
             unit = OperatorUnitBinding(slot=slot, inputs=inputs, outputs=outputs, kernel=kernel,
-                                       source_window=source_window)
+                                       source_window=source_window, state_workspace_bytes=state_workspace)
             if head is not None:
                 slot.last_confirmed = head['candidate']
                 slot.final = head['completion'] is not None

@@ -21,7 +21,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
     from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
-    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMA
+    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMAS
 
     bounds = physical.bounds
     if (type(work) is not PartitionWork or work.chunk is not None
@@ -40,7 +40,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         consumer_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
             in CLOSE_SCHEMAS,
         delivery_blocks=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
-            != CAPACITY_SCHEMA)
+            not in CAPACITY_SCHEMAS)
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
