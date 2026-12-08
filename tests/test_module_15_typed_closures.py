@@ -106,10 +106,14 @@ def test_evidence_does_not_reuse_material_subtree_or_hold_its_leaves(tmp_path):
         assert journal.artifact_owners(root, limit=8)[0] == ('evidence',)
 
 
-def test_interrupted_dependency_registration_replays_its_exact_original_plan(tmp_path, monkeypatch):
+@pytest.mark.parametrize('paged', [False, True])
+def test_interrupted_dependency_registration_replays_its_exact_original_plan(tmp_path, monkeypatch, paged):
     with stored(tmp_path) as (journal, store, bounds):
-        ref = put(store, b'original root')
+        ref = record_leaf(store, 'original root')
         hold(journal, ref, bounds, 'source')
+        if paged:
+            ref = put(store, json.dumps(dict(ref=asdict(ref), count=1, bytes=ref.size_bytes)).encode(), 'application/json')
+            monkeypatch.setattr(closures, 'PAGE', 1)
         original = closures._index_bound
         with monkeypatch.context() as patch:
             def fail(*args):
@@ -119,10 +123,63 @@ def test_interrupted_dependency_registration_replays_its_exact_original_plan(tmp
             with pytest.raises(RuntimeError, match='interrupted'):
                 hold(journal, ref, bounds, 'receiver')
         with journal._connection() as db:
-            assert db.execute("SELECT status FROM runtime_artifact_closures WHERE owner='receiver'").fetchone() == ('registering',)
+            assert db.execute("SELECT status FROM runtime_artifact_closures WHERE owner='receiver'").fetchone() == (
+                ('registering',) if paged else None)
+            assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='receiver'").fetchone()
         op = hold(journal, ref, bounds, 'receiver')
         with journal._connection() as db:
             assert closures.complete(db, op)
+
+
+@pytest.mark.parametrize('nested', [False, True])
+def test_reused_small_closure_commits_once_and_lost_reply_reuses_receipt(tmp_path, monkeypatch, nested):
+    with stored(tmp_path) as (journal, store, bounds):
+        leaf = record_leaf(store, 'original')
+        original = hold(journal, leaf, bounds, 'source')
+        root = (put(store, json.dumps(dict(ref=asdict(leaf), count=1, bytes=leaf.size_bytes)).encode(),
+                    'application/json') if nested else leaf)
+        guard, commits = journal.execution_guard, []
+        @contextmanager
+        def lost_reply(fence):
+            with guard(fence) as db:
+                yield db
+            commits.append(True)
+            raise RuntimeError('reply lost after durable commit')
+        with monkeypatch.context() as patch:
+            patch.setattr(journal, 'execution_guard', lost_reply)
+            with pytest.raises(RuntimeError, match='reply lost'):
+                hold(journal, root, bounds, 'receiver')
+            # A committed reply retry must not start another write transaction.
+            op = hold(journal, root, bounds, 'receiver')
+        assert commits == [True]
+        with journal._connection() as db:
+            assert closures.complete(db, op)
+            assert db.execute('SELECT dependency_id FROM runtime_artifact_closure_dependencies '
+                'WHERE operation_id=?', (op,)).fetchall() == [(original,)]
+            assert closures.contains(db, op, store_id=leaf.store_id, digest=leaf.digest, key=leaf.key)
+        release(journal, leaf, 'source')
+        assert journal.artifact_owners(leaf, limit=8)[0]
+        release(journal, root, 'receiver')
+        assert journal.artifact_owners(leaf, limit=8)[0] == ()
+
+
+def test_reused_proof_retired_before_atomic_writer_cannot_gain_new_owner(tmp_path, monkeypatch):
+    from demiflow.execution.storage import gc
+    with stored(tmp_path) as (journal, store, bounds):
+        root = record_leaf(store, 'original')
+        hold(journal, root, bounds, 'source')
+        original = gc.hold_artifact_versions
+        @contextmanager
+        def retired(*args, **kwargs):
+            release(journal, root, 'source')
+            with original(*args, **kwargs):
+                yield
+        monkeypatch.setattr(gc, 'hold_artifact_versions', retired)
+        with pytest.raises(DataflowError, match='dependency changed'):
+            hold(journal, root, bounds, 'receiver')
+        with journal._connection() as db:
+            assert not db.execute("SELECT 1 FROM runtime_artifact_closures WHERE owner='receiver'").fetchone()
+            assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='receiver'").fetchone()
 
 
 def test_pending_association_preserves_original_scope_and_requires_exact_receipt(tmp_path):

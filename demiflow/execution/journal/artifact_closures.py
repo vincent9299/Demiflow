@@ -413,14 +413,25 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         from demiflow.execution.storage.objects import RunArtifactStore
         page_size = min(PAGE, max(1, (bounds.max_open_files - RunArtifactStore.READ_FILES) // RunArtifactStore.READ_FILES))
         physical = {(value.store_id, value.digest, value.key): value for value in trace.refs.values()}
-        # A local closure fitting the existing file page has no external
-        # effect before SQL. Hold every observed inode, then install its intent,
-        # members and completion in one transaction. Failure rolls back all
-        # three; a lost reply retries the same complete receipt. Large or
-        # inherited closures keep the original durable paged registration.
-        atomic = not proofs and not external and version is not None and len(entries) <= page_size
-        versions = tuple((part, trace.object_versions[(part.store_id, part.key, part.media_type)])
-                         for part in physical.values()) if atomic else ()
+        # Local members and reused roots fitting one existing file page can
+        # acquire their original custody in one transaction. Dependencies still
+        # require live, exact proofs inside that transaction. External content
+        # and larger pages retain the original durable registration protocol.
+        atomic = not external and version is not None and len(entries) <= page_size
+        if atomic and proofs:
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            inherited, _ = _external_physical_dependencies(journal, bounds, proofs, (),
+                maximum=maximum, deadline=deadline,
+                retained=metadata_bytes((entries, proof_document, external, plan)))
+            atomic = not inherited
+        versions = ()
+        if atomic:
+            reused = {(p['root'].store_id, p['root'].key, p['root'].media_type): p['object_version']
+                      for p in proofs}
+            versions = tuple((part, reused.get((part.store_id, part.key, part.media_type),
+                trace.object_versions.get((part.store_id, part.key, part.media_type))))
+                for part in physical.values())
+            atomic = all(observed is not None for _, observed in versions)
         from contextlib import nullcontext
         held = hold_artifact_versions(journal, bounds, versions, deadline=deadline) if atomic else nullcontext()
         with held:
@@ -451,6 +462,7 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                     _index_bound(db, maximum)
                 if atomic:
                     _registering(db, operation_id)
+                    _install_dependencies(journal, db, proofs, operation_id=operation_id, maximum=maximum)
                     _install_members(journal, db, entries, operation_id=operation_id, owner=owner, maximum=maximum)
                     db.execute("UPDATE runtime_artifact_closures SET closure_state='live' WHERE operation_id=?", (operation_id,))
                     if not complete(db, operation_id):
@@ -467,16 +479,7 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
                 with journal.execution_guard(fence) as db:
                     journal._artifact_worker_origin(db, binding)
                     _registering(db, operation_id)
-                    check_dependency(journal, db, proof)
-                    child_order = db.execute('SELECT rowid FROM runtime_artifact_closures WHERE operation_id=?',
-                                              (proof['closure_id'],)).fetchone()[0]
-                    parent_order = db.execute('SELECT rowid FROM runtime_artifact_closures WHERE operation_id=?',
-                                               (operation_id,)).fetchone()[0]
-                    if child_order >= parent_order:
-                        raise DataflowError('FENCED', 'Closure dependencies must predate their parent')
-                    db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_dependencies VALUES (?,?,?)',
-                               (operation_id, proof['closure_id'], proof['revision']))
-                    _index_bound(db, maximum)
+                    _install_dependencies(journal, db, (proof,), operation_id=operation_id, maximum=maximum)
         for offset in range(0, len(entries), page_size):
             expected_versions = []
             for store, digest, key, _ in entries[offset:offset + page_size]:
@@ -520,6 +523,21 @@ def retain(journal, fence, ref, *, owner, operation_id, allocation_scope_id, bou
         raise DataflowError(exc.code, str(exc)) from exc
     except (UnprovenGC, OSError, ValueError) as exc:
         raise DataflowError('CORRUPT_ARTIFACT', 'Cannot verify the original typed closure') from exc
+
+
+def _install_dependencies(journal, db, proofs, *, operation_id, maximum):
+    for proof in proofs:
+        check_dependency(journal, db, proof)
+        child_order = db.execute('SELECT rowid FROM runtime_artifact_closures WHERE operation_id=?',
+                                  (proof['closure_id'],)).fetchone()[0]
+        parent_order = db.execute('SELECT rowid FROM runtime_artifact_closures WHERE operation_id=?',
+                                   (operation_id,)).fetchone()[0]
+        if child_order >= parent_order:
+            raise DataflowError('FENCED', 'Closure dependencies must predate their parent')
+        db.execute('INSERT OR IGNORE INTO runtime_artifact_closure_dependencies VALUES (?,?,?)',
+                   (operation_id, proof['closure_id'], proof['revision']))
+    if proofs:
+        _index_bound(db, maximum)
 
 
 def _install_members(journal, db, entries, *, operation_id, owner, maximum):

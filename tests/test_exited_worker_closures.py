@@ -39,16 +39,15 @@ def test_original_exit_retires_whole_producer_without_refund_or_receiver_release
                 return complete(*args, **kwargs)
             if incomplete:
                 with monkeypatch.context() as fault:
-                    retain = store.retain_closure
-                    def inherited(ref, **options):
-                        # Exercise interrupted paged custody. A fresh small
-                        # local closure now commits or rolls back as a whole.
-                        root.retain_closure(ref, owner='original-material')
-                        return retain(ref, **options)
-                    fault.setattr(store, 'retain_closure', inherited)
+                    # A real two-object closure exceeds this one-object page.
+                    # Small fresh/reused closures now roll back as a whole.
+                    from demiflow.execution.journal import artifact_closures
+                    buffer = store.put(iter((b'original buffer',)), max_bytes=15,
+                        media_type='application/octet-stream')
+                    fault.setattr(artifact_closures, 'PAGE', 1)
                     fault.setattr(chunk_custody, 'complete', interrupted)
                     with pytest.raises(DataflowError, match='typed closure'):
-                        _completion_ref(store, service, lease, work, 3)
+                        _completion_ref(store, service, lease, work, 3, buffers=(buffer,))
                 with run.journal._connection() as db:
                     raw, owner = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
                         'WHERE worker_origin IS NOT NULL').fetchone()

@@ -24,7 +24,7 @@ from test_runtime_v3_published_gc import put
 from test_work_completion_contract import completion
 
 
-def _completion_ref(store, service, lease, work, epoch, *, plan_revision=0):
+def _completion_ref(store, service, lease, work, epoch, *, plan_revision=0, buffers=()):
     action = service._action
     run = action.context
     owner = identity(['work-completion-owner-v1', run.ref.run_id, action.action_id,
@@ -32,7 +32,7 @@ def _completion_ref(store, service, lease, work, epoch, *, plan_revision=0):
     value = completion(run_id=run.ref.run_id, action_id=action.action_id, attempt=run.attempt, fence=run.fence,
         plan_revision=plan_revision, stage_id=work.stage_id, partition_id=work.partition_id,
         work_id=work.work_id, participant_id=compute_participant_id(work.stage_id, work.partition_id),
-        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch)
+        allocation_id=lease.allocation_id, boot_id=lease.boot_id, assignment_epoch=epoch, buffers=buffers)
     ref = put(store, encode_wire(value, type_name='WorkCompletion', bounds=store._bounds), WORK_COMPLETION_MEDIA)
     assert store.retain_closure(ref, owner=owner).present
     return ref, owner
