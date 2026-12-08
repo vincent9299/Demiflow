@@ -353,6 +353,7 @@ class OperatorCheckpointJournal:
             self._check(db)
             row = _row(db, unit_id)
             validated = None
+            confirmed = None
             if (retirement_deadline is not None and row is not None
                     and row['candidate_id'] != candidate_id
                     and row['head'] == raw and row['head_ref'] == ref_raw):
@@ -374,12 +375,21 @@ class OperatorCheckpointJournal:
                     shared_group=bool(self._shared_members(manifest['candidate']['unit'])))
                 self._streams(db, manifest)
                 self._materials(db, candidate_id, manifest, reference, closures)
-                size = _size(raw, ref_raw, closure_raw)
-                self._charge(db, size=size)
-                db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
-                    'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
                 validated = candidate_id, manifest
-            confirmed = self._confirm(db, candidate_id, validated=validated) if confirm else None
+                if (retirement_deadline is not None
+                        and not (self.physical.operator_checkpoint or {}).get('groups')):
+                    # These already verified bytes can become the head in this
+                    # same commit. Do not write then erase an intermediate saved
+                    # BLOB. A dependency gap still persists its ordinary receipt.
+                    confirmed = self._confirm(db, candidate_id, validated=validated,
+                                              material=(raw, ref_raw, closure_raw))
+                if not confirmed:
+                    size = _size(raw, ref_raw, closure_raw)
+                    self._charge(db, size=size)
+                    db.execute("UPDATE runtime_operator_checkpoints SET saved=?,saved_ref=?,closures=?,status='saved',"
+                        'metadata_bytes=metadata_bytes+? WHERE unit_id=?', (raw, ref_raw, closure_raw, size, unit_id))
+            if confirm and confirmed is None:
+                confirmed = self._confirm(db, candidate_id, validated=validated)
             if confirmed and retirement_deadline is not None:
                 maintenance = self._finish_in_transaction(db, candidate_id, retirement_deadline=retirement_deadline)
         if maintenance is not None:
@@ -474,12 +484,14 @@ class OperatorCheckpointJournal:
             self._finish_committed(maintenance, retirement_deadline=retirement_deadline)
         return confirmed
 
-    def _confirm(self, db, candidate_id, *, validated=None):
+    def _confirm(self, db, candidate_id, *, validated=None, material=None):
         if db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
                       (self.action_id,)).fetchone()[0] is not None:
             _fail('recovery selection still holds the original heads', 'CAPACITY_PENDING')
         if not (self.physical.operator_checkpoint or {}).get('groups'):
-            return self._confirm_one(db, candidate_id, validated=validated)
+            return self._confirm_one(db, candidate_id, validated=validated, material=material)
+        if material is not None:
+            _fail('Shared confirmation requires its durable member receipts')
         found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
             'AND action_id=?', (candidate_id, self.action_id)).fetchone()
         row = None if found is None else _row(db, found[0])
@@ -518,7 +530,7 @@ class OperatorCheckpointJournal:
         spec = self.physical.operator_checkpoint or {}
         return next((group for group in spec.get('groups', ()) if unit['occurrence_id'] in group), ())
 
-    def _confirm_one(self, db, candidate_id, *, validated=None):
+    def _confirm_one(self, db, candidate_id, *, validated=None, material=None):
         found = db.execute('SELECT unit_id FROM runtime_operator_checkpoints WHERE candidate_id=? '
                            'AND action_id=?', (candidate_id, self.action_id)).fetchone()
         if found is None:
@@ -529,9 +541,13 @@ class OperatorCheckpointJournal:
         unit_id = found[0]; row = _row(db, unit_id)
         if row['status'] == 'confirmed':
             return True
-        if row['status'] != 'saved':
-            _fail('candidate has not physically finished saving')
         current = validated is not None and validated[0] == candidate_id
+        if material is not None:
+            if not current or row['status'] != 'capturing' or row['saved'] is not None:
+                _fail('Direct confirmation lacks its original verified save')
+            row.update(saved=material[0], saved_ref=material[1], closures=material[2])
+        elif row['status'] != 'saved':
+            _fail('candidate has not physically finished saving')
         manifest = validated[1] if current else decode_operator_manifest(row['saved'].encode(), bounds=self.bounds)
         candidate = manifest['candidate']
         if candidate['origin']['fence'] != self.fence or candidate['expected_version'] != row['head_version']:
@@ -576,10 +592,10 @@ class OperatorCheckpointJournal:
         change = _size(row['saved'], row['saved_ref']) - _size(row['head'], row['head_ref'])
         self._charge(db, size=added + change, segments=count)
         operation = json.loads(row['closures'])[row['saved_ref']]
-        db.execute("UPDATE runtime_operator_checkpoints SET head_version=?,head=saved,head_ref=saved_ref,"
+        db.execute("UPDATE runtime_operator_checkpoints SET head_version=?,head=?,head_ref=?,"
             "retired_head_closure=head_closure,head_closure=?,head_candidate_id=?,"
             "status='confirmed',metadata_bytes=metadata_bytes+? WHERE unit_id=?",
-            (candidate['version'], operation, candidate_id, change, unit_id))
+            (candidate['version'], row['saved'], row['saved_ref'], operation, candidate_id, change, unit_id))
         return True
 
     def finish(self, candidate_id, *, retirement_deadline=None):
