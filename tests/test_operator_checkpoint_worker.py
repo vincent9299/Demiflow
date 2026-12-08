@@ -210,7 +210,8 @@ def test_capture_pressure_does_not_spin_on_its_own_workspace_release():
     assert workspace.query() == workspace.limit
 
 
-def test_idle_operator_captures_while_neighbor_runs_and_dirty_tail_coalesces(tmp_path):
+@pytest.mark.parametrize('busy_first', [False, True])
+def test_idle_operator_captures_while_neighbor_runs_and_dirty_tail_coalesces(tmp_path, busy_first):
     units, workspace, wake, received = controller()
     slow_entered, slow_release = threading.Event(), threading.Event()
     save_entered, save_release = threading.Event(), threading.Event()
@@ -226,7 +227,7 @@ def test_idle_operator_captures_while_neighbor_runs_and_dirty_tail_coalesces(tmp
         writes.append(handle.value)
         return path
     a, b = slot('a', capture=capture, persist=persist), slot('b')
-    units.add(a); units.add(b)
+    units.add(b if busy_first else a); units.add(a if busy_first else b)
     with a.mutation():
         pass
     def slow_business():

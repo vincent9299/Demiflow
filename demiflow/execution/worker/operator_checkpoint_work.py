@@ -209,7 +209,11 @@ class OperatorCheckpointWork:
         for spec in self.executor._output_specs:
             if spec.mode == 'finite_sealed':
                 runner._finite_buffer(spec)  # Create empty owners on the business path, before capture.
-        for occurrence, unit in self.units.items():
+        # Keep the existing fair saver in sealed execution order. Busy or
+        # unready units are still skipped independently by its original loop.
+        stage = next(stage for stage in self.assignment.stages if stage.stage_id == self.work.stage_id)
+        for occurrence in stage.occurrences:
+            unit = self.units[occurrence]
             template, limits = self.templates[occurrence], self.templates[occurrence]['limits']
             source = (self.executor._readers[self.splits[occurrence][0].split_id]
                       if template['state_adapter'] == 'source' else None)

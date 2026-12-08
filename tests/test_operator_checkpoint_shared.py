@@ -284,13 +284,18 @@ def test_shared_original_and_intermediate_node_restore_one_atomic_version(
     assert observed and stopped
     if default_resources:
         from demiflow.execution.seal.sealed_plans import load_execution_plan
-        physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
+        physical = sealed['physical']
         assert run.limits['memory_bytes'] == 256 << 20
         group, = physical.operator_checkpoint['groups']
         units = physical.operator_checkpoint['units']
-        # Only the two original fused handoffs can lower input credit. The
-        # external input retains its original independently decoded window.
-        assert sum(units[occ]['limits']['input_resident_bytes'] > 0 for occ in group) == 2
+        # Credit follows actual sealed handoffs. A one-worker plan can also
+        # colocate the source; the Actor group alone does not fix their count.
+        for occ in group:
+            parents = [edge.producer for edge in sealed['graph'].edges if edge.consumer == occ]
+            local = bool(parents) and all(units[parent]['stage_id'] == units[occ]['stage_id']
+                                          for parent in parents)
+            assert (units[occ]['limits']['input_resident_bytes'] > 0) == local
         for occ in group:
             limits = units[occ]['limits']
             assert limits['format_capacity_bytes'] < limits['image_workspace_bytes']
