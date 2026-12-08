@@ -727,7 +727,12 @@ class BufferRowRef(Mapping):
             if source not in current:
                 raise KeyError(source)
             output.append((target, current[source]))
-        return BufferRowRef(self.block, self.row_index, tuple(output))
+        projected = tuple(output)
+        # Same ordered names and original coordinates need no new view.
+        # All requested pairs and source names were checked above.
+        if projected == tuple(current.items()):
+            return self
+        return BufferRowRef(self.block, self.row_index, projected)
 
 
 def restore_buffer_block(layout, buffers, *, owner, bounds):

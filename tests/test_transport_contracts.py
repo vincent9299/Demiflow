@@ -306,6 +306,16 @@ def test_project_composes_names_without_reading_dropped_bytes_and_keeps_parent_c
     projected = row.project((('array', 'renamed'),)).project((('renamed', 'final'),))
     assert projected.field_map == (('final', 'array'),)
     monkeypatch.setattr(BufferRowRef, '__getitem__', lambda *args: pytest.fail('projection read body'))
+    assert row.project((('large', 'large'), ('array', 'array'))) is row
+    assert projected.project((('final', 'final'),)) is projected
+    reordered = row.project((('array', 'array'), ('large', 'large')))
+    assert reordered is not row and list(reordered) == ['array', 'large']
+    empty = row.project(())
+    assert empty.project(()) is empty
+    with pytest.raises(DataflowError, match='unique'):
+        row.project((('array', 'same'), ('large', 'same')))
+    with pytest.raises(KeyError):
+        row.project((('missing', 'missing'),))
     narrowed = describe_buffer_block((clone_record(source, inline=projected),), bounds=bounds)
     assert narrowed.resident_bytes == block.resident_bytes
     assert len(narrowed.buffers) == 1
