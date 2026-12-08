@@ -1559,6 +1559,114 @@ class Dataset:
 
     @_flow_api("write", datasets=("self",), effects=("write_table",),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_lance(
+        self, uri: str, *, expected_version: int | None = None,
+        storage_options: Mapping[str, str] | None = None,
+        mode: str = "append", schema=None, on=None, update_columns=None,
+        when_not_matched=None, commit_scope: str = "whole", backend_options=None,
+        when=None, output_ref: str | None = None,
+    ) -> Dataset:
+        """Declare a Lance write and return a lazy Dataset of the original rows.
+
+        Nothing is published until a consumption action such as ``run()``.
+        Create requires an absent table; append creates or appends; overwrite
+        replaces the current contents. ``expected_version`` checks the original
+        target version at publication. ``schema`` supplies explicit types and
+        permits empty create/overwrite. Storage options configure the connector.
+
+        Merge uses distinct, non-null ``on`` keys and optional ``update_columns``;
+        unmatched rows use error (default), ignore or insert. Merge requires
+        whole scope. Other modes support whole (default) or batch publication;
+        recovery preserves already confirmed batches and their original receipts.
+        ``when`` selects rows to write while all input rows continue downstream.
+        ``output_ref`` adds the confirmed Lance reference to selected rows only.
+        ``backend_options`` declares existing sink execution resources.
+        Read receipts from ``run().write_receipts``; this is not a write action
+        and does not accept the former immediate ``return_receipt`` option.
+        """
+        from ..lance.model import LanceWriteSpec
+
+        target = LanceWriteSpec(uri=uri, expected_version=expected_version,
+            storage_options=storage_options, mode=mode, schema=schema,
+            on=on if on is not None else (), update_columns=update_columns,
+            when_not_matched=when_not_matched, commit_scope=commit_scope)
+        return self.write(target, mode=mode, on=target.on if mode == 'merge' else None,
+            when_not_matched=target.when_not_matched or 'error',
+            backend_options=backend_options, when=when, output_ref=output_ref)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_parquet(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                      backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare one whole Parquet file write; return the lazy original rows.
+
+        ``mode`` is overwrite (default) or create, which requires an absent
+        target. Only the existing local filesystem sink is supported; leave
+        ``filesystem`` unset. Writer options such as compression are passed to
+        that sink. ``when`` selects target rows, and ``backend_options`` declares
+        sink execution resources. Consume with ``run()`` or another Dataset
+        action; publication and recovery use the original whole-file receipt.
+        """
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('parquet', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_json(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                   backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare a whole JSON Lines file write and return lazy original rows.
+
+        Use overwrite (default) or create for an absent target. Rows are written
+        as top-level JSON objects; lines=False is unsupported by the bounded
+        sink. Only the local filesystem is supported; leave ``filesystem`` unset.
+        ``when`` selects target rows without filtering downstream rows, and
+        ``backend_options`` declares sink resources. Consume the returned Dataset
+        to publish; recovery checks the original whole-file receipt.
+        """
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('json', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_csv(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                  backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare one whole CSV file write and return a lazy Dataset.
+
+        ``mode`` is overwrite (default) or create for an absent target. The
+        existing sink supports local files and its default CSV encoding; custom
+        filesystems and unsupported writer options are rejected. ``when`` selects
+        target rows while every original row continues. ``backend_options``
+        declares sink resources. Publication starts only at consumption and uses
+        the same whole-file commit and recovery checks as a generic write.
+        """
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('csv', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_datasink(self, datasink: Datasink, *, backend_options=None,
+                       when=None, output_ref: str | None = None) -> Dataset:
+        """Declare a Datasink write; return the original rows as a lazy Dataset.
+
+        The sink declares its immutable recovery identity and destination
+        semantics. Ordinary custom sinks use append/whole scope; a native sink
+        retains its own supported publication scope. ``when`` selects written
+        rows. ``output_ref`` requires an existing native target reference
+        capability; it is not supported by arbitrary custom sinks.
+        ``backend_options`` declares sink resources. Consume the returned Dataset
+        to run the sink. A plain write callback gains no safe retry or commit
+        lookup; uncertain effects still require the original inspect contract.
+        """
+        if not isinstance(datasink, Datasink):
+            raise TypeError('write_datasink requires a Datasink')
+        return self.write(datasink, mode='append', backend_options=backend_options,
+            when=when, output_ref=output_ref)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
     def write(self, target, *, mode: str, request_policy: str | None = None,
               on: str | Sequence[str] | None = None, when_not_matched: str = "error",
               backend_options=None, when=None, output_ref: str | None = None) -> Dataset:
@@ -1632,9 +1740,3 @@ class MaterializedDataset(Dataset):
                 raise
             if cleanup is not exc:
                 exc.add_note('Materialized result release also failed: ' + str(cleanup))
-
-
-def _write_options(options, filesystem, backend_options):
-    if filesystem is not None: options["filesystem"] = filesystem
-    native=parse_native_options(backend_options, family="sink")
-    if native is not None: options["_demiflow_native_options"] = native

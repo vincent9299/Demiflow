@@ -48,4 +48,6 @@ result = flow.run(resume="runs/fetch")
 
 并发和队列限制行数，不能替代单对象字节上限。下载完成不表示内容已获业务认可；解析、图片解码及质量判断应接在后续算子中。原始材料引用仍受运行的保留关系约束，不能当作无限期独立保留的外部文件。
 
-旧队列模块及 `enqueue`、`read_queue`、`ack_queue`、`write_datasink` 和队列示例已退役，不作为当前 SDK 用法。具体签名和文档处理接口通过 `demiflow forge context --root . --api Dataset.map_fetch` 及相关公开 API 查询。
+旧队列模块及 `enqueue`、`read_queue`、`ack_queue` 和队列示例已退役，不作为当前 SDK 用法。具体签名和文档处理接口通过 `demiflow forge context --root . --api Dataset.map_fetch` 及相关公开 API 查询。
+
+`Dataset.write_datasink(sink)` 保留为惰性写入声明，通过 `run()` 或其他 Dataset 消费动作执行，沿用目标自身的提交与恢复能力。

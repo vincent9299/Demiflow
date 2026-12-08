@@ -110,14 +110,16 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             if storage is None:
                 return None
             selected_exchanges = exchanges
-            if any(edge.mode == 'finite_sealed' for edge in exchanges):
+            if any(edge.mode != 'memory_incremental' for edge in exchanges):
+                # Incremental parking and finite handoff share the same run
+                # storage as P. Fit both here before accepting these windows.
                 from demiflow.execution.compiler_support.capabilities import (checkpoint_business_minimum,
                                                                               minimum_record_storage)
                 ordinary = (bounds.max_spill_bytes - storage - checkpoint_business_minimum(bounds=bounds)
                     - _kernel_spill_reservation(proposed, residency.simultaneous_groups,
                         source_widths=_source_widths(proposed, sources)))
                 if ordinary <= 0:
-                    raise DataflowError('RESOURCE_INFEASIBLE', 'Finite work cannot retain original checkpoint material')
+                    raise DataflowError('RESOURCE_INFEASIBLE', 'Durable work cannot retain original checkpoint material')
                 selected_exchanges = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
                 minimum = minimum_record_storage(bounds=bounds)
                 if any(edge.mode != 'memory_incremental' and edge.storage_bytes < min(original.storage_bytes, minimum)

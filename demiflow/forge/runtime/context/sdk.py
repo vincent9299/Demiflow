@@ -36,7 +36,8 @@ ESSENTIAL = ('demiflow.data:read_lance', 'demiflow.data:from_items', 'demiflow.d
     DATASET + method for method in (
         'map', 'map_batches', 'filter', 'select_columns', 'join', 'union',
         'map_prompt', 'map_agent',
-        'materialize', 'take', 'take_all', 'iter_rows', 'iter_batches', 'count', 'write', 'run', 'schema',
+        'materialize', 'take', 'take_all', 'iter_rows', 'iter_batches', 'count',
+        'write', 'write_lance', 'run', 'schema',
     )
 ))
 

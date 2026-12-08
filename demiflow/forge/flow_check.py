@@ -1717,7 +1717,19 @@ class FlowChecker:
                     )
                 self.writes.add(uri)
             if kind == 'write':
-                target = values['target']
+                if 'target' not in values and 'uri' in values:
+                    # Lower professional Lance arguments through their existing
+                    # passive owner before applying the same output authority.
+                    try:
+                        ordinary = {key: value for key, value in values.items()
+                            if key not in sem['datasets'] and key not in direct_callables}
+                        lowered = handlers['normalize'](self._json_value(ordinary))
+                        values = {**{key: value for key, value in values.items()
+                            if key in sem['datasets'] or key in direct_callables}, **lowered}
+                        values['target'] = DeclaredValue(lowered['target'], scalar('lance_write_spec'))
+                    except (ValueError, TypeError) as exc:
+                        self.fail('FL-09', str(exc), node, module)
+                target = values.get('target')
                 if not isinstance(target, DeclaredValue) or target.type != scalar('lance_write_spec'):
                     self.fail('FL-09', 'Graph write requires a passive native target', node, module)
                 declaration = target.value['value']

@@ -10,7 +10,7 @@ from demiflow import data
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileInputs
 from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.record_schema import KEY, decode
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.lance.model import LanceWriteSpec
 from demiflow.planning.dataflow_compile import lower_action
@@ -44,7 +44,8 @@ def static_graph(dataset):
 
 
 def forbidden(*args, **kwargs):
-    pytest.fail('passive schema or confirmed recovery attempted new work')
+    # Keep the worker callback independent of pytest's mutable module state.
+    raise AssertionError('passive schema or confirmed recovery attempted new work')
 
 
 def test_write_seals_input_before_reference_projection_without_execution(tmp_path, monkeypatch):
@@ -78,7 +79,7 @@ def test_write_seals_input_before_reference_projection_without_execution(tmp_pat
 @pytest.mark.parametrize('zero', ['source', 'filter', 'selection'])
 def test_public_zero_row_file_write_preserves_projected_input(tmp_path, format, zero):
     target = tmp_path / ('empty.' + format)
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')):
         source = projected(empty=zero == 'source')
         if zero == 'filter':
             source = source.filter(never)
@@ -98,7 +99,7 @@ def test_public_zero_row_file_write_preserves_projected_input(tmp_path, format, 
 @pytest.mark.parametrize('format', ['csv', 'parquet'])
 def test_unknown_empty_write_does_not_invent_a_schema(tmp_path, format):
     target = tmp_path / ('unknown.' + format)
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')):
         written = data.range(0).map(forbidden).write(data.FileWriteTarget(format, str(target)), mode='create')
         assert written.schema() is None
         written.run()
@@ -118,7 +119,7 @@ def test_known_empty_overwrite_checks_and_extends_the_original_structure(tmp_pat
         pq.write_table(pa.Table.from_pylist([{'id': 1, 'old': 'old'}], schema=original), target)
     else:
         target.write_bytes(b'id,old\r\n1,old\r\n')
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')):
         data.from_arrow(incoming.empty_table()).write(
             data.FileWriteTarget(format, str(target)), mode='overwrite').run()
     if format == 'parquet':
@@ -134,7 +135,7 @@ def test_original_source_snapshot_schema_survives_zero_rows_without_passive_io(t
     source, target = tmp_path / 'source.lance', tmp_path / 'snapshot.parquet'
     rows = [] if empty else [{'id': 3, 'text': 'value', 'unused': 9}]
     lance.write_dataset(pa.Table.from_pylist(rows, schema=SCHEMA), str(source))
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')):
         dataset = data.read_lance(str(source), version=1).select_columns(['text', 'id'])
         assert dataset.schema() is None
         dataset.filter(never).write(data.FileWriteTarget('parquet', str(target)), mode='create').run()
@@ -163,7 +164,7 @@ def test_conflicting_sealed_write_input_is_rejected_before_publication(tmp_path,
     monkeypatch.setattr(dataflow_native, 'bind_graph_write_schemas', conflicting)
     target = tmp_path / 'not-published.parquet'
     with pytest.raises(DataflowError, match='Write input schema differs'):
-        with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')):
             projected(empty=True).write(data.FileWriteTarget('parquet', str(target)), mode='create').run()
     assert not target.exists()
 
@@ -180,9 +181,9 @@ def test_empty_selected_target_uses_its_column_projection_not_output_reference(t
         return result
     monkeypatch.setattr(LanceSink, 'prepare', observe)
     target = LanceWriteSpec(str(tmp_path / 'selected.lance'), mode='create',
-                            schema=pa.schema([SCHEMA.field('id')], metadata=PROJECTED.metadata))
-    with RunContext.start(tmp_path / 'run'), local_execution(workers=2, worker_mode='thread', batch_rows=1):
-        result = projected(empty=False).write(target, mode='create', commit_scope=scope,
+                            schema=pa.schema([SCHEMA.field('id')], metadata=PROJECTED.metadata), commit_scope=scope)
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)):
+        result = projected(empty=False).write(target, mode='create',
             when=never, output_ref='published').take_all(max_rows=2, max_bytes=65536)
     assert result == [{'body': 'value', 'id': 3}]
     assert lance.dataset(target.uri).count_rows() == 0
@@ -204,7 +205,7 @@ def test_confirmed_empty_file_resume_keeps_original_seal_and_never_republishes(t
     def execute():
         return projected(empty=True).write(data.FileWriteTarget('parquet', str(target)), mode='create').run()
     with pytest.raises(RuntimeError, match='later interruption'):
-        with RunContext.start(tmp_path / 'run') as run, local_execution(workers=2, worker_mode='thread'):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread')) as run:
             reference = run.ref
             execute()
             original_bytes = target.read_bytes()
@@ -213,7 +214,7 @@ def test_confirmed_empty_file_resume_keeps_original_seal_and_never_republishes(t
     monkeypatch.setattr(FileSink, 'prepare', forbidden)
     monkeypatch.setattr(FileSink, 'commit', forbidden)
     monkeypatch.setattr(plan, 'seal_dataflow', forbidden)
-    with RunContext.resume(reference) as resumed, local_execution(workers=2, worker_mode='thread'):
+    with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread')) as resumed:
         execute()
         assert resumed.journal.execution_commits('action-1') == facts
     assert len(seen) == 2 and seen[0] == seen[1]

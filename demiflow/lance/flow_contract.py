@@ -32,6 +32,20 @@ def declare_write_spec(target):
 def normalize_dataset_write(arguments):
     """Describe a graph write without preparing or authorizing its target."""
     result = dict(arguments)
+    if 'target' not in result:
+        if 'uri' not in result:
+            raise ValueError('Managed graph write requires a declared Lance target')
+        # The professional entry is the same passive target constructor plus
+        # WriteOp options. It does not introduce another action or write policy.
+        declaration = normalize_write_spec({name: result[name] for name in (
+            'uri', 'expected_version', 'storage_options', 'mode', 'schema',
+            'on', 'update_columns', 'when_not_matched', 'commit_scope') if name in result})
+        fields = declaration['value']
+        result = dict(target=declaration, mode=fields['mode'],
+            on=fields['on'] if fields['mode'] == 'merge' else [],
+            when_not_matched=fields['when_not_matched'] or 'error',
+            request_policy=None, **{name: result[name] for name in (
+                'backend_options', 'when', 'output_ref') if name in result})
     target = result['target']
     if (type(target) is not dict or set(target) != {'native_declaration', 'value'}
             or target['native_declaration'] != 'lance_write_spec'):

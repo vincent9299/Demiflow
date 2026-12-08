@@ -48,4 +48,4 @@ An original `RunRef` or incomplete `RunResult` also selects the run. Completed r
 
 Concurrency and queues bound row counts, not object bytes. Download completion does not establish business acceptance. Material references remain subject to the original run's retention dependencies; they are not independently retained external files of unlimited lifetime.
 
-The former queue module, `enqueue`, `read_queue`, `ack_queue`, `write_datasink` and queue examples are retired. Query current signatures and related document APIs with `demiflow forge context --root . --api Dataset.map_fetch` and the corresponding public API selectors.
+The former queue module, `enqueue`, `read_queue`, `ack_queue` and queue examples are retired. `Dataset.write_datasink(sink)` remains a lazy write declaration; consume it with `run()` or another Dataset action. Query current signatures and related document APIs with `demiflow forge context --root . --api Dataset.map_fetch` and the corresponding public API selectors.

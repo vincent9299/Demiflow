@@ -1,6 +1,6 @@
 # Writing Lance tables
 
-`Dataset.write_lance` commits a Dataset as a new version of a Lance table. The whole Dataset is committed once: either all of it takes effect or the table stays at its previous version.
+`Dataset.write_lance` declares a lazy write and returns a Dataset of the original rows. Call `run()` or another consumption action to execute it. The default `commit_scope="whole"` publishes the whole selected input once; `commit_scope="batch"` publishes confirmed batches independently. Merge uses whole scope only. All forms share the existing `write(target, ...)` commit and recovery protocol.
 
 ## Four write modes
 
@@ -9,9 +9,9 @@ from demiflow import data
 
 rows = data.from_items([{"id": 1, "title": "a"}, {"id": 2, "title": "b"}])
 
-rows.write_lance("/data/items.lance", mode="create")      # create only if the table does not exist
-rows.write_lance("/data/items.lance")                     # default append: create if missing, else append
-rows.write_lance("/data/items.lance", mode="overwrite")   # replace the current content with this data
+rows.write_lance("/data/items.lance", mode="create").run()      # create only if the table does not exist
+rows.write_lance("/data/items.lance").run()                     # default append: create if missing, else append
+rows.write_lance("/data/items.lance", mode="overwrite").run()   # replace the current content with this data
 ```
 
 | `mode` | Behaviour | Notes |
@@ -25,14 +25,15 @@ Other parameters:
 
 - `schema`: explicit Arrow types. With a schema, empty input can still create a table or overwrite it as empty; empty input without a schema is an error.
 - `expected_version`: the commit checks that the table is still at this version and reports a concurrency conflict otherwise.
-- `return_receipt=True`: returns the write receipt, which contains the version actually committed; the default return value is `None`.
+- The declaration returns a Dataset. Use `result = rows.write_lance(...).run()` and `result.write_receipts` for confirmed publication receipts. The former immediate `return_receipt` option is not supported.
+- `when`: selects rows to publish while every input row continues downstream. `output_ref` adds the confirmed table reference to selected rows only.
 - `storage_options`: access parameters for object storage.
 
 ## Updating some columns: `mode='merge'`
 
 ```python
 patch = data.from_items([{"id": 1, "score": 0.9}, {"id": 2, "score": 0.4}])
-patch.write_lance("/data/items.lance", mode="merge", on="id")
+patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 ```
 
 - `on` is the key column (several columns are allowed). Keys must be unique and non-null.
@@ -46,12 +47,12 @@ patch.write_lance("/data/items.lance", mode="merge", on="id")
 | `ignore` | Skips those rows |
 | `insert` | Inserts them as new rows; columns missing from the input are null |
 
-- A merge cannot add fields. To add a column, use `data.add_lance_columns` first.
+- A merge cannot add fields; the target schema must already contain the columns being updated.
 
 ## What happens on failure
 
 - Duplicate keys, null keys, mismatched columns, wrong types and missing keys (under the default policy) are reported before the commit, and the table stays at its previous version.
-- When the outcome of a commit is uncertain (for example the connection drops during the commit), `LanceWriteError` is raised and carries the receipt. The platform neither retries nor deduplicates automatically; check the actual version of the table against the receipt before deciding to write again.
+- After interruption, use `Dataset.run(resume=original_result_or_reference_or_directory)`. Recovery checks the original prepared data, target version and receipt; it does not repeat a confirmed publication. An outcome that cannot be verified remains `UNKNOWN_EFFECT`; a connection failure is not proof that nothing was written.
 - Old versions are always kept and can be read back by version number.
 
 ## Merging into large tables

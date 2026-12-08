@@ -43,7 +43,7 @@ Every step is declared with the same Dataset API: joins, model calls, multi-turn
 ```python
 labeled = (
     questions
-    .map_prompt_async(
+    .map_prompt(
         "classify", config="prompts.yaml",          # versioned prompt and reply format
         inputs={"text": "question"}, output="label",
         error_output="label_error",                 # failed rows stay, with their reason
@@ -51,7 +51,7 @@ labeled = (
     )
     .join(reviews, on="case_id", how="left")
 )
-labeled.write_lance(out_uri, mode="create")         # nothing runs before this; the result is a versioned table
+result = labeled.write_lance(out_uri, mode="create").run()  # run starts consumption and publication
 ```
 
 The design makes it **hard for an assistant to get wrong** and **easy for a person to review**:

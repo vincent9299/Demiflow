@@ -10,7 +10,8 @@ admission contract, so a wiring regression fails the test rather than silently
 falling back to an old executor path.
 """
 from __future__ import annotations
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.collect.documents import DecodeDocument
 from demiflow.collect.image_resize import EncodeImage
 from demiflow.collect.wiki_syntax import ParseWikitext
@@ -185,7 +186,7 @@ def test_u001():
 # ---------------------------------------------------------------------------
 def test_u002(monkeypatch, tmp_path):
     _bind()
-    with _local_execution(worker_mode="thread"):
+    with RunContext.start(tmp_path / "scope", execution=ExecutionConfig(worker_mode="thread")):
         a = data.from_items([{"x": 1}])
         b = data.from_items([{"x": 2}])
         result = a.union(b)
@@ -906,7 +907,7 @@ def test_u050(tmp_path, monkeypatch):
     assert len(calls) == 1 and not Path(tmp_path / 'unknown.lance').exists()
     # Other earlier source/cut ACKs are legal; only this write scope is unknown.
     assert unresolved.journal.execution_commit(calls[0])['status'] != 'acked'
-    assert not hasattr(Dataset, 'write_lance')
+    assert Dataset.write_lance.__demiflow_flow__['execution'] == 'lazy'
 
 
 
@@ -969,4 +970,6 @@ def _assert_file_write_declaration(tmp_path, kind):
     assert _op_names(declared)[-1] == 'WriteOp'
     assert declared._plan.operations[-1].target is target
     assert RECORD.request_kinds() == [] and not Path(target.path).exists()
-    assert not hasattr(Dataset, 'write_' + kind)
+    professional = getattr(_ds(), 'write_' + kind)(target.path, mode='create')
+    assert professional._plan.operations[-1].target == target
+    assert RECORD.request_kinds() == []
