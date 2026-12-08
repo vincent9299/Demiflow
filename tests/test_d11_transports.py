@@ -60,6 +60,35 @@ def test_local_view_blocks_release_and_retirement_until_last_child_dies(bounds):
     a.close(); b.close()
 
 
+def test_local_native_record_batch_does_not_repeat_shared_layout_per_row(bounds):
+    a, b = pair(bounds, shared=True)
+    source = tuple(replace(record({'array': np.arange(8) + index}), sequence=index)
+                   for index in range(32))
+    block = describe_buffer_block(source, bounds=bounds)
+    native = restore_buffer_block(block.layout, block.buffers, owner=block.owner, bounds=bounds)
+    locator = borrowed = None
+    try:
+        locator = a.put(native, format='records', row_count=len(native),
+            encoded_bytes=sum(row.encoded_bytes for row in native),
+            carriers=('local_channel',), deadline_ms=500)
+        # Reading also needs its original independent query workspace. The
+        # retained body itself fits 256 KiB without repeating the 32-row layout.
+        assert a.retained_bytes <= 256 << 10
+        borrowed = read_peer(locator, bounds=bounds, receiver=b.endpoint, transport=b,
+            deadline_ms=500, on_released=lambda: None)
+        assert borrowed.held_bytes <= 256 << 10
+        assert b.retained_bytes <= bounds.max_resident_bytes
+        np.testing.assert_array_equal(borrowed.body[-1].inline['array'], np.arange(8) + 31)
+    finally:
+        if borrowed is not None:
+            borrowed.close()
+        gc.collect()
+        b.drain_releases()
+        if locator is not None:
+            a.release(locator['key'])
+        b.close(); a.close()
+
+
 @pytest.mark.parametrize('projected', [False, True])
 def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borrow(bounds, projected):
     a, b = pair(bounds, shared=True)

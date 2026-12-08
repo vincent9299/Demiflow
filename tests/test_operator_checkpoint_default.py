@@ -40,6 +40,30 @@ def test_default_owner_refusal_cannot_fall_back_to_a_global_cut(tmp_path, monkey
     assert failed.value.code == 'UNSUPPORTED_CAPABILITY'
 
 
+def test_default_source_window_collects_native_batches_within_original_budget(tmp_path):
+    import lance
+    import pyarrow as pa
+    from demiflow.execution.hosts.capacity import local_capacity_domain
+    from test_host_domain_proofs import declaration
+
+    expected = [dict(id=index, value=index * 2) for index in range(512)]
+    uri = str(tmp_path / 'source.lance')
+    lance.write_dataset(pa.Table.from_pylist(expected), uri)
+    limits = dict(memory_bytes=1536 << 20, max_scratch_bytes=512 << 20,
+        max_state_bytes=1 << 20, max_control_bytes=16 << 20,
+        max_row_bytes=4096, max_batch_bytes=8192, timeout_s=90)
+    with local_capacity_domain(str(tmp_path / 'capacity'), store_capabilities=declaration(tmp_path)):
+        with RunContext.start(tmp_path / 'run', limits=limits,
+                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+            rows = data.read_lance(uri, version=1, batch_size=256).select_columns(
+                ['id', 'value']).take_all(max_rows=512, max_bytes=1 << 20)
+            assert rows == expected
+            physical = load_execution_plan(run.directory, 'action-1')['physical']
+            assert physical.operator_checkpoint is not None
+            assert run.limits['checkpoint_unconfirmed_rows'] == 4096
+    assert run._lease is None
+
+
 @pytest.mark.parametrize('count, downstream', [(3, False), (65, False), (65, True)])
 def test_final_live_callback_publishes_original_result_without_recreating_callback(tmp_path, monkeypatch, count, downstream):
     from demiflow.execution.action_driver import dataflow, operator_execution

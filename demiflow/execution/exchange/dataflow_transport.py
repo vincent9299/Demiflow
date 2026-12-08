@@ -32,7 +32,7 @@ from ..contracts.dataflow import BufferBlock, Record, TransportEndpoint, thaw_js
 from ..contracts.buffer_layout import (borrow_records, layout_bytes, retained_buffer_bytes,
     validate_buffer_layout, buffer_transport_residency, _shared_backing_owner)
 from ..contracts.transport import endpoint_document, endpoint_from_document, validate_peer_locator, validate_probe_descriptor
-from ..contracts.record_codec import _typed_shape, record_material_resident_bytes
+from ..contracts.record_codec import record_body_facts, retained_records_bytes
 from ..contracts.dataflow_errors import DataflowError
 
 MAX_PEER_BATCH = 32
@@ -812,8 +812,12 @@ class PeerBuffers:
                 _fail('INVALID_CONTRACT', 'local block must contain original records')
             if not set(offers) <= {'local_ref', 'local_channel'}:
                 _fail('INVALID_CONTRACT', 'record references cannot cross process')
-            views, charge = (), sum(_typed_shape(r.inline, self._bounds.max_row_bytes)[1]
-                + record_material_resident_bytes(r) + 256 for r in data)
+            for record in data:
+                record_body_facts(record, self._bounds, need='encoded')
+            # Original rows may share a native parent and its frozen layout.
+            # Keep each Record's metadata, but count those actual holds once,
+            # as the pending handoff already does. No reader pin is released.
+            views, charge = (), retained_records_bytes(data, self._bounds)
         elif format == 'buffer_views':
             if type(data) is not BufferBlock:
                 _fail('INVALID_CONTRACT', 'native publication requires validated BufferBlock')
