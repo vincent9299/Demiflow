@@ -1083,6 +1083,10 @@ def metadata_bytes(value):
     from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock
     from types import MappingProxyType
     seen = set()
+    # These closed groups belong to one measurement, not every visited node.
+    scalar_types = (str, bytes, int, float, bool, type(None))
+    dto_types = (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock)
+    sequence_types = (tuple, list, frozenset)
     def visit(item):
         key = id(item)
         if key in seen:
@@ -1090,7 +1094,10 @@ def metadata_bytes(value):
         seen.add(key)
         if len(seen) > 262144:
             _frame_budget_error('finite metadata exceeds its bounded node count')
-        if type(item) in (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock):
+        kind = type(item)
+        if kind in scalar_types:
+            return sys.getsizeof(item)
+        if kind in dto_types:
             return sys.getsizeof(item) + visit(vars(item))
         if isinstance(item, dict):
             size = dict.__sizeof__(item) + 64
@@ -1101,14 +1108,12 @@ def metadata_bytes(value):
             if proof is not None:
                 size += tuple.__sizeof__(proof) + tuple.__sizeof__(proof[-1]) + 64
             return size
-        if type(item) is MappingProxyType:
+        if kind is MappingProxyType:
             # A frozen platform mapping hides its backing dictionary. Bound
             # its table without copying it merely to measure that table.
             return 256 + 64 * len(item) + sum(visit(k) + visit(v) for k, v in item.items())
-        if type(item) in (tuple, list, frozenset):
+        if kind in sequence_types:
             return sys.getsizeof(item) + sum(visit(child) for child in item)
-        if type(item) in (str, bytes, int, float, bool, type(None)):
-            return sys.getsizeof(item)
         raise DataflowError('INVALID_CONTRACT', 'finite metadata must contain only closed platform data')
     try:
         return visit(value)
