@@ -39,6 +39,46 @@ class Owner:
         self.values = values
 
 
+def test_borrow_preserves_frozen_layout_but_recomputes_actual_owner_charge(bounds):
+    from demiflow.execution.contracts.buffer_layout import (
+        borrow_record, buffer_block_holding_facts, _shared_backing_owner)
+    from demiflow.execution.contracts.record_codec import encode_frame, _typed_shape
+
+    source = record({'array': np.arange(8), 'original': 'unchanged'})
+    source = replace(source, encoded_bytes=_typed_shape(source.inline, bounds.max_row_bytes, need='encoded')[0])
+    block = describe_buffer_block((source,), bounds=bounds)
+    shared = BufferBlock(block.layout, block.buffers,
+        _shared_backing_owner(block.owner, backing_bytes=block.resident_bytes, buffers=block.buffers),
+        block.resident_bytes)
+    original = clone_record(source, inline=BufferRowRef(shared, 0))
+    assert buffer_block_holding_facts(shared).body_charge == 0
+    first, second = Owner(shared), Owner(shared)
+    copies = [borrow_record(original, owner=owner) for owner in (first, second)]
+    for row, owner in zip(copies, (first, second)):
+        rebound = row.inline.block
+        assert rebound.layout is shared.layout and rebound.buffers is shared.buffers
+        assert rebound.owner is owner and rebound is not shared
+        facts = buffer_block_holding_facts(rebound)
+        assert facts.body_charge == facts.backing_bytes == shared.resident_bytes
+        assert facts.parent_spans == shared._retained_spans and facts.layout_bytes == shared._layout_resident_bytes
+        assert encode_frame(row, bounds) == encode_frame(original, bounds)
+        with pytest.raises(TypeError):
+            rebound.layout['values'][0]['kind'] = 'changed'
+    assert len({row.inline.block._holding_identity for row in (*copies, original)}) == 3
+    with pytest.raises(DataflowError, match='backing owner'):
+        borrow_record(original, owner=None)
+
+
+def test_borrow_refuses_an_original_view_released_after_construction(bounds):
+    from demiflow.execution.contracts.buffer_layout import borrow_record
+    source = record({'array': np.arange(8)})
+    block = describe_buffer_block((source,), bounds=bounds)
+    original = clone_record(source, inline=BufferRowRef(block, 0))
+    block.buffers[0].release()
+    with pytest.raises(ValueError, match='released memoryview'):
+        borrow_record(original, owner=Owner(block))
+
+
 def peer(block, *, format='buffer_views'):
     layout = thaw_json(block.layout) if block is not None else None
     body = sum(view.nbytes for view in block.buffers) if block is not None else 64

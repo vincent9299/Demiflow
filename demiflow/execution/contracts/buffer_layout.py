@@ -717,6 +717,26 @@ def borrow_record(record, *, owner):
     return borrow_records((record,), owner=owner)[0]
 
 
+def _borrow_buffer_block(original, owner):
+    """Share only this exact block's immutable proof with a new reader pin."""
+    if type(original) is not BufferBlock or owner is None:
+        _fail('native borrow requires an original block and its backing owner')
+    # Layout, parent spans and byte bounds were frozen at construction. Only
+    # the owner changes; re-walking/copying the whole tree proves nothing new.
+    # A released memoryview is not a live original backing, even though its
+    # descriptor was valid when constructed.
+    for view in original.buffers:
+        view.nbytes
+    result = object.__new__(BufferBlock)
+    for name in ('layout', 'buffers', 'resident_bytes', '_retained_spans', '_layout_resident_bytes'):
+        object.__setattr__(result, name, getattr(original, name))
+    object.__setattr__(result, 'owner', owner)
+    object.__setattr__(result, '_holding_identity', _next_holding_identity())
+    # A new owner does not inherit the old owner's shared-body discount.
+    object.__setattr__(result, '_transport_resident_charge', _buffer_block_resident_charge(result))
+    return result
+
+
 def borrow_records(records, *, owner):
     """Rebind each original native block once within this bounded borrow.
 
@@ -734,7 +754,7 @@ def borrow_records(records, *, owner):
         if type(value) is BufferRowRef:
             block = blocks.get(id(value.block))
             if block is None:
-                block = BufferBlock(value.block.layout, value.block.buffers, owner, value.block.resident_bytes)
+                block = _borrow_buffer_block(value.block, owner)
                 blocks[id(value.block)] = block
             return BufferRowRef(block, value.row_index, value.field_map)
         if isinstance(value, Mapping):

@@ -79,6 +79,11 @@ def test_local_record_batch_reuses_native_descriptor_only_within_its_actual_borr
         second_shared = all(row.inline.block is second.body[0].inline.block for row in second.body)
         assert first_shared and second_shared
         assert first.body[0].inline.block is not second.body[0].inline.block
+        same_layout = (first.body[0].inline.block.layout is native[0].inline.block.layout
+                       and second.body[0].inline.block.layout is native[0].inline.block.layout)
+        assert same_layout
+        identities = {row.inline.block._holding_identity for row in (first.body[0], second.body[0], native[0])}
+        assert len(identities) == 3
         assert [row.sequence for row in first.body] == list(range(8))
         child = first.body[-1].inline['array'][2:]
         assert np.shares_memory(child, source[-1].inline['array']) and not child.flags.writeable
