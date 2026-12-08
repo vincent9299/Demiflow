@@ -285,3 +285,41 @@ def test_prepared_validation_keeps_full_pending_set_beyond_final_evidence(tmp_pa
                         _associated(db, 'action', 'commit', image, (final,))
                 else:
                     _associated(db, 'action', 'commit', image, (final,))
+
+
+@pytest.mark.parametrize('fault', ['none', 'interrupted', 'replaced'])
+def test_physical_version_page_holds_every_object_and_releases_on_partial_failure(tmp_path, fault):
+    from demiflow.execution.contracts.errors import UnprovenGC
+    from demiflow.execution.storage.gc import artifact_object_version, hold_artifact_versions
+    from demiflow.execution.storage.lease import ObjectFileLease
+    with stored(tmp_path) as (journal, store, bounds):
+        refs = tuple(put(store, ('original-%d' % i).encode()) for i in range(3))
+        versions = tuple((ref, artifact_object_version(journal, bounds, ref)) for ref in refs)
+        baseline = store._file_state.used
+        def expected():
+            yield versions[0]
+            if fault == 'interrupted':
+                raise RuntimeError('interrupted physical guard page')
+            if fault == 'replaced':
+                replacement = store._objects / 'replacement'
+                replacement.write_bytes(b'original-1')
+                replacement.replace(store._objects / refs[1].key)
+            yield from versions[1:]
+        @contextmanager
+        def outcome():
+            if fault == 'none':
+                yield
+            else:
+                error = RuntimeError if fault == 'interrupted' else UnprovenGC
+                with pytest.raises(error):
+                    yield
+        with outcome():
+            with hold_artifact_versions(journal, bounds, expected(), deadline=time.monotonic() + 10):
+                assert store._file_state.used == baseline + len(refs) * store.READ_FILES
+                for ref in refs:
+                    with pytest.raises(DataflowError, match='live physical lease'):
+                        ObjectFileLease(path=store._objects / ref.key, expected_size=ref.size_bytes, exclusive=True)
+        assert store._file_state.used == baseline
+        for ref in refs:
+            lease = ObjectFileLease(path=store._objects / ref.key, expected_size=ref.size_bytes, exclusive=True)
+            lease.close()

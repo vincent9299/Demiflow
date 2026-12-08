@@ -403,6 +403,7 @@ def hold_artifact_versions(journal, bounds, expected, *, deadline):
     from .lease import shared_access
     seen = {}
     with ExitStack() as held:
+        store = None
         for ref, version in expected:
             if time.monotonic() >= deadline:
                 raise _TraceBudget('Closure version recheck exceeded its original deadline', code='DEADLINE_EXCEEDED')
@@ -413,8 +414,12 @@ def hold_artifact_versions(journal, bounds, expected, *, deadline):
                 continue
             if len(seen) >= journal.recovery_identity()['limits']['max_artifacts']:
                 raise _TraceBudget('Closure version proofs exceed original artifact bound')
-            store = held.enter_context(closing(readonly_run_store(
-                journal.directory, store_id=ref.store_id, bounds=bounds, journal=journal)))
+            # This operation already owns the same bounded read view. Each
+            # object still acquires its actual root/object locks and FD slots;
+            # reusing the view does not reuse a physical version observation.
+            if store is None or store.store_id != ref.store_id:
+                store = held.enter_context(closing(readonly_run_store(
+                    journal.directory, store_id=ref.store_id, bounds=bounds, journal=journal)))
             held.enter_context(store.file_slots(store.READ_FILES))
             root = held.enter_context(shared_access(store.root, store._lease_identity,
                                                     require_protocol=store._protocol_required))
