@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import base64
 import json
 import math
 import struct
@@ -616,6 +617,19 @@ def _foreign(view, owner):
     return pa.foreign_buffer(raw.address, raw.size, base=owner)
 
 
+def _value_arrow_type(node):
+    """Decode a type from the original block's admitted, frozen descriptor.
+
+    BufferBlock construction already checked this exact schema, including its
+    structure and canonical encoded size. Reconstructing a value need not
+    serialize that same schema again. Wire admission still uses _arrow_type;
+    the resulting array's physical buffers are still fully validated below.
+    """
+    import pyarrow as pa
+    return pa.ipc.read_schema(pa.BufferReader(
+        base64.b64decode(node['type_schema'], validate=True))).field(0).type
+
+
 def _value(block, index):
     node = block.layout['values'][index]
     kind = node['kind']
@@ -638,7 +652,7 @@ def _value(block, index):
             offset=node['offset'], strides=tuple(node['strides']))
     if kind == 'arrow_array':
         import pyarrow as pa
-        result = pa.Array.from_buffers(_arrow_type(node, None), node['length'],
+        result = pa.Array.from_buffers(_value_arrow_type(node), node['length'],
             [None if at is None else _foreign(block.buffers[at], block.owner) for at in node['buffer_indices']],
             null_count=node['null_count'], offset=node['offset'],
             children=[_value(block, child) for child in node['children']])

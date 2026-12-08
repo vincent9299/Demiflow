@@ -485,6 +485,31 @@ def test_arrow_native_views_preserve_offsets_nulls_and_owner(bounds):
     assert alive() is None
 
 
+@pytest.mark.parametrize('damage', ['encoding', 'field', 'type'])
+def test_native_arrow_type_keeps_its_frozen_admission(bounds, damage):
+    from demiflow.execution.contracts.record_schema import encode
+    from demiflow.execution.contracts.buffer_layout import BufferBlock, BufferRowRef
+    array = pa.array([1, 2, 3], type=pa.int64())
+    body = memoryview(array.buffers()[1]).toreadonly()
+    layout = dict(schema='demiflow.buffer_layout.v1', records=[{'value_index': 2}], values=[
+        dict(kind='arrow_array', type_schema=encode(pa.schema([('value', pa.int64())]), bounds=bounds),
+             length=3, offset=0, null_count=0, buffer_indices=[None, 0], children=[]),
+        dict(kind='arrow_element', array_index=0, row_index=1),
+        dict(kind='mapping', fields=[['number', 1]])],
+        buffers=[dict(length=body.nbytes, alignment=1)])
+    owner = Owner(array)
+    block = BufferBlock(layout, (body,), owner, body.nbytes)
+    invalid = ('not a schema' if damage == 'encoding' else
+               encode(pa.schema([('other', pa.int64())] if damage == 'field' else
+                                [('value', pa.dictionary(pa.int8(), pa.string()))]), bounds=bounds))
+    layout['values'][0]['type_schema'] = invalid
+    # Caller changes cannot reinterpret an already admitted native value.
+    assert BufferRowRef(block, 0)['number'] == 2
+    # A new owner must still perform the complete original type admission.
+    with pytest.raises(DataflowError):
+        BufferBlock(layout, (body,), owner, body.nbytes)
+
+
 def test_record_frame_stream_uses_original_codec_and_preserves_materials(bounds):
     from demiflow.execution.contracts.record_codec import encode_frame, iter_record_frames, _typed_shape
     material = ArtifactRef('a' * 64, 3, 'store', 'a' * 64, 'application/octet-stream')
