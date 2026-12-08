@@ -172,6 +172,7 @@ def test_quiet_source_hint_never_bypasses_original_credit_or_stop():
         _current_work_endpoints=lambda: {allocation: endpoint},
         _completed_allocations=lambda workers: set(), _has_source_work=lambda endpoint: True,
         _source_done=set(), _idle={allocation}, _operator_parks={allocation: 'original-quiet-receipt'},
+        _operator_finishing={allocation: 1},
         _publication_future=None, _resume_endpoint=lambda endpoint, **kwargs: sent.append(kwargs))
     original = source_credits(driver, endpoint, source_count=2, resend=True)
     assert len(original['units']) == 2
@@ -194,6 +195,7 @@ def test_quiet_source_hint_never_bypasses_original_credit_or_stop():
     resume_quiet_source(driver, endpoint, payload={'source_can_advance': True}, work=work)
     assert len(sent) == 1 and len(sent[0]['source_credit']['units']) == 1
     assert allocation not in driver._idle and allocation not in driver._operator_parks
+    assert allocation not in driver._operator_finishing
     assert authority.source_window_state(grants[0][0])['grant'].grant_id == '2'
     assert authority.source_window_state(grants[1][0])['grant'] is None
     assert authority._source_works[grants[1][0]].grants[1].usage == (1, 10)

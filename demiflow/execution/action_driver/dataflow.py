@@ -4424,7 +4424,8 @@ class DataflowExecution:
     def _resume_workers(self, *, publishing=False):
         if self._stopping or self._cancelled or self._publication_stopping:
             return
-        if not publishing and not self._ensure_checkpoint_capacity():
+        independent = self._physical.operator_checkpoint is not None
+        if not independent and not publishing and not self._ensure_checkpoint_capacity():
             self._resume_after_storage = True
             return
         workers = self._resume_ready_endpoints()
@@ -4433,9 +4434,26 @@ class DataflowExecution:
                    and key not in finished and key not in self._source_done}
         self._clear_checkpoint_wait()
         self._idle = finished
+        capacity_ready = not independent or publishing
         for key, endpoint in workers.items():
             if key not in finished:
                 credit = self._source_window_credit(endpoint, source_count=len(sources)) if key in sources else None
+                if independent and key in sources and not credit['units']:
+                    work = self._current_work(endpoint)
+                    stage = next(stage for stage in self._physical.stages if stage.stage_id == work.stage_id)
+                    if all(occ in self._graph.sources for occ in stage.occurrences):
+                        # A pure source cannot progress without its original
+                        # grant. Empty resumes invalidate quiet observations
+                        # and manufacture another idle/revalidation cycle.
+                        # Keep the quiet owner; normal credit retry or phase
+                        # selection still observes the next actual grant.
+                        self._idle.add(key)
+                        continue
+                if not capacity_ready:
+                    if not self._ensure_checkpoint_capacity():
+                        self._resume_after_storage = True
+                        return
+                    capacity_ready = True
                 self._resume_endpoint(endpoint, publishing=publishing, source_credit=credit)
         self._advance_parked_inputs()
 

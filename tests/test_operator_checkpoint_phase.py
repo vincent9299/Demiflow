@@ -8,6 +8,45 @@ from test_operator_checkpoint_execution import operator_store_capability
 from test_operator_checkpoint_remote import independent_unfused
 
 
+def test_source_wait_keeps_quiet_owner_without_empty_resume_or_plan_recheck(
+        tmp_path, monkeypatch, operator_store_capability):
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.contracts.execution_shares import ShareWait
+    from demiflow.execution.scheduler.execution_shares import ExecutionShareState
+    from test_operator_checkpoint_file_sources import limits
+    from test_operator_checkpoint_finite_reader import force_original_finite_edges
+    force_original_finite_edges(monkeypatch)
+    lease = ExecutionShareState.lease_source_window
+    capacity = dataflow.DataflowExecution._ensure_checkpoint_capacity
+    resume = dataflow.DataflowExecution._resume_endpoint
+    waits, empty, checked = [], [], []
+    def blocked(owner, binding, *, operation_id, desired_rows, desired_bytes):
+        if operation_id > 1 and len(waits) < 8:
+            waits.append(operation_id)
+            return ShareWait('capacity')
+        return lease(owner, binding, operation_id=operation_id,
+            desired_rows=desired_rows, desired_bytes=desired_bytes)
+    def ensure(owner):
+        if 0 < len(waits) < 8:
+            checked.append(True)
+        return capacity(owner)
+    def send(owner, endpoint, **kwargs):
+        credit = kwargs['source_credit']
+        if credit is not None and not credit['units']:
+            empty.append(endpoint.worker_identity)
+        return resume(owner, endpoint, **kwargs)
+    monkeypatch.setattr(ExecutionShareState, 'lease_source_window', blocked)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_ensure_checkpoint_capacity', ensure)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_resume_endpoint', send)
+    declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
+                'max_control_bytes': 32 << 20}
+    with RunContext.start(tmp_path / 'run', limits=declared,
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+        assert data.range(7).select_columns(['id']).take_all(max_rows=10, max_bytes=1048576) == [
+            {'id': index} for index in range(7)]
+    assert len(waits) == 8 and not empty and not checked
+
+
 def test_completed_phase_waits_for_its_original_delayed_work_release(
         tmp_path, monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow, operator_residency
@@ -237,7 +276,7 @@ def test_phase_cold_recovery_keeps_confirmed_original_paid_results(
         with owner._action.context.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
-        paid_head = next((head for head in heads if 'kernel' in head['state_refs']
+        paid_head = next((head for head in heads if ('kernel' in head or 'kernel' in head['state_refs'])
             and any(item['completed'] for item in head['inputs'])), None)
         if paid_head is not None and paid_head['completion'] is None:
             selected.append(paid_head)
