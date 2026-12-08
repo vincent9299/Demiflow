@@ -141,7 +141,11 @@ def measured_operator_image(spec):
     from .operator import _pure_image_spec, pure_fixed_batch_image
     from ..operator_bindings.checkpoint import pending_image_capability
     from ..outputs.write_batches import write_batch_checkpoint_capability
-    if measured_operator_state(spec) or streaming_group_state(spec):
+    if measured_operator_state(spec) or streaming_group_state(spec) or finite_spool_state(spec):
+        # Finite folds own keyed business state only inside their active
+        # finish iterator. Its readiness gate excludes that entire interval;
+        # legal images contain the original finite input spool, not a live
+        # reducer accumulator or an assumed repeatable callback.
         return True
     facts = spec.configuration.get('execution_contract', {})
     return (spec.state == 'none' and facts.get('state_ownership') in ('none', None)

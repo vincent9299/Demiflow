@@ -29,6 +29,7 @@ DIRECT_SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v2'
 SEGMENT_MEDIA_TYPES = (SEGMENT_MEDIA, DIRECT_SEGMENT_MEDIA)
 INLINE_SEGMENT_SCHEMA = 'demiflow.operator_output_segment.v3'
 INLINE_DESCRIPTOR_SCHEMA = 'demiflow.operator_output_descriptor.v2'
+INDEXED_DESCRIPTOR_SCHEMA = 'demiflow.operator_output_descriptor.v3'
 
 
 def _record_media():
@@ -257,7 +258,8 @@ def _input(value, budget, unit):
 
 def _segment(value, budget):
     dense = ('route_start',) if 'route_start' in value else ()
-    inline = ('schema', 'position_range') if 'schema' in value else ()
+    indexed = value.get('schema') == INDEXED_DESCRIPTOR_SCHEMA
+    inline = ('schema', 'index') if indexed else ('schema', 'position_range') if 'schema' in value else ()
     _fields(value, ('segment_id', 'coverage', 'selection', 'material', *dense, *inline))
     _digest(value['segment_id'])
     coverage = _ranges(value['coverage'], budget)
@@ -271,6 +273,15 @@ def _segment(value, budget):
         if coverage != [[start, start + count]] or start + count >= 2**63:
             _fail('dense route must retain its exact consecutive selected rows')
     value['material'] = _ref(value['material'])
+    if indexed:
+        from .operator_replay_index import replay_branch
+        _fields(value['index'], ('start', 'end', 'count', 'height'))
+        branch = replay_branch(dict(reference=value['material'], **value['index']), bounds=budget.bounds)
+        if (not dense or coverage != [[branch['start'], branch['end']]]
+                or selection != [[0, branch['end'] - branch['start']]]
+                or value['segment_id'] != value['material']['digest']):
+            _fail('indexed output lost its exact original range or material identity', 'FENCED')
+        return value
     if inline:
         if value['schema'] != INLINE_DESCRIPTOR_SCHEMA or not dense:
             _fail('unsupported inline output descriptor', 'INCOMPATIBLE_HISTORY')
@@ -280,6 +291,13 @@ def _segment(value, budget):
     if value['material']['media_type'] not in (_record_media() if inline else SEGMENT_MEDIA_TYPES):
         _fail('output requires an original typed segment')
     return value
+
+
+def operator_output_index(descriptor):
+    """Return the root summary of an already decoded paged output, if any."""
+    if descriptor.get('schema') == INDEXED_DESCRIPTOR_SCHEMA:
+        return dict(reference=dict(descriptor['material']), **descriptor['index'])
+    return None
 
 
 def decode_operator_inputs(value, *, unit, bounds):
@@ -326,10 +344,10 @@ def dense_operator_output_bound(*, streams, segments, ranges, copies=6):
     Each stream has five scalar route fields, a cumulative prefix and a
     segment array. 8192 resident bytes cover its keys, proxies and containers;
     4096 encoded bytes cover its bounded ASCII identities and one int63 pair.
-    A segment adds at most eight fields and the five-field ArtifactRef:
+    A segment adds at most nine fields and the five-field ArtifactRef:
     16384 resident / 8192 encoded bytes include a 1024-character store key
     (including six-byte JSON escapes), fixed media/schema, position range,
-    route start, table/proxy shells and traversal scratch. Its coverage and
+    route start, four scalar index summaries, table/proxy shells and traversal scratch. Its coverage and
     selection arrays each have at most ``ranges`` pairs over the whole set.
     3072 resident / 128 encoded bytes cover both copies of each int63 pair.
 

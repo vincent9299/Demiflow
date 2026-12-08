@@ -217,38 +217,58 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                 if operator_ranges_contain(retired.get(operator_stream_id(output['stream']), ()),
                                            descriptor['coverage'], bounds=bounds):
                     continue
-            from ..contracts.operator_checkpoint import inline_operator_segment, operator_segment_positions
-            segment = inline_operator_segment(descriptor, output['stream'], bounds=bounds)
-            if segment is None:
-                reference = ArtifactRef(**descriptor['material'])
-                segment = _read_value(reference, store=store, bounds=bounds,
-                    decoder=validate_operator_segment_selection, descriptor=descriptor, workspace=workspace)
-                if operator_segment_media(segment) != reference.media_type:
-                    raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment type differs from its original format')
-            positions = operator_segment_positions(segment)
-            if unit_spec is not None and len(positions) > unit_spec['limits']['output_rows']:
-                raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its sealed original row window')
-            if (segment['producer_unit_id'] != output['stream']['producer_unit_id']
-                    or segment['output_port'] != output['stream']['output_port']):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
-            from demiflow.execution.storage.operator_records import inspect_operator_records
-            record_call = None if workspace is None else workspace.frame_call
-            capacity = None if unit_spec is None else unit_spec['limits'].get('format_capacity_bytes')
-            if capacity is not None:
-                def record_call(function, *args, retained=0, **kwargs):
-                    # Inspection uses the exact same pre-allocation admission
-                    # as a materializing cold reader. Prove each original row
-                    # can replay in its sealed serial codec window before
-                    # confirming it, while keeping the existing outer O hold.
-                    if workspace is not None:
-                        workspace.admit(0)
-                    return function(*args, resident_bytes=capacity, retained=retained, **kwargs)
-            with _hold(workspace, segment):
-                count = inspect_operator_records(store, ArtifactRef(**segment['records_ref']), bounds=bounds,
-                    frame_call=record_call,
-                    expected_rows=len(positions))
-            if count != len(positions):
-                raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
+            from ..contracts.operator_checkpoint import operator_output_index
+            if operator_output_index(descriptor) is None:
+                _validate_output_segment(descriptor, stream=output['stream'], store=store,
+                    bounds=bounds, unit_spec=unit_spec, workspace=workspace)
+                continue
+            from ..exchange.operator_replay_index import OperatorOutputIndex
+            call = (lambda function, *args, **kwargs: function(*args, **kwargs)) if workspace is None else workspace.frame_call
+            index = OperatorOutputIndex(descriptor, stream=output['stream'], store=store,
+                bounds=bounds, frame_call=call)
+            try:
+                for leaf in index:
+                    with _hold(workspace, index.metadata):
+                        _validate_output_segment(leaf, stream=output['stream'], store=store,
+                            bounds=bounds, unit_spec=unit_spec, workspace=workspace)
+            finally:
+                index.close()
+
+
+def _validate_output_segment(descriptor, *, stream, store, bounds, unit_spec, workspace):
+    """Verify one original data window beneath either inline or indexed output."""
+    from ..contracts.operator_checkpoint import inline_operator_segment, operator_segment_positions
+    segment = inline_operator_segment(descriptor, stream, bounds=bounds)
+    if segment is None:
+        reference = ArtifactRef(**descriptor['material'])
+        segment = _read_value(reference, store=store, bounds=bounds,
+            decoder=validate_operator_segment_selection, descriptor=descriptor, workspace=workspace)
+        if operator_segment_media(segment) != reference.media_type:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment type differs from its original format')
+    positions = operator_segment_positions(segment)
+    if unit_spec is not None and len(positions) > unit_spec['limits']['output_rows']:
+        raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its sealed original row window')
+    if (segment['producer_unit_id'] != stream['producer_unit_id']
+            or segment['output_port'] != stream['output_port']):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
+    from demiflow.execution.storage.operator_records import inspect_operator_records
+    record_call = None if workspace is None else workspace.frame_call
+    capacity = None if unit_spec is None else unit_spec['limits'].get('format_capacity_bytes')
+    if capacity is not None:
+        def record_call(function, *args, retained=0, **kwargs):
+            # Inspection uses the exact same pre-allocation admission
+            # as a materializing cold reader. Prove each original row
+            # can replay in its sealed serial codec window before
+            # confirming it, while keeping the existing outer O hold.
+            if workspace is not None:
+                workspace.admit(0)
+            return function(*args, resident_bytes=capacity, retained=retained, **kwargs)
+    with _hold(workspace, segment):
+        count = inspect_operator_records(store, ArtifactRef(**segment['records_ref']), bounds=bounds,
+            frame_call=record_call,
+            expected_rows=len(positions))
+    if count != len(positions):
+        raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
 
 
 def _runtime(manifest, *, store, bounds, workspace=None):

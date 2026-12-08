@@ -17,9 +17,11 @@ def _not_bound(*args, **kwargs):
     raise DataflowError('FENCED', 'Operator checkpoint has not bound its original runner')
 
 
-def _save_output(frozen, *, candidate, deadline, store, capture_bytes, assignment):
+def _save_output(frozen, *, candidate, deadline, store, capture_bytes, assignment,
+                 previous=(), index_metadata_bytes=None):
     return frozen.persist_candidate(store=store, candidate=candidate, deadline=deadline,
-        capture_bytes=capture_bytes, assignment=assignment)
+        capture_bytes=capture_bytes, assignment=assignment,
+        previous=previous, index_metadata_bytes=index_metadata_bytes)
 
 
 def _source_metadata(size, *, limit):

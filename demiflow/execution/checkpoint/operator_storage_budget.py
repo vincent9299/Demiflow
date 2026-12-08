@@ -10,7 +10,10 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
 
     Existing confirmed bodies remain actually charged. They are never counted
     as free bytes by this proof; 15 can replenish P only from truly free space.
-    Output-only saves consume the same candidate's finite segment allowance.
+    Ordinary output-only saves consume the candidate's finite segment allowance.
+    Indexed spools reserve one append window plus final state; prior saved
+    windows stay actually charged, and the original ledger refills only from
+    free bytes. Unknown output extent is never represented as free storage.
     This query opens no source and writes/reserves no storage.
     """
     from ..worker.checkpoint_budget import checkpoint_row_format_bound, checkpoint_output_frame_bytes
@@ -84,6 +87,11 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # one local manifest. Store.put can retain its next staging extent.
             total += material + limits['output_segments'] * position_carrier
             total += 2 * document + limits['image_bytes'] + extent
+            if limits.get('spool_index_roots', 0):
+                # One leaf and a binary carry write at most the original
+                # six-copy forest/tail metadata allowance. Older pages remain
+                # physically charged; this is the next append window only.
+                total += limits['spool_metadata_bytes']
             if has_demand:
                 total += document + extent  # Original stop facts retained by an early final version.
             if node.kind == 'source':

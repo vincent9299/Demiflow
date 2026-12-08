@@ -20,6 +20,16 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 
 
 PROTOCOL = 'demiflow.operator_checkpoints.v1'
+WINDOWED_PROTOCOL = 'demiflow.operator_checkpoints.v2'
+
+
+def _protocol_document(*, run_id, action_id, physical, facts, maximum):
+    """Bind windowed storage only when the sealed plan proves indexed spools."""
+    from ..contracts.operator_checkpoint_spec import SPOOL_INDEX_SCHEMA
+    windowed = physical.operator_checkpoint is not None and physical.operator_checkpoint['schema'] == SPOOL_INDEX_SCHEMA
+    return document(dict(schema=WINDOWED_PROTOCOL if windowed else PROTOCOL,
+        run_id=run_id, action_id=action_id, plan_id=physical.plan_id,
+        plan_revision=physical.plan_revision, seal_digest=identity(facts)), maximum).decode()
 
 
 def migrate(db):
@@ -107,9 +117,8 @@ class OperatorCheckpointJournal:
         self.stages = {occurrence: stage for stage in self.physical.stages for occurrence in stage.occurrences}
         self.edges = {edge.edge_id: edge for edge in self.graph.edges}
         self.exchanges = {edge.edge_id: edge for edge in self.physical.exchanges}
-        self.plan = document(dict(schema=PROTOCOL, run_id=self.run['run_id'], action_id=action_id,
-            plan_id=self.physical.plan_id, plan_revision=self.physical.plan_revision,
-            seal_digest=identity(self.facts)), self.bounds.max_control_bytes).decode()
+        self.plan = _protocol_document(run_id=self.run['run_id'], action_id=action_id,
+            physical=self.physical, facts=self.facts, maximum=self.bounds.max_control_bytes)
         self.maximum = min(self.run['limits']['max_artifacts'], 16384)
         self.metadata_limit = min(self.bounds.max_state_bytes, self.run['limits']['max_control_bytes'])
 
@@ -1302,9 +1311,8 @@ def confirmed_closure_authority(journal, action_id, *, fence, bounds, deadline):
     admit_workspace(4096 + 4 * owned_control_memory(facts, maximum=bounds.max_resident_bytes),
                     bounds, retained=held)
     authority = dict(seal=document(facts, bounds.max_control_bytes).decode(),
-        plan=document(dict(schema=PROTOCOL, run_id=facts['run_id'], action_id=action_id,
-            plan_id=physical.plan_id, plan_revision=physical.plan_revision,
-            seal_digest=identity(facts)), bounds.max_control_bytes).decode())
+        plan=_protocol_document(run_id=facts['run_id'], action_id=action_id,
+            physical=physical, facts=facts, maximum=bounds.max_control_bytes))
     with journal._execution_read(fence) as db:
         _check_closure_authority(db, action_id, authority)
     return authority

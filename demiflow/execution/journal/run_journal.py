@@ -2222,8 +2222,12 @@ class RunJournal:
                        closed_cut_ids=closed_cut_ids)
 
     @staticmethod
-    def _borrow_checkpoint_storage(db, cut_key, reservation_id, delta):
+    def _borrow_checkpoint_storage(db, cut_key, reservation_id, delta, *, operator_action_id=None):
         remaining = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?", (cut_key,)).fetchone()
+        if remaining is not None and remaining[0] < delta and operator_action_id is not None:
+            from .operator_storage import refill_window
+            remaining = (refill_window(db, action_id=operator_action_id, plan_key=cut_key,
+                available=remaining[0], needed=delta),)
         if remaining is None or remaining[0] < delta:
             raise ExecutionBudgetExceeded('artifact_staging_bytes', 'Checkpoint P has no remaining original storage reservation')
         db.execute("UPDATE runtime_reservations SET amount=amount-? WHERE name='artifact_staging_bytes' AND reservation_id=?", (delta, cut_key))
@@ -2616,7 +2620,8 @@ class RunJournal:
             from .operator_storage import plan_key as operator_plan_key
             local_plan = operator_plan_key(db, checkpoint)
             if local_plan is not None:
-                self._borrow_checkpoint_storage(db, local_plan, reservation_id, size)
+                self._borrow_checkpoint_storage(db, local_plan, reservation_id, size,
+                    operator_action_id=checkpoint['action_id'])
             elif cut_key is None or unreserved_capture(db, cut_key):
                 self.reserve_budgets_in_transaction(db, reservation_id, {'artifact_staging_bytes': (size, ceiling)})
             else:
@@ -2805,7 +2810,8 @@ class RunJournal:
                                            'WHERE reservation_id=?', (reservation_id,)).fetchone()
                 if original_plan != (local_plan,):
                     raise RecoveryContractError('Operator staging changed its original plan reservation')
-                self._borrow_checkpoint_storage(db, local_plan, reservation_id, delta)
+                self._borrow_checkpoint_storage(db, local_plan, reservation_id, delta,
+                    operator_action_id=checkpoint['action_id'])
             elif cut_key is not None and not unreserved_capture(db, cut_key):
                 self._borrow_checkpoint_storage(db, cut_key, reservation_id, delta)
             else:

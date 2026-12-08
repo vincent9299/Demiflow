@@ -18,7 +18,9 @@ STATE_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v9'
 IMAGE_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v10'
 FINITE_REPLAY_SCHEMA = 'demiflow.operator_checkpoint_spec.v11'
 INPUT_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v12'
-FINITE_REPLAY_SCHEMAS = (FINITE_REPLAY_SCHEMA, INPUT_CAPACITY_SCHEMA)
+SPOOL_INDEX_SCHEMA = 'demiflow.operator_checkpoint_spec.v13'
+INPUT_CAPACITY_SCHEMAS = (INPUT_CAPACITY_SCHEMA, SPOOL_INDEX_SCHEMA)
+FINITE_REPLAY_SCHEMAS = (FINITE_REPLAY_SCHEMA, *INPUT_CAPACITY_SCHEMAS)
 IMAGE_CAPACITY_SCHEMAS = (IMAGE_CAPACITY_SCHEMA, *FINITE_REPLAY_SCHEMAS)
 STATE_CAPACITY_SCHEMAS = (STATE_CAPACITY_SCHEMA, *IMAGE_CAPACITY_SCHEMAS)
 CAPACITY_SCHEMAS = (CAPACITY_SCHEMA, *STATE_CAPACITY_SCHEMAS)
@@ -73,6 +75,9 @@ def validate_operator_output_limits(outputs, *, limits):
         counts[1] += len(output['coverage'])
         counts[2] += len(output['segments'])
         for segment in output['segments']:
+            from .operator_checkpoint import operator_output_index
+            if operator_output_index(segment) is not None and not limits.get('spool_index_roots', 0):
+                raise DataflowError('FENCED', 'Indexed output lacks its sealed original spool proof')
             counts[3] += len(segment['coverage'])
             counts[4] += len(segment['selection'])
     ceilings = (limits['output_streams'], limits['output_ranges'], limits['output_segments'],
@@ -129,8 +134,10 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'format_capacity_bytes')
         if value['schema'] in FINITE_REPLAY_SCHEMAS:
             fields = (*fields, 'replay_root_count')
-        if value['schema'] == INPUT_CAPACITY_SCHEMA:
+        if value['schema'] in INPUT_CAPACITY_SCHEMAS:
             fields = (*fields, 'input_resident_bytes')
+        if value['schema'] == SPOOL_INDEX_SCHEMA:
+            fields = (*fields, 'spool_index_roots')
         _fields(limits, fields)
         for name, count in limits.items():
             _uint(count)
@@ -150,6 +157,10 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             from .operator_replay_index import MAX_ROOTS
             if not 0 < limits['replay_root_count'] <= MAX_ROOTS:
                 raise DataflowError('FENCED', 'Replay roots exceed the original index grammar')
+        if limits.get('spool_index_roots', 0):
+            from .operator_replay_index import MAX_ROOTS
+            if limits['spool_index_roots'] != MAX_ROOTS or unit['state_adapter'] != 'kernel':
+                raise DataflowError('FENCED', 'Output index requires its sealed original kernel owner')
         from .operator_checkpoint_control import operator_checkpoint_control_bound
         request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'])
         if (request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)

@@ -71,3 +71,39 @@ class OperatorReplayIndex:
             self.stack.clear()
             self.page = None
             self.closed = True
+
+
+class OperatorOutputIndex(OperatorReplayIndex):
+    """Walk one saved output root, proving full coverage and nonnested leaves.
+
+    Dispatch indexes may select a subset. An output index instead owns every
+    original descriptor in one continuous route interval, so gaps, partial
+    leaves and another output index inside it are corrupt material.
+    """
+
+    def __init__(self, descriptor, *, stream, store, bounds, frame_call):
+        from ..contracts.operator_checkpoint import operator_output_index
+        root = operator_output_index(descriptor)
+        if root is None:
+            raise DataflowError('INVALID_CONTRACT', 'Output traversal requires an indexed descriptor')
+        self.start, self.end, self.count = root['start'], root['end'], root['count']
+        super().__init__(dict(stream=stream, roots=[root]), store=store, bounds=bounds, frame_call=frame_call)
+
+    @property
+    def metadata(self):
+        """Expose current immutable owners to the original verifier's hold."""
+        return self.stream, self.stack, self.page
+
+    def _iterate(self):
+        from ..contracts.operator_checkpoint import operator_output_index
+        cursor, count = self.start, 0
+        for item in super()._iterate():
+            descriptor = item['descriptor']
+            start, end = item['missing'][0]
+            if (operator_output_index(descriptor) is not None or start != cursor
+                    or descriptor['coverage'] != item['missing'] or descriptor.get('route_start') != start):
+                raise DataflowError('CORRUPT_ARTIFACT', 'Output index changed its complete original leaf coverage')
+            cursor, count = end, count + 1
+            yield descriptor
+        if cursor != self.end or count != self.count:
+            raise DataflowError('CORRUPT_ARTIFACT', 'Output index differs from its complete original summary')

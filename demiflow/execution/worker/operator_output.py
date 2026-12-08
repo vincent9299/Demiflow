@@ -273,7 +273,9 @@ class OperatorOutputSpool:
             raise DataflowError('FENCED', 'Output spool changed its original pending candidate')
         self.buffer.check_segment_window(self.outputs)
         self.candidate_id = key
-        return self.buffer.capture()
+        frozen = self.buffer.capture()
+        frozen.spool_previous = self.outputs
+        return frozen
 
     def accept_capture(self, frozen):
         """Transfer the admitted full window to the same existing Saver."""
@@ -281,7 +283,10 @@ class OperatorOutputSpool:
 
     def persist(self, frozen, *, candidate, deadline):
         """Write immutable deltas without capturing or calling the live kernel."""
-        return self.save(frozen, candidate=candidate, deadline=deadline)
+        options = {}
+        if self.buffer.limits is not None and self.buffer.limits.get('spool_index_roots', 0):
+            options = dict(previous=frozen.spool_previous, index_metadata_bytes=self.metadata_bytes)
+        return self.save(frozen, candidate=candidate, deadline=deadline, **options)
 
     def close_capture(self, frozen):
         """Release original output holders only after their physical write exits."""
@@ -295,8 +300,10 @@ class OperatorOutputSpool:
         peak = 4096 + 6 * json_memory((self.outputs, delta), maximum=self.metadata_bytes)
         if peak > self.metadata_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Saved output descriptors exceed their admitted original workspace')
-        merged = merge_operator_output_deltas(self.outputs, delta,
-            unit_id=self.buffer.unit_id, bounds=self.buffer.bounds)
+        indexed = self.buffer.limits is not None and self.buffer.limits.get('spool_index_roots', 0)
+        merged = (decode_operator_outputs(delta, unit_id=self.buffer.unit_id, bounds=self.buffer.bounds) if indexed
+            else merge_operator_output_deltas(self.outputs, delta,
+                unit_id=self.buffer.unit_id, bounds=self.buffer.bounds))
         if self.buffer.limits is not None:
             from ..contracts.operator_checkpoint_spec import validate_operator_output_limits
             validate_operator_output_limits(merged, limits=self.buffer.limits)
@@ -417,7 +424,8 @@ class FrozenOperatorOutputs:
             for value in sorted(output, key=lambda value: operator_stream_id(value['stream'])))
         return self.saved
 
-    def persist_candidate(self, *, store, candidate, capture_bytes, deadline, assignment=None):
+    def persist_candidate(self, *, store, candidate, capture_bytes, deadline, assignment=None,
+                          previous=(), index_metadata_bytes=None):
         """Save an output-only window using its registered candidate's original port.
 
         The scoped writer remains attached through failed native/cache cleanup.
@@ -441,8 +449,21 @@ class FrozenOperatorOutputs:
         check()
         self.candidate_store = store.scoped(None, bounds=self.bounds,
             operator_candidate_id=operator_candidate_id(candidate, bounds=self.bounds))
-        return self.persist(store=self.candidate_store, partition_id=candidate['unit']['partition_id'],
+        delta = self.persist(store=self.candidate_store, partition_id=candidate['unit']['partition_id'],
             check_stop=check, frame_call=frame_call, assignment=assignment)
+        if index_metadata_bytes is None:
+            return delta
+        from .operator_output_index import compact_output_descriptors
+        from ..contracts.control_memory import json_memory
+        def admit(size):
+            check()
+            if size > index_metadata_bytes:
+                raise DataflowError('BUDGET_EXCEEDED', 'Output index exceeds its original spool metadata window')
+            frame_call(admit_workspace, size, self.bounds)
+        admit(4096 + 6 * json_memory((previous, delta), maximum=index_metadata_bytes))
+        merged = merge_operator_output_deltas(previous, delta, unit_id=self.unit_id, bounds=self.bounds)
+        return compact_output_descriptors(merged, unit_id=self.unit_id, store=self.candidate_store,
+            bounds=self.bounds, admit=admit, check=check)
 
     def close(self):
         """Keep the frozen originals until every physical save root exits."""
@@ -454,6 +475,7 @@ class FrozenOperatorOutputs:
                 self.candidate_store.close()
                 self.candidate_store = None
             self.rows = ()
+            self.spool_previous = ()
             if self.holding is not None:
                 self.holding.clear()
                 self.holding = None

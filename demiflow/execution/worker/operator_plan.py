@@ -14,7 +14,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
-                               finite_replay_proof=False, input_capacity_proof=False):
+                               finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -39,6 +39,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         raise DataflowError('INVALID_CONTRACT', 'Finite replay requires complete original image capacity')
     if type(input_capacity_proof) is not bool or input_capacity_proof and not finite_replay_proof:
         raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
+    if type(spool_index_proof) is not bool or spool_index_proof and not input_capacity_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Indexed output requires complete original input capacity')
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -125,6 +127,9 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     # at most one root at each height; unknown extents keep the full grammar.
     root_counts = ({occ: MAX_ROOTS if count is None else min(MAX_ROOTS, max(1, count.bit_length()))
                     for occ, count in finite_outputs_count.items()} if finite_replay_proof else {})
+    from ..contracts.operator_replay_index import PAGE_ITEMS
+    indexed = {occ for occ, node in nodes.items() if spool_index_proof and node.kernel.kind == 'reduce'
+        and (finite_counts[occ] is None or finite_counts[occ] + 1 > MAX_ROOTS + PAGE_ITEMS)}
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
@@ -229,9 +234,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # One output per original key is at most one per input; a widest
             # legal result may need its own segment. Never infer small rows.
             count = finite_counts[occurrence]
-            if count is None or count + 1 > bounds.max_pending_events:
-                return None
-            windows = max(windows, count + 1)
+            if occurrence in indexed:
+                # One logarithmic forest plus a leaf-sized tail. Original
+                # result windows are written by the same asynchronous Saver.
+                windows = MAX_ROOTS + PAGE_ITEMS
+            else:
+                if count is None or count + 1 > bounds.max_pending_events:
+                    return None
+                windows = max(windows, count + 1)
         elif invocation is not None and not invocation['snapshot_pending']:
             # These calls must physically drain before this unit can capture.
             # Every already admitted result can require its own byte-limited
@@ -355,7 +365,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     (*((occurrence,) if outgoing else ()), *remote_inputs[occurrence])), default=1)
                     if finite_replay_proof else None,
                 metadata_copies=5 if input_capacity_proof else 6,
-                dense_output_metadata=streaming_group_state(node.kernel))
+                dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed,
+                indexed_replay=occurrence in indexed or any(producer in indexed
+                    for producer in remote_inputs[occurrence]))
+            if indexed:
+                result[occurrence]['spool_index_roots'] = MAX_ROOTS if occurrence in indexed else 0
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
             if payload_proof:

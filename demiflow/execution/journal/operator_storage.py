@@ -229,3 +229,41 @@ def refund(db, reservation_id, amount):
     db.execute('UPDATE runtime_reservations SET amount=amount+? WHERE name=\'artifact_staging_bytes\' '
                'AND reservation_id=?', (returned, row[0]))
     return returned
+
+
+def refill_window(db, *, action_id, plan_key, available, needed):
+    """Refill a sealed v2 append window from actual free storage, atomically.
+
+    Called only inside an authenticated candidate writer's begin/grow, when
+    its original P is insufficient. Old plans/cuts retain their fixed bound.
+    Settled output remains charged, no reader is paused, and no logical head
+    advances. Lack of real free space fails the original write transaction.
+    """
+    from .operator_checkpoints import WINDOWED_PROTOCOL
+    row = db.execute('SELECT o.document,p.document FROM runtime_operator_checkpoint_plans o '
+        'JOIN runtime_sources p ON p.action_id=? AND p.checkpoint_plan_key=p.action_id '
+        'JOIN runtime_actions a ON a.action_id=o.action_id AND a.result IS NULL '
+        'WHERE o.action_id=?', (plan_key, action_id)).fetchone()
+    if row is None:
+        raise DataflowError('FENCED', 'Output append lost its original unfinished plan')
+    protocol, plan = (json.loads(raw) for raw in row)
+    if protocol['schema'] != WINDOWED_PROTOCOL:
+        return available
+    if (plan['action_id'] != action_id or plan['physical_digest'] != protocol['plan_id']
+            or plan_key != identity(['checkpoint-plan-reservation-v1', protocol['run_id'], action_id, protocol['plan_id']])):
+        raise DataflowError('FENCED', 'Output append changed its original storage window')
+    maximum = plan['reserved_bytes']
+    if not 0 <= available < needed <= maximum:
+        raise DataflowError('BUDGET_EXCEEDED', 'Output append exceeds its sealed original storage window')
+    consumed, ceiling = db.execute("SELECT consumed,ceiling FROM runtime_budgets WHERE name='artifact_staging_bytes'").fetchone()
+    from .run_journal import RunJournal
+    occupied, chunks, pending, limit = RunJournal._storage_quantities(db)
+    extra = min(maximum - available, ceiling - consumed, limit - occupied - chunks - pending)
+    if extra < needed - available:
+        # The caller raises the original capacity error without changing facts.
+        return available
+    db.execute("UPDATE runtime_budgets SET consumed=consumed+? WHERE name='artifact_staging_bytes'", (extra,))
+    db.execute("UPDATE runtime_reservations SET amount=amount+? WHERE name='artifact_staging_bytes' AND reservation_id=?",
+               (extra, plan_key))
+    RunJournal._storage_usage(db)
+    return available + extra

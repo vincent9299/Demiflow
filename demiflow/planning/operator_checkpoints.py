@@ -47,7 +47,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True,
             format_capacity_bytes=capacity, state_capacity_proof=capacity is not None,
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
-            input_capacity_proof=capacity is not None)
+            input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None)
         if limits is None:
             return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -230,7 +230,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     """
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA,
-        IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA, INPUT_CAPACITY_SCHEMA)
+        IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA, INPUT_CAPACITY_SCHEMA, SPOOL_INDEX_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -274,7 +274,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     bounded_input = all('input_resident_bytes' in unit['limits'] for unit in units.values())
     if bounded_input and not finite_replay:
         raise DataflowError('INVALID_CONTRACT', 'Input capacity requires complete original producer windows')
-    return dict(schema=INPUT_CAPACITY_SCHEMA if bounded_input else FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    return dict(schema=SPOOL_INDEX_SCHEMA if all('spool_index_roots' in unit['limits'] for unit in units.values()) else INPUT_CAPACITY_SCHEMA if bounded_input else FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -292,7 +292,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMAS,
-        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMAS, INPUT_CAPACITY_SCHEMA)
+        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMAS, INPUT_CAPACITY_SCHEMAS, SPOOL_INDEX_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -311,7 +311,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         format_capacity_bytes=next(iter(capacities)), state_capacity_proof=spec['schema'] in STATE_CAPACITY_SCHEMAS,
         image_capacity_proof=spec['schema'] in IMAGE_CAPACITY_SCHEMAS,
         finite_replay_proof=spec['schema'] in FINITE_REPLAY_SCHEMAS,
-        input_capacity_proof=spec['schema'] == INPUT_CAPACITY_SCHEMA)
+        input_capacity_proof=spec['schema'] in INPUT_CAPACITY_SCHEMAS,
+        spool_index_proof=spec['schema'] == SPOOL_INDEX_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
@@ -332,7 +333,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     nodes = {node.occurrence_id: node for node in graph.nodes}
     for stage in physical.stages:
         business = _operator_business_bytes(nodes, stage, bounds=physical.bounds,
-            shared_state=spec['schema'] == INPUT_CAPACITY_SCHEMA)
+            shared_state=spec['schema'] in INPUT_CAPACITY_SCHEMAS)
         if stage.work_buffer_bytes is None or business + sum(spec['stages'][stage.stage_id].values()) > stage.work_buffer_bytes:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator owners cannot borrow their live business windows')
 

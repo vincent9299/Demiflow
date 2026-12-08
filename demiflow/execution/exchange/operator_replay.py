@@ -33,6 +33,7 @@ class OperatorReplay:
             self.needed = selected
         self.stream, self.store, self.bounds, self.frame_call = output['stream'], store, bounds, frame_call
         self._reader = None
+        self._index = None
         self._metadata = metadata_bytes((output, self.needed))
         self._closed = False
         if frame_call is not None:
@@ -44,7 +45,8 @@ class OperatorReplay:
     @property
     def retained_bytes(self):
         """Saved position/selection metadata and the actual physical reader."""
-        return self._metadata + (0 if self._reader is None else self._reader.retained_bytes)
+        return (self._metadata + (0 if self._reader is None else self._reader.retained_bytes)
+            + (0 if self._index is None else self._index.retained_bytes))
 
     def _call(self, function, *args, retained=0, **kwargs):
         retained += self._metadata
@@ -54,6 +56,10 @@ class OperatorReplay:
 
     def _iterate(self):
         if not self.needed:
+            return
+        from ..contracts.operator_checkpoint import operator_output_index
+        if operator_output_index(self.descriptor) is not None:
+            yield from self._iterate_index()
             return
         from ..contracts.record_codec import metadata_bytes, admit_workspace
         from ..contracts.operator_checkpoint import inline_operator_segment, operator_segment_positions
@@ -100,6 +106,29 @@ class OperatorReplay:
         finally:
             self._reader.close()
             self._reader = None
+
+    def _iterate_index(self):
+        from .operator_replay_index import OperatorOutputIndex
+        self._index = OperatorOutputIndex(self.descriptor, stream=self.stream,
+            store=self.store, bounds=self.bounds, frame_call=self._call)
+        def call(function, *args, retained=0, **kwargs):
+            return self._call(function, *args, retained=retained + self._index.retained_bytes, **kwargs)
+        try:
+            for descriptor in self._index:
+                excluded = operator_ranges_difference(descriptor['coverage'], self.needed, bounds=self.bounds)
+                selected = operator_ranges_difference(descriptor['coverage'], excluded, bounds=self.bounds)
+                if not selected:
+                    continue
+                self._reader = OperatorReplay(descriptor, stream=self.stream, represented=(),
+                    selected=selected, store=self.store, bounds=self.bounds, frame_call=call)
+                try:
+                    yield from self._reader
+                finally:
+                    self._reader.close()
+                    self._reader = None
+        finally:
+            self._index.close()
+            self._index = None
 
     def __iter__(self):
         return self

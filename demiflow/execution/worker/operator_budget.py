@@ -15,7 +15,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
                          extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False,
-                         replay_roots=None, metadata_copies=6, dense_output_metadata=False):
+                         replay_roots=None, metadata_copies=6, dense_output_metadata=False, indexed_replay=False):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -35,7 +35,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     if (type(source_window) is not bool or type(restore_proof) is not bool
             or type(bounded_replay_ranges) is not bool
             or type(metadata_copies) is not int or metadata_copies not in (5, 6)
-            or type(dense_output_metadata) is not bool
+            or type(dense_output_metadata) is not bool or type(indexed_replay) is not bool
             or any(type(v) is not int or not 0 <= v <= bounds.max_pending_events for v in counts)
             or any(type(v) is not int or not 0 <= v <= bounds.max_resident_bytes for v in sizes)
             or not output_rows or not row_bytes or not row_codec_bytes
@@ -187,6 +187,11 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         result['restore_carrier_workspace_bytes'] = cold_decode(carrier)
         result['restore_workspace_bytes'] = 4096 + max(cold_decode(metadata), cold_decode(runtime),
             cold_decode(carrier), 0 if page is None else cold_decode(page) + row_codec_bytes + cold_decode(metadata))
+        if indexed_replay and page is not None:
+            # A dispatch page can retain an indexed output while that output
+            # walks one additional leaf and logarithmic summary stack. Both
+            # codecs coexist; preserve historical proofs for older plans.
+            result['restore_workspace_bytes'] += cold_decode(page) + 4096 * MAX_ROOTS
         if replay_roots is not None:
             result['replay_root_count'] = replay_roots
     if any(value > bounds.max_resident_bytes for key, value in result.items() if key.endswith('_bytes')):
