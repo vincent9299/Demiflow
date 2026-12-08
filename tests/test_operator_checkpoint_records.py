@@ -9,7 +9,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import decode_operator_segment, operator_segment_id
 from demiflow.execution.storage.gc import journal_material_closure_members
-from demiflow.execution.storage.operator_records import OperatorRecordWriter, OperatorRecords
+from demiflow.execution.storage.operator_records import OperatorRecordWriter, OperatorRecords, inspect_operator_records
 from test_checkpoint_plan_storage import prepared
 from test_runtime_v3_d import make_record
 
@@ -37,6 +37,11 @@ def test_new_delta_preserves_originals_without_retaining_previous_segment(tmp_pa
                 records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds)
                 assert list(records) == [original] * len(positions)
                 assert records.retained_bytes == 0
+                assert inspect_operator_records(store, ArtifactRef(**segment['records_ref']),
+                    bounds=bounds, expected_rows=len(positions)) == len(positions)
+                with pytest.raises(DataflowError, match='count'):
+                    inspect_operator_records(store, ArtifactRef(**segment['records_ref']),
+                        bounds=bounds, expected_rows=len(positions) + 1)
                 references.append(ref)
             finally:
                 writer.close()

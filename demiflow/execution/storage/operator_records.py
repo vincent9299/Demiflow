@@ -3,7 +3,7 @@ from .segments import segment_refs, inspect_record_index, RecordBlocks, RECORDS_
 from .streams import frame_stream
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts.record_codec import (
-    RECORD_FRAMES_MEDIA_TYPE, admit_workspace, decode_frame, decode_document,
+    RECORD_FRAMES_MEDIA_TYPE, admit_workspace, decode_frame, decode_document, validate_record_document,
     line_limit, metadata_bytes, read_chunk_bytes,
 )
 
@@ -41,7 +41,7 @@ class OperatorRecords:
             return self.frame_call(function, *args, retained=retained, **kwargs)
         return function(*args, retained=retained, **kwargs)
 
-    def _scan(self):
+    def _scan(self, *, materialize=True):
         refs = segment_refs(self.store, self.reference, self.bounds, frame_call=self._call,
             on_retained=lambda size: setattr(self, '_index_bytes', size))
         try:
@@ -63,7 +63,8 @@ class OperatorRecords:
                         self._reader_bytes = lines.buffered_bytes
                         raw, metadata = self._call(decode_frame, line, self.bounds)
                         del line
-                        record = self._call(decode_document, raw, record_id=metadata['record_id'],
+                        record = self._call(decode_document if materialize else validate_record_document,
+                            raw, record_id=metadata['record_id'],
                             sequence=metadata['sequence'], bounds=self.bounds)
                         del raw, metadata
                         yield record
@@ -75,21 +76,21 @@ class OperatorRecords:
             refs.close()
             self._index_bytes = 0
 
-    def _iterate(self):
+    def _iterate(self, *, count_only=False):
         expected = (inspect_record_index(self.store, self.reference, bounds=self.bounds)
                     if self.reference.media_type == SEGMENTS_MEDIA else self.expected_rows)
         if expected is not None and expected > self.bounds.max_pending_events:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator segment exceeds its bounded position map')
         if self.expected_rows is not None and expected != self.expected_rows:
             raise DataflowError('CORRUPT_ARTIFACT', 'Output index differs from its original position count')
-        for expose in ((False, True) if self.verify else (True,)):
-            scan, count = self._scan(), 0
+        for expose in ((False,) if count_only else (False, True) if self.verify else (True,)):
+            scan, count = self._scan(materialize=expose), 0
             try:
                 for record in scan:
                     count += 1
                     if count > (self.bounds.max_pending_events if expected is None else expected):
                         raise DataflowError('CORRUPT_ARTIFACT', 'Operator body exceeds its original index count')
-                    if expose:
+                    if expose or count_only:
                         yield record
                     del record
             finally:
@@ -117,6 +118,18 @@ class OperatorRecords:
             self._iterator.close()
             self._index_bytes = self._reader_bytes = 0
             self._closed = True
+
+
+def inspect_operator_records(store, reference, *, bounds, expected_rows, frame_call=None):
+    """Validate complete stored bodies and return their exact original count."""
+    reader = OperatorRecords(store, reference, bounds=bounds, frame_call=frame_call,
+                             verify=False, expected_rows=expected_rows)
+    scan = reader._iterate(count_only=True)
+    try:
+        return sum(1 for _ in scan)
+    finally:
+        scan.close()
+        reader.close()
 
 
 class OperatorRecordWriter:

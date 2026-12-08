@@ -217,18 +217,11 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
             if (segment['producer_unit_id'] != output['stream']['producer_unit_id']
                     or segment['output_port'] != output['stream']['output_port']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
-            from demiflow.execution.storage.operator_records import OperatorRecords
+            from demiflow.execution.storage.operator_records import inspect_operator_records
             with _hold(workspace, segment):
-                records = OperatorRecords(store, ArtifactRef(**segment['records_ref']), bounds=bounds, verify=False,
+                count = inspect_operator_records(store, ArtifactRef(**segment['records_ref']), bounds=bounds,
                     frame_call=None if workspace is None else workspace.frame_call,
                     expected_rows=len(positions))
-                count = 0
-                try:
-                    for record in records:
-                        count += 1
-                        del record
-                finally:
-                    records.close()
             if count != len(positions):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')
 

@@ -482,7 +482,7 @@ def record_dependency_refs(doc):
 
 
 def _decode_record_document(raw, *, record_id, sequence, max_bytes,
-                            payload_max_bytes=None, metadata_max_bytes=None):
+                            payload_max_bytes=None, metadata_max_bytes=None, _validate_only=False):
     if len(raw) > max_bytes:
         _fail("BUDGET_EXCEEDED", "encoded record document exceeds the row byte budget")
     doc = _codec_loads(raw)
@@ -512,15 +512,29 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
     payload_limit = max_bytes if payload_max_bytes is None else payload_max_bytes
     if payload_max_bytes is not None and doc['eb'] > payload_limit:
         _fail('BUDGET_EXCEEDED', 'encoded payload exceeds max_row_bytes bound')
+    metadata_size = None
     if metadata_max_bytes is not None:
-
-        _json_shape({**doc, 'p': None}, metadata_max_bytes)
+        metadata_size, _ = _json_shape({**doc, 'p': None}, metadata_max_bytes)
     if doc["p"] is not None:
+        payload_size = None
+        if payload_max_bytes is not None and metadata_size is not None:
+            # Canonical bytes below prove this exact subtraction: the metadata
+            # query already measured the whole document with a four-byte null
+            # in place of p. Reject an oversized payload before reconstruction;
+            # no payload sizing walk or second payload encoding is needed.
+            payload_size = len(raw) - metadata_size + 4
+            if payload_size > payload_limit:
+                _fail('BUDGET_EXCEEDED', 'encoded payload exceeds max_row_bytes bound')
+            if payload_size < 0 or payload_size != doc['eb']:
+                _fail('CORRUPT_ARTIFACT', 'record document payload size mismatch')
         row = _decode_value(doc["p"], _canonical=payload_max_bytes is not None)
         if row is None:
             _fail("CORRUPT_ARTIFACT", "record document payload must be a non-null data value")
         typed_workspace = None
-        if payload_max_bytes is None:
+        if payload_size is not None:
+            if _codec_dumps(doc) != raw:
+                _fail('CORRUPT_ARTIFACT', 'record document bytes are not canonical')
+        elif payload_max_bytes is None:
             payload_raw = _encode_payload(row, max_bytes=payload_limit)
         else:
             # The original decoder already checked canonical normalization
@@ -530,16 +544,25 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
             payload_raw = _codec_dumps(doc['p'])
             if len(payload_raw) > payload_limit:
                 _fail('BUDGET_EXCEEDED', 'encoded payload exceeds max_row_bytes bound')
-        if len(payload_raw) != doc["eb"]:
-            _fail("CORRUPT_ARTIFACT", "record document payload size mismatch")
-        if _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes) != raw:
-            _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
+        if payload_size is None:
+            payload_size = len(payload_raw)
+            if payload_size != doc["eb"]:
+                _fail("CORRUPT_ARTIFACT", "record document payload size mismatch")
+            if _record_document_bytes(doc, payload_raw=payload_raw, max_bytes=max_bytes) != raw:
+                _fail("CORRUPT_ARTIFACT", "record document bytes are not canonical")
         result = Record(record_id=record_id, source_position=doc["sp"], payload_ref=None,
-                        inline=row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
+                        inline=False if _validate_only else row, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
                         block_partition=block_partition, material_refs=material_refs)
+        if _validate_only:
+            # The complete payload has passed the same decoder, normalization,
+            # structure and byte checks above. Validate its original shell
+            # through Record without freezing a body nobody will consume.
+            # This private temporary shell must never escape as business data.
+            _validate_record(result)
+            return None
         # Canonical validation above already established this exact frozen
         # body's typed representation. Native container sizes are measured later.
-        result._body_facts.typed_bytes = len(payload_raw)
+        result._body_facts.typed_bytes = payload_size
         result._body_facts.typed_workspace_bytes = typed_workspace
         return result
     ref_doc = doc["r"]
@@ -551,9 +574,13 @@ def _decode_record_document(raw, *, record_id, sequence, max_bytes,
         _fail("INVALID_CONTRACT", "record document ref media_type is not a data encoding")
     if ref.media_type not in ARROW_MEDIA_TYPES and doc["eb"] != ref.size_bytes:
         _fail("CORRUPT_ARTIFACT", "record document ref size mismatch")
-    return Record(record_id=record_id, source_position=doc["sp"], payload_ref=ref,
+    result = Record(record_id=record_id, source_position=doc["sp"], payload_ref=ref,
                   inline=None, encoded_bytes=doc["eb"], sequence=sequence, schema_ref=schema_ref,
                   block_partition=block_partition, material_refs=material_refs)
+    if _validate_only:
+        _validate_record(result)
+        return None
+    return result
 
 
 def record_encoded_bytes(raw, *, maximum, frame_maximum=None):
@@ -1420,6 +1447,18 @@ def decode_document(raw, *, record_id, sequence, bounds, resident_bytes=None, re
         max_bytes=document_limit(bounds), payload_max_bytes=bounds.max_row_bytes,
         metadata_max_bytes=bounds.max_control_bytes)
     return _validate_record(record)
+
+
+def validate_record_document(raw, *, record_id, sequence, bounds, resident_bytes=None, retained=0):
+    """Fully validate original record bytes without retaining a frozen row.
+
+    Uses the same pre-allocation workspace, typed decoder, canonical checks
+    and metadata constructor as normal reads. No row or authority is returned.
+    """
+    admit_document(raw, bounds, resident_bytes=resident_bytes, retained=retained)
+    _decode_record_document(raw, record_id=record_id, sequence=sequence,
+        max_bytes=document_limit(bounds), payload_max_bytes=bounds.max_row_bytes,
+        metadata_max_bytes=bounds.max_control_bytes, _validate_only=True)
 
 class _RecordFrameParts:
     """One invocation's original fragments, optionally written as one small row.
