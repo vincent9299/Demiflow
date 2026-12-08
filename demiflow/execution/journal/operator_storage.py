@@ -41,8 +41,6 @@ def migrate(db):
     db.execute('CREATE INDEX IF NOT EXISTS artifact_closure_original_owner ON runtime_artifact_closures(owner,operation_id)')
     db.execute('CREATE INDEX IF NOT EXISTS dataflow_gc_original_charge ON runtime_dataflow_gc(charge_id,status)')
     db.execute('CREATE INDEX IF NOT EXISTS dataflow_object_original_charge ON runtime_dataflow_objects(charge_id)')
-    db.execute('CREATE INDEX IF NOT EXISTS operator_closed_closure_page '
-               'ON runtime_artifact_closures(status,closure_state,operation_id)')
 
 
 def retire_writer(db, *, action_id, candidate_id):

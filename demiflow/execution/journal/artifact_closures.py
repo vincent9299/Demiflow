@@ -34,8 +34,12 @@ def migrate(db):
         'ON runtime_artifact_closure_dependencies(dependency_id,operation_id)')
     db.execute('CREATE INDEX IF NOT EXISTS artifact_closure_reuse '
         'ON runtime_artifact_closures(store_id,digest,key,closure_role,closure_state)')
-    db.execute('CREATE INDEX IF NOT EXISTS artifact_closure_retirement '
-        'ON runtime_artifact_closures(status,closure_state)')
+    # This ordered index also covers the original status/state prefix. Keep
+    # one copy through registration, release and metadata retirement. Schema
+    # initialization creates it before removing the redundant old prefix.
+    db.execute('CREATE INDEX IF NOT EXISTS operator_closed_closure_page '
+        'ON runtime_artifact_closures(status,closure_state,operation_id)')
+    db.execute('DROP INDEX IF EXISTS artifact_closure_retirement')
 
 
 def complete(db, operation_id):
@@ -672,6 +676,7 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
                 if time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
                 row = db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
+                    "AND c.closure_state IN ('retiring','live') "
                     "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
                     '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
                     'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
