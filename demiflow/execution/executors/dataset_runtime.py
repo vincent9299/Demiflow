@@ -232,6 +232,12 @@ class _ScopedDeliveryIterator:
 
 
 def _run(executor: actions.ExecutionPort, spec: actions.Run):
+    from .run_entry import dataset_run_scope
+    with dataset_run_scope(executor, spec) as selected:
+        return _run_action(selected, spec, observation_executor=executor)
+
+
+def _run_action(executor: actions.ExecutionPort, spec: actions.Run, *, observation_executor=None):
     from demiflow.execution.pipeline.checked import action
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.stream import run_stream_action
@@ -246,6 +252,13 @@ def _run(executor: actions.ExecutionPort, spec: actions.Run):
     with _selected_executor(executor, spec.source), action("run", spec.source, spec.plan, arguments=arguments) as checked:
         request = make_action_request(executor, checked.source, checked.plan,
                                       kind="run", arguments=arguments)
+        if observation_executor is not None and observation_executor is not executor:
+            from dataclasses import replace
+            from functools import partial
+            from .dataflow_api import _retain_observation
+            # The Dataset keeps its diagnostics after the selected run-owned
+            # execution port closes; observation never grants run authority.
+            request = replace(request, observe=partial(_retain_observation, observation_executor))
         from demiflow.execution.executors.plan_capture import current_capture
         check_declaration = None
         if binding is not None and current_capture() is None:

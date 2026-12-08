@@ -41,7 +41,6 @@ LEGACY_MISSING_DOCSTRINGS = frozenset({
     'demiflow.execution:RunContext.release_temporaries',
     'demiflow.execution:RunContext.reserve',
     'demiflow.execution:RunContext.reserve_artifact_bytes',
-    'demiflow.execution:RunRef',
     'demiflow.execution:SourcePosition.to_dict',
     'demiflow.execution:backend_for',
     'demiflow.execution:current_run',

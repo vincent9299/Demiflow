@@ -622,19 +622,32 @@ class Dataset:
 
     @_flow_api("run", datasets=("self",), execution="action")
     def run(self, *, on_progress=None, on_drain=None, log_every: int = 0,
-            cancellation=None, stall_timeout: float | None = None, stop_file=None):
+            cancellation=None, stall_timeout: float | None = None, stop_file=None,
+            execution=None, directory=None, resume=None):
         """Consume this Dataset and return its confirmed RunResult.
 
         Callbacks observe StreamStats on the driver; they do not supply commit
         facts. Cancellation requests a safe prefix stop, and stall_timeout is an
         optional finite positive number of seconds without observed progress.
         The result identifies this run/action and each write node's last ACK.
+
+        ``execution`` is an ExecutionConfig. ``directory`` selects a new run's
+        durable directory; omit it for an automatically allocated directory.
+        ``resume`` explicitly continues a prior standalone Dataset.run using
+        its RunResult, RunRef, or directory. It preserves the original run ID,
+        settings and total budgets and creates a new attempt. Rebuild the same
+        Dataset declaration; changed code or inputs are rejected. A completed
+        run cannot resume. Directory and resume are mutually exclusive.
+
+        Inside managed execution, the action reuses its existing run. Run
+        selection belongs to that host. Outside it, failures after admission
+        retain their original exception type and expose ``error.run_ref``.
         """
         from demiflow.planning.dataflow_compile import validate_run_plan
         validate_run_plan(self._plan, source=self._source)
         return self._executor.execute(_actions.Run(
             self._source, self._plan, on_progress, on_drain, log_every,
-            cancellation, stall_timeout, stop_file))
+            cancellation, stall_timeout, stop_file, execution, directory, resume))
 
 
     @_flow_api("map_batches", datasets=("self",), callable="fn")

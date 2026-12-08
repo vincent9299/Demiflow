@@ -308,16 +308,15 @@ These two outputs are what an assistant reads first when it takes over a project
 ### Resume where you stopped
 
 ```python
-from demiflow.execution import RunContext, RunRef
+# Declare the same Dataset chain in both processes.
+flow = summaries.write(out_target, mode="create")
+result = flow.run(directory="runs/newsletter")
 
-with RunContext.start("runs/newsletter") as run:
-    run_ref = run.ref                     # keep this: RunRef(directory, run_id)
-    summaries.write_lance(out_uri, mode="create")
-
-# after the process was killed, in a new process:
-with RunContext.resume(run_ref):
-    summaries.write_lance(out_uri, mode="create")
+# After interruption, rebuild that same chain and explicitly continue it.
+result = flow.run(resume="runs/newsletter")
 ```
+
+`directory` creates a new run; `resume` selects an existing interrupted run without changing its ID or total budgets. You can also pass its `RunRef` or `RunResult`. An admitted failure preserves its exception type and exposes `error.run_ref`. Completed runs cannot create another attempt. Execution settings belong to `flow.run(execution=ExecutionConfig(...))`.
 
 One measurement: a 2,000-row pipeline was killed with `kill -9` at about row 900 and resumed from the original run. The two processes together ran the row function 2,010 times (only the 10 rows in flight at the kill ran again), and the output table has 2,000 rows in a single Lance version. The count is of Python row-function calls. The recovery boundary of model calls is described in [Calling LLMs](docs/en/llm.md): confirmed batches are not called again, and a batch that was not confirmed at the interruption may be.
 
@@ -409,7 +408,7 @@ The example uses a local service that returns preset model replies and needs no 
 
 DemiFlow **0.3** is the first public release and should be treated as beta.
 
-- **Supported surface:** the `demiflow.data` Dataset API, prompt packs, `RunContext` and the `demiflow` CLI.
+- **Supported surface:** the `demiflow.data` Dataset API, prompt packs, `ExecutionConfig` and the `demiflow` CLI.
 - **May change without notice:** internal modules under `demiflow.execution` and `demiflow.planning`.
 - **Validated environments:** Linux on a single machine, and single-host Ray.
 - **Not yet validated:** multi-host Ray, and paid third-party training providers.

@@ -173,6 +173,11 @@ def identity(value):
 
 @dataclass(frozen=True)
 class RunRef:
+    """Original durable run directory and ID, accepted by Dataset.run(resume=...).
+
+    Reuse the returned reference or select its directory; equal input data
+    does not identify a run. Recovery validates both fields against history.
+    """
     directory: str
     run_id: str
 

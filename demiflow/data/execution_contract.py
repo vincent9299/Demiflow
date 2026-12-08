@@ -88,7 +88,8 @@ class Run(_DatasetAction):
     """Consume the declared Dataset once, returning its confirmed RunResult.
 
     Progress/drain callbacks and cancellation remain driver-local. Batch sizing
-    belongs to ExecutionConfig and is not an override on this request.
+    belongs to ExecutionConfig. Execution and run selection are driver-local
+    declarations interpreted by the existing execution owner, not wire fields.
     """
     on_progress: Callable[..., Any] | None
     on_drain: Callable[..., Any] | None
@@ -96,6 +97,9 @@ class Run(_DatasetAction):
     cancellation: Any
     stall_timeout: float | None
     stop_file: Any
+    execution: Any = None
+    directory: Any = None
+    resume: Any = None
 
     def __post_init__(self):
         import math

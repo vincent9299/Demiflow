@@ -80,8 +80,19 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             # and fail only when final composition adds its fixed inventory.
             charged = []
             for stage in proposed:
+                # Optional slack can add a per-kernel window for every member.
+                # Reserve that final DTO shape before maximizing this local
+                # checkpoint window. Otherwise a nearly full candidate fits,
+                # then its final window table adds a few KiB beyond the grant.
+                # These maxima size metadata only; no such grant is emitted.
+                ceiling = max(bounds.max_resident_bytes, stage.resident_bytes)
+                inventory = replace(stage, kernel_memory_bytes={occ: ceiling for occ in stage.occurrences},
+                    resident_bytes=ceiling,
+                    work_buffer_bytes=(None if stage.work_buffer_bytes is None else
+                                       ceiling - stage.instance_resident_bytes),
+                    profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': ceiling}))
                 memory = stage.resident_bytes + physical_instance_overhead(
-                    graph, (stage,), bounds=bounds, constants_ref=constants_ref)
+                    graph, (inventory,), bounds=bounds, constants_ref=constants_ref)
                 charged.append(replace(stage, resident_bytes=memory,
                     work_buffer_bytes=memory - stage.instance_resident_bytes,
                     profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))

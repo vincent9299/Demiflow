@@ -308,16 +308,15 @@ demiflow forge context --root "$demo_dir" --api demiflow.data:Dataset.filter   #
 ### 从中断处继续
 
 ```python
-from demiflow.execution import RunContext, RunRef
+# 两个进程使用相同的 Dataset 声明。
+flow = summaries.write(out_target, mode="create")
+result = flow.run(directory="runs/newsletter")
 
-with RunContext.start("runs/newsletter") as run:
-    run_ref = run.ref                     # 保存下来：RunRef(directory, run_id)
-    summaries.write_lance(out_uri, mode="create")
-
-# 进程被杀之后，在新进程里：
-with RunContext.resume(run_ref):
-    summaries.write_lance(out_uri, mode="create")
+# 中断后，重建相同声明并显式继续。
+result = flow.run(resume="runs/newsletter")
 ```
+
+`directory` 新开运行；`resume` 选择原中断运行，保留运行标识和总预算。也可传原 `RunRef` 或 `RunResult`。准入后的异常保留原类型，并提供 `error.run_ref`。已完成的运行不能再开启一次尝试。执行配置通过 `flow.run(execution=ExecutionConfig(...))` 传入。
 
 一次实测：一条 2,000 行的管线跑到约 900 行时被 `kill -9` 杀掉，然后从原运行恢复。两个进程合计执行行函数 2,010 次（只有被杀瞬间还在处理的 10 行重跑了），输出表 2,000 行、一个 Lance 版本。这里统计的是 Python 行函数的调用次数。模型调用的恢复边界见[调用大模型](docs/llm.md)：已确认的批次不再调用，中断时尚未确认的一批可能重新调用。
 
@@ -407,7 +406,7 @@ demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candi
 
 DemiFlow **0.3** 是第一个公开版本，目前处于 beta 阶段。
 
-- **稳定支持的接口：** `demiflow.data` Dataset API、prompt pack、`RunContext` 和 `demiflow` 命令行。
+- **稳定支持的接口：** `demiflow.data` Dataset API、prompt pack、`ExecutionConfig` 和 `demiflow` 命令行。
 - **可能随时调整：** `demiflow.execution`、`demiflow.planning` 下的内部模块。
 - **已验证的环境：** Linux 单机，以及单机 Ray。
 - **尚未验证：** 多机 Ray，以及付费的第三方训练服务。

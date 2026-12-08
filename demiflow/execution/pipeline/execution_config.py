@@ -74,7 +74,7 @@ def _plain_mapping(value):
 
 @dataclass(frozen=True)
 class ExecutionConfig:
-    """Frozen deployment and resource settings for ``RunContext.start/resume``.
+    """Frozen deployment and resource settings for ``Dataset.run(execution=...)``.
 
     ``workers`` and ``partitions`` bound physical workers and logical partitions;
     ``worker_mode`` selects the local carrier, while ``worker_host_ref`` selects
