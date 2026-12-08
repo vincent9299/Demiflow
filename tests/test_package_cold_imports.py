@@ -17,6 +17,7 @@ STARTERS = (
     'from demiflow import Dataset',
     'from demiflow.data import Dataset',
     'from demiflow.pipeline import PipelineProgram',
+    'from demiflow.execution import report_run',
     'from demiflow.execution.pipeline.run_context import RunContext',
     'from demiflow.data.read_api import from_items',
     'from demiflow import *',

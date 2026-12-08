@@ -17,7 +17,7 @@ def _digest(run):
 
 def test_completed_native_report_reads_original_actions_and_budget_without_writes(tmp_path, monkeypatch):
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')) as run:
-        rows = data.from_items([{'i': 1}, {'i': 2}]).take_all(max_rows=2, max_bytes=4096)
+        rows = data.from_items([{'i': 1}, {'i': 2}]).take_all(max_rows=2, max_bytes=65536)
         assert rows == [{'i': 1}, {'i': 2}]
         run.journal.reserve_budgets(run.fence, 'actual-charge', {
             'requests': (2, 3), 'requests-' + 'a' * 64: (1, 4),

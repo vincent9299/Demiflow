@@ -3,6 +3,7 @@ from importlib import import_module as _import_module
 
 _EXPORTS = {
     "ExecutionConfig": ('demiflow.execution.pipeline.execution_config', 'ExecutionConfig'),
+    "report_run": ('demiflow.execution.journal.run_report', 'report_run'),
     **{name: ('demiflow.execution.contracts.recovery_contract', name) for name in (
         "RunRef", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
     )},
@@ -23,5 +24,5 @@ def __dir__():
 
 
 __all__ = [
-    "ExecutionConfig", "RunRef", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
+    "ExecutionConfig", "RunRef", "report_run", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
 ]

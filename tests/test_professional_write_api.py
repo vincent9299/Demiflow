@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import ExecutionConfig
+from demiflow.execution import ExecutionConfig, report_run
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.run_context import RunContext
@@ -119,6 +119,9 @@ def test_process_professional_write_uses_one_run_and_original_receipt(tmp_path, 
     journal = RunJournal(result.run_ref.directory)
     assert journal.execution_action('action-2') is None
     assert journal.execution_commit(receipt['commit_id'])['status'] == 'acked'
+    report = report_run(result)
+    assert report['native_facts']['identity']['run_id'] == result.run_ref.run_id
+    assert report['state']['status'] == 'succeeded'
 
 
 @pytest.mark.parametrize('kind', ['lance', 'parquet', 'datasink'])

@@ -318,6 +318,17 @@ result = flow.run(resume="runs/newsletter")
 
 `directory` creates a new run; `resume` selects an existing interrupted run without changing its ID or total budgets. You can also pass its `RunRef` or `RunResult`. An admitted failure preserves its exception type and exposes `error.run_ref`. Completed runs cannot create another attempt. Execution settings belong to `flow.run(execution=ExecutionConfig(...))`.
 
+Read the same run without starting or resuming it:
+
+```python
+from demiflow.execution import report_run
+
+report = report_run(result)  # Or its RunRef, error.run_ref, or "runs/newsletter".
+print(report["state"])
+```
+
+`attempt`, `action_ids`, and `detail="identity" / "summary" / "full"` select existing evidence. Missing facts stay unavailable; current cumulative counters are not presented as historical attempt totals. Reports are bounded and mark truncation explicitly.
+
 Application code uses `Dataset.run()` for explicit new/resume selection. `Pipeline`, deployment backends and `RunContext` are internal host machinery and are not exported by the public SDK. `take`, `take_all`, `materialize`, `iter_rows`, and `iter_batches` remain direct consumption actions; they do not require a preceding `run()` or a Pipeline wrapper. `count()` declares a lazy aggregate whose result is consumed through one of these actions. `PipelineProgram.run(ctx)` remains the managed business callback invoked by the host, rather than an additional user run launcher.
 
 A standalone `Dataset.run()` can automatically continue once after a worker connection is lost, provided the original recovery checks succeed and cleanup has finished. It retains the same run ID and remaining budgets. Cancellation, business failures and unknown external outcomes do not request this retry. If the calling process itself exits, its host must restart it and explicitly resume the original run.

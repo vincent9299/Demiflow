@@ -71,6 +71,8 @@ Flow 不读取参数文件，也不直接处理数据。平台先把参数文件
 
 **Dataset 运行入口**：显式新建／继续运行使用 `Dataset.run()`；`execution` 声明配置，`directory` 选择新运行的保存目录，`resume` 选择原运行结果、引用或目录，后两者互斥。`take / take_all / materialize / iter_rows / iter_batches` 仍可直接消费，无需先调用 `run`。Flow 的 `run(...)` 和 `PipelineProgram.run(ctx)` 是平台调用的业务回调；业务不构造 `Pipeline`、`PipelineBackend` 或 `RunContext`，这些装配与生命周期能力仅供平台内部使用。
 
+**运行记录查询**：在业务 Flow 外通过 `demiflow.execution.report_run(原结果／RunRef／运行目录)` 只读查询；`attempt`、`action_ids`、`detail` 选择已有证据。查询不创建运行、不获取执行租约、不恢复计算；历史缺失、抽样不完整或分页截断按原事实表达。
+
 编写要求：
 - 直接把收到的 `uri`、`version` 交给 `data.read_lance` / `write_lance`，不要拼接、改写或转换为相对路径，也不要用 `__file__` 或当前目录拼接数据路径。
 - 不要重复平台已负责的检查（位置是否在 `data/` 下、是否为 `.lance`、版本是否存在）。例如 `output["uri"].startswith("data/")` 在解析和运行时永远不成立。
