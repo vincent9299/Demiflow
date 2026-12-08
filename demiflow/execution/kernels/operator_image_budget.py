@@ -78,17 +78,27 @@ def measured_operator_state(spec):
     fixed = ((spec.kind == 'MapBatchesOp' or write_batch_checkpoint_capability(spec) is not None)
         and facts.get('batch_membership') == 'fixed'
         and type(config.get('batch_size')) is int and config['batch_size'] > 0)
+    # Serial private tasks already encode the owner, input frontier, reset
+    # ordinal and invocation cursor in the same v3 image. A completed task
+    # has no live owner; a partial task restores that exact owner. This is
+    # independent of the async save cadence and does not regroup inputs.
+    from ..contracts.dataflow_kinds import kinds_with
+    task = (row and type(config.get('task_batch_rows')) is int
+        and 0 < config['task_batch_rows'] < 2**63
+        and config.get('callable_scope') is None
+        and spec.kind in kinds_with('task') and not config.get('streaming_map')
+        and type(config.get('concurrency', 1)) is int and config.get('concurrency', 1) == 1)
     return (spec.state in ('auto_json', 'adapter')
         and facts.get('state_ownership') in ('semantic_owner', 'partition')
         and facts.get('snapshot_mode') == 'quiescent'
         and (row or fixed)
         and facts.get('lifecycle', {}).get('resolution') == 'static'
-        and (config.get('callable_scope') == 'stage'
+        and (task or config.get('callable_scope') == 'stage'
              or row and config.get('callable_scope') == 'worker'
              or fixed and config.get('callable_scope') is None)
         and type(config.get('concurrency', 1)) is int
         and 0 < config.get('concurrency', 1) <= 65536
-        and not config.get('task_batch_rows')
+        and (task or not config.get('task_batch_rows'))
         and not config.get('shared_binding')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
         and operator_scalar_layout(spec))
