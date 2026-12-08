@@ -1621,43 +1621,64 @@ class RunJournal:
 
     def finish_dataflow_gc(self, fence, gc_id, *, physical_proof=None):
         """Refund the original allocation once, after its actual physical removal."""
+        with self.execution_guard(fence) as db:
+            return self._finish_dataflow_gc_in_transaction(db, gc_id, physical_proof=physical_proof)
+
+    def finish_dataflow_gc_page(self, fence, items):
+        """Settle at most eight already removed objects in one original transaction.
+
+        The caller keeps each object's original collector root alive. Every
+        item still verifies its durable quarantine, physical absence and charge.
+        Any failure rolls back the entire page, leaving all original receipts.
+        """
+        from demiflow.execution.contracts.recovery_contract import identifier, RecoveryContractError
+        if (type(items) is not tuple or not 1 <= len(items) <= 8
+                or any(type(item) is not tuple or len(item) != 2 for item in items)):
+            raise RecoveryContractError('GC refund needs its bounded original page')
+        for gc_id, _ in items:
+            identifier(gc_id)
+        with self.execution_guard(fence) as db:
+            return tuple(self._finish_dataflow_gc_in_transaction(db, gc_id, physical_proof=proof)
+                         for gc_id, proof in items)
+
+    def _finish_dataflow_gc_in_transaction(self, db, gc_id, *, physical_proof=None):
+        """Refund the original allocation once, after its actual physical removal."""
         from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         from demiflow.execution.storage.lease import exclusive_here
         from demiflow.execution.journal.chunk_gc import GC_FIELDS, intent, physical, require_unowned
-        with self.execution_guard(fence) as db:
-            row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
-            if row is None or row[7] not in ('quarantined', 'done'):
-                raise RecoveryContractError('GC lacks verified physical quarantine')
-            item = intent(row)
-            if item['status'] == 'done':
-                return 0
-            if item['mode'] in ('chunk_object', 'operator_object'):
-                physical(self, db, item, physical_proof, phase='finish')
-            elif physical_proof is not None or not exclusive_here(self.directory / '.dataflow-store'):
-                raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
-            from demiflow.execution.storage.gc import gc_paths
-            target, quarantine = gc_paths(self, item)
-            if target.exists() or quarantine.exists():
-                raise RecoveryContractError('GC physical removal is not confirmed')
-            store_id, digest, size, charge_id = (item[name] for name in ('store_id', 'digest', 'bytes', 'charge_id'))
-            require_unowned(db, store_id, digest)
-            obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
-                             (store_id, digest)).fetchone()
-            charge = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?",
-                                (charge_id,)).fetchone()
-            if obj != (size, charge_id) or charge != (size,):
-                raise RecoveryContractError('GC allocation charge changed')
-            db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (charge_id,))
-            from .operator_storage import refund as refund_operator_storage
-            returned_to_plan = refund_operator_storage(db, charge_id, size)
-            db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (size - returned_to_plan,))
-            db.execute('DELETE FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id, digest))
-            db.execute("UPDATE runtime_dataflow_gc SET status='done' WHERE gc_id=?", (gc_id,))
-            # The original physical allocation is unique even when several scopes
-            # used deduplicated content. Closed scopes never regain spendable L.
-            db.execute("UPDATE runtime_artifact_scope_members SET status='removed' WHERE store_id=? AND digest=?",
-                       (store_id, digest))
-            return size
+        row = db.execute('SELECT ' + ','.join(GC_FIELDS) + ' FROM runtime_dataflow_gc WHERE gc_id=?', (gc_id,)).fetchone()
+        if row is None or row[7] not in ('quarantined', 'done'):
+            raise RecoveryContractError('GC lacks verified physical quarantine')
+        item = intent(row)
+        if item['status'] == 'done':
+            return 0
+        if item['mode'] in ('chunk_object', 'operator_object'):
+            physical(self, db, item, physical_proof, phase='finish')
+        elif physical_proof is not None or not exclusive_here(self.directory / '.dataflow-store'):
+            raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
+        from demiflow.execution.storage.gc import gc_paths
+        target, quarantine = gc_paths(self, item)
+        if target.exists() or quarantine.exists():
+            raise RecoveryContractError('GC physical removal is not confirmed')
+        store_id, digest, size, charge_id = (item[name] for name in ('store_id', 'digest', 'bytes', 'charge_id'))
+        require_unowned(db, store_id, digest)
+        obj = db.execute('SELECT bytes,charge_id FROM runtime_dataflow_objects WHERE store_id=? AND digest=?',
+                         (store_id, digest)).fetchone()
+        charge = db.execute("SELECT amount FROM runtime_reservations WHERE name='artifact_staging_bytes' AND reservation_id=?",
+                            (charge_id,)).fetchone()
+        if obj != (size, charge_id) or charge != (size,):
+            raise RecoveryContractError('GC allocation charge changed')
+        db.execute("UPDATE runtime_reservations SET amount=0 WHERE name='artifact_staging_bytes' AND reservation_id=?", (charge_id,))
+        from .operator_storage import refund as refund_operator_storage
+        returned_to_plan = refund_operator_storage(db, charge_id, size)
+        db.execute("UPDATE runtime_budgets SET consumed=consumed-? WHERE name='artifact_staging_bytes'", (size - returned_to_plan,))
+        db.execute('DELETE FROM runtime_dataflow_objects WHERE store_id=? AND digest=?', (store_id, digest))
+        db.execute("UPDATE runtime_dataflow_gc SET status='done' WHERE gc_id=?", (gc_id,))
+        # The original physical allocation is unique even when several scopes
+        # used deduplicated content. Closed scopes never regain spendable L.
+        db.execute("UPDATE runtime_artifact_scope_members SET status='removed' WHERE store_id=? AND digest=?",
+                   (store_id, digest))
+        return size
 
     def operator_gc_action(self, charge_id):
         """Read this allocation's original positively retired operator action."""

@@ -95,7 +95,8 @@ class OperatorCheckpointControl:
                     # stay charged until this existing collector deletes them.
                     from ..storage.operator_gc import collect_retired_operator_material
                     self.last_gc_result = collect_retired_operator_material(self.action,
-                        bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline)
+                        bounds=self.bounds, cursor=self._gc_cursor, deadline=deadline,
+                        metadata_holding=verification.holding)
                     self._gc_cursor = self.last_gc_result['next_cursor']
                     self.ledger.compact_retired_metadata(deadline=deadline)
                 status = 'confirmed' if confirmed else 'waiting'

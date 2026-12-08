@@ -167,7 +167,8 @@ def _reconcile(journal, fence, item, *, deadline=None, object_lease=None, bounds
     return _reconcile_physical(journal, fence, item, deadline=deadline)
 
 
-def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline, object_lease=None):
+def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline, object_lease=None,
+                     settle_removed=None):
     """Resume with this actual collector's fact under its held original root."""
     from .lease import collector_fact_here
     collector_fact_here(journal.directory / '.dataflow-store',
@@ -186,7 +187,8 @@ def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline,
                 item['digest'], proof['object_version'], path=path):
             raise UnprovenGC('GC has no original held object EX')
         return _reconcile_physical(journal, fence, item, deadline=deadline,
-                                   object_lease=object_lease, physical_proof=proof)
+                                   object_lease=object_lease, physical_proof=proof,
+                                   settle_removed=settle_removed)
     if not target.exists() and not quarantine.exists():
         if item['status'] != 'quarantined':
             raise UnprovenGC('Prepared GC object is missing without physical proof')
@@ -202,10 +204,12 @@ def _reconcile_chunk(journal, fence, item, *, binding, collector_host, deadline,
     with _chunk_object(journal, item, path=path, binding=binding,
                        expected_version=proof['object_version']) as lease:
         return _reconcile_physical(journal, fence, item, deadline=deadline,
-                                   object_lease=lease, physical_proof=proof)
+                                   object_lease=lease, physical_proof=proof,
+                                   settle_removed=settle_removed)
 
 
-def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, physical_proof=None):
+def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, physical_proof=None,
+                        settle_removed=None):
     """Lock the same object through unlink, then close it before settlement."""
     target, quarantine = gc_paths(journal, item)
     options = {} if physical_proof is None else {'physical_proof': physical_proof}
@@ -250,6 +254,11 @@ def _reconcile_physical(journal, fence, item, *, deadline, object_lease=None, ph
     # This is not an arbitrary missing file being treated as free space.
     _fault('after_unlink')
     _check_time(deadline)
+    if settle_removed is not None:
+        # The durable quarantine and actual closed FD already exist. A
+        # collector may now settle its bounded page while retaining root SH.
+        # The callback emits after_refund only after its real SQL commit.
+        return settle_removed(item['gc_id'], physical_proof)
     released = journal.finish_dataflow_gc(fence, item['gc_id'], **options)
     _fault('after_refund')
     return released

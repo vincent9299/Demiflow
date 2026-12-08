@@ -38,9 +38,11 @@ class OperatorVerificationWorkspace:
             yield self
 
     @contextmanager
-    def holding(self, value):
+    def holding(self, value, *, extra_bytes=0):
         """Retain original immutable metadata through subsequent nested reads."""
-        amount = metadata_bytes(value)
+        if type(extra_bytes) is not int or extra_bytes < 0:
+            raise DataflowError('INVALID_CONTRACT', 'Metadata bookkeeping requires a nonnegative byte bound')
+        amount = metadata_bytes(value) + extra_bytes
         self.admit(amount)
         self.retained += amount
         try:
