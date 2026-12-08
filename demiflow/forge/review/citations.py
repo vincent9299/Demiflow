@@ -327,6 +327,9 @@ def render_review(report: dict[str, Any]) -> str:
         target = row['entry'] + (f" · {row['params']}" if row.get('params') else '')
         lines.append(f"运行时待验证  {target}  {row['observe']}")
     lines.extend('诊断  ' + item['detail'] for item in report['diagnostics'])
+    activity = report.get('activity')
+    if isinstance(activity, dict) and activity.get('total'):
+        lines.append(f"评审执行的命令  {activity['total']} 条，其中运行代码 {activity.get('code_runs', 0)} 条")
     return '\n'.join(lines)
 
 
@@ -371,7 +374,11 @@ class DeliveryReview:
 
 
 def report_events(report: dict[str, Any]):
-    """Emit bounded store events for each finding/gap/runtime check/diagnostic/check and completion summary."""
+    """Emit bounded store events for each finding/gap/runtime check/diagnostic/check and completion summary.
+
+    The completion summary carries the review's ``activity`` (the commands the reviewer ran); like the other large
+    summary fields it moves to ``review.material`` parts past 8 KiB.
+    """
     for field in ('findings', 'gaps', 'runtime_checks', 'diagnostics', 'checks'):
         for item in report.get(field, ()):
             yield 'review.detail', {'field': field, 'item': item}
@@ -394,10 +401,11 @@ def report_events(report: dict[str, Any]):
             'complete',
             'budget',
             'units',
+            'activity',
         )
         if key in report
     }
-    for field in ('goal', 'sources', 'units', 'scope'):
+    for field in ('goal', 'sources', 'units', 'scope', 'activity'):
         value = completed.get(field)
         if value is None or len(_wire(value)) <= 8192:
             continue
@@ -405,10 +413,11 @@ def report_events(report: dict[str, Any]):
         parts = [encoded[offset:offset + 4096] for offset in range(0, len(encoded), 4096)]
         for index, part in enumerate(parts):
             yield 'review.material', dict(field=field, index=index, count=len(parts), json_part=part)
+        kept = {'scope': ('mode', 'entry', 'params', 'base'), 'activity': ('total', 'code_runs')}.get(field, ())
         completed[field] = dict(
             details_in_events=True,
             parts=len(parts),
-            **({k: v for k, v in value.items() if k in ('mode', 'entry', 'params', 'base')} if field == 'scope' else {}),
+            **({k: v for k, v in value.items() if k in kept} if kept else {}),
         )
     yield 'review.completed', completed
 
