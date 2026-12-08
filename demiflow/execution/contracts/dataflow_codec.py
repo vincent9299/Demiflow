@@ -38,7 +38,7 @@ import re
 
 
 from .write_result import WriteResult
-from demiflow.resources.contracts import ResourceProfile, ResourceError
+from demiflow.resources.contracts import ResourceProfile, ResourceError, _plain_mapping
 
 from .dataflow import CONTROL_INT_MAX
 from .dataflow import thaw_json as _thaw_json, AggregateState, ArtifactCommand, ArtifactRef, ArtifactReply, Bounds, CapabilityReport, CompletedControl, ControlReply, CreditLease, CutContribution, CutRequest, DataLocation, DataflowGraph, ProgramLoadFacts, FitJobNode, FitJobStage, ValueEdge, DomainProof, EffectCommand, EffectReply, ExchangeSpec, ExecutionStatus, FiniteScope, GraphEdge, GraphNode, HistoricalBinding, HostDescriptor, InputPort, KernelSpec, NativeJournalCommand, NativeJournalReply, NodeObservation, OperatorDefinition, PhysicalDataflow, ProducerCompletion, ReadyWork, Record, BlockPartition, RecoveryImage, ResidencyPlan, RoutedRecord, RuntimePolicy, ScheduleChoice, SealedExecution, SourceCursor, SourceDefinition, SourcePoll, SourceSnapshot, SourceSplit, StageSpec, TerminalDefinition, TerminalResult, WorkerAssignment, WorkerEvent, WorkerLease, WorkerStep, _artifact_key
@@ -2669,14 +2669,12 @@ class _Projection:
         return result
 
     def plain_map(self, value, project, depth):
-        from demiflow.resources.contracts import _plain_mapping
         mapping = _plain_mapping(value)
         if mapping is None:
             raise _err('wire projection requires a builtin mapping backing')
         return self.mapping(len(mapping), mapping.items(), project, depth)
 
     def json(self, value, depth):
-        from types import MappingProxyType
         kind = type(value)
         if kind in (dict, MappingProxyType):
             return self.plain_map(value, self.json, depth)
@@ -2758,7 +2756,6 @@ class _Projection:
         if kind in ('refmap', 'source_refmap'):
             return self.plain_map(value, artifact, depth)
         if kind == 'chunkchannels':
-            from demiflow.resources.contracts import _plain_mapping
             def channel(item, d):
                 mapping = _plain_mapping(item)
                 if (mapping is None or len(mapping) != len(_CHUNK_CHANNEL_FIELDS)
