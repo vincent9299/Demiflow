@@ -73,6 +73,41 @@ def test_uncommitted_writer_state_is_never_observed_and_rollback_is_reusable(tmp
     assert RunJournal(tmp_path).budget_consumed('requests') == 1
 
 
+def test_commits_reuse_an_empty_rollback_file_and_remain_independently_visible(tmp_path):
+    journal_path = tmp_path / 'run.sqlite-journal'
+    with RunContext.start(tmp_path) as run:
+        reader = RunJournal(tmp_path)
+        inode = journal_path.stat().st_ino
+        for i in range(12):
+            run.journal.reserve_budget(run.fence, 'requests', str(i), 1, 12)
+            assert reader.budget_consumed('requests') == i + 1
+            stat = journal_path.stat()
+            assert stat.st_ino == inode and stat.st_size == 0
+        with run.journal._connection(write=True) as db:
+            assert db.execute('PRAGMA journal_mode').fetchone() == ('persist',)
+            assert db.execute('PRAGMA journal_size_limit').fetchone() == (0,)
+            assert db.execute('PRAGMA synchronous').fetchone() == (2,)
+    assert journal_path.stat().st_size == 0
+    assert RunJournal(tmp_path).budget_consumed('requests') == 12
+
+
+@pytest.mark.parametrize('mode', ['wal', 'memory'])
+def test_initializer_preserves_other_journal_modes_and_original_facts(tmp_path, mode):
+    db = sqlite3.connect(':memory:' if mode == 'memory' else tmp_path / 'run.sqlite')
+    try:
+        assert db.execute('PRAGMA journal_mode=' + mode).fetchone() == (mode,)
+        with db:
+            db.execute('CREATE TABLE original_fact(value TEXT)')
+            db.execute("INSERT INTO original_fact VALUES ('confirmed')")
+        RunJournal._initialize_connection(db)
+        assert db.execute('PRAGMA journal_mode').fetchone() == (mode,)
+        assert db.execute('PRAGMA synchronous').fetchone() == (2,)
+        assert db.execute('SELECT value FROM original_fact').fetchall() == [('confirmed',)]
+        assert db.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+    finally:
+        db.close()
+
+
 def test_native_sink_thread_can_poll_while_publisher_holds_fence(tmp_path):
     with RunContext.start(tmp_path) as run:
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -204,7 +239,7 @@ def test_reader_opens_after_a_writer_was_killed_inside_a_transaction(tmp_path):
     finally:
         child.send_signal(signal.SIGKILL)
         child.wait()
-    assert (directory / 'run.sqlite-journal').exists(), 'the kill did not leave a rollback journal'
+    assert (directory / 'run.sqlite-journal').stat().st_size > 512, 'the kill did not leave a hot rollback journal'
     journal = RunJournal(directory)
     assert journal.recovery_identity()['run_id'] == ready.read_text()
     with journal._connection() as db:

@@ -259,6 +259,13 @@ class RunJournal:
         with db:
             db.execute('BEGIN IMMEDIATE')
             RunJournal._initialize_schema(db)
+        # Reuse the empty rollback file instead of recreating its directory
+        # entry for every commit. PERSIST with a zero size limit truncates and
+        # syncs the journal before acknowledging commit; FULL stays above.
+        # Keep existing WAL databases and in-memory schema fixtures unchanged.
+        if db.execute('PRAGMA journal_mode').fetchone()[0] in ('delete', 'truncate', 'persist'):
+            db.execute('PRAGMA journal_size_limit=0')
+            db.execute('PRAGMA journal_mode=PERSIST')
 
     @staticmethod
     def _initialize_schema(db):
