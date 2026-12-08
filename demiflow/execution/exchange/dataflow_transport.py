@@ -381,6 +381,10 @@ class PeerBuffers:
         self._snapshot_layout_bytes = 0
         self._query_bytes = 0
         self._query_snapshot = None
+        # Its small header fits the original fixed transport shell. Each
+        # queued finalizer retains its existing 512-byte pin/query charge
+        # until the ordinary release pump consumes that exact record.
+        self._native_releases = queue.SimpleQueue()
         self._native_account = None
         self._native_dirty = False
         self._receiving = {}
@@ -497,12 +501,22 @@ class PeerBuffers:
 
     def _account_native(self):
         with self._lock:
+            self._drain_native_releases()
             if self._native_dirty:
                 from .native_holdings import native_holdings
                 snapshot = native_holdings(self, bounds=self._bounds, query=False)
                 if self._native_account is not None:
                     self._native_account(self, snapshot)
                 self._native_dirty = False
+
+    def _drain_native_releases(self):
+        """Caller holds the peer lock; finalizers never wait for that lock."""
+        if self._native_releases.empty():
+            return
+        from .native_holdings import drain_native_releases
+        if drain_native_releases(self):
+            self._holding_changed()
+            self._lock.notify_all()
 
     def _holding_changed(self):
         # Called under the existing owner lock. The wakeup only schedules the
@@ -1115,6 +1129,7 @@ class PeerBuffers:
             _fail('INVALID_CONTRACT', 'release drain limit must be a positive int')
         completed = 0
         with self._lock:
+            self._drain_native_releases()
             retired = tuple(islice(((key, entry) for key, entry in self._buffers.items()
                 if entry.retiring and not entry.sending), limit))
             for key, entry in retired:
@@ -1170,6 +1185,7 @@ class PeerBuffers:
     def release(self, key, *, deadline_ms=None):
         deadline = _deadline(self._bounds.timeout_ms if deadline_ms is None else deadline_ms)
         with self._lock:
+            self._drain_native_releases()
             entry = self._buffers.get(key)
             if entry is None:
                 self._account_native()
@@ -1180,6 +1196,7 @@ class PeerBuffers:
             entry.snapshot_value = None
             while entry.snapshot_pins:
                 self._lock.wait(min(.02, _remaining(deadline)))
+                self._drain_native_releases()
             self._release_stored(key, entry)
 
     def try_release(self, key):
@@ -1190,6 +1207,7 @@ class PeerBuffers:
         every physical resource until a real owner exit wakes the Worker.
         """
         with self._lock:
+            self._drain_native_releases()
             entry = self._buffers.get(key)
             if entry is None:
                 self._account_native()
@@ -1526,6 +1544,7 @@ class PeerBuffers:
 
     def _close_output(self, key):
         with self._lock:
+            self._drain_native_releases()
             state = self._allocations.get(key)
             if state is None: return
             if state.adopted:
@@ -1653,6 +1672,7 @@ class WritableOutput:
             return self._seal(layout)
 
     def _seal(self, layout):
+        self._transport._drain_native_releases()
         state = self._state
         if state.sealed:
             if self._seal_pending is None or thaw_json(self._seal_pending) != thaw_json(layout):

@@ -20,14 +20,47 @@ class _SnapshotPin:
 
     @staticmethod
     def _release(peer, entry, cost):
-        with peer._lock:
-            entry.snapshot_pins -= 1
-            peer._snapshot_bytes -= cost
-            peer._snapshot_metadata_bytes -= 512
-            peer._snapshot_layout_bytes -= cost - 512
-            peer._holding_changed()
-            peer._lock.notify_all()
+        _release_or_defer(peer, entry, cost)
+
+
+def _apply_release(peer, entry, cost):
+    if entry is None:
+        peer._query_bytes -= cost
+    else:
+        entry.snapshot_pins -= 1
+        peer._snapshot_bytes -= cost
+        peer._snapshot_metadata_bytes -= 512
+        peer._snapshot_layout_bytes -= cost - 512
+
+
+def _release_or_defer(peer, entry, cost):
+    # A finalizer can run while 09 holds its codec-account lock. The peer's
+    # synchronous accounting callback takes that lock in the other direction.
+    # Never wait here. A contended release stays fully charged to its original
+    # pin/query until this peer's existing release pump applies it.
+    if not peer._lock.acquire(blocking=False):
+        peer._native_releases.put((entry, cost))
         peer._wake()
+        return
+    try:
+        _apply_release(peer, entry, cost)
+        peer._holding_changed()
+        peer._lock.notify_all()
+    finally:
+        peer._lock.release()
+    peer._wake()
+
+
+def drain_native_releases(peer):
+    """Apply finalized pins under the original peer lock; release no body."""
+    changed = False
+    # Only the locked owner consumes; finalizers only append. Queue entries
+    # replace the finalized pin's already charged descriptor, not a new hold.
+    while not peer._native_releases.empty():
+        entry, cost = peer._native_releases.get_nowait()
+        _apply_release(peer, entry, cost)
+        changed = True
+    return changed
 
 
 def native_holdings(peer, *, bounds, query=True):
@@ -39,6 +72,7 @@ def native_holdings(peer, *, bounds, query=True):
     if type(bounds) is not Bounds or any(getattr(bounds, f.name) > getattr(peer._bounds, f.name) for f in fields(bounds)):
         raise DataflowError('FENCED', 'Native holding query cannot enlarge its original limits')
     with peer._lock:
+        peer._drain_native_releases()
         previous = None if peer._query_snapshot is None else peer._query_snapshot()
         if query and previous is not None and previous.revision == peer._holding_revision:
             from .peer_residual import native_and_residual_bytes
@@ -183,8 +217,4 @@ def native_holdings(peer, *, bounds, query=True):
 
 
 def _release_query(peer, cost):
-    with peer._lock:
-        peer._query_bytes -= cost
-        peer._holding_changed()
-        peer._lock.notify_all()
-    peer._wake()
+    _release_or_defer(peer, None, cost)

@@ -10,6 +10,81 @@ from demiflow.execution.exchange.dataflow_transport import read_peer
 from test_d11_transports import bounds, pair, record
 
 
+@pytest.mark.parametrize('released', ['codec_pin', 'query'])
+def test_finalizer_never_waits_for_peer_accounting_lock_and_keeps_pending_charge(bounds, monkeypatch, released):
+    import threading
+    from functools import partial
+    from types import MappingProxyType
+    from demiflow.execution.exchange import native_holdings
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    meter = FrameWorkspace(bounds.max_resident_bytes, lambda _: None)
+    finalizing, peer_locked = threading.Event(), threading.Event()
+    acquired, errors = [], []
+    if released == 'codec_pin':
+        original = native_holdings._SnapshotPin._release
+        def observe(*args):
+            if meter._lock._is_owned():
+                finalizing.set()
+            return original(*args)
+        monkeypatch.setattr(native_holdings._SnapshotPin, '_release', staticmethod(observe))
+    else:
+        original = native_holdings._release_query
+        def observe(*args):
+            if meter._lock._is_owned():
+                finalizing.set()
+            return original(*args)
+        monkeypatch.setattr(native_holdings, '_release_query', observe)
+    a, b = pair(bounds, shared=True)
+    a.bind_native_accounting(partial(meter.account_native, bounds=bounds), bounds=bounds)
+    row = record({'array': np.arange(1024)})
+    locator = a.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+        carriers=('local_channel',), deadline_ms=500)
+    def provider_account():
+        try:
+            with a._lock:
+                peer_locked.set()
+                assert finalizing.wait(3)
+                # Same peer -> meter direction as the real synchronous
+                # accounting callback. A timeout lets the old broken version
+                # unwind and fail deterministically without leaking threads.
+                accepted = meter._lock.acquire(timeout=2)
+                acquired.append(accepted)
+                if accepted:
+                    meter._lock.release()
+        except BaseException as error:
+            errors.append(error)
+    thread = threading.Thread(target=provider_account)
+    try:
+        with meter.business_scope() if released == 'codec_pin' else meter._lock:
+            snapshot = a.native_holdings(bounds=bounds)
+            if released == 'codec_pin':
+                facts = snapshot.holdings[0][1]
+                body = facts.backing_bytes + facts.layout_bytes
+                meter.claim('business', body + 4096,
+                    native_basis=(MappingProxyType(dict(facts=facts, included_bytes=body)),))
+                assert not a.try_release(locator['key'])
+                del facts, snapshot
+            thread.start()
+            assert peer_locked.wait(3)
+            if released == 'query':
+                del snapshot
+        thread.join(3)
+        assert not thread.is_alive() and not errors and acquired == [True]
+        assert not a._native_releases.empty()
+        assert (a._snapshot_bytes if released == 'codec_pin' else a._query_bytes) > 0
+        assert meter._native.body_bytes >= 8192
+        assert a.try_release(locator['key'])
+        assert a._native_releases.empty()
+        assert a._snapshot_bytes == a._query_bytes == 0
+        assert meter._native.body_bytes == 0
+    finally:
+        finalizing.set()
+        if thread.ident is not None:
+            thread.join(3)
+        a.close(cancelled=True)
+        b.close(cancelled=True)
+
+
 @pytest.mark.parametrize('shared_parent', [False, True])
 def test_same_owner_does_not_alias_distinct_original_buffer_blocks(bounds, shared_parent):
     from demiflow.execution.contracts.dataflow import restore_buffer_block
