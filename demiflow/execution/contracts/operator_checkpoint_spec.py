@@ -16,7 +16,9 @@ CLOSE_SCHEMA = 'demiflow.operator_checkpoint_spec.v7'
 CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v8'
 STATE_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v9'
 IMAGE_CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v10'
-STATE_CAPACITY_SCHEMAS = (STATE_CAPACITY_SCHEMA, IMAGE_CAPACITY_SCHEMA)
+FINITE_REPLAY_SCHEMA = 'demiflow.operator_checkpoint_spec.v11'
+IMAGE_CAPACITY_SCHEMAS = (IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA)
+STATE_CAPACITY_SCHEMAS = (STATE_CAPACITY_SCHEMA, *IMAGE_CAPACITY_SCHEMAS)
 CAPACITY_SCHEMAS = (CAPACITY_SCHEMA, *STATE_CAPACITY_SCHEMAS)
 CLOSE_SCHEMAS = (CLOSE_SCHEMA, *CAPACITY_SCHEMAS)
 DEMAND_SCHEMAS = (DEMAND_SCHEMA, *CLOSE_SCHEMAS)
@@ -100,6 +102,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'row_payload_bytes')
         if value['schema'] in CAPACITY_SCHEMAS:
             fields = (*fields, 'format_capacity_bytes')
+        if value['schema'] == FINITE_REPLAY_SCHEMA:
+            fields = (*fields, 'replay_root_count')
         _fields(limits, fields)
         for name, count in limits.items():
             _uint(count)
@@ -115,6 +119,10 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits simultaneous capture or metadata')
         if value['schema'] in CAPACITY_SCHEMAS and not limits['format_capacity_bytes']:
             raise DataflowError('RESOURCE_INFEASIBLE', 'Measured operator format requires a positive physical window')
+        if value['schema'] == FINITE_REPLAY_SCHEMA:
+            from .operator_replay_index import MAX_ROOTS
+            if not 0 < limits['replay_root_count'] <= MAX_ROOTS:
+                raise DataflowError('FENCED', 'Replay roots exceed the original index grammar')
         from .operator_checkpoint_control import operator_checkpoint_control_bound
         request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'])
         if (request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)

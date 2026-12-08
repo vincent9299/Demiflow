@@ -15,12 +15,25 @@ from test_checkpoint_plan_storage import prepared, pure
 from test_runtime_v3_x import make_bounds
 
 
-def limits(bounds, *, image=4096, output_streams=1, source=False):
+def limits(bounds, *, image=4096, output_streams=1, source=False, replay_roots=None):
     return operator_unit_memory(bounds=bounds, input_streams=0 if source else 1,
         input_ranges=0 if source else 8, pending_inputs=0 if source else 2,
         output_streams=output_streams, output_rows=4, output_ranges=8, output_segments=4,
         row_bytes=16384, row_codec_bytes=65536, image_bytes=image,
-        image_workspace_bytes=4 * image, work_wire_bytes=4096, source_window=source)
+        image_workspace_bytes=4 * image, work_wire_bytes=4096, source_window=source,
+        replay_roots=replay_roots)
+
+
+def test_finite_replay_reduces_only_restore_capacity_and_unknown_keeps_original_bound():
+    from demiflow.execution.contracts.operator_replay_index import MAX_ROOTS
+    bounds = replace(make_bounds(), max_resident_bytes=128 << 20, max_state_bytes=16 << 20)
+    old, unknown, finite = limits(bounds), limits(bounds, replay_roots=MAX_ROOTS), limits(bounds, replay_roots=5)
+    assert {name: value for name, value in unknown.items() if name != 'replay_root_count'} == old
+    assert finite['restore_carrier_workspace_bytes'] < old['restore_carrier_workspace_bytes']
+    assert finite['restore_metadata_bytes'] < old['restore_metadata_bytes']
+    assert all(finite[name] == value for name, value in old.items() if not name.startswith('restore_'))
+    with pytest.raises(DataflowError, match='proved finite root count'):
+        limits(bounds, replay_roots=MAX_ROOTS + 1)
 
 
 def specification(execution):

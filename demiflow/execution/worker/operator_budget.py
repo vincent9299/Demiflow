@@ -14,7 +14,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
-                         extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False):
+                         extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False,
+                         replay_roots=None):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -106,12 +107,15 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         capture_bytes=capture, save_bytes=save)
     if restore_proof:
         from ..contracts.operator_replay_index import PAGE_ITEMS, MAX_ROOTS
+        if replay_roots is not None and (type(replay_roots) is not int or not 0 < replay_roots <= MAX_ROOTS):
+            raise DataflowError('INVALID_CONTRACT', 'Replay carrier requires its proved finite root count')
+        roots = MAX_ROOTS if replay_roots is None else replay_roots
         # The carrier keeps one selected-unit description and at most one
         # logarithmic forest per output stream. Runtimes contain scalar
         # counters/EOI memberships and the original bounded source-use window.
-        carrier = control(8192 + output_streams * (4096 + 4096 * MAX_ROOTS)
-            + remote_inputs * (8192 + 4096 * MAX_ROOTS),
-            64 + output_streams * (32 + 32 * MAX_ROOTS) + remote_inputs * (64 + 32 * MAX_ROOTS))
+        carrier = control(8192 + output_streams * (4096 + 4096 * roots)
+            + remote_inputs * (8192 + 4096 * roots),
+            64 + output_streams * (32 + 32 * roots) + remote_inputs * (64 + 32 * roots))
         runtime = control(8192 + 4096 * (input_streams + output_streams)
             + (0 if source is None else source.encoded_bytes),
             64 + 32 * (input_streams + output_streams) + (64 if source_window else 0))
@@ -147,6 +151,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         result['restore_carrier_workspace_bytes'] = cold_decode(carrier)
         result['restore_workspace_bytes'] = 4096 + max(cold_decode(metadata), cold_decode(runtime),
             cold_decode(carrier), 0 if page is None else cold_decode(page) + row_codec_bytes + cold_decode(metadata))
+        if replay_roots is not None:
+            result['replay_root_count'] = replay_roots
     if any(value > bounds.max_resident_bytes for key, value in result.items() if key.endswith('_bytes')):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator capture and save exceed the original resident ceiling')
     return result

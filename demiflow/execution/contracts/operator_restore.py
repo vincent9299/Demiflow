@@ -159,6 +159,9 @@ def validate_operator_restore(value, *, assignment, physical, graph, work, bound
                 producer_partition=upstream['unit']['partition_id']))
         if stream != original:
             raise DataflowError('FENCED', 'Independent replay changed its sealed logical stream')
+        root_limit = physical.operator_checkpoint['units'][edge.producer]['limits'].get('replay_root_count')
+        if root_limit is not None and 'roots' in item and len(item['roots']) > root_limit:
+            raise DataflowError('FENCED', 'Independent replay exceeds its proved original output extent')
     return value
 
 

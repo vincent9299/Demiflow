@@ -24,8 +24,8 @@ def fixture():
                 NS(stage_id='B', partitions=('pB',), occurrences=('consumer',))),
         splits=(NS(source_id='producer', split_id='split'),), exchanges=(exchange,),
         operator_checkpoint={'units':{
-            'producer':dict(stage_id='A', scope_kind='source', inputs=[], outputs=[edge.edge_id]),
-            'consumer':dict(stage_id='B', scope_kind='partition', inputs=[edge.edge_id], outputs=[])}})
+            'producer':dict(stage_id='A', scope_kind='source', inputs=[], outputs=[edge.edge_id], limits={}),
+            'consumer':dict(stage_id='B', scope_kind='partition', inputs=[edge.edge_id], outputs=[], limits={})}})
     assignment = NS(run_id='run', action_id='action', attempt=2, fence='fence-2', plan_id=physical.plan_id, plan_revision=0)
     work = PartitionWork('demiflow.partition_work.v1', 'f'*64, 'B', 'pB', (), ())
     kwargs = dict(run_id='run', action_id='action', bounds=bounds)
@@ -37,6 +37,22 @@ def fixture():
         upstream=descriptions(incoming_units(physical,work,**kwargs)),
         replay=[dict(stream=input_stream(physical,edge,exchange,partition='pB',**kwargs),roots=[])])
     return carrier, dict(assignment=assignment, physical=physical, graph=NS(edges=(edge,)), work=work, bounds=bounds)
+
+
+def test_replay_forest_obeys_producer_extent_even_when_consumer_has_a_smaller_limit():
+    from demiflow.execution.contracts.operator_replay_index import MEDIA
+    carrier, kwargs = fixture()
+    units = kwargs['physical'].operator_checkpoint['units']
+    units['producer']['limits']['replay_root_count'] = 2
+    units['consumer']['limits']['replay_root_count'] = 1
+    carrier['replay'][0]['roots'] = [dict(
+        reference=dict(digest=digit * 64, size_bytes=100, store_id='store', key=digit * 64, media_type=MEDIA),
+        start=start, end=end, count=end-start, height=height)
+        for digit, start, end, height in (('a', 0, 2, 1), ('b', 2, 3, 0))]
+    assert validate_operator_restore(carrier, **kwargs)
+    units['producer']['limits']['replay_root_count'] = 1
+    with pytest.raises(DataflowError, match='proved original output extent'):
+        validate_operator_restore(carrier, **kwargs)
 
 
 @pytest.mark.parametrize('change', ['target', 'epoch', 'port', 'edge', 'foreign_as_own', 'missing_foreign'])

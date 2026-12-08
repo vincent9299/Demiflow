@@ -48,7 +48,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows,
             expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True,
             format_capacity_bytes=capacity, state_capacity_proof=capacity is not None,
-            image_capacity_proof=capacity is not None)
+            image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None)
         if limits is None:
             continue
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -184,7 +184,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     """
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA,
-        IMAGE_CAPACITY_SCHEMA)
+        IMAGE_CAPACITY_SCHEMA, FINITE_REPLAY_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -223,7 +223,10 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     measured = all('format_capacity_bytes' in unit['limits'] for unit in units.values())
     if measured and not payload:
         raise DataflowError('INVALID_CONTRACT', 'Measured capacity requires complete original operator proofs')
-    return dict(schema=IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    finite_replay = all('replay_root_count' in unit['limits'] for unit in units.values())
+    if finite_replay and not measured:
+        raise DataflowError('INVALID_CONTRACT', 'Finite replay requires complete original image capacity')
+    return dict(schema=FINITE_REPLAY_SCHEMA if finite_replay else IMAGE_CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -241,7 +244,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import (
         EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMAS,
-        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMA)
+        CAPACITY_SCHEMAS, STATE_CAPACITY_SCHEMAS, IMAGE_CAPACITY_SCHEMAS, FINITE_REPLAY_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -258,7 +261,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         expansion_proof=spec['schema'] in EXPANSION_SCHEMAS, payload_proof=spec['schema'] in PAYLOAD_SCHEMAS,
         demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] in CLOSE_SCHEMAS,
         format_capacity_bytes=next(iter(capacities)), state_capacity_proof=spec['schema'] in STATE_CAPACITY_SCHEMAS,
-        image_capacity_proof=spec['schema'] == IMAGE_CAPACITY_SCHEMA)
+        image_capacity_proof=spec['schema'] in IMAGE_CAPACITY_SCHEMAS,
+        finite_replay_proof=spec['schema'] == FINITE_REPLAY_SCHEMA)
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,

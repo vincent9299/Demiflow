@@ -13,7 +13,8 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
-                               format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False):
+                               format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
+                               finite_replay_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -32,6 +33,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         raise DataflowError('INVALID_CONTRACT', 'Measured state requires its original format capacity')
     if type(image_capacity_proof) is not bool or image_capacity_proof and not state_capacity_proof:
         raise DataflowError('INVALID_CONTRACT', 'Measured images require complete original state capacity')
+    if type(finite_replay_proof) is not bool or finite_replay_proof and not image_capacity_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Finite replay requires complete original image capacity')
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -110,7 +113,13 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts
-    finite_counts, _ = _finite_entry_counts(graph, bounds=bounds, stages=stages)
+    finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages)
+    from ..contracts.operator_replay_index import MAX_ROOTS
+    # Replay intervals are disjoint, nonempty output selections. There cannot
+    # be more intervals than original output ordinals. A binary forest has
+    # at most one root at each height; unknown extents keep the full grammar.
+    root_counts = ({occ: MAX_ROOTS if count is None else min(MAX_ROOTS, max(1, count.bit_length()))
+                    for occ, count in finite_outputs_count.items()} if finite_replay_proof else {})
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
@@ -313,7 +322,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
                 state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]),
                 extra_state_refs=finite_outputs, output_body_bytes=output_body,
-                bounded_replay_ranges=format_capacity_bytes is not None)
+                bounded_replay_ranges=format_capacity_bytes is not None,
+                replay_roots=max((root_counts[producer] for producer in
+                    (*((occurrence,) if outgoing else ()), *remote_inputs[occurrence])), default=1)
+                    if finite_replay_proof else None)
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
             if payload_proof:
@@ -340,10 +352,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 result[occurrence]['restore_workspace_bytes'],
                 max((original_windows[producer] for producer in producers), default=0))
         from ..contracts.operator_replay_index import MAX_ROOTS
-        encoded = sum(8192 + value['output_streams'] * (4096 + 4096 * MAX_ROOTS)
-            + len(remote_inputs[occ]) * (8192 + 4096 * MAX_ROOTS) for occ, value in result.items())
-        nodes = sum(64 + value['output_streams'] * (32 + 32 * MAX_ROOTS)
-            + len(remote_inputs[occ]) * (64 + 32 * MAX_ROOTS) for occ, value in result.items())
+        encoded = sum(8192 + value['output_streams'] * (4096 + 4096 * value.get('replay_root_count', MAX_ROOTS))
+            + len(remote_inputs[occ]) * (8192 + 4096 * value.get('replay_root_count', MAX_ROOTS))
+            for occ, value in result.items())
+        nodes = sum(64 + value['output_streams'] * (32 + 32 * value.get('replay_root_count', MAX_ROOTS))
+            + len(remote_inputs[occ]) * (64 + 32 * value.get('replay_root_count', MAX_ROOTS))
+            for occ, value in result.items())
         if encoded > min(bounds.max_control_bytes, bounds.max_state_bytes) or nodes > 65536:
             return None
     return result

@@ -170,11 +170,11 @@ def test_original_ray_workers_restore_independent_results(
                 pipeline()
     if default_resources:
         from demiflow.execution.seal.sealed_plans import load_execution_plan
-        from demiflow.execution.contracts.operator_checkpoint_spec import IMAGE_CAPACITY_SCHEMA
+        from demiflow.execution.contracts.operator_checkpoint_spec import FINITE_REPLAY_SCHEMA
         sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         assert sealed.bounds.max_resident_bytes == 256 << 20
         assert sealed.bounds.max_row_bytes == 16 << 20
-        assert sealed.operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA
+        assert sealed.operator_checkpoint['schema'] == FINITE_REPLAY_SCHEMA
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(20)
