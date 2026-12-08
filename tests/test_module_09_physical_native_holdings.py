@@ -67,6 +67,30 @@ def test_parent_union_across_work_and_capture_and_last_release():
     assert 'native' in wake
 
 
+def test_codec_union_preserves_registered_and_temporary_identity_proofs():
+    bounds, frame, _, batch = setup()
+    registered = native_buffer_holding_facts(batch.slice(0, 1), bounds=bounds)
+    additional = native_buffer_holding_facts(batch.slice(900, 1), bounds=bounds)
+    frame.update_native_holdings('source-work1', NativeHoldingSnapshot(
+        1, (('live', registered),), non_native_retained_bytes=17))
+    original = frame.native_bytes
+    index = frame._native
+    assert index.composed_size(iter(())) == original
+    assert index.composed_size(iter((registered, registered))) == original
+    expected = original + additional.layout_bytes + 512
+    assert index.composed_size(iter((registered, additional, additional))) == expected
+    assert frame.native_bytes == original and len(index.blocks) == 1
+    for basis in (
+            (replace(registered, layout_bytes=registered.layout_bytes + 1),),
+            (additional, replace(additional, layout_bytes=additional.layout_bytes + 1))):
+        with pytest.raises(DataflowError, match='original native identity'):
+            index.composed_size(iter(basis))
+        assert frame.native_bytes == original and len(index.blocks) == 1
+    frame.update_native_holdings('source-work1', NativeHoldingSnapshot(
+        2, (), non_native_retained_bytes=0))
+    assert index.body_bytes == index.layout_bytes == 0
+
+
 def test_copy_is_charged_and_bad_revision_does_not_change_owner():
     bounds,frame,_,batch=setup()
     original=native_buffer_holding_facts(batch,bounds=bounds)

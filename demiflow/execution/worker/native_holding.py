@@ -131,13 +131,16 @@ class NativeHoldings:
         Basis objects stay pinned by their real business/save scope. This
         temporary projection never changes provider revisions or ownership.
         """
-        from demiflow.execution.kernels.operator import _SpoolHolding
-        seen = {key: value[0] for key, value in self.blocks.items()}
+        # Existing providers stay in their original index. Only new codec
+        # identities need a temporary entry; empty/repeated bases must not
+        # copy every registered block on each workspace check.
+        seen = {}
         spans, extra = self.spans, 0
         for facts in basis:
             value = (facts.identity, facts.parent_spans, facts.backing_bytes,
                      facts.layout_bytes, facts.body_charge)
-            previous = seen.get(facts.identity)
+            registered = self.blocks.get(facts.identity)
+            previous = registered[0] if registered is not None else seen.get(facts.identity)
             if previous is not None:
                 if previous != value:
                     raise DataflowError('FENCED', 'Codec basis changed an original native identity')
@@ -148,6 +151,8 @@ class NativeHoldings:
             if parent > facts.body_charge:
                 raise DataflowError('INVALID_CONTRACT', 'Codec parent exceeds its original body proof')
             extra += facts.layout_bytes + facts.body_charge - parent + 512
+            if parents:
+                from demiflow.execution.kernels.operator import _SpoolHolding
             for low, high in parents:
                 spans, delta = _SpoolHolding._change_span(spans, low, high, 1)
                 extra += delta
