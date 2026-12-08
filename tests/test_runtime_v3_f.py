@@ -459,7 +459,7 @@ def test_f012(monkeypatch, tmp_path, submission, provider):
     monkeypatch.setattr(driver, 'bundle_environment_names', lambda root: ())
     monkeypatch.setattr(driver, 'select_pipeline_environment', lambda names, *, required_names: {})
     class Program:
-        def run(self, *, dataset_executor):
+        def _execute_program(self, *, dataset_executor):
             assert dataset_executor is executor
             captured['ran'] = True
     monkeypatch.setattr(driver, 'Pipeline', types.SimpleNamespace(load=lambda *a: Program()))
@@ -478,10 +478,10 @@ def test_f012(monkeypatch, tmp_path, submission, provider):
     assert captured['identity']['submission_backend'] == submission
     assert captured['identity']['worker_deployment_digest'] == binding.digest
     assert STATE.policy_calls == []  # 03 intersects the real run ceiling, never empty driver bounds.
-    if provider == 'ray_core':
-        assert captured['connection'] == 'worker-space' and captured['connection_closed']
-    else:
-        assert 'connection' not in captured
+    # The real RunContext owns the admitted connection through physical drain.
+    # Driver only passes the binding; its mocked scope must not be accompanied
+    # by a second connection or early disconnect in the submission wrapper.
+    assert 'connection' not in captured and 'connection_closed' not in captured
 
 
 # ---------------------------------------------------------------------------

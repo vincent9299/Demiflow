@@ -11,7 +11,7 @@ from demiflow.execution.contracts.target import PipelineExecutionTarget
 from demiflow.execution.hosts.environment import missing_required_environment_names, prompt_environment_names
 from demiflow.execution.seal.requirements import read_candidate_requirements
 from demiflow.execution.hosts.python_environment import inspect_local_environment_cache, uses_embedded_current_runtime
-from demiflow.pipeline import discover_pipeline_definition
+from demiflow.pipeline.discovery import discover_pipeline_definition
 
 def inspect_pipeline_run_readiness(bundle: PipelineBundleRef, execution_environment: PipelineExecutionEnvironment, target: PipelineExecutionTarget, *, environment: Mapping[str, str] | None = None, execution=None) -> PipelineRunReadiness:
     root = bundle.verify()

@@ -16,7 +16,7 @@ STARTERS = (
     'from demiflow import data',
     'from demiflow import Dataset',
     'from demiflow.data import Dataset',
-    'from demiflow.pipeline import Pipeline',
+    'from demiflow.pipeline import PipelineProgram',
     'from demiflow.execution.pipeline.run_context import RunContext',
     'from demiflow.data.read_api import from_items',
     'from demiflow import *',
@@ -78,8 +78,9 @@ for name,(module,attribute) in contract['objects'].items():
 namespace={};exec('from demiflow.data import *',namespace)
 for name in contract['all']:assert namespace[name] is getattr(data,name),name
 assert demiflow.Dataset is data.Dataset
-from demiflow.pipeline import Pipeline
-assert demiflow.Pipeline is Pipeline
+from demiflow.pipeline import PipelineProgram
+assert demiflow.PipelineProgram is PipelineProgram
+assert not hasattr(demiflow, "Pipeline")
 try:getattr(data,'_unknown_public_export')
 except AttributeError:pass
 else:raise AssertionError('missing AttributeError')

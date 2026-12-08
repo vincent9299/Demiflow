@@ -14,18 +14,36 @@ from test_operator_checkpoint_execution import operator_store_capability
 
 
 def test_user_sdk_exposes_dataset_run_without_internal_context_lifecycle():
+    import demiflow
     import demiflow.execution as execution
+    import demiflow.pipeline as pipeline
     from demiflow.forge.runtime.context.sdk import build_reference, select_apis
     from demiflow.forge.schema import ForgeError
-    for name in ('RunContext', 'current_run'):
+    internal = ('RunContext', 'current_run', 'PipelineBackend', 'PipelineBundleRef',
+        'PipelineExecutionEnvironment', 'PipelineExecutionTarget', 'PipelineRunObservation',
+        'PipelineRunObserver', 'PipelineRunReadiness', 'PipelineRunRequest', 'PipelineRunResult',
+        'PlatformRuntimeIdentity', 'BundlePackages', 'RUNTIME_PACKAGE_PATH',
+        'load_bundle_packages', 'prepare_candidate_environment', 'backend_for',
+        'inspect_pipeline_run_readiness')
+    for name in internal:
         assert name not in execution.__all__ and name not in dir(execution)
         with pytest.raises(AttributeError):
             getattr(execution, name)
+    for name in (*internal, 'Pipeline'):
+        assert name not in demiflow.__all__ and name not in dir(demiflow)
+        with pytest.raises(AttributeError):
+            getattr(demiflow, name)
+    assert pipeline.__all__ == ['PipelineProgram', 'ResourceAPI']
+    assert not hasattr(pipeline, 'Pipeline')
+    from demiflow.pipeline.core import Pipeline
+    assert not hasattr(Pipeline, 'run')
+    assert callable(Pipeline._execute_program)
+    assert demiflow.PipelineProgram is pipeline.PipelineProgram
     reference = build_reference()
     for name in ('run', 'take', 'take_all', 'materialize', 'iter_rows', 'iter_batches'):
         selected, = select_apis(reference, api='demiflow.data:Dataset.' + name)
         assert selected['documentation'].strip()
-    for name in ('RunContext', 'current_run'):
+    for name in internal:
         with pytest.raises(ForgeError):
             select_apis(reference, api='demiflow.execution:' + name)
 
@@ -37,6 +55,37 @@ def independent(monkeypatch, operator_store_capability):
     from test_operator_checkpoint_finite_kernels import forbid_cuts
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
     forbid_cuts(monkeypatch)
+
+
+def test_internal_program_dispatch_uses_only_its_admitted_driver(tmp_path, monkeypatch, independent):
+    from demiflow.pipeline.core import Pipeline, PipelineExecution
+    from demiflow.execution.pipeline.local_kernel import current_dataset_executor
+    cfg = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
+    results = []
+    class Program:
+        def run(self, ctx):
+            results.append(ctx.data.range(2).run())
+            results.append(data.range(3).run())
+    program = Pipeline('fixture', 'fixture', Program(), PipelineExecution('portable'))
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Program dispatcher created or rebound a run')
+    with RunContext.start(tmp_path/'managed', execution=cfg) as run:
+        executor = run.default_executor
+        monkeypatch.setattr(RunContext, 'start', forbidden)
+        monkeypatch.setattr(executor, 'bind_declaration_scope', forbidden)
+        with pytest.raises(RecoveryContractError, match='owning active Driver'):
+            program._execute_program(dataset_executor=object())
+        program._execute_program(dataset_executor=executor)
+        # Dataset actions may already have borrowed this exact port; repeat
+        # dispatch must not replace that binding or start another lifetime.
+        program._execute_program(dataset_executor=executor)
+        assert [result.action_id for result in results] == ['action-1', 'action-2', 'action-3', 'action-4']
+        assert all(result.run_ref == run.ref for result in results)
+        assert current_dataset_executor() is executor
+    with pytest.raises(RecoveryContractError, match='owning active Driver'):
+        program._execute_program(dataset_executor=executor)
+    assert len(results) == 4 and current_run() is None
+    assert current_dataset_executor() is None
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])

@@ -162,7 +162,7 @@ def test_new_submission_backend_never_selects_workers_and_unknown_ref_precedes_b
 def test_explicit_ray_core_uses_only_its_binding_and_missing_optional_is_early(monkeypatch):
     binding = PipelineWorkerDeployment('core-v1', 'v1', 'ray_core', namespace='workers')
     monkeypatch.setitem(sys.modules, 'ray', None)
-    with pipeline_worker_binding(binding), pytest.raises(RuntimeError, match='optional Ray'):
+    with pipeline_worker_binding(binding), pytest.raises(DataflowError, match='UNSUPPORTED_CAPABILITY.*Ray Core'):
         with driver_worker_scope(request(worker_host_ref='core-v1')):
             pytest.fail('missing carrier admitted')
 
@@ -248,7 +248,7 @@ runpy.run_module('demiflow.execution.pipeline.driver', run_name='__main__')
 
 @pytest.mark.parametrize('native', [False, True])
 def test_local_submission_runs_current_sdk_and_ack_with_independent_worker_deployment(tmp_path, monkeypatch, native):
-    from demiflow.execution.hosts.local import LocalPipelineBackend
+    from demiflow.execution.hosts import backend_for
     from demiflow.execution.contracts import PipelineRunRequest
     from demiflow.execution.contracts.target import PipelineExecutionTarget
     evidence = tmp_path/'evidence.json'
@@ -257,8 +257,9 @@ def test_local_submission_runs_current_sdk_and_ack_with_independent_worker_deplo
     (tmp_path/'declared-resources').mkdir()
     cfg=ExecutionConfig(workers=1, partitions=1, worker_mode='process', batch_rows=1, memory_bytes=256 << 20,
                         node_groups={'shared': 1}, exchange_shared_min_bytes=8192, resource_root=tmp_path/'declared-resources')
-    result=LocalPipelineBackend(environment).run(PipelineRunRequest('public-launch', bundle,
-        PipelineExecutionTarget('local', 180)), execution=cfg)
+    target = PipelineExecutionTarget('local', 180)
+    result=backend_for(bundle, environment, target).run(
+        PipelineRunRequest('public-launch', bundle, target), execution=cfg)
     assert result.status=='SUCCEEDED' and result.backend_type=='local'
     facts=json.loads(evidence.read_text())
     assert [x['id'] for x in facts['rows']]==[3,4,5,6] and facts['committed']==2

@@ -15,11 +15,9 @@ from .errors import (
     PipelineRunIndeterminate,
     PipelineRunTimeout,
 )
-from .execution import (
-    PipelineExecutionTarget,
-    backend_for,
-    inspect_pipeline_run_readiness,
-)
+from .execution.contracts.target import PipelineExecutionTarget
+from .execution.hosts import backend_for
+from .execution.pipeline.readiness import inspect_pipeline_run_readiness
 from demiflow.execution.pipeline.package_loader import PipelineBundleRef
 from demiflow.execution.contracts import PipelineRunRequest
 

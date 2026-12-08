@@ -118,7 +118,7 @@ def test_pipeline_reuses_launcher_scope_and_bad_return_cannot_succeed(tmp_path):
         with pytest.raises(TypeError, match='must return None'):
             with RunContext.start(tmp_path / 'run') as run:
                 reference = run.ref
-                pipeline.run(dataset_executor=executor)
+                pipeline._execute_program(dataset_executor=run.default_executor)
         assert RunJournal(reference.directory).execution_status()['status'] == 'failed'
     finally:
         executor.close()

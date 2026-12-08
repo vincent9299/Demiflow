@@ -11,13 +11,10 @@ from demiflow.data import dataset as dataset_module
 
 
 ROOT_EXPORTS = {
-    'Pipeline', 'PipelineProgram', 'ResourceAPI',
-    'AdmissionQuotaReader', 'data', 'Dataset', 'MaterializedDataset',
+    'PipelineProgram', 'ResourceAPI',
+    'AdmissionQuotaReader', 'RequestClient', 'data', 'Dataset', 'MaterializedDataset',
     'Datasource', 'Datasink', 'ReadTask', 'BlockMetadata', 'WriteResult',
     'AggregateFnV2', 'AbsMax', 'Count', 'Max', 'Mean', 'Min', 'Std', 'Sum',
-    'PipelineBackend', 'PipelineBundleRef', 'PipelineExecutionEnvironment',
-    'PipelineRunObservation', 'PipelineRunReadiness', 'PipelineRunRequest',
-    'PipelineRunResult', 'PipelineExecutionTarget', 'PlatformRuntimeIdentity',
 }
 DATA_EXPORTS = {
     'from_items', 'from_iter',
@@ -31,13 +28,7 @@ DATA_EXPORTS = {
     'FitRef', 'ModelSelection', 'TrainingRecipe', 'PredictorSpec',
 }
 PIPELINE_EXPORTS = {
-    'PIPELINE_BACKENDS', 'PIPELINE_DEFAULT_DATASET_WORKERS',
-    'PIPELINE_DEFAULT_TIMEOUT_SECONDS', 'PIPELINE_EXECUTION_FORMAT',
-    'PIPELINE_PACKAGE_PATH', 'Pipeline', 'PipelineContractDiagnostic',
-    'PipelineContractError', 'PipelineDefinition', 'PipelineInspection',
-    'ProgramDeclaration', 'PipelineExecution', 'PipelineProgram', 'ResourceAPI',
-    'discover_pipeline_definition', 'inspect_pipeline_definition', 'load_program',
-    'parse_pipeline_execution', 'validate_pipeline_execution',
+    'PipelineProgram', 'ResourceAPI',
 }
 
 
@@ -55,7 +46,7 @@ def test_public_reexports_share_identity_and_internal_helpers_stay_private():
     assert demiflow.data is data
     assert demiflow.Dataset is data.Dataset
     assert demiflow.MaterializedDataset is data.MaterializedDataset
-    assert demiflow.Pipeline is pipeline.Pipeline
+    assert not hasattr(demiflow, 'Pipeline') and not hasattr(pipeline, 'Pipeline')
     assert demiflow.PipelineProgram is pipeline.PipelineProgram
     assert demiflow.ResourceAPI is pipeline.ResourceAPI
     for module in (demiflow, data):

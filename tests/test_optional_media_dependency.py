@@ -21,7 +21,7 @@ class NoExtras(importlib.abc.MetaPathFinder):
             raise ModuleNotFoundError('optional dependency deliberately unavailable: ' + fullname, name=fullname)
 sys.meta_path.insert(0, NoExtras())
 import demiflow
-from demiflow import data, Pipeline
+from demiflow import data
 from demiflow.execution.host.control import DEFAULT_LIMITS
 from demiflow.execution.host.inspection import capture_managed_pipeline
 from demiflow.execution.operator_bindings.dataflow_model_media import image_operation_workspace

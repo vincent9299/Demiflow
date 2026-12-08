@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from demiflow.errors import PipelineRunCancelled, PipelineRunFailure, PipelineRunIndeterminate, PipelineRunTimeout
-from demiflow.pipeline import discover_pipeline_definition
+from demiflow.pipeline.discovery import discover_pipeline_definition
 from demiflow.execution.pipeline.package_loader import PipelineBundleRef
 from demiflow.execution.contracts import PipelineRunObservation, PipelineRunRequest, PipelineRunResult
 from demiflow.execution.pipeline.driver import PipelineDriverRequest

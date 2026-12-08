@@ -53,7 +53,9 @@ def test_module_readers_join_and_write_configured_lance_versions(tmp_path):
 
 
 def test_driver_module_readers_use_selected_executor_and_reset_after_failure(tmp_path):
-    executor = LocalDatasetExecutor()
+    from demiflow.execution import ExecutionConfig
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     saved = []
     class Program:
         def run(self, ctx):
@@ -63,14 +65,15 @@ def test_driver_module_readers_use_selected_executor_and_reset_after_failure(tmp
             saved.append(ds)
             raise RuntimeError('intentional test failure')
     pipeline = Pipeline('test', 'test', Program(), PipelineExecution('portable'), resource_root=tmp_path)
-    try:
-        with pytest.raises(RuntimeError, match='intentional'):
-            pipeline.run(dataset_executor=executor)
-        assert saved[0].take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 1}]
-        assert data.from_items([])._executor is not executor
-        assert executor.resource_root == tmp_path
-    finally:
-        executor.close()
+    with pytest.raises(RuntimeError, match='intentional'):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(
+                workers=1, partitions=1, worker_mode='thread', resource_root=tmp_path)) as run:
+            executor = run.default_executor
+            pipeline._execute_program(dataset_executor=executor)
+    with pytest.raises(DataflowError, match='closed run attempt'):
+        saved[0].take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert data.from_items([])._executor is not executor
+    assert executor.resource_root == tmp_path
 
 
 def test_module_prompt_chain_binds_independent_node_configuration(server):

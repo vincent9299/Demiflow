@@ -649,8 +649,8 @@ sequenceDiagram
     participant Q as 调度器与资源后端
     participant C as Checkpoint 与各效果账本
     participant S as 存储 GC
-    alt 直接 SDK 请求取消
-        U->>R: RunContext.cancel 校验原 RunRef，登记 stopping
+    alt 内部宿主请求取消
+        U->>R: 内部 RunContext.cancel 校验原 RunRef，登记 stopping
         R-->>U: 返回请求受理结果
     else 受管 Pipeline 请求取消
         U->>M: 按 run_id 和预期 attempt 请求停止
@@ -672,9 +672,9 @@ sequenceDiagram
     end
     opt 调用方显式恢复
         alt 直接 SDK
-            U->>R: RunContext.resume 校验原 RunRef，取得上下文
-            U->>R: 进入上下文，取得运行租约并建立后续 attempt
-            U->>B: 调用原业务入口
+            U->>B: 原 Dataset.run(resume=原结果／引用／目录)
+            B->>R: 内部校验原 RunRef 与配置，取得运行上下文
+            B->>R: 进入上下文，取得运行租约并建立后续 attempt
         else 受管 Pipeline
             U->>M: 以原 run_id、预期 attempt 与封存依据请求恢复
             M->>R: 准入后在原 journal 建立后续 attempt

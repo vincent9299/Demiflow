@@ -1,9 +1,8 @@
-"""Demiflow public API: one Driver program, Dataset, and Local/Ray execution."""
+"""DemiFlow public API: Dataset operations and managed business callbacks."""
 
 from importlib import import_module as _import_module
 
 __all__ = [
-    "Pipeline",
     "PipelineProgram",
     "ResourceAPI",
     "AdmissionQuotaReader",
@@ -24,21 +23,12 @@ __all__ = [
     "Min",
     "Std",
     "Sum",
-    "PipelineBackend",
-    "PipelineBundleRef",
-    "PipelineExecutionEnvironment",
-    "PipelineRunObservation",
-    "PipelineRunReadiness",
-    "PipelineRunRequest",
-    "PipelineRunResult",
-    "PipelineExecutionTarget",
-    "PlatformRuntimeIdentity",
 ]
 
 # Keep lightweight tooling usable with the standard library. Public objects are
 # resolved from their original modules and cached, preserving object identity.
 _EXPORTS = {
-    **{name: (".pipeline", name) for name in ("Pipeline", "PipelineProgram", "ResourceAPI")},
+    **{name: (".pipeline", name) for name in ("PipelineProgram", "ResourceAPI")},
     "AdmissionQuotaReader": ('demiflow.operators.admission', "AdmissionQuotaReader"),
     "RequestClient": ('demiflow.operators.request_client', "RequestClient"),
     "data": (".data", None),
@@ -46,11 +36,6 @@ _EXPORTS = {
         "Dataset", "MaterializedDataset", "Datasource", "Datasink", "ReadTask",
         "BlockMetadata", "WriteResult", "AggregateFnV2", "AbsMax", "Count", "Max",
         "Mean", "Min", "Std", "Sum",
-    )},
-    **{name: (".execution", name) for name in (
-        "PipelineBackend", "PipelineBundleRef", "PipelineExecutionEnvironment",
-        "PipelineRunObservation", "PipelineRunReadiness", "PipelineRunRequest",
-        "PipelineRunResult", "PipelineExecutionTarget", "PlatformRuntimeIdentity",
     )},
 }
 

@@ -17,7 +17,8 @@ from demiflow._compat.observability import setup_logging
 
 from demiflow.execution.operator_bindings.deployment import bundle_environment_names
 from demiflow.execution.hosts.environment import select_pipeline_environment
-from demiflow.pipeline import Pipeline, discover_pipeline_definition
+from demiflow.pipeline.core import Pipeline
+from demiflow.pipeline.discovery import discover_pipeline_definition
 from demiflow.execution.pipeline.package_loader import PipelineBundleRef
 from demiflow.planning.policy import BUILT_IN_RULE_VERSION, parse_platform_planning_policy
 from demiflow.execution.pipeline.package_loader import load_bundle_packages
@@ -216,7 +217,7 @@ def execute_driver(request: PipelineDriverRequest) -> None:
         select_pipeline_environment(required_names, required_names=required_names)
         pipeline = Pipeline.load(bundle_root, packages.pipeline_package)
         run.default_executor._candidate_execution = definition.execution
-        pipeline.run(dataset_executor=run.default_executor)
+        pipeline._execute_program(dataset_executor=run.default_executor)
 
 
 def main(argv=None) -> int:
