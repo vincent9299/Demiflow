@@ -110,3 +110,43 @@ def test_wider_string_never_borrows_past_original_workspace(monkeypatch):
     monkeypatch.setattr(scan.json.decoder, 'scanstring',
         lambda *args: pytest.fail('No workspace for a contiguous decoded string'))
     assert b''.join(scan._string(source)) == b'"' * 800
+
+
+@pytest.mark.parametrize('split', [None, 1, 3])
+@pytest.mark.parametrize('value', ['', 'document', '中😀', 'a"b\\c', 'x' * 256])
+def test_envelope_keys_keep_original_bytes_and_limits(split, value):
+    raw = json.dumps(value, ensure_ascii=False).encode()
+    size = len(value.encode())
+    source = reader(raw, split=split)
+    assert scan._key(source, size) == value
+    assert source.position == len(raw) and source.peek() is None and source.tokens == 1
+    if size:
+        with pytest.raises(DataflowError, match='field exceeds'):
+            scan._key(reader(raw, split=split), size - 1)
+
+
+def test_short_key_keeps_capture_line_and_token_admission():
+    raw = b'"record_id"'
+    source = reader(raw)
+    source.capture, source.capture_limit = bytearray(), len(raw)
+    assert scan._key(source, 9) == 'record_id'
+    assert source.capture == raw
+    for field, value, message in [('line', len(raw) - 1, 'line bound'),
+                                  ('tokens', 262144, 'structure'),
+                                  ('capture_limit', len(raw) - 1, 'metadata')]:
+        source = reader(raw)
+        source.capture, source.capture_limit = bytearray(), len(raw)
+        setattr(source, field, value)
+        with pytest.raises(DataflowError, match=message):
+            scan._key(source, 9)
+
+
+def test_short_key_without_spare_workspace_keeps_streaming_path(monkeypatch):
+    raw = b'"record_id"'
+    source = reader(raw, resident=2048)
+    original, calls = scan._string, []
+    def streamed(value):
+        calls.append(value)
+        yield from original(value)
+    monkeypatch.setattr(scan, '_string', streamed)
+    assert scan._key(source, 9) == 'record_id' and calls == [source]

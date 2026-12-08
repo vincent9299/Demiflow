@@ -77,7 +77,10 @@ class _Reader:
         return part
 
     def require(self, expected):
-        if self.peek() != expected:
+        # Most punctuation is already inside this admitted chunk. Do not
+        # revisit the input iterator for each byte of a compact envelope.
+        actual = self.chunk[self.offset] if self.offset < len(self.chunk) else self.peek()
+        if actual != expected:
             _bad('invalid record dependency JSON punctuation')
         if expected in (34, 58, 44, 123, 91):
             self.tokens += 1
@@ -87,7 +90,7 @@ class _Reader:
 
     def whitespace(self):
         allowed = b' \t\r' if self.line is not None else b' \t\r\n'
-        byte = self.peek()
+        byte = self.chunk[self.offset] if self.offset < len(self.chunk) else self.peek()
         while byte is not None and byte in allowed:
             self.take()
             byte = self.peek()
@@ -208,6 +211,22 @@ def _string(reader):
 
 
 def _key(reader, maximum):
+    # Closed envelope keys are usually short, contiguous ASCII. Their bytes
+    # need no unescape generator or intermediate bytearray.
+    # Keep the same spare-workspace proof as _small_string; escaped, split,
+    # wide and non-ASCII keys still use the complete streaming decoder below.
+    if reader.peek() == 34:
+        start = reader.offset + 1
+        room = reader.resident - reader.reserve - 4 * len(reader.chunk) - 1024
+        limit = min(128, maximum + 1, room // 12)
+        if limit > 0:
+            match = _SPECIAL.search(reader.chunk, start, min(len(reader.chunk), start + limit))
+            if match is not None and reader.chunk[match.start()] == 34:
+                raw = reader.chunk[start:match.start()]
+                if raw.isascii():
+                    reader.require(34)
+                    reader.take(len(raw) + 1)
+                    return raw.decode('ascii')
     value = bytearray()
     for part in _string(reader):
         if len(value)+len(part) > maximum:
