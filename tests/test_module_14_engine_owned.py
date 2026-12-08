@@ -26,8 +26,8 @@ from test_module_14_runtime_fixture import prepared
 
 
 @contextmanager
-def original_body(tmp_path):
-    with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as execution:
+def original_body(tmp_path, *, limits=None):
+    with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}, limits=limits) as execution:
         sink = ObjectSink(execution._action, max_object_bytes=4096)
         raw = b'original engine-owned content'
         value = sink.stage(raw)

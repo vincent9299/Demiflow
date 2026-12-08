@@ -652,6 +652,33 @@ def retirement_page(journal, db, operation_id):
                    'external_dependencies=NULL WHERE operation_id=?', (operation_id,))
 
 
+def _retirement_row(db, clause='', args=()):
+    return db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
+        "AND c.closure_state IN ('retiring','live') "
+        "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
+        '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
+        'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
+
+
+def _retire_metadata_prefix(journal, db, *, deadline=None):
+    """Reuse a fenced commit for at most the original eight SQL cleanup pages.
+
+    This consumes only already released custody, never deletes physical
+    content or refunds it. Stop at the first owned-content dependency; the
+    ordinary post-commit drain performs its I/O and finishes any remaining
+    pages. A failed enclosing commit restores both the old head and custody.
+    """
+    until = time.monotonic() + .01
+    if deadline is not None:
+        until = min(until, deadline)
+    for _ in range(8):
+        if time.monotonic() >= until:
+            return
+        row = _retirement_row(db)
+        if row is None or retirement_page(journal, db, row[0]) is not None:
+            return
+
+
 def drain(journal, *, fence=None, deadline=None, materialized_release=None):
     """Consume only this release's proven queue, or the original fenced queue."""
     from .materialized_release import validate, for_member
@@ -675,11 +702,7 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
             for _ in range(min(8, remaining)):
                 if time.monotonic() >= deadline:
                     raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
-                row = db.execute("SELECT c.operation_id FROM runtime_artifact_closures c WHERE c.status='released' "
-                    "AND c.closure_state IN ('retiring','live') "
-                    "AND (c.closure_state='retiring' OR (c.closure_state='live' AND EXISTS "
-                    '(SELECT 1 FROM runtime_artifact_closure_members m WHERE m.operation_id=c.operation_id '
-                    'AND m.owner=c.owner)))' + clause + ' ORDER BY c.operation_id LIMIT 1', args).fetchone()
+                row = _retirement_row(db, clause, args)
                 if row is None:
                     return
                 if materialized_release is not None:

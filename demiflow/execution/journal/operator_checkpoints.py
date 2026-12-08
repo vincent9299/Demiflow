@@ -662,6 +662,9 @@ class OperatorCheckpointJournal:
                 (removed, found[0]))
         if retirement_deadline is not None:
             _, retirement_cursor = self._retire_output_page(db, deadline=retirement_deadline, limit=4)
+        if drain or retirement_deadline is not None:
+            from .artifact_closures import _retire_metadata_prefix
+            _retire_metadata_prefix(self.journal, db, deadline=retirement_deadline)
         return drain, retirement_cursor
 
     def _finish_committed(self, maintenance, *, retirement_deadline):

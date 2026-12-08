@@ -5,7 +5,8 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.operator_checkpoint import operator_stream_id
-from test_checkpoint_plan_storage import prepared, pure
+from test_checkpoint_plan_storage import pure
+from _operator_ledger_fixture import prepared
 from test_module_15_typed_closures import stored, put, record_leaf, hold
 from test_operator_checkpoint_recovery import confirmed_pair
 
@@ -221,15 +222,16 @@ def test_save_cleanup_and_output_page_retry_as_one_original_transaction(tmp_path
 
 
 @pytest.mark.parametrize('phase', ['saved', 'confirm'])
-@pytest.mark.parametrize('after_commit', [False, True])
+@pytest.mark.parametrize('failure_point', ['charge', 'metadata', 'after_commit'])
 def test_confirmation_and_finish_preserve_original_custody_on_failure_and_cold_retry(
-        tmp_path, monkeypatch, phase, after_commit):
+        tmp_path, monkeypatch, phase, failure_point):
     from copy import deepcopy
     from dataclasses import asdict
     from demiflow.execution.journal import artifact_closures
     from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
     from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
     from test_operator_checkpoint_journal import participants, persist, saved_value
+    after_commit = failure_point == 'after_commit'
     with prepared(tmp_path, data.range(2).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         ledger, members = participants(execution)
         candidate, work = members['transform']
@@ -259,6 +261,15 @@ def test_confirmation_and_finish_preserve_original_custody_on_failure_and_cold_r
                 def fail(*args, **kwargs):
                     raise RuntimeError('lost confirmation finish')
                 patch.setattr(artifact_closures, 'drain', fail)
+            elif failure_point == 'metadata':
+                prefix = artifact_closures._retire_metadata_prefix
+                def fail(journal, db, **kwargs):
+                    prefix(journal, db, **kwargs)
+                    for operation in old.values():
+                        assert db.execute('SELECT closure_state FROM runtime_artifact_closures '
+                            'WHERE operation_id=?', (operation,)).fetchone() == ('retired',)
+                    raise RuntimeError('lost confirmation finish')
+                patch.setattr(artifact_closures, '_retire_metadata_prefix', fail)
             else:
                 charge = ledger._charge
                 def fail(db, **kwargs):
