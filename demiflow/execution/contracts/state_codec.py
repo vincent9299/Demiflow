@@ -123,7 +123,7 @@ def record_list_chunks(fragments):
     yield RECORD_LIST_SUFFIX
 
 
-def measure(value, *, max_bytes, workspace_bytes):
+def measure(value, *, max_bytes, workspace_bytes, _record_documents=None):
     """Preflight the existing kernel encoding before constructing a packed tree.
 
     Count occurrences, including aliased children which JSON will expand again.
@@ -181,6 +181,13 @@ def measure(value, *, max_bytes, workspace_bytes):
             add(len(b'["record",,,]') + _string_size(item.record_id)
                 + len(str(item.sequence)) + _string_size(raw), held + meta_held,
                 len(raw) * 4 + 256)
+            if _record_documents is not None:
+                # Keep the already admitted document for this occurrence.
+                # The existing 256-byte Record descriptor allowance covers
+                # its packed list, string header and collection pointers;
+                # the shared list/iterator fit the fixed 1024-byte allowance.
+                # Aliases still have one entry and one charge per occurrence.
+                _record_documents.append(raw)
         elif isinstance(item, ArtifactRef):
             n, held = _json_shape(asdict(item), max_bytes)
             add(len(b'["ref",]') + n, held, held + 256)
@@ -258,6 +265,7 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None, workspace_bytes=None
     the second shape traversal; it never bypasses pre-allocation admission.
     """
     from .record_codec import _typed_shape, json_encoding_shape
+    record_documents = None
     def document(array, literal):
         def pair(tag, item):
             return array(2, (literal(tag), item))
@@ -267,7 +275,8 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None, workspace_bytes=None
                 raise DataflowError('BUDGET_EXCEEDED', 'kernel state exceeds bounded nesting depth')
             if isinstance(v, Record):
                 return array(4, (literal('record'), literal(v.record_id), literal(v.sequence),
-                    literal(_encode_record_document(v, max_bytes=max_bytes).decode())))
+                    literal(next(record_documents) if record_documents is not None else
+                        _encode_record_document(v, max_bytes=max_bytes).decode())))
             if isinstance(v, ArtifactRef):
                 return pair('ref', literal(asdict(v)))
             if isinstance(v, AggregateState):
@@ -319,9 +328,12 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None, workspace_bytes=None
     else:
         if type(workspace_bytes) is not int or workspace_bytes <= 0:
             raise DataflowError('INVALID_CONTRACT', 'Kernel encoding requires a positive workspace')
-        _, peak = measure(value, max_bytes=max_bytes, workspace_bytes=workspace_bytes)
+        documents = []
+        _, peak = measure(value, max_bytes=max_bytes, workspace_bytes=workspace_bytes,
+            _record_documents=documents)
         if admit is not None:
             admit(peak)
+        record_documents = iter(documents)
 
     def array(count, parts):
         result = [None] * count
@@ -330,6 +342,10 @@ def dumps(value, *, max_bytes, occurrence=None, admit=None, workspace_bytes=None
         return result
 
     envelope = document(array, lambda item: item)
+    if record_documents is not None:
+        # The packed tree now owns the same strings; discard only pointers.
+        documents.clear()
+        record_documents = None
     raw = json.dumps(envelope, separators=(',', ':'),
                      ensure_ascii=False, allow_nan=False).encode()
     if len(raw) > max_bytes:
