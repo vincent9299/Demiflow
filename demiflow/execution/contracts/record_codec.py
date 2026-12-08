@@ -19,7 +19,12 @@ import math
 import sys
 import re
 from collections.abc import Mapping
-from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, BlockPartition, MAX_RECORD_MATERIAL_REFS, Record, _FrozenRowList, _FrozenRowSet, thaw_record_value, validate_record_material_refs
+from types import MappingProxyType
+from demiflow.execution.contracts.dataflow import (
+    ArtifactRef, ExternalContent, DomainProof, BlockPartition, MAX_RECORD_MATERIAL_REFS,
+    Record, SourceCursor, WorkChunk, TransferBlock, _FrozenRowList, _FrozenRowSet,
+    thaw_record_value, validate_record_material_refs,
+)
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document, identifier
 
@@ -1074,19 +1079,22 @@ def admit_workspace(size, bounds, *, resident_bytes=None, retained=0):
     """Check a caller-owned reader/metadata peak against the original grant."""
     _admit(size + retained, resident_limit(bounds, resident_bytes), retained=retained)
 
+_METADATA_SCALARS = (str, bytes, int, float, bool, type(None))
+_METADATA_DTOS = (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock)
+_METADATA_SEQUENCES = (tuple, list, frozenset)
+
+
 def metadata_bytes(value):
     """Retained size of platform-owned finite/index metadata, without copying.
 
     This deliberately does not measure business objects or invoke their hooks.
     References alias immutable strings, so identity de-duplicates those leaves.
     """
-    from demiflow.execution.contracts.dataflow import ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock
-    from types import MappingProxyType
     seen = set()
-    # These closed groups belong to one measurement, not every visited node.
-    scalar_types = (str, bytes, int, float, bool, type(None))
-    dto_types = (ArtifactRef, ExternalContent, DomainProof, SourceCursor, WorkChunk, TransferBlock)
-    sequence_types = (tuple, list, frozenset)
+    # Reuse fixed schema types; every measurement keeps its own owner walk.
+    scalar_types = _METADATA_SCALARS
+    dto_types = _METADATA_DTOS
+    sequence_types = _METADATA_SEQUENCES
     def visit(item):
         key = id(item)
         if key in seen:
@@ -1101,7 +1109,8 @@ def metadata_bytes(value):
             return sys.getsizeof(item) + visit(vars(item))
         if isinstance(item, dict):
             size = dict.__sizeof__(item) + 64
-            size += sum(visit(k) + visit(v) for k, v in item.items())
+            for k, v in item.items():
+                size += visit(k) + visit(v)
             # A validation capability only adds its tuples. Referenced service,
             # assignment and bounds are pre-existing owners, not copied state.
             proof = getattr(item, '_proof', None)
@@ -1111,9 +1120,15 @@ def metadata_bytes(value):
         if kind is MappingProxyType:
             # A frozen platform mapping hides its backing dictionary. Bound
             # its table without copying it merely to measure that table.
-            return 256 + 64 * len(item) + sum(visit(k) + visit(v) for k, v in item.items())
+            size = 256 + 64 * len(item)
+            for k, v in item.items():
+                size += visit(k) + visit(v)
+            return size
         if kind in sequence_types:
-            return sys.getsizeof(item) + sum(visit(child) for child in item)
+            size = sys.getsizeof(item)
+            for child in item:
+                size += visit(child)
+            return size
         raise DataflowError('INVALID_CONTRACT', 'finite metadata must contain only closed platform data')
     try:
         return visit(value)
