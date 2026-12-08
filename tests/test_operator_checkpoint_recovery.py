@@ -137,7 +137,7 @@ def test_unknown_pin_reply_retries_original_owner_before_exposing_state(tmp_path
                 assert attempts[0] == attempts[1]
 
 
-def test_partial_pin_registration_retires_without_fabricating_completion(tmp_path, monkeypatch):
+def test_failed_atomic_pin_registration_rolls_back_without_fabricating_completion(tmp_path, monkeypatch):
     from demiflow.execution.journal import artifact_closures
     with prepared(tmp_path, data.range(100).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         ledger, consumer, _ = confirmed_pair(execution)
@@ -156,8 +156,10 @@ def test_partial_pin_registration_retires_without_fabricating_completion(tmp_pat
         assert isinstance(failure.value.__cause__, ConnectionError)
         assert seen and not view.active
         with ledger.journal._connection() as db:
+            # This reused one-object closure now registers atomically. A
+            # failure before commit leaves no partial registration to retire.
             assert db.execute('SELECT status FROM runtime_artifact_closures WHERE operation_id=?',
-                              (seen[0],)).fetchone() == ('released',)
+                              (seen[0],)).fetchone() is None
             assert not db.execute("SELECT 1 FROM artifact_owner WHERE owner='partial-pin'").fetchone()
             assert db.execute('SELECT recovery_owner FROM runtime_operator_checkpoint_plans WHERE action_id=?',
                               (ledger.action_id,)).fetchone() == (None,)

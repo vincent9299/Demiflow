@@ -1,0 +1,84 @@
+"""Native JSON syntax scans preserve original opaque payload and stream bounds."""
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from demiflow.execution.contracts import record_dependency_stream as scan
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+def reader(raw, *, resident=1 << 20, depth=64, split=None):
+    chunks = (raw,) if split is None else (raw[i:i + split] for i in range(0, len(raw), split))
+    return scan._Reader(chunks, maximum=len(raw), resident=resident, depth=depth, reserve=1024)
+
+
+def test_contiguous_payload_is_opaque_and_keeps_exact_original_token_count(monkeypatch):
+    original, calls = scan._OPAQUE_JSON.decode, []
+    def observed(raw):
+        calls.append(raw)
+        return original(raw)
+    monkeypatch.setattr(scan, '_OPAQUE_JSON', SimpleNamespace(decode=observed))
+    raw = b'{"a":[0,"b"],"x":{}}'
+    source = reader(raw)
+    assert scan._skip(source) is False
+    assert calls == [raw.decode()] and source.tokens == 10
+    assert source.position == len(raw) and source.peek() is None
+
+
+@pytest.mark.parametrize('split,resident', [(None, 4096), (1, 1 << 20), (7, 1 << 20)])
+def test_streaming_path_still_handles_small_windows_and_split_payloads(monkeypatch, split, resident):
+    def forbidden(raw):
+        raise AssertionError('Unadmitted or split container reached native parser')
+    monkeypatch.setattr(scan, '_OPAQUE_JSON', SimpleNamespace(decode=forbidden))
+    source = reader(b'{"long-key":[1,2,3]}', split=split, resident=resident)
+    assert scan._skip(source) is False
+    assert source.peek() is None
+
+
+@pytest.mark.parametrize('raw', [b'{"x":"\\ud800"}', b'{"x":"\\udc00"}',
+                               b'{"x":"\\ud800\\u0000"}', b'{"x":"\xff"}',
+                               b'{"x":NaN0}', b'{"x":01}', b'{"x":}', b'{"x":[1,]}'])
+def test_native_parser_cannot_accept_invalid_original_json(raw):
+    source = reader(raw)
+    with pytest.raises(DataflowError):
+        scan._skip(source)
+
+
+def test_opaque_numbers_do_not_inherit_python_integer_conversion_limit():
+    source = reader(b'{"n":' + b'9' * 5000 + b',"n":-Infinity}')
+    assert scan._skip(source) is False
+    assert source.peek() is None
+
+
+def test_fast_path_preserves_depth_line_and_accumulated_token_limits():
+    raw = b'{"a":[[0]]}'
+    with pytest.raises(DataflowError, match='depth'):
+        scan._skip(reader(raw, depth=2))
+    source = reader(raw)
+    source.line = len(raw) - 1
+    with pytest.raises(DataflowError, match='line bound'):
+        scan._skip(source)
+    source = reader(raw)
+    source.tokens = 262142
+    with pytest.raises(DataflowError, match='structure'):
+        scan._skip(source)
+
+
+def test_wide_utf8_and_escaped_unicode_remain_valid():
+    for ensure_ascii in (False, True):
+        raw = json.dumps({'value': '中😀\n\t"\\'}, ensure_ascii=ensure_ascii).encode()
+        source = reader(raw)
+        assert scan._skip(source) is False
+        assert source.peek() is None
+
+
+def test_line_framing_rejects_raw_newline_inside_container():
+    raw = b'{"x":\n[1, 2]}'
+    source = reader(raw)
+    source.line = len(raw)
+    with pytest.raises(DataflowError):
+        scan._skip(source)
+    source = reader(raw)
+    assert scan._skip(source) is False
+    assert source.peek() is None

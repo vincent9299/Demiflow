@@ -1,8 +1,9 @@
 """Streaming projection of original Record JSON envelopes, not business values.
 
 Only the bounded envelope fields survive. The original record JSON grammar,
-including its non-finite business numbers, and string escapes pass validation;
-no payload string/tree or native value is built.
+including its non-finite business numbers, and string escapes pass validation.
+Small contiguous JSON containers can use a pre-admitted native parser; no
+business/native value is reconstructed and no payload tree survives the scan.
 """
 import codecs
 import json
@@ -15,6 +16,11 @@ _STRING_END = re.compile(rb'[^"\\\x00-\x1f]*(?:\\.[^"\\\x00-\x1f]*)*"')
 _DIGITS = re.compile(rb'[0-9]+')
 _SIMPLE = {34:b'"', 92:b'\\', 47:b'/', 98:b'\b', 102:b'\f', 110:b'\n', 114:b'\r', 116:b'\t'}
 _HEX = frozenset(b'0123456789abcdefABCDEF')
+_VALUE_TOKEN = re.compile(rb'["{}\[\],:]')
+# Values are deliberately opaque. In particular, validating a very wide JSON
+# integer must not construct it or apply Python's integer conversion limit.
+_OPAQUE_JSON = json.JSONDecoder(parse_int=lambda value: 0, parse_float=lambda value: 0,
+                               parse_constant=lambda value: 0)
 
 
 def _bad(message):
@@ -229,6 +235,73 @@ def _digits(reader):
             return
 
 
+def _skip_contiguous_container(reader, depth):
+    """Consume one fully buffered container only when its parse fits here.
+
+    The lexical pass bounds depth/tokens and finds its exact extent without a
+    copy. Its byte/token counts admit the complete temporary tree before the
+    native parser allocates it. All split/large/escaped-Unicode
+    containers retain the streaming path and its exact surrogate validation.
+    """
+    if reader.capture is not None:
+        return False
+    raw, start = reader.chunk, reader.offset
+    held = reader.reserve + 4 * len(raw)
+    room = reader.resident - held - 4096
+    if room <= 0:
+        return False
+    stop = min(len(raw), start + room // 16)
+    cursor, level, tokens = start, 0, 0
+    while True:
+        match = _VALUE_TOKEN.search(raw, cursor, stop)
+        if match is None:
+            return False
+        byte, cursor = raw[match.start()], match.end()
+        if byte == 34:
+            end = _STRING_END.match(raw, cursor, stop)
+            if end is None:
+                return False
+            cursor = end.end()
+            tokens += 1
+        elif byte in (123, 91):
+            if depth + level >= reader.depth:
+                return False
+            level += 1
+            tokens += 1
+        elif byte in (125, 93):
+            level -= 1
+            if level == 0:
+                break
+        else:
+            tokens += 1
+    length = cursor - start
+    # One token covers a dict/list header, key/string shell and table/memo
+    # slot, or one scalar slot. 256 exceeds their combined per-token charge;
+    # numbers use the constant parser above. Sixteen bytes per input byte
+    # cover the slice, UTF-32 input/leaf strings and parser conversion copies.
+    # This deliberately exceeds the ordinary raw JSON proof, without another
+    # traversal of the same value merely to tighten a tiny transient window.
+    required = 4096 + 256 * tokens + 16 * length
+    if (reader.line is not None and reader.position + length - reader.start > reader.line
+            or reader.tokens + tokens > 262144
+            or held + required > reader.resident
+            or reader.line is not None and raw.find(b'\n', start, cursor) >= 0
+            or raw.find(b'\\u', start, cursor) >= 0):
+        return False
+    value = raw[start:cursor]
+    try:
+        decoded = _OPAQUE_JSON.decode(value.decode('utf-8'))
+    except (ValueError, UnicodeError, RecursionError):
+        return False
+    del decoded, value
+    # The complete extent and line limit were proved above; no capture is
+    # active. Advance without making a second, immediately discarded slice.
+    reader.offset += length
+    reader.position += length
+    reader.tokens += tokens
+    return True
+
+
 def _skip(reader, depth=0):
     """Validate one record JSON value, returning only whether it was null."""
     reader.whitespace()
@@ -238,6 +311,8 @@ def _skip(reader, depth=0):
             pass
         return False
     if byte in (123, 91):
+        if _skip_contiguous_container(reader, depth):
+            return False
         if depth >= reader.depth:
             _budget('record frame exceeds codec depth bound')
         reader.require(byte)
