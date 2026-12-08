@@ -55,6 +55,21 @@ def test_workspace_scanner_still_bounds_real_nesting_and_quoted_punctuation():
         _raw_workspace(b'[0,1,2,3]', typed=False, max_depth=1, max_structure=3)
 
 
+@pytest.mark.parametrize('text', ['[{},:]', 'quoted"[{},:]', 'slashes\\\\"[{},:]'])
+@pytest.mark.parametrize('typed', [False, True])
+def test_workspace_scan_preserves_structure_after_plain_and_escaped_strings(text, typed):
+    import json
+    from demiflow.execution.contracts.record_codec import _raw_workspace
+    quoted = json.dumps(text).encode()
+    # Quoted punctuation consumes no depth, while the adjacent real container
+    # must still be scanned after either an ordinary or escaped closing quote.
+    assert _raw_workspace(b'[' + quoted + b']', typed=typed, max_depth=1) > len(quoted)
+    raw = b'[' + quoted + b',[[0]]]'
+    with pytest.raises(DataflowError, match='depth'):
+        _raw_workspace(raw, typed=typed, max_depth=2)
+    assert _raw_workspace(raw, typed=typed, max_depth=3) > len(raw)
+
+
 def test_measured_embedded_records_encode_once_per_occurrence(monkeypatch):
     record = _record({'id': 0, 'body': b'original', 'text': '原始🙂"\\\n',
         'array': np.arange(24, dtype='int32').reshape(4, 6)[:, ::2]}, 0, max_bytes=16384)

@@ -1343,22 +1343,26 @@ def _raw_workspace(raw, *, typed, max_depth, max_structure=262144):
         binary_spans = array('Q', [0]) * 128
     extra = 0
     cursor = 0
-    while cursor < len(raw):
-        token = _JSON_SPANS.search(raw, cursor)
+    # Plain quoted spans are consumed by the regexp itself. Reuse its cursor
+    # instead of restarting a search for every token. Escaped strings retain
+    # the original explicit cursor because their quote scan can skip matches.
+    tokens = _JSON_SPANS.finditer(raw) if 92 not in raw else None
+    while True:
+        token = next(tokens, None) if tokens is not None else _JSON_SPANS.search(raw, cursor)
         if token is None: break
         start = cursor
-        while start < token.start() and raw[start] in b' \t\r\n': start += 1
-        if start < token.start():
+        position = token.start()
+        while start < position and raw[start] in b' \t\r\n': start += 1
+        if start < position:
             numbers += 1
-            number_bytes += token.start() - start
-        byte = raw[token.start()]
-        cursor = token.start() + 1
+            number_bytes += position - start
+        byte = raw[position]
+        cursor = position + 1
         if byte == 34:
             strings += 1
             start = cursor
-            if token.start(1) >= 0:
-                end = token.start(1)
-            else:
+            end = token.start(1)
+            if end < 0:
                 while True:
                     end = raw.find(b'"', cursor)
                     if end < 0: end = len(raw); break
