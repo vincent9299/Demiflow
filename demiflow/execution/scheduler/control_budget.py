@@ -228,9 +228,20 @@ class ControlBudget:
             hold = self.acquire(key, size, lane='failure')
             if hold is not None:
                 return hold
-            with self._changed:
-                self._changed.wait(.05)
+            self.wait_for_workspace('failure')
         return None
+
+    def wait_for_workspace(self, lane, *, timeout=.05):
+        """Wait for actual release of a serial lane; this grants no bytes.
+
+        Check under the notification lock so a release between failed admission
+        and waiting cannot be missed. The bounded timeout lets the original
+        service caller recheck stop and lease expiry even if the owner stalls.
+        """
+        if lane not in {'operation', 'failure'} or lane not in self.capacities:
+            raise ValueError('Only original serial workspaces may wait')
+        with self._changed:
+            return self._changed.wait_for(lambda: not self._used[lane], timeout)
 
     def release(self, hold):
         """Release an exact local hold; clearing a queue does not call this."""

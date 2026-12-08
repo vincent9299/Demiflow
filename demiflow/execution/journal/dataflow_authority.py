@@ -1337,7 +1337,7 @@ class DriverJournalService:
             if hold is None:
                 if not service_worker:
                     raise DataflowError('CAPACITY_PENDING', 'Original driver operation is still physically active', retryable=True)
-                self._stop.wait(.05)
+                budget.wait_for_workspace('operation')
         self._control_local.operation_hold = hold
         try:
             yield hold.size

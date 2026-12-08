@@ -1,4 +1,5 @@
 """Serial driver work coexists with publication and actual control consumers."""
+from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
 
@@ -10,6 +11,32 @@ from demiflow.execution.scheduler.dataflow_publication_budget import Publication
 from demiflow.execution.scheduler.driver_control import bind_run_control
 from test_runtime_v3_journal_wakeup import service_env, event, wait_dispatched
 from test_shared_control_failure_workspace import completion, wait_until
+
+
+@pytest.mark.parametrize('lane', ['operation', 'failure'])
+def test_serial_workspace_wakes_on_actual_release_and_does_not_lose_early_release(lane, monkeypatch):
+    budget = ControlBudget(capacity_bytes=4096, completion_bytes=512,
+                           operation_bytes=1024, failure_bytes=1024)
+    held = budget.acquire(('original', 1), 256, lane=lane)
+    entered = Event()
+    original_wait = budget._changed.wait
+    def wait(timeout):
+        entered.set()
+        return original_wait(timeout)
+    monkeypatch.setattr(budget._changed, 'wait', wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(budget.wait_for_workspace, lane, timeout=2.)
+        assert entered.wait(1)
+        # Releasing some other lane cannot grant this original workspace.
+        other = budget.acquire(('other', 1), 64)
+        other.release()
+        assert not future.done() and budget.acquire(('next', 1), 256, lane=lane) is None
+        held.release()
+        assert future.result(.5)
+    # A release before the waiter enters its condition must not cost a sleep.
+    monkeypatch.setattr(budget._changed, 'wait', lambda _: pytest.fail('lost an already released workspace'))
+    assert budget.wait_for_workspace(lane)
+    assert not any(budget.usage().values())
 
 
 def test_driver_operation_cannot_borrow_publication_or_worker_residency():
@@ -64,12 +91,18 @@ def test_real_service_serializes_operations_without_blocking_completion(tmp_path
         entered, second_attempt, second_entered, finish = Event(), Event(), Event(), Event()
         first, second = event(env, 1), event(env, 2)
         original = service.reserve
+        waiting = Event()
+        original_wait = budget.wait_for_workspace
+        def wait_for_workspace(lane):
+            waiting.set()
+            return original_wait(lane)
+        monkeypatch.setattr(budget, 'wait_for_workspace', wait_for_workspace)
         def reserve(operation_id, *args, **kwargs):
-            if operation_id == second.operation_id:
+            if operation_id == second.payload['operation_id']:
                 second_attempt.set()
             with service.driver_operation_workspace(512 << 10) as capacity:
                 assert capacity == 512 << 10
-                if operation_id == first.operation_id:
+                if operation_id == first.payload['operation_id']:
                     entered.set()
                     assert finish.wait(3)
                 else:
@@ -82,6 +115,7 @@ def test_real_service_serializes_operations_without_blocking_completion(tmp_path
         try:
             assert service.submit(first) and entered.wait(1)
             assert service.submit(second) and second_attempt.wait(1)
+            assert waiting.wait(1)
             done = completion(env, 3)
             assert service.submit(done)
             wait_until(lambda: bool(service.poll_replies(max_replies=8)))
