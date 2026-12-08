@@ -78,7 +78,10 @@ class OperatorSnapshotHandle:
     def frame_call(self, function, *args, retained=0, _frame_retained=0, **kwargs):
         """Admit codecs beside this exact already held immutable capture."""
         _check_deadline(self.deadline)
-        return function(*args, resident_bytes=self.bounds.max_resident_bytes,
+        capacity = self.bounds.max_resident_bytes
+        if self.limits is not None and 'format_capacity_bytes' in self.limits:
+            capacity = min(capacity, self.capture_bytes + self.limits['save_bytes'])
+        return function(*args, resident_bytes=capacity,
             retained=self.capture_bytes + retained + max(0, _frame_retained), **kwargs)
 
     def persist(self):

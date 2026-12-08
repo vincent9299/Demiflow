@@ -499,9 +499,10 @@ class DataflowExecution:
             raise DataflowError('INVALID_CONTRACT', 'Invalid terminal stop reason')
         if (self._operator_checkpoint is not None and completion == 'terminal_satisfied'
                 and self._request.kind in ('iter_rows', 'iter_batches')):
+            from ..contracts.operator_checkpoint_spec import CLOSE_SCHEMAS
             restored = getattr(self, '_terminal_close_rows', None)
             if restored is None:
-                if (self._physical.operator_checkpoint['schema'] != 'demiflow.operator_checkpoint_spec.v7'
+                if (self._physical.operator_checkpoint['schema'] not in CLOSE_SCHEMAS
                         or type(consumed_rows) is not int or consumed_rows < 0
                         or self._terminal is None or consumed_rows != self._terminal.consumed_rows()):
                     raise DataflowError('FENCED', 'Consumer close requires its original confirmed delivery position')

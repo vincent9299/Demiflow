@@ -64,6 +64,14 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 frames = limits['output_segments'] * checkpoint_output_frame_bytes(
                     row_frame_bytes=frame, rows=limits['output_rows'],
                     payload_bytes=limits['output_payload_bytes'], bounds=bounds)
+            if 'format_capacity_bytes' in limits:
+                # The original writer rejects a frame larger than its cold
+                # reader's complete holding window BEFORE writing new bytes.
+                # Reused exchange bodies create no new frame material here;
+                # their original physical owner remains charged. Count all
+                # rows conservatively, with no native-body/alias discount.
+                # v1-v7 arithmetic remains exact for sealed history.
+                frames = min(frames, rows * limits['format_capacity_bytes'])
             material = chunk_storage_bound(payload_bytes=frames, record_count=rows, bounds=bounds)
             # One typed position carrier per segment, one runtime carrier and
             # one local manifest. Store.put can retain its next staging extent.

@@ -206,7 +206,8 @@ def capture_record_blocks(blocks, *, bounds, capture_limit=None):
         if type(capture_limit) is not int or not 0 < capture_limit <= bounds.max_state_bytes:
             raise DataflowError('INVALID_CONTRACT', 'Capture subwindow exceeds its original state limit')
         if retained > capture_limit:
-            raise DataflowError('CAPACITY_PENDING', 'Block capture exceeds its optional retained subwindow')
+            raise DataflowError('CAPACITY_PENDING', 'Block capture exceeds its optional retained subwindow',
+                context={'capture_required_bytes': retained, 'capture_limit_bytes': capture_limit})
     if blocks._native_account is None:
         blocks._index_call(admit_workspace, retained, bounds)
     # With a complete account the unpublished shell below admits the new

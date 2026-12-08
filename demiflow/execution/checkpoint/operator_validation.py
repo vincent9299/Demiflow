@@ -218,9 +218,20 @@ def _validate_saved_operator_material(value, *, store, bounds, unit_spec, node, 
                     or segment['output_port'] != output['stream']['output_port']):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Saved segment has another original producer')
             from demiflow.execution.storage.operator_records import inspect_operator_records
+            record_call = None if workspace is None else workspace.frame_call
+            capacity = None if unit_spec is None else unit_spec['limits'].get('format_capacity_bytes')
+            if capacity is not None:
+                def record_call(function, *args, retained=0, **kwargs):
+                    # Inspection uses the exact same pre-allocation admission
+                    # as a materializing cold reader. Prove each original row
+                    # can replay in its sealed serial codec window before
+                    # confirming it, while keeping the existing outer O hold.
+                    if workspace is not None:
+                        workspace.admit(0)
+                    return function(*args, resident_bytes=capacity, retained=retained, **kwargs)
             with _hold(workspace, segment):
                 count = inspect_operator_records(store, ArtifactRef(**segment['records_ref']), bounds=bounds,
-                    frame_call=None if workspace is None else workspace.frame_call,
+                    frame_call=record_call,
                     expected_rows=len(positions))
             if count != len(positions):
                 raise DataflowError('CORRUPT_ARTIFACT', 'Position map differs from its original record count')

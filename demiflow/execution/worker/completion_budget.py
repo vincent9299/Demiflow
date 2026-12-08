@@ -21,6 +21,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
     from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
+    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMA
 
     bounds = physical.bounds
     if (type(work) is not PartitionWork or work.chunk is not None
@@ -35,14 +36,16 @@ def work_completion_member_limits(graph, physical, *, stage, work):
         policy=physical.policy, chunk_policies=physical.chunk_policies,
         independent=getattr(physical, 'operator_checkpoint', None) is not None,
         finite_extents=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
-            in ('demiflow.operator_checkpoint_spec.v6', 'demiflow.operator_checkpoint_spec.v7'),
+            in DEMAND_SCHEMAS,
         consumer_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
-            == 'demiflow.operator_checkpoint_spec.v7')
+            in CLOSE_SCHEMAS,
+        delivery_blocks=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
+            != CAPACITY_SCHEMA)
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
                    partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None,
-                   independent=False, finite_extents=False, consumer_close=False):
+                   independent=False, finite_extents=False, consumer_close=False, delivery_blocks=True):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -118,7 +121,8 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         ('LimitOp', 'take', 'iter_rows', 'iter_batches') if consumer_close else ('LimitOp', 'take'))
         for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, all_splits,
-        bounds=bounds, policy=policy, finite_extents=finite_extents) if demand_frontier else None)
+        bounds=bounds, policy=policy, finite_extents=finite_extents,
+        delivery_blocks=delivery_blocks) if demand_frontier else None)
     if demand_frontier and frontiers is None:
         return None
     satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
@@ -182,13 +186,17 @@ def natural_frontier_block_limit(stages, *, bounds):
     return min(bounds.max_pending_events, max(1, control // (2 * max(1, owners) * (76 << 10))))
 
 
-def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bounds, policy, finite_extents=False):
+def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bounds, policy,
+                             finite_extents=False, delivery_blocks=True):
     """Bound fresh common-boundary facts without claiming recoverable state.
 
     A plan with no capture proof has no checkpoint replay/pending-input image.
     Its processed source cursors, finite positions and exact received blocks
     still have closed formats. The block table is capped across the entire
     work by its original natural_frontier_block_limit, not per stream.
+    Independent units never retain that legacy table: their original output
+    bodies and exact positions belong to each confirmed head. v8 accounts for
+    the actual empty table; older sealed plans retain their original arithmetic.
     """
     from types import SimpleNamespace
     from ..contracts.recovery_contract import document
@@ -260,7 +268,7 @@ def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bound
                         coverage=coverage, cursor=None, state_ids=[]))
             frontier = dict(inputs=inputs, pending_inputs=[])
             wire, count = len(document(frontier)), nodes(frontier)
-            if memory:
+            if memory and delivery_blocks:
                 block = dict(delivery_id='f' * 64, block_id='f' * 64,
                     first_route_sequence=maximum, last_route_sequence=maximum,
                     row_count=maximum, rows=[[0, maximum]])

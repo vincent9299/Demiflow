@@ -101,12 +101,13 @@ def _validate_fact(coordinator, completion, facts, *, prefix):
             raise DataflowError('FENCED', 'Downstream demand cannot authorize a whole-action prefix')
         validate_downstream(coordinator, completion, facts, graph)
     elif facts['kind'] == 'consumer_close':
+        from ..contracts.operator_checkpoint_spec import CLOSE_SCHEMAS
         declaration = coordinator._action.declaration
         if (node is None or node.kind != 'terminal' or node.occurrence_id not in graph.terminals
                 or node.kernel.kind not in ('iter_rows', 'iter_batches')
                 or declaration.get('kind') != node.kernel.kind or prefix is not None
                 or (coordinator._physical.operator_checkpoint or {}).get('schema')
-                    != 'demiflow.operator_checkpoint_spec.v7'):
+                    not in CLOSE_SCHEMAS):
             raise DataflowError('FENCED', 'Consumer close differs from its original independent iterator')
     elif facts['kind'] == 'action_take':
         declaration = coordinator._action.declaration

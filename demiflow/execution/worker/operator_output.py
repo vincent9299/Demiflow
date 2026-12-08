@@ -329,6 +329,9 @@ class FrozenOperatorOutputs:
         self.streams = MappingProxyType({key: MappingProxyType(value) for key, value in streams.items()})
         self.frame_blocks = MappingProxyType(dict(owner.frame_blocks))
         self.unit_id, self.bounds = owner.unit_id, owner.bounds
+        self.save_bytes = (owner.limits['save_bytes'] if owner.limits is not None
+            and 'format_capacity_bytes' in owner.limits else None)
+        self.frame_capacity_bytes = None if owner.limits is None else owner.limits.get('format_capacity_bytes')
         self.descriptor_bytes = owner.metadata + 128 + 16 * len(rows)
         self.holding = self.writer = None
         self.accepted = self.closed = False
@@ -358,7 +361,8 @@ class FrozenOperatorOutputs:
             frame_call(admit_workspace, 2048 + metadata_bytes(output) + metadata_bytes(self.streams)
                 + sum(256 + 256 * len(row[3]) for row in self.rows if row[0] == port), self.bounds)
             self.writer = OperatorRecordWriter(store, bounds=self.bounds, partition_id=partition_id,
-                check_stop=check_stop, frame_call=frame_call, assignment=assignment)
+                check_stop=check_stop, frame_call=frame_call, assignment=assignment,
+                max_frame_bytes=self.frame_capacity_bytes)
             selections = {}
             primary = None
             try:
@@ -428,7 +432,9 @@ class FrozenOperatorOutputs:
                 raise DataflowError('DEADLINE_EXCEEDED', 'Output save exceeded its original candidate deadline')
         def frame_call(function, *args, retained=0, _frame_retained=0, **kwargs):
             check()
-            return function(*args, resident_bytes=self.bounds.max_resident_bytes,
+            capacity = self.bounds.max_resident_bytes if self.save_bytes is None else min(
+                self.bounds.max_resident_bytes, capture_bytes + self.save_bytes)
+            return function(*args, resident_bytes=capacity,
                 retained=capture_bytes + retained + _frame_retained, **kwargs)
         check()
         self.candidate_store = store.scoped(None, bounds=self.bounds,

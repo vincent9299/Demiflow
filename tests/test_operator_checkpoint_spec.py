@@ -121,3 +121,33 @@ def test_verification_shares_serial_operation_peak_without_borrowing_control_or_
     assert new.maximum == old.maximum + (384 << 10)
     with pytest.raises(DataflowError, match='composition'):
         PublicationReservation(graph, (), bounds, declared=old.maximum, operator_workspace_bytes=512 << 10)
+
+
+@pytest.mark.parametrize('remote_inputs', [0, 1])
+def test_replay_page_uses_its_producers_authenticated_range_limit(remote_inputs):
+    from demiflow.execution.contracts.operator_replay_index import SCHEMA, decode_replay_page
+    from demiflow.execution.contracts.record_codec import raw_workspace
+    from demiflow.execution.contracts.recovery_contract import document
+    from test_operator_checkpoint_contract import manifest
+    bounds = replace(make_bounds(), max_resident_bytes=128 << 20, max_state_bytes=8 << 20)
+    args = dict(bounds=bounds, input_streams=1, input_ranges=8, pending_inputs=2,
+        output_streams=1, output_rows=64, output_ranges=6, output_segments=2,
+        row_bytes=16384, row_codec_bytes=65536, image_bytes=4096,
+        image_workspace_bytes=16384, work_wire_bytes=4096, remote_inputs=remote_inputs)
+    old = operator_unit_memory(**args)
+    current = operator_unit_memory(**args, bounded_replay_ranges=True)
+    if remote_inputs:
+        assert current == old  # A downstream ceiling cannot shrink upstream pages.
+    else:
+        assert current['restore_workspace_bytes'] < old['restore_workspace_bytes']
+    intervals = 64 if remote_inputs else 6
+    width = 64 // intervals
+    coverage = [[i*(width+1), i*(width+1)+width] for i in range(intervals)]
+    output = manifest(output=coverage)['outputs'][0]
+    descriptor = output['segments'][0]
+    descriptor['material']['key'] = '\U0010ffff' * 1024
+    ordinals = [i for start, end in coverage for i in range(start, end)][:8]
+    page = dict(schema=SCHEMA, stream=output['stream'], children=[], entries=[
+        dict(descriptor=deepcopy(descriptor), missing=[[i, i+1]]) for i in ordinals])
+    decode_replay_page(page, bounds=bounds)
+    assert 6 * raw_workspace(document(page), typed=False) <= current['restore_workspace_bytes']

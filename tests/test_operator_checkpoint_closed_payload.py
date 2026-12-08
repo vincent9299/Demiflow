@@ -115,12 +115,14 @@ def test_default_budget_cold_restore_uses_the_original_closed_forest_proof(
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     config = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     def pipeline():
-        return data.range(23).select_columns(['id'])
+        # Exceed the largest original 64-row coalescing window. A tiny
+        # finished action need not produce a non-final consumer checkpoint.
+        return data.range(257).select_columns(['id'])
     with pytest.raises(RuntimeError, match='interrupt closed forest'):
         with RunContext.start(tmp_path/'run', execution=config,
                 limits={'checkpoint_unconfirmed_rows': 4}) as run:
             reference = run.ref
-            pipeline().take_all(max_rows=30, max_bytes=1 << 20)
+            pipeline().take_all(max_rows=300, max_bytes=1 << 20)
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(15)
@@ -133,5 +135,5 @@ def test_default_budget_cold_restore_uses_the_original_closed_forest_proof(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
     with RunContext.resume(reference, execution=config):
-        assert pipeline().take_all(max_rows=30, max_bytes=1 << 20) == [
-            {'id': index} for index in range(23)]
+        assert pipeline().take_all(max_rows=300, max_bytes=1 << 20) == [
+            {'id': index} for index in range(257)]

@@ -7,7 +7,8 @@ from demiflow.execution.contracts.shared_actor_groups import shared_actor_groups
 
 def _uses_demand_proof(graph, unit_limits):
     """Version directed-demand ingress, pending-token and finite-tail proofs."""
-    return (all('row_payload_bytes' in value for value in unit_limits.values())
+    return (all('format_capacity_bytes' in value for value in unit_limits.values())
+        or all('row_payload_bytes' in value for value in unit_limits.values())
         and any(node.kernel.kind in ('LimitOp', 'take', 'iter_rows', 'iter_batches') for node in graph.nodes))
 
 
@@ -30,14 +31,23 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     from .dataflow_compositions import physical_instance_overhead
     groups = shared_actor_groups(graph)
     failure = None
-    # This is retained output capacity, not a save trigger. Fit the same
-    # original memory/storage limits without changing business batch sizes.
-    for rows in (64, 32, 16, 8, 4, 2, 1):
+    # Prefer complete format proofs. Unknown callback output shapes can use
+    # the original runtime's measured byte windows when their complete nominal
+    # maxima do not fit. The same solver admits every window beside business;
+    # no callback is sampled and no business row/state ceiling is changed.
+    capacities = [None]
+    capacity = min(bounds.max_resident_bytes, bounds.max_row_bytes + bounds.max_batch_bytes)
+    while capacity >= 4096:
+        capacities.append(capacity)
+        capacity //= 2
+    # Rows and bytes describe retained buffers, never a save trigger.
+    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (64, 32, 16, 8, 4, 2, 1)):
         if rows > bounds.max_pending_events:
             continue
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows,
-            expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True)
+            expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True,
+            format_capacity_bytes=capacity)
         if limits is None:
             continue
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -167,7 +177,7 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     non-executable until the original v9 control/composition proof is sealed.
     """
     from demiflow.execution.contracts.operator_checkpoint_spec import (
-        SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA)
+        SCHEMA, GROUP_SCHEMA, EXPANSION_SCHEMA, PAYLOAD_SCHEMA, DEMAND_SCHEMA, CLOSE_SCHEMA, CAPACITY_SCHEMA)
     from demiflow.execution.compiler_support.capabilities import operator_checkpoint_stage_memory
     if set(unit_limits) != {node.occurrence_id for node in graph.nodes}:
         raise DataflowError('FENCED', 'Operator checkpoint resources must cover every original occurrence')
@@ -203,7 +213,10 @@ def operator_checkpoint_declaration(graph, *, stages, chunk_policies, unit_limit
     # loading v1-v5 recomputes their unchanged historical arithmetic.
     demand = _uses_demand_proof(graph, unit_limits)
     close = demand and any(node.kernel.kind in ('iter_rows', 'iter_batches') for node in graph.nodes)
-    return dict(schema=CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
+    measured = all('format_capacity_bytes' in unit['limits'] for unit in units.values())
+    if measured and not payload:
+        raise DataflowError('INVALID_CONTRACT', 'Measured capacity requires complete original operator proofs')
+    return dict(schema=CAPACITY_SCHEMA if measured else CLOSE_SCHEMA if close else DEMAND_SCHEMA if demand else PAYLOAD_SCHEMA if payload else EXPANSION_SCHEMA if expansion else GROUP_SCHEMA if groups else SCHEMA,
         units=units, stages=stage_limits, driver_workspace_bytes=driver_workspace_bytes,
         **(dict(groups=groups) if groups or expansion else {}))
 
@@ -220,7 +233,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     )
     actual = {occ: unit['limits'] for occ, unit in spec['units'].items()}
     from demiflow.execution.contracts.operator_checkpoint_spec import (
-        EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMA)
+        EXPANSION_SCHEMAS, RESTORE_SCHEMAS, PAYLOAD_SCHEMAS, DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMA)
     rows = {value['output_rows'] for value in actual.values()}
     if (len(rows) != 1 or any(value['output_segments'] % value['output_streams']
             for value in actual.values() if value['output_streams'])):
@@ -228,11 +241,15 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     # Reuse admission's original owner query and base window. A source or
     # one-result row call has a smaller proven window; taking the smallest
     # unit's limit as the base would silently shrink a fixed-batch expander.
+    capacities = {value.get('format_capacity_bytes') for value in actual.values()}
+    if len(capacities) != 1 or (spec['schema'] == CAPACITY_SCHEMA) != (None not in capacities):
+        raise DataflowError('FENCED', 'Operator capacities differ from their original proof version')
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
         output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS,
         expansion_proof=spec['schema'] in EXPANSION_SCHEMAS, payload_proof=spec['schema'] in PAYLOAD_SCHEMAS,
-        demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] == CLOSE_SCHEMA)
+        demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] in CLOSE_SCHEMAS,
+        format_capacity_bytes=next(iter(capacities)))
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,

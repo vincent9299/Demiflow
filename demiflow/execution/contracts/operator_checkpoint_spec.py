@@ -13,7 +13,9 @@ EXPANSION_SCHEMA = 'demiflow.operator_checkpoint_spec.v4'
 PAYLOAD_SCHEMA = 'demiflow.operator_checkpoint_spec.v5'
 DEMAND_SCHEMA = 'demiflow.operator_checkpoint_spec.v6'
 CLOSE_SCHEMA = 'demiflow.operator_checkpoint_spec.v7'
-DEMAND_SCHEMAS = (DEMAND_SCHEMA, CLOSE_SCHEMA)
+CAPACITY_SCHEMA = 'demiflow.operator_checkpoint_spec.v8'
+CLOSE_SCHEMAS = (CLOSE_SCHEMA, CAPACITY_SCHEMA)
+DEMAND_SCHEMAS = (DEMAND_SCHEMA, *CLOSE_SCHEMAS)
 PAYLOAD_SCHEMAS = (PAYLOAD_SCHEMA, *DEMAND_SCHEMAS)
 EXPANSION_SCHEMAS = (EXPANSION_SCHEMA, *PAYLOAD_SCHEMAS)
 GROUP_SCHEMAS = (GROUP_SCHEMA, *EXPANSION_SCHEMAS)
@@ -92,6 +94,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'output_payload_bytes')
         if value['schema'] in PAYLOAD_SCHEMAS:
             fields = (*fields, 'row_payload_bytes')
+        if value['schema'] == CAPACITY_SCHEMA:
+            fields = (*fields, 'format_capacity_bytes')
         _fields(limits, fields)
         for name, count in limits.items():
             _uint(count)
@@ -105,6 +109,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
                 or not 0 < limits['work_wire_bytes'] <= bounds.max_control_bytes or limits['control_bytes'] < 4096
                 or limits['snapshot_metadata_bytes'] < 4096 or limits['spool_metadata_bytes'] < 4096):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits simultaneous capture or metadata')
+        if value['schema'] == CAPACITY_SCHEMA and not limits['format_capacity_bytes']:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Measured operator format requires a positive physical window')
         from .operator_checkpoint_control import operator_checkpoint_control_bound
         request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'])
         if (request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)

@@ -12,7 +12,8 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                               payload_proof=False, demand_proof=False, close_proof=False):
+                               payload_proof=False, demand_proof=False, close_proof=False,
+                               format_capacity_bytes=None):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -27,6 +28,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound,
     )
     from .checkpoint_budget import checkpoint_row_format_bound
+    if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
+            or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
+            or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
+        raise DataflowError('INVALID_CONTRACT', 'Measured formats require a complete original capacity declaration')
     if (type(output_rows) is not int or not 0 < output_rows <= bounds.max_pending_events
             or type(output_segments) is not int or not 0 < output_segments <= bounds.max_pending_events):
         raise DataflowError('INVALID_CONTRACT', 'Operator output capacity requires finite original windows')
@@ -75,6 +80,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     if row is None:
         return None
     frame, body, codec, _ = row
+    if format_capacity_bytes is not None:
+        from .checkpoint_budget import _native_source_formats
+        if (_native_source_formats(graph, sources=sources, splits=splits, bounds=bounds)
+                or any(exchange.mode == 'finite_sealed' for exchange in exchanges)):
+            return None  # Native source capture still needs its original full owner proof.
+        body, codec = min(body, format_capacity_bytes), min(codec, format_capacity_bytes)
     wire_sizes = {}
     for stage in stages:
         sizes = []
@@ -99,14 +110,23 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
         return None  # A different original block topology needs its own bound.
-    if row_bounds.max_row_bytes + 2 > bounds.max_control_bytes or row_bounds.max_row_bytes // 3 + 2 > 65536:
+    if format_capacity_bytes is None and (row_bounds.max_row_bytes + 2 > bounds.max_control_bytes
+            or row_bounds.max_row_bytes // 3 + 2 > 65536):
         return None
     # Scalar terminal columns are names from its first bounded mapping row.
     # The list's JSON string fragments are a subset of that typed payload.
     # Every empty-name entry still needs two quotes and a separator.
-    terminal = terminal_snapshot_memory(bounds=bounds, partitions=1,
-        columns_bytes=row_bounds.max_row_bytes + 2, columns_nodes=row_bounds.max_row_bytes // 3 + 2,
-        scalar_frames=payload is not None)
+    if format_capacity_bytes is None:
+        terminal = terminal_snapshot_memory(bounds=bounds, partitions=1,
+            columns_bytes=row_bounds.max_row_bytes + 2, columns_nodes=row_bounds.max_row_bytes // 3 + 2,
+            scalar_frames=payload is not None)
+    else:
+        from .checkpoint_budget import CheckpointMemory
+        # Measured capture checks the complete original forest/prepared-sink
+        # metadata before copying. These are physical windows, not smaller
+        # row/state ceilings or a sampled promise about a callback's output.
+        capacity = min(format_capacity_bytes, bounds.max_state_bytes)
+        terminal = CheckpointMemory(2 * capacity + 4096, 4 * capacity + 8192)
     if terminal is None:
         return None
     from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
@@ -115,7 +135,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     has_demand = any(node.kernel.kind in (('LimitOp', 'take', 'iter_rows', 'iter_batches')
         if close_proof else ('LimitOp', 'take')) for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
-        bounds=bounds, policy=policy, finite_extents=demand_proof) if has_demand else None)
+        bounds=bounds, policy=policy, finite_extents=demand_proof,
+        delivery_blocks=format_capacity_bytes is None) if has_demand else None)
     if has_demand and frontiers is None:
         return None
     for stage in stages:
@@ -202,6 +223,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     rows=output_rows, payload_bytes=payload_window)
                 if output_body is None:
                     return None
+                if format_capacity_bytes is not None:
+                    output_body = min(output_body, format_capacity_bytes)
                 # A call's complete byte allowance fits a fresh buffer.
                 # Count-limited windows may split that call. Include one
                 # pre-existing partial window and every already admitted call;
@@ -280,11 +303,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 work_wire_bytes=wire_sizes[stage.stage_id], cursor_bytes=cursor_bytes, cursor_nodes=cursor_nodes,
                 source_window=node.kind == 'source', state_capture_bytes=state_capture,
                 state_save_bytes=state_save, restore_proof=restore_proof, remote_inputs=len(remote_inputs[occurrence]),
-                extra_state_refs=finite_outputs, output_body_bytes=output_body)
+                extra_state_refs=finite_outputs, output_body_bytes=output_body,
+                bounded_replay_ranges=format_capacity_bytes is not None)
             if expansion_proof:
                 result[occurrence]['output_payload_bytes'] = payload_window
             if payload_proof:
                 result[occurrence]['row_payload_bytes'] = 0 if payload is None else payload
+            if format_capacity_bytes is not None:
+                result[occurrence]['format_capacity_bytes'] = format_capacity_bytes
             if demand is not None:
                 result[occurrence]['control_bytes'] += demand.decoded_resident_bytes
                 if restore_proof:

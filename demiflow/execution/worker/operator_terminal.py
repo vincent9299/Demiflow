@@ -60,10 +60,14 @@ def capture_operator_terminal(runner, occurrence):
     from ..storage.block_capture import capture_record_blocks
     from .snapshot import close_capture_cleanup_roots
     close_capture_cleanup_roots(runner)
+    limits = unit.outputs.limits
+    capacity = None if limits is None else limits.get('format_capacity_bytes')
+    if capacity is not None:
+        capacity = min(capacity, runner.bounds.max_state_bytes)
     # Capture already runs inside the original Saver workspace. Never consult
     # the business thread's mutable aggregate through runner._frame_call.
     def capture_call(function, *args, retained=0, _frame_retained=0, **kwargs):
-        return function(*args, resident_bytes=runner.bounds.max_resident_bytes,
+        return function(*args, resident_bytes=runner.bounds.max_resident_bytes if capacity is None else capacity,
             retained=retained + _frame_retained, **kwargs)
     prepared, metadata = freeze_prepared_sinks(getattr(runner.e, '_prepared_sinks', {}),
         frame_call=capture_call, bounds=runner.bounds)
@@ -71,7 +75,16 @@ def capture_operator_terminal(runner, occurrence):
     roots = getattr(runner, '_capture_cleanup_roots', None)
     if roots is None:
         roots = runner._capture_cleanup_roots = []
-    blocks = capture_record_blocks(runner._terminal_blocks, bounds=runner.bounds)
+    available = None if capacity is None else capacity - metadata - 1024
+    if available is not None and available <= 0:
+        raise DataflowError('BUDGET_EXCEEDED', 'Terminal metadata exceeds its sealed capture capacity')
+    try:
+        blocks = capture_record_blocks(runner._terminal_blocks, bounds=runner.bounds, capture_limit=available)
+    except DataflowError as error:
+        if capacity is not None and error.code == 'CAPACITY_PENDING' and 'capture_required_bytes' in error.context:
+            raise DataflowError('BUDGET_EXCEEDED', 'Terminal forest exceeds its sealed capture capacity',
+                context=error.context) from error
+        raise
     roots.append(blocks)
     if (blocks.rows, blocks.size) != (runner._terminal_rows, runner._terminal_bytes):
         raise DataflowError('CORRUPT_ARTIFACT', 'Terminal capture differs from its original current prefix')

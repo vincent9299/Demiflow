@@ -82,8 +82,9 @@ def test_small_rows_coalesce_in_a_fixed_byte_window_without_per_row_save_transac
             assert db.execute('SELECT max(head_version) FROM runtime_operator_checkpoints').fetchone()[0] < 32
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
-        tmp_path, monkeypatch, operator_store_capability):
+        tmp_path, monkeypatch, operator_store_capability, default_resources):
     import json
     from pathlib import Path
     from demiflow.execution.action_driver import dataflow
@@ -109,8 +110,20 @@ def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
             raise RuntimeError('interrupt after paid result confirmation')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    if default_resources:
+        from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+        ready = OperatorUnitBinding.ready_for_input
+        def hold_original_prefix(unit, **kwargs):
+            # Keep a real partial result available until its asynchronous
+            # confirmation. Fault timing must not depend on twelve cheap
+            # callbacks finishing before the ordinary coalescing delay.
+            if (unit.kernel is not None and unit.kernel._spec.kind == 'MapOp'
+                    and unit.kernel._emitted >= 3 and unit.slot.version == 0):
+                return False
+            return ready(unit, **kwargs)
+        monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', hold_original_prefix)
     with pytest.raises(RuntimeError, match='interrupt after paid result confirmation'):
-        with RunContext.start(tmp_path / 'run', limits={
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else {
                 'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
                 'max_row_bytes': 4096, 'max_batch_bytes': 4096, 'timeout_s': 60,
                 'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},

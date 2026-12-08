@@ -141,8 +141,13 @@ class OperatorRecordWriter:
     the original Record.sequence and Record identity preserved in every frame.
     """
 
-    def __init__(self, store, *, bounds, partition_id, check_stop, frame_call=None, assignment=None):
+    def __init__(self, store, *, bounds, partition_id, check_stop, frame_call=None, assignment=None,
+                 max_frame_bytes=None):
+        if max_frame_bytes is not None and (type(max_frame_bytes) is not int
+                or not 0 < max_frame_bytes <= bounds.max_resident_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Output frame requires its sealed positive reader capacity')
         self.store, self.bounds, self.frame_call = store, bounds, frame_call
+        self.max_frame_bytes = max_frame_bytes
         self.positions = []
         self.blocks = RecordBlocks(store, bounds, partition_id, check_stop=check_stop,
             partitioned=False, frame_call=self._call, assignment=assignment, reconcile_tail=True, promote_tail=True)
@@ -176,6 +181,13 @@ class OperatorRecordWriter:
         from ..contracts.record_codec import frame_parts
         self._call(admit_workspace, 64, self.bounds)
         size, parts = self._call(frame_parts, record, self.bounds)
+        if self.max_frame_bytes is not None and size > self.max_frame_bytes:
+            # A cold reader must hold this complete original frame before
+            # decoding. Reject an impossible frame before it consumes P;
+            # confirmation still proves the larger actual reconstruction.
+            parts.close()
+            self.failed = True
+            raise DataflowError('BUDGET_EXCEEDED', 'Output frame exceeds its sealed reader capacity')
         try:
             self.blocks.append_parts(record, parts, size=size)
         except BaseException:

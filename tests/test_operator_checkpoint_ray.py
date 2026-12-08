@@ -71,9 +71,10 @@ def test_ray_limit_closes_active_expansion_without_a_common_boundary(tmp_path, m
     assert stopped['runtime']['metrics']['rows_output'] <= 4
 
 
-@pytest.mark.parametrize(('boundary', 'finite'), [('prefix', False), ('final', False), ('final', True)])
+@pytest.mark.parametrize(('boundary', 'finite', 'default_resources'), [
+    ('prefix', False, False), ('final', False, False), ('final', True, False), ('prefix', False, True)])
 def test_original_ray_workers_restore_independent_results(
-        tmp_path, monkeypatch, ray_store, boundary, finite):
+        tmp_path, monkeypatch, ray_store, boundary, finite, default_resources):
     import os
     from demiflow.execution.action_driver import dataflow, operator_execution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -123,7 +124,7 @@ def test_original_ray_workers_restore_independent_results(
         raise AssertionError('Ray map did not confirm its final head')
     execution = ExecutionConfig(worker_host_ref='operator-test-ray', workers=2 if finite else 3, partitions=1)
     with pytest.raises(RuntimeError, match='independent Ray checkpoint') as interrupted:
-        with RunContext.start(tmp_path / 'run', limits={
+        with RunContext.start(tmp_path / 'run', limits={} if default_resources else {
                 # The finite producer also retains a full original tail and
                 # sealed forest; its minimum proof exceeds the scalar 384 MiB.
                 'memory_bytes': 1536 << 20, 'max_scratch_bytes': (1024 if finite else 384) << 20,
@@ -142,6 +143,13 @@ def test_original_ray_workers_restore_independent_results(
                 else:
                     fault.setattr(operator_execution, '_publish', final)
                 pipeline()
+    if default_resources:
+        from demiflow.execution.seal.sealed_plans import load_execution_plan
+        from demiflow.execution.contracts.operator_checkpoint_spec import CAPACITY_SCHEMA
+        sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
+        assert sealed.bounds.max_resident_bytes == 256 << 20
+        assert sealed.bounds.max_row_bytes == 16 << 20
+        assert sealed.operator_checkpoint['schema'] == CAPACITY_SCHEMA
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(20)
@@ -272,7 +280,8 @@ with _RayDataBlocker() as blocked:
         assert [row for row in rows if row['id'] == index] == [original]
 
 
-def test_ray_consumer_close_finishes_original_independent_units(tmp_path, monkeypatch, ray_store):
+@pytest.mark.parametrize('default_resources', [False, True])
+def test_ray_consumer_close_finishes_original_independent_units(tmp_path, monkeypatch, ray_store, default_resources):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from test_operator_checkpoint_terminal_batches import limits, heads
@@ -280,11 +289,16 @@ def test_ray_consumer_close_finishes_original_independent_units(tmp_path, monkey
     def forbidden(*args, **kwargs):
         raise AssertionError('Iterator close must not initiate a coordinated checkpoint')
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
-    with RunContext.start(tmp_path / 'run', limits={**limits(), 'memory_bytes':1536 << 20,
+    with RunContext.start(tmp_path / 'run', limits={} if default_resources else {**limits(), 'memory_bytes':1536 << 20,
             'max_scratch_bytes':512 << 20, 'max_control_bytes':32 << 20, 'timeout_s':90},
             execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1)) as run:
-        rows = data.range(4096).select_columns(['id']).iter_rows()
-        assert next(rows) == {'id':0}
+        if default_resources:
+            from operator_checkpoint_measured_fixture import mapped
+            source = data.range(4096).map(mapped, concurrency=1, node_concurrency=1)
+        else:
+            source = data.range(4096).select_columns(['id'])
+        rows = source.iter_rows()
+        assert next(rows) == ({'id': 0, 'value': 0} if default_resources else {'id': 0})
         rows.close()
         saved = heads(run)
         assert all(head['completion'] is not None for head in saved)

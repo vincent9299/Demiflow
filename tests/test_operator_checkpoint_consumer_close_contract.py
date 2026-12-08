@@ -31,8 +31,10 @@ def command(executor, runner, value):
         assignment_epoch=runner._work_binding[1], bounds=runner.bounds)
 
 
-def test_consumer_close_keeps_original_count_but_cannot_overwrite_it_or_claim_take():
+@pytest.mark.parametrize('version', [7, 8])
+def test_consumer_close_keeps_original_count_but_cannot_overwrite_it_or_claim_take(version):
     executor, runner, value = close_fact()
+    executor._physical.operator_checkpoint['schema'] = f'demiflow.operator_checkpoint_spec.v{version}'
     accepted = command(executor, runner, value)
     executor.receive(accepted)
     held = executor._frame_workspace.query()
