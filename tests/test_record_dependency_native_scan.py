@@ -82,3 +82,31 @@ def test_line_framing_rejects_raw_newline_inside_container():
     source = reader(raw)
     assert scan._skip(source) is False
     assert source.peek() is None
+
+
+@pytest.mark.parametrize('split', [None, 1, 1024, 4096])
+def test_escaped_document_uses_existing_chunk_window_without_changing_bytes(split):
+    value = json.dumps({'rows': [{'id': i, 'text': '中😀\n\\"' * 4} for i in range(12)]}, ensure_ascii=False)
+    raw = json.dumps(value, ensure_ascii=False).encode()
+    assert 1024 < len(raw) < 4096
+    source = reader(raw, split=split)
+    parts = list(scan._string(source))
+    assert b''.join(parts) == value.encode()
+    assert source.peek() is None and max(map(len, parts)) <= 4096
+    if split is None:
+        assert len(parts) == 1
+
+
+@pytest.mark.parametrize('damage', [b'\\q', b'\\ud800', b'\xff', b'\x00'])
+def test_wider_string_checks_corruption_past_old_cutoff(damage):
+    source = reader(b'"' + b'x' * 1500 + damage + b'"')
+    with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
+        list(scan._string(source))
+
+
+def test_wider_string_never_borrows_past_original_workspace(monkeypatch):
+    raw = json.dumps('"' * 800).encode()
+    source = reader(raw, resident=4 * len(raw) + 2048)
+    monkeypatch.setattr(scan.json.decoder, 'scanstring',
+        lambda *args: pytest.fail('No workspace for a contiguous decoded string'))
+    assert b''.join(scan._string(source)) == b'"' * 800

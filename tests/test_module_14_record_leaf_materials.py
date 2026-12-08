@@ -80,7 +80,10 @@ def test_selected_material_stays_charged_through_remaining_leaf_authentication(t
         observed = []
         reader = read_record_leaf(store, bounds, ref, rows=2, origin='receipt',
             check_stop=lambda: None, retained=137, retained_extra=lambda: metadata_bytes(selected))
-        with codec_workspace_scope(lambda peak, retained, maximum: observed.append((peak, retained, maximum))):
+        def observe(peak, retained, maximum, *, native_basis=()):
+            assert not native_basis  # These scalar rows have no native buffer deduction.
+            observed.append((peak, retained, maximum))
+        with codec_workspace_scope(observe):
             first = next(reader)
             selected = first.material_refs
             del first

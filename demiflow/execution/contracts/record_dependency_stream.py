@@ -110,7 +110,10 @@ def _small_string(reader):
     if reader.peek() is None:
         return None
     room = reader.resident - reader.reserve - 4 * len(reader.chunk) - 1024
-    limit = min(1024, room // 12, len(reader.chunk) - reader.offset)
+    # Match the existing streaming decoder's maximum emitted chunk. A smaller
+    # arbitrary cutoff fragments ordinary escaped Record documents into one
+    # piece per quote, forcing the nested scanner back to bytewise parsing.
+    limit = min(4096, room // 12, len(reader.chunk) - reader.offset)
     if limit <= 0:
         return None
     start = reader.offset
