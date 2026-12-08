@@ -2180,7 +2180,11 @@ class WorkerGraphRunner:
     def prepare_storage_pause(self):
         if self._business_owner is not None and threading.current_thread() is not self._business_owner.thread:
             if not self._business_owner.done.is_set():
-                return False
+                # The live loop publishes readiness after suspending its
+                # readers and leaving its frame scope, then awaits resume.
+                return self._storage_pause_ready
+            # Exited business still uses its original cleanup slot. Consume
+            # that result even when its callback has already set readiness.
             done, result = self._business_owner.poll(('source-suspend', self._storage_pause_id),
                                                     self._prepare_storage_pause_owned)
             return done and result

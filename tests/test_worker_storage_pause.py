@@ -9,6 +9,7 @@ from types import SimpleNamespace as NS
 import pytest
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.dataflow import PartitionWork
 from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.lease import exclusive_access
 from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
@@ -57,6 +58,11 @@ def service(worker):
 def test_original_service_waits_for_actual_writer_and_resumes_original_lease(tmp_path, monkeypatch):
     with store_fixture(tmp_path) as (_, store, _):
         worker, events = executor(store)
+        for kind in ('idle', 'progress', 'operator_checkpoint'):
+            with pytest.raises(DataflowError, match='original work binding'):
+                worker._event(kind, payload={})
+        with pytest.raises(DataflowError, match='original work binding'):
+            worker._event('checkpoint_storage_quiesced', payload={}, work_binding=(None, 1))
         entered, finish = threading.Event(), threading.Event()
         threads = []
         actual_pause = store.pause_checkpoint_storage
@@ -91,11 +97,40 @@ def test_original_service_waits_for_actual_writer_and_resumes_original_lease(tmp
             assert len(events) == before + 1 and events[-1] is events[-2]
 
 
+def test_exited_business_consumes_each_pause_cleanup_before_the_next_pause(monkeypatch):
+    from demiflow.execution.worker.business_thread import WorkBusinessThread
+    owner = WorkBusinessThread(lambda: None, failed=lambda error: pytest.fail(str(error)), wake=lambda: None)
+    runner = object.__new__(WorkerGraphRunner)
+    runner._business_owner = owner
+    runner._storage_pause_id = None
+    runner._storage_pause_ready = False
+    runner._storage_run_exited = True
+    runner._condition = threading.Condition()
+    runner._step_lock = threading.Lock()
+    runner._active_finishes = {}
+    runner.e = NS(_kernels={})
+    calls = []
+    monkeypatch.setattr(runner, 'wake', lambda: None)
+    monkeypatch.setattr(runner, '_suspend_storage_readers', lambda: calls.append(threading.get_ident()))
+    owner.start()
+    try:
+        owner.wait_done(deadline=time.monotonic() + 3)
+        for pause in ('first', 'second'):
+            runner.request_storage_pause(pause)
+            wait_for(runner.prepare_storage_pause)
+            assert owner._job is None
+            runner.resume_storage(pause)
+        assert calls == [owner.thread.ident, owner.thread.ident]
+    finally:
+        owner.drain_cleanup(deadline=time.monotonic() + 3)
+        owner.close(deadline=time.monotonic() + 3)
+
+
 @pytest.mark.parametrize('gate_started', [False, True])
 def test_early_resume_observes_real_gate_and_keeps_last_released_work(tmp_path, monkeypatch, gate_started):
     with store_fixture(tmp_path) as (_, store, _):
         worker, events = executor(store)
-        work = NS(work_id=identity('old work'), chunk=None)
+        work = PartitionWork('demiflow.partition_work.v1', identity('old work'), 'stage', 'partition', (), ())
         worker._last_released_work = work
         worker._last_released = ((work.work_id, 4, None), None)
         pause = command(work.work_id, 4)
@@ -133,12 +168,14 @@ def test_literal_read_really_closes_and_continues_from_original_unconsumed_curso
     from demiflow.data.sources import ItemsSource
     from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits, open_source_reader
     from demiflow.execution.sources.literal_source import literal_reference
-    from test_runtime_v3_literal_source import example, services_for
+    from test_runtime_v3_literal_source import example, services_for, _policy
     with store_fixture(tmp_path) as (_, store, _):
         bounds = replace(store._bounds, max_state_bytes=4096, max_row_bytes=8192, max_batch_bytes=16384)
         source = ItemsSource(example())
-        snapshot = snapshot_source(source, action=NS(action_id='storage-pause-literal'), store=store, bounds=bounds)
-        reader = open_source_reader(snapshot, plan_source_splits(snapshot, source, target_partitions=1, bounds=bounds)[0],
+        snapshot = snapshot_source(source, action=NS(action_id='storage-pause-literal'), store=store,
+            bounds=bounds, policy=_policy(store))
+        reader = open_source_reader(snapshot, plan_source_splits(snapshot, source, target_partitions=1,
+            bounds=bounds, required_domain='literal-domain')[0],
             cursor=None, services=services_for(store, bounds, snapshot, literal_reference(source, bounds)), register_opening=source_openings.append)
         try:
             first = reader.next_record().record
@@ -159,10 +196,15 @@ def test_literal_read_really_closes_and_continues_from_original_unconsumed_curso
 
 def test_saved_gap_read_pause_keeps_processed_ranges_and_never_repeats_callback(tmp_path):
     from test_worker_checkpoint_replay import _case
+    from test_module_09_input_quantum import bind_original_handoff
     with store_fixture(tmp_path) as (_, store, _):
         runner, replay, *_ = _case(store)
+        bind_original_handoff(runner)
         seen = []
-        runner._push = lambda occurrence, port, record: seen.append(record.inline['value'])
+        def push(occurrence, port, record):
+            seen.append(record.inline['value'])
+            yield from ()
+        runner._push_steps = push
         try:
             replay.step(runner)
             before = replay.remaining()
@@ -186,6 +228,8 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
         started, release, business_stop = threading.Event(), threading.Event(), threading.Event()
         calls = ConcurrentCalls(1, check_stop=lambda: None)
         class Kernel:
+            _batch_ordinal = 0
+            _batch = ()
             @property
             def pending_calls(self):
                 return calls.pending
@@ -198,18 +242,29 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
         worker._kernels = {('operator', 'partition'): Kernel()}
         runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
         runner.e, runner.bounds = worker, store._bounds
+        from demiflow.execution.worker.frame_workspace import FrameWorkspace
+        worker._frame_workspace = FrameWorkspace(store._bounds.max_resident_bytes, lambda _: None)
+        runner.services = NS(check_stop=lambda: None)
+        runner._business_owner = None
+        runner._work_binding = worker._work_binding
+        runner._finished = runner._closed_inputs = set()
+        runner._inputs_sealed = False
+        runner._source_readers = {}
         runner._condition, runner._step_lock = threading.Condition(), threading.Lock()
         runner._storage_pause_id = None
         runner._storage_pause_ready = runner._storage_pause_candidate = runner._storage_run_exited = False
         runner._sealed_cut, runner._paused, runner._idle_sent = None, False, False
         runner._active_finishes, runner._read_batch, runner._checkpoint_replay = {}, None, None
         from collections import deque
-        runner._queue = deque()
+        runner._queue, runner._cut_controls = deque(), deque()
         runner._finite_input = NS(close=lambda: None)
         runner._wake_generation = 0
         runner._enter_node, runner._leave_node = lambda occurrence: None, lambda previous: None
         output = []
-        runner._output = lambda occurrence, record: output.append(record.inline['value'])
+        def emit(occurrence, record):
+            output.append(record.inline['value'])
+            yield from ()
+        runner._output_steps = emit
         runner._frame_call = lambda function, *args, **kwargs: function(*args, **kwargs)
         worker._runner = runner
         def callback(_):
@@ -253,15 +308,19 @@ def test_pause_keeps_control_live_while_original_callback_finishes_its_real_writ
 def test_finite_stream_pause_keeps_actual_frame_position_and_no_duplicate_output(tmp_path):
     from test_runtime_v3_finite_borrow import fixture, make_seal
     from test_runtime_v3_finite_input_progress import reader
+    from test_module_09_input_quantum import bind_original_handoff
     with store_fixture(tmp_path) as (_, store, _):
         services, spec = fixture(store, routing='rebalance')
-        services.work = NS(partition_id='c0')
         seal, _, expected = make_seal(services, spec)
         drain, runner, rows = reader(services, spec)
-        from demiflow.execution.worker.frame_workspace import FrameWorkspace
-        runner._peer = NS(retained_bytes=0)
-        runner._checkpoint_metadata_bytes = 0
-        runner.e._frame_workspace = FrameWorkspace(services.bounds.max_resident_bytes, lambda owner: None)
+        bind_original_handoff(runner)
+        from functools import partial
+        runner._peer.bind_native_accounting(partial(runner.e._frame_workspace.account_native,
+            bounds=runner.bounds), bounds=runner.bounds)
+        def push(occurrence, port, record):
+            rows.append(dict(record.inline))
+            yield from ()
+        runner._push_steps = push
         try:
             drain.adopt(spec.edge_id, seal)
             drain.step(max_records=1, deadline_ms=1000)
@@ -277,6 +336,7 @@ def test_finite_stream_pause_keeps_actual_frame_position_and_no_duplicate_output
             assert rows == expected
         finally:
             drain.close()
+            runner._peer.close()
 
 
 @pytest.fixture

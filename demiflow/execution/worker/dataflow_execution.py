@@ -240,7 +240,11 @@ class DataflowWorkerExecutor:
             raise _dataflow_error('INVALID_CONTRACT', 'Event requires its original immutable work binding')
         physical = kind in {'ready', 'closed'}
         if work is None:
-            if epoch is not None or not (physical or kind == 'failure'):
+            from demiflow.execution.contracts.checkpoint_storage_control import STORAGE_CHECKPOINT_EVENTS
+            # Storage pauses freeze a physical lease, including an idle
+            # instance with no logical work. The paired-null binding is
+            # explicit in that original command and its event contract.
+            if epoch is not None or not (physical or kind == 'failure' or kind in STORAGE_CHECKPOINT_EVENTS):
                 raise _dataflow_error('INVALID_CONTRACT', 'Business event lacks its original work binding')
         elif (physical or type(work) is not df.PartitionWork
                 or type(epoch) is not int or not 0 < epoch < 2**63):

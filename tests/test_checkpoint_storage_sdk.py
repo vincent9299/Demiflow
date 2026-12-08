@@ -1,5 +1,5 @@
 """Actual SDK Worker storage handoff on an original confirmed generation."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
 import pytest
 
 from demiflow import data
@@ -18,6 +18,7 @@ def test_active_worker_yields_and_reacquires_original_store_without_losing_rows(
     def pause_once(execution):
         continued(execution)
         if not rounds:
+            assert execution._physical.checkpoint_storage_bytes is not None
             generation = execution._action.context.journal.recovery_generation(execution._action.action_id)
             assert generation and execution._publication_future is None
             assert execution._capture_round is None and execution._cut is None
@@ -35,8 +36,12 @@ def test_active_worker_yields_and_reacquires_original_store_without_losing_rows(
 
     monkeypatch.setattr(DataflowExecution, '_continue_after_cut', pause_once)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
-    with RunContext.start(tmp_path / 'run', limits=LIMITS), _local_execution(
-            worker_mode=worker_mode, workers=1, partitions=1):
+    # This test enters the reserved-plan reclamation path. The shared capture
+    # fixture's 64 MiB deliberately admits no P with its 32 MiB control lane;
+    # use a funded original plan, without changing either execution deadline.
+    limits = {**LIMITS, 'max_scratch_bytes': 512 << 20}
+    with RunContext.start(tmp_path / 'run', limits=limits,
+            execution=ExecutionConfig(worker_mode=worker_mode, workers=1, partitions=1)):
         assert pipeline(32).take_all(max_rows=32, max_bytes=65536) == [{'id': i} for i in range(32)]
     assert len(rounds) == 1
     pause = rounds[0]
