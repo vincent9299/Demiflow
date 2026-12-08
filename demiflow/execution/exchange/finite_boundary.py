@@ -13,7 +13,8 @@ from ..contracts.dataflow import ArtifactRef
 from ..contracts.dataflow_errors import DataflowError
 from ..contracts import local_boundary as contract
 from ..contracts.record_codec import decode_frame, decode_document, line_limit, read_chunk_bytes, admit_workspace, retained_record_bytes
-from ..storage.segments import block_totals, range_segments, tree_refs, FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA
+from ..storage.segments import (block_totals, range_segments, tree_refs, FINITE_RECORDS_MEDIA,
+                                RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, SEGMENTS_MEDIA)
 from ..storage.streams import frame_stream
 from .streams import exchange_stream_targets
 
@@ -44,7 +45,7 @@ def decode_finite_spool(raw, *, bounds, resident_bytes=None, retained=0):
         reference = ArtifactRef(**value['ref'])
     except (TypeError, ValueError) as error:
         raise DataflowError('CORRUPT_ARTIFACT', 'Finite spool has an invalid original reference') from error
-    if reference.media_type not in (SEGMENTS_MEDIA, RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
+    if reference.media_type not in (SEGMENTS_MEDIA, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, FINITE_RECORDS_MEDIA):
         _fail('finite spool changed its original frame format')
     return value
 
@@ -105,7 +106,7 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
             or type(prefix_bytes) is not int or prefix_bytes < 0
             or spec.routing == 'broadcast' and start_at % len(targets)):
         _fail('finite continuation lacks its original complete routed prefix')
-    if manifest_ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, SEGMENTS_MEDIA):
+    if manifest_ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA, SEGMENTS_MEDIA):
         _fail('manifest uses an unrecognized finite representation')
     verified = _VerifiedReads(store, finish_leaf=stop_at is not None)
     index_bytes = [0]
@@ -141,7 +142,7 @@ def _finite_records(*, spec, producer_partition, manifest_ref, total_frames, sto
                 if (next_offset is None and offset > start_at
                         or next_offset is not None and offset != next_offset):
                     _fail('finite leaves lost their original contiguous frame range')
-                if ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA):
+                if ref.media_type not in (FINITE_RECORDS_MEDIA, RECORDS_MEDIA, MATERIAL_RECORDS_MEDIA):
                     _fail('finite leaf changed its original frame format')
                 stream = frame_stream(verified.read(ref, max_bytes=max(1, ref.size_bytes),
                     chunk_bytes=read_chunk_bytes(bounds)), bounds,

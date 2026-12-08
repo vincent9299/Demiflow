@@ -187,7 +187,9 @@ def test_normal_sdk_preserves_native_sidecar_through_exchange_and_publication(tm
             for entry in run.journal.execution_commits("action-1"):
                 if entry["status"] == "acked":
                     state = StateArtifacts(run).read(entry["prepared"]["state"]["dataflow-cut-v3"])
-                    assert not state["cut"]["final"]
+                    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+                    image = decode_wire_document(state['image'], type_name='RecoveryImage', bounds=emitted['bounds'])
+                    assert not image.cut.final
             raise PreparationOnly()
         else:
             assert sorted(action(), key=lambda row: row["i"]) == rows
