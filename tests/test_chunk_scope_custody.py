@@ -335,15 +335,17 @@ def test_incomplete_producer_custody_retires_only_after_actual_original_process_
             reconcile(manager, run)
             assert manager.get('scope-1')['allocations'][0]['phase'] == 'RUNNING'
             chunk, ref, owner = source_ready(ex, binding, scope, proposal, cp)
-            # Keep the interrupted multi-transaction case through a real
-            # inherited closure; fresh small closures have no partial commit.
-            ex.services.store.retain_closure(ref, owner='original-material')
+            # Both small fresh and inherited closures are now atomic. Force
+            # this real multi-object closure through one-member pages to
+            # exercise interrupted durable registration and physical cleanup.
+            from demiflow.execution.journal import artifact_closures
             original = chunk_custody.complete
             def interrupted(*args, **kwargs):
                 if kwargs.get('seal',True):
                     raise OSError('cut before complete custody')
                 return original(*args, **kwargs)
             with monkeypatch.context() as fault:
+                fault.setattr(artifact_closures, 'PAGE', 1)
                 fault.setattr(chunk_custody,'complete',interrupted)
                 with pytest.raises(DataflowError, match='typed closure') as failed:
                     command(ex,binding,scope,'retain_closure',ref,owner)

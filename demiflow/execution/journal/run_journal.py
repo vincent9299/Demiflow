@@ -246,6 +246,24 @@ class RunJournal:
 
     @staticmethod
     def _initialize_connection(db):
+        # Connection policy is set before opening the original schema's one
+        # transaction. FULL durability remains; each CREATE/ALTER need not
+        # independently fsync the same journal and directory.
+        if db.in_transaction:
+            raise ExecutionConflict('Journal initialization cannot commit another transaction')
+        db.execute('PRAGMA synchronous=FULL')
+        db.execute('PRAGMA cache_size=-2048')
+        db.execute('PRAGMA temp_store=MEMORY')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='forge_action_reservations'").fetchone():
+            db.execute('PRAGMA max_page_count=16384')
+        with db:
+            db.execute('BEGIN IMMEDIATE')
+            RunJournal._initialize_schema(db)
+
+    @staticmethod
+    def _initialize_schema(db):
+        from .schema import execute_schema
+
         # Birth is observed on the original connection, before schema creation.
         # Eagerly create the otherwise lazy worker table only for that genuinely
         # empty namespace. Reopening an old run must never turn an absent table
@@ -254,12 +272,7 @@ class RunJournal:
         if born_empty:
             db.execute('CREATE TABLE runtime_worker_bindings ('
                        'allocation_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, document TEXT NOT NULL)')
-        db.execute('PRAGMA synchronous=FULL')
-        db.execute('PRAGMA cache_size=-2048')
-        db.execute('PRAGMA temp_store=MEMORY')
-        if db.execute("SELECT 1 FROM sqlite_master WHERE name='forge_action_reservations'").fetchone():
-            db.execute('PRAGMA max_page_count=16384')
-        db.executescript('''
+        execute_schema(db, '''
           CREATE TABLE IF NOT EXISTS manifest (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS stages (name TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, dataset_ref TEXT NOT NULL);
           CREATE TABLE IF NOT EXISTS completion (singleton INTEGER PRIMARY KEY CHECK(singleton=1), document TEXT NOT NULL);
@@ -347,7 +360,7 @@ class RunJournal:
             db.execute('ALTER TABLE artifact_owner ADD COLUMN direct INTEGER NOT NULL DEFAULT 1')
         if 'worker_origin' not in owner_columns:
             db.execute('ALTER TABLE artifact_owner ADD COLUMN worker_origin TEXT')
-        db.executescript("""
+        execute_schema(db, """
           CREATE TABLE IF NOT EXISTS runtime_storage (singleton INTEGER PRIMARY KEY CHECK(singleton=1), items INTEGER NOT NULL, bytes INTEGER NOT NULL, object_bytes INTEGER NOT NULL);
           CREATE TABLE IF NOT EXISTS runtime_reservation_count (singleton INTEGER PRIMARY KEY CHECK(singleton=1), items INTEGER NOT NULL);
           CREATE TRIGGER IF NOT EXISTS runtime_reservation_added AFTER INSERT ON runtime_reservations BEGIN
@@ -380,10 +393,8 @@ class RunJournal:
 
         if db.execute('SELECT 1 FROM runtime_reservation_count WHERE singleton=1').fetchone() is None:
             db.execute('INSERT INTO runtime_reservation_count SELECT 1,count(*) FROM runtime_reservations')
-            db.commit()
         if db.execute('SELECT 1 FROM runtime_storage WHERE singleton=1').fetchone() is None:
             db.execute("INSERT INTO runtime_storage SELECT 1,count(*),COALESCE(sum(bytes),0),COALESCE(sum(CASE WHEN path LIKE 'materializations/@objects-%' THEN bytes ELSE 0 END),0) FROM runtime_artifacts")
-            db.commit()
 
     @contextmanager
     def _transaction(self):

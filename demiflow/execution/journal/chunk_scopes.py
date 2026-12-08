@@ -17,7 +17,8 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 
 def migrate(db):
     """Add only indexed custody facts; old objects receive no inferred scope."""
-    db.executescript('''
+    from .schema import execute_schema
+    execute_schema(db, '''
       CREATE TABLE IF NOT EXISTS runtime_artifact_scopes (
         scope_id TEXT PRIMARY KEY, action_id TEXT NOT NULL, domain_id TEXT NOT NULL,
         split_ordinal INTEGER NOT NULL, chunk_ordinal INTEGER NOT NULL, start_document TEXT NOT NULL,
