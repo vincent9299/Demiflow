@@ -832,7 +832,9 @@ class DataflowWorkerExecutor:
                 self._check_finite_stop()
                 if state_ref is not None:
                     from demiflow.execution.kernels.operator_image_budget import measured_operator_state
-                    if self._operator_checkpoint_work is not None and measured_operator_state(spec):
+                    from demiflow.execution.contracts.operator_checkpoint_spec import IMAGE_CAPACITY_SCHEMA
+                    if self._operator_checkpoint_work is not None and (measured_operator_state(spec)
+                            or self._physical.operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA):
                         # Startup precedes the ready checkpoint controller, so
                         # its original serial codec/Saver window is idle. Keep
                         # installed restore metadata and business owners beside

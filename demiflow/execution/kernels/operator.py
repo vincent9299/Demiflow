@@ -1290,6 +1290,7 @@ class OperatorKernel:
         self._restored = False
         self._restore_binding = None
         self._operator_restore_inputs = None
+        self._operator_restore_image = None
         self._operator_restore_withdrawn = False
         self._image: dict[str, Any] | None = None
         self._segment_rows = _segment_rows(services)
@@ -1965,11 +1966,11 @@ class OperatorKernel:
         if self._started or self._restored or self._closed:
             raise _err('FENCED', 'Input protocol must bind before kernel start or restore')
         if state_workspace_bytes is not None:
-            from .operator_image_budget import measured_operator_state
+            from .operator_image_budget import measured_operator_image
             if (type(state_workspace_bytes) is not int
                     or not 0 < state_workspace_bytes <= self._services.bounds.max_resident_bytes
-                    or not measured_operator_state(self._spec)):
-                raise _err('INVALID_CONTRACT', 'Measured state needs its original drained owner and codec window')
+                    or not measured_operator_image(self._spec)):
+                raise _err('INVALID_CONTRACT', 'Measured image needs its original owner and codec window')
         self._operator_state_workspace = state_workspace_bytes
         self._operator_inputs = True
 
@@ -2710,7 +2711,8 @@ class OperatorKernel:
                       for port in self._ports.values())
                 + (0 if calls is None else len(calls.jobs)) + len(deferred))
             if 1024 * (descriptors + 1) > capture_workspace:
-                raise _err('CAPACITY_PENDING', 'Original snapshot topology exceeds its encoding subwindow')
+                raise _err('BUDGET_EXCEEDED' if self._operator_inputs else 'CAPACITY_PENDING',
+                    'Original snapshot topology exceeds its encoding subwindow')
             if capture_admit is not None:
                 capture_admit(1024 * (descriptors + 1))
         worker_states = [self._snapshot_state(instance, detach=detach_state) if instance is not None else None for instance in self._instances] if self._worker_scope else None
@@ -2879,6 +2881,7 @@ class OperatorKernel:
         self._restore_binding = binding
         self._operator_restore_inputs = {operator_stream_id(item['stream']): item['pending']
                                          for item in manifest['inputs'] if item['pending']}
+        self._operator_restore_image = manifest.get('kernel')
         self._operator_restore_withdrawn = (manifest['completion'] is not None
             and manifest['completion']['reason'] == 'demand_satisfied')
 
@@ -2905,20 +2908,34 @@ class OperatorKernel:
             from ..contracts.record_codec import admit_workspace
             def admit(size):
                 admit_workspace(size, self._services.bounds, resident_bytes=state_workspace)
-        data = read_kernel_image(self._services.store, ref, self._services.bounds,
-                                 occurrence=self._occurrence, partition=self._partition_id, admit=admit)
-        if self._operator_inputs:
-            from .operator_image_budget import measured_operator_state, semantic_image_workspace
-            if measured_operator_state(self._spec):
-                from ..contracts.record_codec import admit_workspace
-                admit_workspace(state_codec.image_decode_workspace(data), self._services.bounds,
-                    resident_bytes=state_workspace if state_workspace is not None else
-                        semantic_image_workspace(self._spec, bounds=self._services.bounds))
-        if self._measured_task:
-            from demiflow.execution.contracts.record_codec import raw_workspace
-            self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
-        image = state_codec.loads(data, max_bytes=limit, occurrence=self._occurrence)
-        del data
+        inline = getattr(self, '_operator_restore_image', None)
+        if inline is not None:
+            # The exact work-bound head was already read, authenticated and
+            # detached by the original restore owner. Its closed pure image
+            # has no Record bodies or material refs. Reuse that value instead
+            # of rereading the whole manifest and encoding/decoding it again.
+            from ..contracts.record_codec import admit_workspace, metadata_bytes
+            from ..contracts.dataflow import thaw_json
+            peak = 1024 + 3 * metadata_bytes(inline)
+            admit_workspace(peak, self._services.bounds, resident_bytes=state_workspace)
+            if self._measured_task:
+                self._admit_task_workspace(self._task_state_bytes() + peak)
+            image = thaw_json(inline)
+        else:
+            data = read_kernel_image(self._services.store, ref, self._services.bounds,
+                                     occurrence=self._occurrence, partition=self._partition_id, admit=admit)
+            if self._operator_inputs:
+                from .operator_image_budget import measured_operator_state, semantic_image_workspace
+                if state_workspace is not None or measured_operator_state(self._spec):
+                    from ..contracts.record_codec import admit_workspace
+                    admit_workspace(state_codec.image_decode_workspace(data), self._services.bounds,
+                        resident_bytes=state_workspace if state_workspace is not None else
+                            semantic_image_workspace(self._spec, bounds=self._services.bounds))
+            if self._measured_task:
+                from demiflow.execution.contracts.record_codec import raw_workspace
+                self._admit_task_workspace(self._task_state_bytes() + raw_workspace(data))
+            image = state_codec.loads(data, max_bytes=limit, occurrence=self._occurrence)
+            del data
         if type(image) is not dict:
             raise _err('CORRUPT_ARTIFACT', 'Invalid original kernel image container')
         if image.get('schema_version') == PURE_IMAGE_VERSION:

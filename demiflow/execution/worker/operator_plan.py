@@ -13,7 +13,7 @@ from .operator_budget import operator_unit_memory, terminal_snapshot_memory
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
-                               format_capacity_bytes=None, state_capacity_proof=False):
+                               format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -30,6 +30,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     from .checkpoint_budget import checkpoint_row_format_bound
     if type(state_capacity_proof) is not bool or state_capacity_proof and format_capacity_bytes is None:
         raise DataflowError('INVALID_CONTRACT', 'Measured state requires its original format capacity')
+    if type(image_capacity_proof) is not bool or image_capacity_proof and not state_capacity_proof:
+        raise DataflowError('INVALID_CONTRACT', 'Measured images require complete original state capacity')
     if format_capacity_bytes is not None and (type(format_capacity_bytes) is not int
             or not 0 < format_capacity_bytes <= bounds.max_resident_bytes
             or not (restore_proof and expansion_proof and payload_proof and demand_proof and close_proof)):
@@ -263,11 +265,13 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 input_rows=0 if all(any(exchange.mode == 'finite_sealed' and exchange.edge_id == edge.edge_id
                     for exchange in exchanges) for edge in graph.edges if edge.consumer == occurrence)
                     else finite_counts[occurrence],
+                format_capacity_bytes=format_capacity_bytes if image_capacity_proof else None,
                 borrowed_ports={edge.input_port: len(exchange.producer_partitions)
                     for edge in graph.edges if edge.consumer == occurrence for exchange in exchanges
                     if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}) if finite_spool_state(node.kernel)
                 else operator_image_memory(node.kernel, **arguments,
-                    format_capacity_bytes=format_capacity_bytes if state_capacity_proof else None))
+                    format_capacity_bytes=format_capacity_bytes if image_capacity_proof
+                        or state_capacity_proof and measured_operator_state(node.kernel) else None))
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs

@@ -110,6 +110,36 @@ def semantic_image_workspace(spec, *, bounds):
     return 65536 + 64 * bounds.max_state_bytes * instances
 
 
+def measured_operator_image(spec):
+    """Existing local images that can use the complete measured codec window.
+
+    This does not make an active call or shared semantic owner capturable.
+    Each original adapter still decides readiness and exact pending inputs.
+    """
+    from .operator import _pure_image_spec, pure_fixed_batch_image
+    from ..operator_bindings.checkpoint import pending_image_capability
+    from ..outputs.write_batches import write_batch_checkpoint_capability
+    if measured_operator_state(spec):
+        return True
+    facts = spec.configuration.get('execution_contract', {})
+    return (spec.state == 'none' and facts.get('state_ownership') in ('none', None)
+        and spec.configuration.get('callable_scope') != 'worker'
+        and (finite_spool_state(spec) or _pure_image_spec(spec) or pure_fixed_batch_image(spec)
+             or drained_stateless_calls(spec) or spec.kind == 'union'
+             or pending_image_capability(spec) is not None
+             or write_batch_checkpoint_capability(spec) is not None))
+
+
+def _image_capacity(encoded, workspace, *, bounds, format_capacity_bytes):
+    if format_capacity_bytes is not None:
+        if (type(format_capacity_bytes) is not int
+                or not 0 < format_capacity_bytes <= bounds.max_resident_bytes):
+            raise DataflowError('INVALID_CONTRACT', 'Image requires its sealed positive codec window')
+        workspace = min(workspace, format_capacity_bytes)
+        encoded = min(encoded, bounds.max_state_bytes, state_codec.measured_image_byte_bound(workspace))
+    return encoded, workspace
+
+
 def operator_payload_subset(spec):
     """Whether the original scalar adapter only drops rows or mapping fields.
 
@@ -169,7 +199,8 @@ def finite_spool_state(spec):
 
 
 def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
-                                 record_bytes, record_memory_bytes, input_rows, borrowed_ports=None):
+                                 record_bytes, record_memory_bytes, input_rows, borrowed_ports=None,
+                                 format_capacity_bytes=None):
     """Bound the original finite spool image using a proved complete row count.
 
     Every row may coexist with its own spill descriptor; accounting both is
@@ -212,6 +243,8 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         if error.code != 'BUDGET_EXCEEDED':
             raise
         return None
+    encoded, workspace = _image_capacity(encoded, workspace, bounds=bounds,
+        format_capacity_bytes=format_capacity_bytes)
     if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:
         return None
     return OperatorImageMemory(encoded, workspace, 0)
@@ -321,6 +354,11 @@ def operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         if error.code != 'BUDGET_EXCEEDED':
             raise
         return None
+    # v10 measures the original full image before packing. Partial batches
+    # retain their exact members; their physical window no longer assumes
+    # every member simultaneously has the maximum legal business row size.
+    encoded, workspace = _image_capacity(encoded, workspace, bounds=bounds,
+        format_capacity_bytes=format_capacity_bytes)
     if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:
         return None
     # Live input membership is bounded independently of the captured body.

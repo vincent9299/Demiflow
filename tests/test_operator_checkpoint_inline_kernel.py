@@ -67,6 +67,49 @@ def test_single_publication_reconstructs_every_original_kernel_counter_and_bindi
         read_kernel_image(store, reference, bounds, occurrence='foreign', partition=image['partition_id'])
 
 
+def test_bound_inline_kernel_reuses_authenticated_head_without_storage_or_codec_roundtrip(monkeypatch):
+    from demiflow.execution.contracts.operator_checkpoint import (
+        UNIT_SCHEMA, CANDIDATE_SCHEMA, KERNEL_MANIFEST_SCHEMA)
+    from test_module_09_restore_authorization import pure_kernel
+    from test_module_09_kernel_work_binding import bound_services
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    from demiflow.execution.contracts.operator_runtime import compact_operator_runtime
+    svc = bound_services()
+    source, target = pure_kernel(svc), pure_kernel(svc)
+    for kernel in (source, target):
+        kernel.bind_operator_inputs()
+    source.start()
+    try:
+        image = state_codec.loads(source.snapshot(), max_bytes=svc.bounds.max_state_bytes)
+        unit = dict(schema=UNIT_SCHEMA, run_id='run', action_id='action', plan_revision=1,
+            occurrence_id=target._occurrence, partition_id='p0', scope_kind='partition', scope_id='p0')
+        candidate = dict(schema=CANDIDATE_SCHEMA, unit=unit, version=1, expected_version=0,
+            origin=dict(attempt=1, fence='fence', work_id=svc.work.work_id,
+                allocation_id='worker', boot_id='boot', assignment_epoch=1))
+        value = dict(schema=KERNEL_MANIFEST_SCHEMA, candidate=candidate, inputs=[], outputs=[],
+            state_refs={}, source_cursor=None, completion=None, kernel=image,
+            runtime=compact_operator_runtime(runtime(), finished=False, bounds=svc.bounds))
+        raw = encode_operator_manifest(value, bounds=svc.bounds)
+        ref = svc.store.put(iter((raw,)), max_bytes=len(raw), media_type=KERNEL_MANIFEST_MEDIA)
+        memory = operator_image_memory(target.spec, occurrence_id=target._occurrence, partition_id='p0',
+            bounds=svc.bounds, record_bytes=4096, record_memory_bytes=8192, format_capacity_bytes=1 << 20)
+        target.bind_operator_inputs(state_workspace_bytes=memory.workspace_bytes)
+        target._bind_operator_restore(ref, unit=unit, manifest=value, manifest_ref=ref)
+        def forbidden(*args, **kwargs):
+            pytest.fail('Authenticated inline image reread or recoded its original head')
+        from demiflow.execution.storage import streams
+        monkeypatch.setattr(streams, 'read_kernel_image', forbidden)
+        monkeypatch.setattr(state_codec, 'dumps', forbidden)
+        monkeypatch.setattr(state_codec, 'loads', forbidden)
+        target.restore(ref)
+        assert target._restored and target._emitted == image['output_cursor']
+        with pytest.raises(DataflowError, match='authenticated work'):
+            target.restore(replace(ref, digest='0' * 64))
+    finally:
+        source.close()
+        target.close()
+
+
 @pytest.mark.parametrize('change', ['state', 'foreign', 'duplicate', 'pending'])
 def test_inline_kernel_cannot_hide_materials_or_replace_a_different_state(change):
     bounds = make_bounds()

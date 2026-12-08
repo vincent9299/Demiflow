@@ -61,6 +61,13 @@ def test_default_native_file_restores_paid_results_across_ray_workers(tmp_path, 
         execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=3, partitions=1))
 
 
+def test_default_partial_batch_restores_members_on_ray(tmp_path, monkeypatch, ray_store):
+    from test_operator_checkpoint_execution import test_partial_business_batch_restores_exact_members_before_final_tail
+    test_partial_business_batch_restores_exact_members_before_final_tail(
+        tmp_path, monkeypatch, None, 'thread', True,
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=1, partitions=1))
+
+
 def test_ray_limit_closes_active_expansion_without_a_common_boundary(tmp_path, monkeypatch, ray_store):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -163,11 +170,11 @@ def test_original_ray_workers_restore_independent_results(
                 pipeline()
     if default_resources:
         from demiflow.execution.seal.sealed_plans import load_execution_plan
-        from demiflow.execution.contracts.operator_checkpoint_spec import CAPACITY_SCHEMA
+        from demiflow.execution.contracts.operator_checkpoint_spec import IMAGE_CAPACITY_SCHEMA
         sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         assert sealed.bounds.max_resident_bytes == 256 << 20
         assert sealed.bounds.max_row_bytes == 16 << 20
-        assert sealed.operator_checkpoint['schema'] == CAPACITY_SCHEMA
+        assert sealed.operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(20)

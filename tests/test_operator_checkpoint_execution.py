@@ -144,26 +144,20 @@ def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
             assert [row for row in rows if row['id'] == index] == [original_result]
 
 
+@pytest.mark.parametrize(('mode', 'default_resources'), [('thread', False), ('thread', True), ('process', True)])
 def test_partial_business_batch_restores_exact_members_before_final_tail(
-        tmp_path, monkeypatch, operator_store_capability):
+        tmp_path, monkeypatch, operator_store_capability, mode, default_resources, execution=None, unfused=False):
     from demiflow.execution.action_driver import dataflow
-    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    from test_operator_checkpoint_remote import independent_unfused
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
+        independent_unfused if unfused else compile_operator_checkpoint_dataflow)
     def batch(rows):
         return [{'members': [row['id'] for row in rows]}]
     def pipeline():
         return data.range(11).map_batches(batch, batch_size=3, batch_format='rows')
     original, saved = dataflow.DataflowExecution._pump_once, []
-    from demiflow.execution.worker.operator_unit import OperatorUnitBinding
-    ready = OperatorUnitBinding.ready_for_input
-    def hold_partial(unit, **kwargs):
-        # Keep a real two-row business batch until its original asynchronous
-        # save confirms. Fast persistence must not make fault injection depend
-        # on whether eleven tiny rows happen to finish before the flush delay.
-        if (unit.kernel is not None and unit.kernel._spec.kind == 'MapBatchesOp'
-                and len(unit.kernel.pending_input_tokens()) == 2 and not saved):
-            return False
-        return ready(unit, **kwargs)
-    monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', hold_partial)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
     def interrupt(execution, **kwargs):
         result = original(execution, **kwargs)
         with execution._action.context.journal._connection() as db:
@@ -175,18 +169,25 @@ def test_partial_business_batch_restores_exact_members_before_final_tail(
             raise RuntimeError('interrupt with saved partial business batch')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    config = execution or ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
+    declared = None if default_resources else {
+        'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+        'max_row_bytes': 4096, 'max_batch_bytes': 16384, 'max_output_rows': 4, 'timeout_s': 60,
+        'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192}
     with pytest.raises(RuntimeError, match='interrupt with saved partial business batch'):
-        with RunContext.start(tmp_path / 'run', limits={
-                'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
-                'max_row_bytes': 4096, 'max_batch_bytes': 16384, 'max_output_rows': 4, 'timeout_s': 60,
-                'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
-                execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')) as run:
+        with RunContext.start(tmp_path / 'run', limits=declared, execution=config) as run:
             reference = run.ref
+            if default_resources:
+                assert run.limits['memory_bytes'] == 256 << 20
+                assert run.limits['max_row_bytes'] == 16 << 20
             pipeline().take_all(max_rows=20, max_bytes=1048576)
     assert len(saved) == 1
-    monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', ready)
+    release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
-    with RunContext.resume(reference, execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread')):
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Partial batch recovery recompiled its original plan')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(reference, execution=config):
         assert pipeline().take_all(max_rows=20, max_bytes=1048576) == [
             {'members': [0, 1, 2]}, {'members': [3, 4, 5]}, {'members': [6, 7, 8]}, {'members': [9, 10]}]
 

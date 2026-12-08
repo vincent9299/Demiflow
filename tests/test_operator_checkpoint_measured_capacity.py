@@ -4,7 +4,7 @@ import pytest
 from demiflow import data
 from demiflow.execution import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.contracts.operator_checkpoint_spec import CAPACITY_SCHEMA
+from demiflow.execution.contracts.operator_checkpoint_spec import IMAGE_CAPACITY_SCHEMA
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_measured_fixture import mapped
@@ -27,7 +27,7 @@ def test_default_resources_run_unknown_udf_without_changing_data_limits(
         assert original['memory_bytes'] == 256 << 20
         physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
         assert physical.bounds.max_row_bytes == original['max_row_bytes'] == 16 << 20
-        assert physical.operator_checkpoint['schema'] == CAPACITY_SCHEMA
+        assert physical.operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA
         capacities = {unit['limits']['format_capacity_bytes']
             for unit in physical.operator_checkpoint['units'].values()}
         assert len(capacities) == 1 and 0 < capacities.pop() <= 32 << 20
@@ -155,7 +155,7 @@ def test_default_udf_iterator_close_preserves_confirmed_demand_on_reopen(
             finally:
                 iterator.close()
             physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
-            assert physical.operator_checkpoint['schema'] == CAPACITY_SCHEMA
+            assert physical.operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             raise RuntimeError('after original consumer-close publication')
     source, = [head for head in heads(run) if head['source_cursor']]
@@ -180,7 +180,7 @@ def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
     import json
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts.operator_checkpoint_spec import STATE_CAPACITY_SCHEMA
+    from demiflow.execution.contracts.operator_checkpoint_spec import IMAGE_CAPACITY_SCHEMA
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from test_operator_checkpoint_state import hold_source_after
     from demiflow.execution.kernels import image_pack
@@ -213,7 +213,19 @@ def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
             concurrency=1, node_concurrency=1, callable_scope='stage').take_all(
                 max_rows=12, max_bytes=1 << 20)
     config = execution or ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
-    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
+    if unfused:
+        # A legal default layout may finish its finite source before the
+        # stateful cohort starts. Do not pause that source waiting for a
+        # downstream head. Exercise one original small buffering candidate
+        # to observe a nonfinal state head in either transport layout.
+        from demiflow.execution.worker import operator_plan
+        original_limits = operator_plan.operator_checkpoint_limits
+        def narrow(*args, **kwargs):
+            return original_limits(*args, **{**kwargs, 'output_rows': 1})
+        monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', narrow)
+        release_source = lambda: None
+    else:
+        release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
     with pytest.raises(RuntimeError, match='interrupt confirmed default semantic state'):
         with RunContext.start(tmp_path/'run', execution=config) as run:
@@ -227,7 +239,7 @@ def test_default_state_capacity_recovers_original_state_and_consumed_prefix(
         assert not finalizer.is_alive()
     assert selected and run._lease is None
     sealed = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')
-    assert sealed['physical'].operator_checkpoint['schema'] == STATE_CAPACITY_SCHEMA
+    assert sealed['physical'].operator_checkpoint['schema'] == IMAGE_CAPACITY_SCHEMA
     release_source()
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)

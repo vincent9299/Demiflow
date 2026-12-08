@@ -110,8 +110,9 @@ def test_scalar_finite_reader_skips_saved_inputs_without_reinvoking_paid_work(
     assert [row['id'] for row in result] == list(range(count))
 
 
+@pytest.mark.parametrize('default_resources', [False, True])
 def test_finite_partial_batch_resumes_original_members_without_refeeding_them(
-        tmp_path, monkeypatch, operator_store_capability):
+        tmp_path, monkeypatch, operator_store_capability, default_resources):
     import threading
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.worker.finite_input import FiniteInputDrain
@@ -148,7 +149,7 @@ def test_finite_partial_batch_resumes_original_members_without_refeeding_them(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
-    declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
+    declared = None if default_resources else {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
                 'max_control_bytes': 32 << 20}
     try:
         with pytest.raises(RuntimeError, match='saved finite partial batch'):

@@ -199,6 +199,63 @@ def test_changed_pending_position_rejects_before_adopting_or_running_restored_ba
         target.close()
 
 
+@pytest.mark.parametrize('timed', [False, True])
+def test_measured_partial_batch_admits_actual_original_members_under_default_limits(timed):
+    from dataclasses import replace
+    from demiflow.execution.kernels.operator_image_budget import operator_image_memory
+    from demiflow.execution.worker.checkpoint_budget import _closed_row_sizes
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    svc = bound_services(programs={'fn': program(lambda rows: [{'members': [r['v'] for r in rows]}])})
+    svc.bounds = replace(svc.bounds, max_row_bytes=16 << 20, max_state_bytes=16 << 20,
+        max_resident_bytes=256 << 20)
+    source, target = (batch_kernel(svc, flush_interval=60 if timed else None) for _ in range(2))
+    policy, _ = resolve_runtime_policy({}, {}, provider='local')
+    frame, body, codec, _ = _closed_row_sizes(bounds=svc.bounds, policy=policy)
+    arguments = dict(occurrence_id=source._occurrence, partition_id='p0', bounds=svc.bounds,
+        record_bytes=frame, record_memory_bytes=body + codec)
+    assert operator_image_memory(source.spec, **arguments) is None
+    memory = operator_image_memory(source.spec, **arguments, format_capacity_bytes=1 << 20)
+    assert memory is not None and memory.workspace_bytes == 1 << 20
+    for kernel in (source, target):
+        kernel.bind_operator_inputs(state_workspace_bytes=memory.workspace_bytes)
+    source.start()
+    key = operator_stream_id(stream())
+    record = rec({'v': 7}, sequence=900)
+    try:
+        for position in (0, 1):
+            assert list(source.push('input', record, input_token=(key, position))) == []
+        raw = source.snapshot(capture_bytes=memory.image_bytes, capture_workspace=memory.workspace_bytes)
+        target.restore(kernel_head(target, raw))
+        target.start()
+        assert target.pending_input_tokens() == ((key, 0), (key, 1))
+        result = list(target.push('input', rec({'v': 8}), input_token=(key, 2)))
+        result.extend(target.finish('input'))
+        assert len(result) == 1 and list(result[0].inline['members']) == [7, 7, 8]
+        assert not target.pending_input_tokens()
+    finally:
+        source.close()
+        target.close()
+
+
+def test_measured_partial_batch_oversize_fails_before_packing_or_retry(monkeypatch):
+    source = batch_kernel()
+    source.bind_operator_inputs(state_workspace_bytes=16 << 10)
+    source.start()
+    key = operator_stream_id(stream())
+    try:
+        list(source.push('input', rec({'v': 'x' * 4096}), input_token=(key, 0)))
+        def forbidden(*args, **kwargs):
+            pytest.fail('Oversized original batch allocated its packed image')
+        monkeypatch.setattr(state_codec, '_encode_value', forbidden)
+        with pytest.raises(DataflowError) as failure:
+            source.snapshot(capture_bytes=state_codec.measured_image_byte_bound(16 << 10),
+                capture_workspace=16 << 10)
+        assert failure.value.code == 'BUDGET_EXCEEDED'
+        assert source.pending_input_tokens() == ((key, 0),)
+    finally:
+        source.close()
+
+
 @pytest.mark.parametrize('changed', [False, True])
 def test_withdrawn_final_batch_keeps_only_original_unfinished_members(changed):
     source = batch_kernel()
