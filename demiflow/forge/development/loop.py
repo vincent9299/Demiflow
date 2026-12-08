@@ -544,13 +544,15 @@ def _static_review_observation(source, check, definitions, stage):
 
 
 def _test_run_observation(tests):
-    """What the reviewer reads of the turn's test evidence: the platform's pytest record bound to this candidate."""
+    """What the reviewer reads of the turn's test evidence: the platform's pytest record bound to this candidate,
+    with the tests it skipped or expected to fail and pytest's reason for each (``run.skipped_tests``)."""
     run = dict(tests.get('run') or {})
     detail = dict(status=tests['status'], kind=tests.get('kind'), summary=tests.get('summary', ''),
                   test_files=tests.get('test_files', 0), run=run or None,
                   basis='pytest results the platform recorded for the author run on this exact candidate source')
-    while len(canonical(detail)) > 2048 and run.get('failing'):
-        run['failing'] = run['failing'][:-1]
+    while len(canonical(detail)) > 2048 and (run.get('failing') or run.get('skipped_tests')):
+        key = 'skipped_tests' if len(run.get('skipped_tests') or ()) >= len(run.get('failing') or ()) else 'failing'
+        run[key] = run[key][:-1]
     return dict(source='test_run', detail=canonical(detail).decode()[:2048])
 
 

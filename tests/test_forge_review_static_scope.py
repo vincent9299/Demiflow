@@ -72,8 +72,10 @@ def test_instructions_and_guide_state_the_static_review_and_its_report_fields():
     assert 'The review is static: read and reason, never execute.' in RESPONSE_INSTRUCTIONS
     assert '`runtime_checks`' in RESPONSE_INSTRUCTIONS and '"runtime_checks":[{"entry"' in RESPONSE_INSTRUCTIONS
     assert 'A missing or partial `test_run` is enforced by the' in RESPONSE_INSTRUCTIONS
+    assert 'skipped or expected to fail are in its `skipped_tests`' in RESPONSE_INSTRUCTIONS
     guide = GUIDE.read_text(encoding='utf-8')
     assert '评审不运行任何代码' in guide and '`test_run`' in guide and '"runtime_checks"' in guide
+    assert '`skipped_tests`' in guide and '按原因判断跳过是否成立' in guide
     assert '运行是否通过需有对应记录' not in guide  # the review no longer asks for evidence a static review cannot hold
 
 
