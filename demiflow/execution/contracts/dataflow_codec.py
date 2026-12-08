@@ -2599,6 +2599,10 @@ def _construct_payload(payload, type_name, *, wire_schema=None):
     return cls(**kwargs)
 
 
+_JSON_MAPPING_TYPES = (dict, MappingProxyType)
+_JSON_SEQUENCE_TYPES = (tuple, list)
+
+
 class _Projection:
     """Two passes over exact passive values: admit, then allocate the projection."""
     def __init__(self, bounds, *, emit, exact_only=False):
@@ -2656,7 +2660,7 @@ class _Projection:
         return result
 
     def sequence(self, value, project, depth):
-        if type(value) not in (tuple, list):
+        if type(value) not in _JSON_SEQUENCE_TYPES:
             raise _err('wire projection requires a builtin sequence')
         count = len(value)
         self.node(depth, count)
@@ -2676,9 +2680,9 @@ class _Projection:
 
     def json(self, value, depth):
         kind = type(value)
-        if kind in (dict, MappingProxyType):
+        if kind in _JSON_MAPPING_TYPES:
             return self.plain_map(value, self.json, depth)
-        if kind in (tuple, list):
+        if kind in _JSON_SEQUENCE_TYPES:
             return self.sequence(value, self.json, depth)
         self.node(depth)
         if kind is str:
@@ -2710,7 +2714,7 @@ class _Projection:
         kind = spec[0]
         if kind == 'source_usage':
             from .execution_shares import SourceWindowGrant, SourceWindowUsage
-            if type(value) not in (tuple, list) or len(value) > self.bounds.max_pending_events:
+            if type(value) not in _JSON_SEQUENCE_TYPES or len(value) > self.bounds.max_pending_events:
                 raise _budget_err('Source usage exceeds original pending-event bound')
             def usage(item, d):
                 if type(item) is not SourceWindowUsage or type(item.grant) is not SourceWindowGrant:

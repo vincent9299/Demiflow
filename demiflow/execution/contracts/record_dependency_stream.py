@@ -21,6 +21,13 @@ _VALUE_TOKEN = re.compile(rb'["{}\[\],:]')
 # integer must not construct it or apply Python's integer conversion limit.
 _OPAQUE_JSON = json.JSONDecoder(parse_int=lambda value: 0, parse_float=lambda value: 0,
                                parse_constant=lambda value: 0)
+_DOCUMENT_FIELDS = frozenset(('v', 'sp', 'eb', 'p', 'r', 's', 'bp', 'mr'))
+_FRAME_FIELDS = frozenset(('document', 'record_id', 'sequence'))
+_TARGET_FRAME_FIELDS = _FRAME_FIELDS | {'target'}
+# Only these closed ASCII keys can pass _object. Values retain their original
+# raw bytes; neither user keys nor business payloads enter this fixed table.
+_FIELD_PREFIXES = {key: b'"' + key.encode('ascii') + b'":'
+                   for key in _DOCUMENT_FIELDS | _TARGET_FRAME_FIELDS}
 
 
 def _bad(message):
@@ -436,13 +443,13 @@ def _document(reader, *, maximum, resident, depth, metadata_limit):
     inner = _Reader(_string(reader), maximum=maximum, resident=resident, depth=depth,
                     reserve=4*metadata_limit+8192)
     try:
-        fields = _object(inner, allowed={'v','sp','eb','p','r','s','bp','mr'},
+        fields = _object(inner, allowed=_DOCUMENT_FIELDS,
             metadata_limit=metadata_limit,
             special={'p': lambda source: b'null' if _skip(source, 1) else b'true'})
         inner.whitespace()
         if inner.peek() is not None:
             _bad('record document has trailing JSON')
-        return b'{' + b','.join(json.dumps(k).encode()+b':'+v for k,v in fields.items()) + b'}'
+        return b'{' + b','.join(_FIELD_PREFIXES[k]+v for k,v in fields.items()) + b'}'
     finally:
         inner.close()
 
@@ -464,18 +471,18 @@ def project_frames(chunks, bounds, *, maximum_bytes, maximum_rows, resident, max
                 _budget('record stream exceeds row ceiling')
             reader.start, reader.tokens = reader.position, 0
             from .record_codec import document_limit
-            fields = _object(reader, allowed={'document','record_id','sequence','target'} if allow_target
-                             else {'document','record_id','sequence'}, metadata_limit=metadata_limit,
+            fields = _object(reader, allowed=_TARGET_FRAME_FIELDS if allow_target else _FRAME_FIELDS,
+                metadata_limit=metadata_limit,
                 special={'document': lambda source: _document(source, maximum=document_limit(bounds),
                     resident=resident, depth=reader.depth, metadata_limit=metadata_limit)})
             reader.whitespace()
             if reader.peek() != 10:
                 _bad('record stream has an incomplete trailing frame')
             reader.take()
-            if not {'document','record_id','sequence'} <= fields.keys():
+            if not _FRAME_FIELDS <= fields.keys():
                 _bad('invalid record frame fields')
             raw = fields.pop('document')
-            metadata = b'{' + b','.join(json.dumps(k).encode()+b':'+v for k,v in fields.items()) + b'}'
+            metadata = b'{' + b','.join(_FIELD_PREFIXES[k]+v for k,v in fields.items()) + b'}'
             count += 1
             result = decode(raw, metadata, len(reader.chunk) + 2*metadata_limit + 4096)
             # A suspended dependency iterator owns only its input chunk and
