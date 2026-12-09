@@ -107,7 +107,7 @@ def test_real_native_unknown_reply_holds_read_copies_until_original_ack(tmp_path
     def configure(authority):
         authority.bind_control_budget(budget)
         node = SimpleNamespace(occurrence_id=identity('occurrence'), program_ref=SimpleNamespace(digest='a'*64),
-            kernel=SimpleNamespace(kind='prompt', configuration={
+            kernel=SimpleNamespace(kind='prompt', effect='replayable_external', configuration={
                 'options': {'response_records': {'reuse': True}}, 'max_requests': 2,
                 'request_budgets': [{'route': None, 'group_max_requests': None, 'max_requests': 2,
                                      'http_error_retry': None, 'image': False}]}))

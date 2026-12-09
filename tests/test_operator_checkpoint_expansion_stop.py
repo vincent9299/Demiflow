@@ -82,7 +82,9 @@ def test_limit_stops_active_iterator_and_restores_its_unfinished_input(
             return pipeline()
     owners = []
     if interrupt:
-        with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+        # The authenticated failure reply preserves the original exception;
+        # only an absent/malformed acknowledgement becomes UNKNOWN_EFFECT.
+        with pytest.raises(RuntimeError, match='lost stopped-expansion reply'):
             start()
         assert stopped
         run = owners[0]

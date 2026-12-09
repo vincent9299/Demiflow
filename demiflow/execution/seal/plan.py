@@ -437,7 +437,8 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
         thread_stream = bool(config.get('streaming_map') and config.get('execution') == 'thread')
         from demiflow.execution.compiler_support.operator_policy import owned_factory_declaration
         from demiflow.execution.operator_bindings.dataflow_model_factory import owned_operator_factory
-        owned_factory = (worker_mode == 'thread' and thread_stream
+        owned_factory = (worker_mode == 'thread' and config.get('streaming_map')
+                         and (thread_stream or shared_stream)
                          and (owned_operator_factory(declaration.callable_spec)
                               or owned_factory_declaration(declaration.callable_spec)))
         force_live = bool(worker_mode == 'thread' and (live_iterator or not owned_factory
@@ -456,6 +457,10 @@ def stage_dataflow_programs(compiled: CompiledDataflow, *, action: RunAction,
             configuration = {**thaw_json(config), 'thread_attempt': True}
             capabilities = configuration.get('execution_contract')
             if capabilities is not None:
+                # A borrowed live callback has no durable invocation image,
+                # even if its original cold declaration had one. Keep the
+                # actual shared identity and remove only the invalid proof.
+                capabilities.pop('pending_image', None)
                 capabilities.update(row_local=False, state_ownership='semantic_owner',
                     instance_scope='shared_owner', snapshot_mode='unsupported', replay_equivalence='unproven')
             node = replace(node, kernel=replace(node.kernel, state='nonrecoverable',

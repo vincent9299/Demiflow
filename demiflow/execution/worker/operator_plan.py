@@ -181,7 +181,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts, materialized_source_counts
     finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
-        streaming_groups=True, source_counts=materialized_source_counts(sources) if value_dependency_proof else None,
+        streaming_groups=True, source_counts=materialized_source_counts(sources)
+            if value_dependency_proof or progress_revision >= 3 else None,
         fixed_predictions=value_dependency_proof)
     from ..contracts.operator_replay_index import MAX_ROOTS
     # Replay intervals are disjoint, nonempty output selections. There cannot
@@ -195,7 +196,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     # Large drained expansions use the same bounded append index as reduce.
     # v17 funds this existing storage owner; old sealed layouts retain their
     # original flat descriptor proof. No callback or business limit changes.
-    if run_close_proof and spool_index_proof:
+    if spool_index_proof:
         from ..kernels.operator_image_budget import expanding_invocation_output
         for occ, node in nodes.items():
             expansion = expanding_invocation_output(node.kernel, bounds=bounds)
@@ -203,7 +204,12 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 count, _ = expansion
                 windows = node.kernel.configuration.get('concurrency', 1) * (
                     (count + output_rows - 1) // output_rows + 1) + 1
-                if windows > MAX_ROOTS + PAGE_ITEMS:
+                # Preserve every formerly admissible flat proof. Even one
+                # output route needs at least eleven entries per flat window
+                # in the combined manifest envelope. Shapes beyond that hard
+                # ceiling were never sealable; use the existing bounded index.
+                if windows > MAX_ROOTS + PAGE_ITEMS and (
+                        run_close_proof or 11 * windows > bounds.max_pending_events):
                     indexed.add(occ)
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
@@ -274,6 +280,20 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         invocation = pending_image_capability(node.kernel)
         windows = output_segments
         facts = node.kernel.configuration.get('execution_contract', {})
+        calls = node.kernel.configuration.get('concurrency', 1)
+        if progress_revision >= 3:
+            config = node.kernel.configuration
+            reserve = config.get('call_output_min_bytes')
+            credit = config.get('call_input_min_bytes')
+            minimum = config.get('codec_min_bytes')
+            if (type(reserve) is int and reserve > 0 and type(credit) is int
+                    and type(minimum) is int and minimum >= credit + reserve):
+                # ConcurrentCalls charges this output reserve for every live
+                # slot. Its byte window is no larger than its worker grant,
+                # itself bounded by the original total resident ceiling.
+                # Keep count as the user's ceiling; this only proves how many
+                # slots can coexist, including grants widened by slack.
+                calls = min(calls, bounds.max_resident_bytes // reserve)
         if node.kind == 'source':
             # A source transfers one original row before its next legal cursor
             # boundary. Keep one full delta and one in-progress handoff.
@@ -286,7 +306,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # Once output awaits capture, ready_for_input drains admitted
             # calls before admitting more; every call can contribute at most
             # one widest result, beside the preceding full output window.
-            windows = node.kernel.configuration.get('concurrency', 1) + 1
+            windows = calls + 1
         if streaming_group_state(node.kernel):
             # One original push can evict retained groups, then emit its new
             # group. Include a pre-existing partial output window as well.
@@ -321,12 +341,14 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # Every already admitted result can require its own byte-limited
             # segment. Reserve that original concurrency before execution;
             # fresh inputs stop once any completed output awaits capture.
-            windows = max(windows, invocation['concurrent_calls'] * invocation['output_rows'] + 1)
+            live_calls = (min(calls, invocation['concurrent_calls']) if progress_revision >= 3
+                          else invocation['concurrent_calls'])
+            windows = max(windows, live_calls * invocation['output_rows'] + 1)
         elif measured_operator_state(node.kernel) or drained_stateless_calls(node.kernel):
             # Ordinary owners drain all admitted calls before capture. Keep
             # their original finite output-only spool window and capacity
             # for every admitted call to hand off a result before its END.
-            windows = max(windows, node.kernel.configuration.get('concurrency', 1) + 1)
+            windows = max(windows, calls + 1)
         payload_window = 0
         output_body = body
         if expansion_proof:
@@ -354,6 +376,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     (count + output_rows - 1) // output_rows + 1) + 1
         if occurrence in indexed:
             windows = min(windows, MAX_ROOTS + PAGE_ITEMS)
+        if progress_revision >= 3 and finite_outputs_count[occurrence] is not None:
+            # Nonempty segments cannot outnumber the complete authenticated
+            # output extent. Keep a slot for an empty/finishing boundary.
+            windows = min(windows, max(1, finite_outputs_count[occurrence]) + 1)
         segments = windows * outgoing
         dense = expansion_proof and all(exchange.routing in ('forward', 'broadcast')
             or len(exchange.consumer_partitions) == 1 for exchange in output_exchanges[occurrence])
@@ -416,6 +442,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             if memory is None:
                 return None
             image, image_workspace, pending = memory.image_bytes, memory.workspace_bytes, memory.pending_inputs
+            if progress_revision >= 3:
+                if facts.get('batch_membership') == 'row':
+                    pending = min(pending, calls + 1)
+                if finite_counts[occurrence] is not None:
+                    pending = min(pending, finite_counts[occurrence])
             if close_proof:
                 # The current synchronous input can be between its output
                 # yield and iterator exhaustion when the consumer closes.
@@ -449,7 +480,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # local represented stream has at most one range. Pending calls
             # can still split completed ranges and keep their full own bound.
             # Remote inputs and sealed revisions 0/1 retain the general proof.
-            input_ranges = (incoming if progress_revision == 2 and not remote_inputs[occurrence]
+            input_ranges = (incoming if progress_revision >= 2 and not remote_inputs[occurrence]
                 else 0 if not incoming else 2 * (incoming + pending + output_rows))
             result[occurrence] = operator_unit_memory(bounds=bounds,
                 input_streams=incoming, input_ranges=input_ranges,

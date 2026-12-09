@@ -336,7 +336,7 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds, revision=
     Business Records and kernel images have separate original owners.
     """
     from .completion_bounds import control_value_format_bound, CompletionFormatBound
-    if type(revision) is not int or revision not in (0, 1, 2):
+    if type(revision) is not int or revision not in (0, 1, 2, 3):
         _fail('unknown input progress memory proof')
     if (any(type(v) is not int or v < 0 for v in (streams, ranges, pending))
             or streams > bounds.max_pending_events or ranges > bounds.max_pending_events
@@ -351,7 +351,7 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds, revision=
     if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
             or proof.peak_bytes > bounds.max_resident_bytes):
         _fail('input progress has no complete original metadata workspace', 'RESOURCE_INFEASIBLE')
-    if revision in (1, 2):
+    if revision in (1, 2, 3):
         # This closed grammar has only ASCII identifiers and uint63 pairs.
         # A stream/port descriptor fits 1024 encoded bytes; a pair plus its
         # separator fits 48, and a pending digest/ordinal token fits 128.

@@ -25,6 +25,13 @@ from test_runtime_v3_record_materials import record
 from test_runtime_v3_x import make_bounds
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def test_shared_native_block_is_counted_once_but_every_row_and_projection_remains():
     b = make_bounds(max_row_bytes=4096)
     originals = tuple(clone_record(record({'a': np.arange(20), 'id': i}, b), sequence=i) for i in range(3))

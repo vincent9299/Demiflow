@@ -527,8 +527,18 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
         # this planner only redistributes proven default memory slack.
         matches = kernel.profile.requests['memory_bytes'] == expected.requests['memory_bytes']
     else:
-        expected = default_profile(operation, bounds=bounds, state=kernel.state)
+        # Match compile_write's retained post-predicate state as well as its
+        # ordinary codec workspace. The selected batch remains mandatory;
+        # only the same optional codec slack may be redistributed.
+        selection_workspace = 0
+        if (kernel.kind == 'WriteOp' and kernel.state == 'adapter'
+                and kernel.configuration.get('commit_scope') == 'batch'):
+            from demiflow.execution.compiler_support.dataflow_native import write_selection_workspace
+            selection_workspace = write_selection_workspace(bounds=bounds)
+        expected = default_profile(operation, bounds=bounds, state=kernel.state,
+                                   additional_instance_bytes=selection_workspace)
         minimum = default_profile(operation, bounds=bounds, state=kernel.state,
+                                   additional_instance_bytes=selection_workspace,
                                    codec_workspace=False).requests['memory_bytes']
         matches = kernel.profile == expected
         # A stateless one-slot worker with no fixed workspace can bind the
@@ -553,6 +563,16 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
             # transport/runner/checkpoint owners. Its own business workspace
             # contains only the iterator, scalar counters and fixed image;
             # reserving a second full row+batch here duplicates those bodies.
+            minimum = min(minimum, 65536)
+        if (kernel.kind == 'FlatMapOp' and kernel.state == 'none' and kernel.effect == 'pure'
+                and minimum == baseline
+                and kernel.configuration.get('concurrency', 1) == 1
+                and not {'max_row_bytes', 'max_batch_bytes'} & explicit_limits):
+            # The synchronous iterator yields one measured result at a time;
+            # its cumulative output ceiling is not one resident batch. The
+            # original working-window checks admit each actual input/result,
+            # and optional slack expands this floor in the same solver. Keep
+            # explicit row/batch promises and fixed user grants unchanged.
             minimum = min(minimum, 65536)
         if (kernel.kind == 'range' and not kernel.inputs and kernel.state == 'none'
                 and kernel.effect == 'pure' and type(kernel.configuration.get('count')) is int

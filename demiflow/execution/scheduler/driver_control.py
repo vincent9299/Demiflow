@@ -60,7 +60,9 @@ def control_budget_layout(*, capacity_bytes, raw_window_bytes, operation_bytes=0
     ingress = 4096 + 3 * raw_window_bytes + 2 * SMALL_REPLY_BYTES
     minimum = control + completion + failure + ingress + OPTIONAL_TAIL_BYTES + operation_bytes
     if capacity_bytes < minimum:
-        raise DataflowError('RESOURCE_INFEASIBLE', 'Original control reservation cannot hold this carrier and independent reply workspaces')
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Original control reservation cannot hold this carrier and independent reply workspaces '
+            f'(required={minimum}, available={capacity_bytes}, retained={control}, '
+            f'completion={completion}, ingress={ingress}, operation={operation_bytes})')
     remainder = capacity_bytes - minimum
     # Mandatory retained/completion floors remain indivisible. Ordinary
     # descriptors also need parse/freeze workspace beside their raw receiver;

@@ -11,6 +11,13 @@ from demiflow.execution.contracts.dataflow import RuntimePolicy
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def coordinator():
     value = object.__new__(DataflowCheckpointCoordinator)
     value._physical = NS(policy=RuntimePolicy('local', 'durable', 1, 1, True,

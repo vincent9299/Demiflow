@@ -43,6 +43,7 @@ def test_C01_actual_public_delivery_retains_original_scope_and_retry(tmp_path, m
             assert request.action.context._lease is not None
             if not release.is_set():
                 raise OSError('original terminal retains delivery')
+            request.action.complete({'done': True})
     delivery = Delivery()
     def execute(original):
         seen.append(original)
@@ -210,7 +211,8 @@ def test_D16_sender_actual_journal_preserves_incomplete_recovery(tmp_path):
 
 @pytest.mark.parametrize('kind', ['iter_rows', 'iter_batches'])
 @pytest.mark.parametrize('business_failure', [False, True])
-def test_C01_3_implicit_failed_public_iterator_is_followed_after_user_drops_it(monkeypatch, kind, business_failure):
+@pytest.mark.parametrize('provider_confirms', [False, True])
+def test_C01_3_implicit_failed_public_iterator_is_followed_after_user_drops_it(monkeypatch, kind, business_failure, provider_confirms):
     from demiflow.execution.executors import dataflow_api
     from demiflow.execution.pipeline.run_context import current_action
     import pyarrow as pa
@@ -230,6 +232,8 @@ def test_C01_3_implicit_failed_public_iterator_is_followed_after_user_drops_it(m
             assert requests[0].action.context._lease is not None
             if not ready.is_set():
                 raise OSError('original delivery is pending')
+            if not business_failure and provider_confirms:
+                requests[0].action.complete({'done': True})
             closed.set()
     delivery = Delivery()
     monkeypatch.setattr(dataflow_api, 'run_dataset_action',
@@ -261,7 +265,9 @@ def test_C01_3_implicit_failed_public_iterator_is_followed_after_user_drops_it(m
         assert run._drain_finalizer is follower
         assert not run._drain_finalizer.is_alive() and run._lease is None
         assert not run._cleanup_owners and delivery.reads == len(requests) == 1
-        assert run.journal.execution_status()['status'] == ('failed' if business_failure else 'succeeded')
+        assert run.journal.execution_status()['status'] == ('succeeded' if provider_confirms and not business_failure else 'failed')
+        if not provider_confirms or business_failure:
+            assert requests[0].action.record['result'] is None
     finally:
         ready.set()
         original = retained()

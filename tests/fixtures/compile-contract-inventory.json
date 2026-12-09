@@ -792,7 +792,8 @@
     "execution/worker/dataflow_graph_runner.py",
     "execution/worker/diagnostics.py",
     "planning/dataflow_budget.py",
-    "planning/dataflow_place.py"
+    "planning/dataflow_place.py",
+    "planning/operator_checkpoints.py"
    ],
    "thread_attempt": [
     "execution/seal/plan.py",
@@ -814,6 +815,7 @@
    ],
    "write_selection": [
     "execution/kernels/dataflow.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/work.py",
     "execution/outputs/write_batches.py",
     "execution/outputs/write_operator.py",

@@ -177,7 +177,8 @@ def test_whole_file_recovery_reconciles_original_publication(
     assert pq.read_table(target).to_pylist() == expected
 
 
-def test_whole_write_restores_partial_output_without_republishing(tmp_path, monkeypatch, operator_store_capability):
+@pytest.mark.parametrize('with_selection', [False, True])
+def test_whole_write_restores_partial_output_without_republishing(tmp_path, monkeypatch, operator_store_capability, with_selection):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.worker import operator_plan
     from demiflow.execution.outputs.file_sink import FileSink
@@ -188,6 +189,8 @@ def test_whole_write_restores_partial_output_without_republishing(tmp_path, monk
         return limits_for(*args, **{**kwargs, 'output_rows': 1})
     monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', narrow)
     target = tmp_path / 'rows.csv'
+    trace = tmp_path / 'selected.txt'
+    from write_selection_fixture import AlternatingSelection
     published, publish = [], FileSink.commit
     def counted(*args):
         result = publish(*args)
@@ -208,7 +211,8 @@ def test_whole_write_restores_partial_output_without_republishing(tmp_path, monk
                 raise RuntimeError('interrupt partial whole output')
         return result
     def pipeline():
-        return data.range(7).write(data.FileWriteTarget('csv', str(target)), mode='create').take_all(
+        return data.range(7).write(data.FileWriteTarget('csv', str(target)), mode='create',
+            when=AlternatingSelection(trace) if with_selection else None).take_all(
             max_rows=7, max_bytes=1048576)
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode='process')
     declared = {**limits(), 'max_batch_bytes': 32 << 20, 'max_state_bytes': 2 << 20,
@@ -231,6 +235,10 @@ def test_whole_write_restores_partial_output_without_republishing(tmp_path, monk
     with RunContext.resume(reference, execution=execution):
         assert pipeline() == [dict(id=i) for i in range(7)]
     assert len(published) == 1
+    if with_selection:
+        assert trace.read_text().splitlines() == ['selected'] * 7
+        with target.open(newline='') as stream:
+            assert [int(row['id']) for row in csv.DictReader(stream)] == [0, 2, 4, 6]
 
 
 @pytest.mark.parametrize('kind', ['lance', 'custom'])

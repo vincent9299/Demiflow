@@ -13,23 +13,27 @@ _FIELDS = {'schema', 'scope', 'work_id', 'partition', 'invocation', 'ordinal', '
 
 
 def whole_write_checkpoint_capability(spec):
-    """Describe the original stateless whole writer and its replayable input.
+    """Describe the original whole writer and its replayable input.
 
     The kernel retains the authenticated finite port and finish cursor. Target
     effects still reconcile through the original publication identity; this
-    proof neither invokes the target nor admits a stateful selection callback.
+    A selection's original bitset and predicate image belong to that cursor;
+    only adapted predicate state may resume. No target is invoked by this query.
     """
     config = spec.configuration
     facts = config.get('execution_contract', {})
-    return (spec.kind == 'WriteOp' and spec.implementation_ref is None
-        and spec.state == 'none' and spec.effect == 'committing'
+    state = (spec.state == 'none' and facts.get('state_ownership') == 'none'
+        and facts.get('snapshot_mode') == 'none' or
+        config.get('write_selection') and spec.state == 'adapter'
+        and facts.get('state_ownership') == 'semantic_owner'
+        and facts.get('snapshot_mode') == 'quiescent')
+    return (spec.kind == 'WriteOp' and state and spec.effect == 'committing'
         and config.get('commit_scope') == 'whole'
         and config.get('completion_barrier') == 'authenticated_finite_input'
         and config.get('target_kind') in ('file', 'lance_whole', 'lance_schema_merge', 'datasink')
         and config.get('reference_kind') != 'material'
-        and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'finite_complete'
-        and not config.get('write_selection') and not config.get('shared_actor')
+        and not config.get('shared_actor')
         and config.get('callable_scope') != 'worker' and not config.get('task_batch_rows'))
 
 

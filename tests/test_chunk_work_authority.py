@@ -58,6 +58,13 @@ def actual_memory_plan(tmp_path, monkeypatch):
         yield ex, cp, stage, work
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def completed(ex, stage, work, lease, epoch=1):
     action, p = ex._action, ex._physical
     return WorkCompletion('demiflow.work_completion.v1', action.context.ref.run_id, action.action_id,

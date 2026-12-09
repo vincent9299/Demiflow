@@ -41,6 +41,7 @@ def acknowledge_rows(driver, edge, count):
 def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     """Scheduling component: actual pump/request/cut methods, no worker I/O."""
     driver = object.__new__(DataflowExecution)
+    driver._operator_checkpoint = None
     driver._terminal = driver._storage_pause_round = None
     driver._chunk_domains = {}
     driver._phase_work_assignments = {'work': ('worker', 'boot', 1)}
@@ -86,7 +87,7 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     driver._policy = RuntimePolicy('local', 'durable', 1, 1, True, threshold,
         60000, 1024, 1000, 'trigger-store', 'checkpoint')
     driver._checkpoint = object.__new__(DataflowCheckpointCoordinator)
-    driver._checkpoint._physical = NS(policy=driver._policy)
+    driver._checkpoint._physical = NS(policy=driver._policy, operator_checkpoint=None)
     driver._physical = driver._checkpoint._physical
     driver._checkpoint._lock = threading.RLock()
     driver._checkpoint._pending = {}

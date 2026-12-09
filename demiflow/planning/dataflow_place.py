@@ -2715,15 +2715,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     operator_limits, operator_workspace = None, 0
     if _operator_checkpoints:
         stages, exchanges, residency, operator_limits, operator_workspace, checkpoint_bytes = checkpoint_fit(stages, exchanges)
-        from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+        from .operator_checkpoints import operator_workspace_kernel
         bounded_nodes = []
+        declared_kernels = {node.occurrence_id: node.kernel for node in declared_graph.nodes}
         for node in graph.nodes:
-            kernel = (operator_input_capacity(node.kernel, operator_limits[node.occurrence_id])
+            kernel = (operator_workspace_kernel(node.kernel, operator_limits[node.occurrence_id], bounds=bounds,
+                      declared=declared_kernels[node.occurrence_id])
                 if node.occurrence_id in operator_limits else node.kernel)
-            reduction = node.kernel.configuration.get('codec_min_bytes', 0) - kernel.configuration.get('codec_min_bytes', 0)
-            if reduction:
-                kernel = kernel.with_memory_bytes(node.kernel.profile.requests['memory_bytes'] - reduction,
-                    sealed_bounds=bounds)
             bounded_nodes.append(replace(node, kernel=kernel))
         graph = replace(graph, nodes=tuple(bounded_nodes))
     else:

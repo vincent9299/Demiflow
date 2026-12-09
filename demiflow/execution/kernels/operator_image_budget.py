@@ -272,6 +272,8 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         operator_inputs=dict(version=1, batch=[]))
     reference = ArtifactRef(digest='f' * 64, size_bytes=maximum, store_id='s' * 128,
         key='\U0010ffff' * 1024, media_type=IMAGE_MEDIA_TYPE)
+    if spec.kind == 'WriteOp' and spec.configuration.get('write_selection'):
+        image['finish_cursor']['selection'] = reference
     image['ports'] = {port.name: dict(refs=[reference] * input_rows, pending=[],
         eoi=False, count=maximum, bytes=maximum) for port in spec.inputs}
     for port, count in borrowed_ports.items():
@@ -290,6 +292,14 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         if error.code != 'BUDGET_EXCEEDED':
             raise
         return None
+    if spec.kind == 'WriteOp' and spec.state == 'adapter':
+        # A predicate's JSON/hook state has no static shape. Its existing
+        # snapshot codec admits the whole image inside this measured window,
+        # including the finite ports and original selection descriptor.
+        if format_capacity_bytes is None:
+            return None
+        encoded = bounds.max_state_bytes
+        workspace += semantic_image_workspace(spec, bounds=bounds)
     encoded, workspace = _image_capacity(encoded, workspace, bounds=bounds,
         format_capacity_bytes=format_capacity_bytes)
     if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:

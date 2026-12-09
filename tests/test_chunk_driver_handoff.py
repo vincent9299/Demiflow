@@ -12,6 +12,13 @@ from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import LIMITS
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def candidate_compile(monkeypatch):
     # Exercise the complete public compiler's proved memory chunk candidate.
     # Only the tie preference changes; floor rebuilding, all owner budgets and

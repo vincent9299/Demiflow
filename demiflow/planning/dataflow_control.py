@@ -36,12 +36,13 @@ def _limited_candidate(graph, physical, *, workers, hosts, source_domains, repli
         storage = physical.checkpoint_storage_bytes
         if storage is not None and physical.operator_checkpoint is not None:
             from demiflow.execution.compiler_support.capabilities import operator_checkpoint_storage_requirement
-            from demiflow.execution.contracts.operator_checkpoint_spec import DEMAND_SCHEMAS
+            from demiflow.execution.contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, RUN_CLOSE_SCHEMAS
             storage = operator_checkpoint_storage_requirement(
                 {occ: unit['limits'] for occ, unit in physical.operator_checkpoint['units'].items()},
                 graph=graph, stages=stages, exchanges=exchanges, sources=physical.sources,
                 splits=physical.splits, policy=policy, bounds=physical.bounds,
-                finite_tails=physical.operator_checkpoint['schema'] in DEMAND_SCHEMAS)
+                finite_tails=physical.operator_checkpoint['schema'] in DEMAND_SCHEMAS,
+                run_close_proof=physical.operator_checkpoint['schema'] in RUN_CLOSE_SCHEMAS)
             if storage is None:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Reduced concurrency lost independent checkpoint storage')
         elif storage is not None:

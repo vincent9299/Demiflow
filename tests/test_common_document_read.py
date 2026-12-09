@@ -15,10 +15,7 @@ from demiflow.operator_llm.tokens import CharacterBudget
 from demiflow.planning.dataflow_registry import operator_registry
 from test_agentmap_async import api_call, resource, PACK
 from test_search_predicate_state import binding, _Counter, _HookCounter
-
-
-def inputs(row, reading):
-    return {'payload': reading}
+from document_read_fixture import inputs, should_read, RecoveringPredicate
 
 
 def context():
@@ -34,17 +31,12 @@ def actor(**options):
 @pytest.mark.parametrize('reuse_workers', [0, 2])
 def test_real_map_matches_same_direct_algorithm_and_skipped_row(tmp_path, resource, mode, reuse_workers):
     request = api_call(resource)['arguments']['request']
-    import cloudpickle, sys
-    cloudpickle.register_pickle_by_value(sys.modules[__name__])
-    try:
-        expected = asyncio.run(read_documents(request, context=context()))
-    finally:
-        cloudpickle.unregister_pickle_by_value(sys.modules[__name__])
+    expected = asyncio.run(read_documents(request, context=context()))
     with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode=mode)):
         rows = data.from_items([{'request': request, 'skip': False},
                               {'request': None, 'skip': True}]).map(
             actor(reuse_workers=reuse_workers, reuse_worker_max_tasks=1,
-                  when=lambda row: not row['skip']), concurrency=1).take_all(
+                  when=should_read), concurrency=1).take_all(
                       max_rows=2, max_bytes=1024**2)
     assert rows[0]['reading'] == expected
     assert rows[1] == {'request': None, 'skip': True}
@@ -116,36 +108,41 @@ def test_mutable_input_builder_is_not_claimed_recoverable():
 def test_nonfinal_ack_restores_original_when_progress_without_restarting_rows(tmp_path, monkeypatch):
     import json
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts import state_codec
-    from test_search_predicate_state import _RecoveringPredicate
+    from demiflow.execution.action_driver import dataflow
     saved = []
-    original = DataflowCheckpointCoordinator.commit
-    def stop_after_ack(coordinator, *args, **kwargs):
-        image = original(coordinator, *args, **kwargs)
-        if saved or image.cut.final:
-            return image
-        for contribution in image.contributions:
-            for ref in contribution.operator_states.values():
-                if ref.media_type != 'application/x-demiflow-kernel-image-v3':
-                    continue
-                raw = b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes))
-                value = state_codec.loads(raw, max_bytes=ref.size_bytes).get('state', {}).get('value', {})
-                if value.get('schema') == 'demiflow.read_documents_predicate_state.v1':
-                    count = value['value']['count']
-                    if 0 < count < 8:
-                        saved.append(count)
-                        raise RuntimeError('confirmed-read-when-crash')
-        return image
-    monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', stop_after_ack)
+    original = dataflow.DataflowExecution._pump_once
+    def stop_after_ack(execution, **kwargs):
+        result = original(execution, **kwargs)
+        with execution._action.context.journal._connection() as db:
+            head = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
+                "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
+        if head and not saved:
+            count = json.loads(head[0])['inputs'][0]['completed'][0][1]
+            assert 0 < count < 8
+            saved.append(count)
+            raise RuntimeError('confirmed-read-when-crash')
+        return result
+    def forbidden(*args, **kwargs):
+        pytest.fail('Document reader recovery requested a global cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', stop_after_ack)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
     def dataset():
         return data.from_items([{'id': n, 'request': api_call()['arguments']['request']}
                                 for n in range(8)]).map(
-            actor(when=_RecoveringPredicate(tmp_path / 'restores')), concurrency=1, queue_depth=1)
+            actor(when=RecoveringPredicate(tmp_path / 'restores')), concurrency=1, queue_depth=1)
     with pytest.raises(RuntimeError, match='confirmed-read-when-crash'):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
-                'checkpoint_interval_ms': 1, 'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, partitions=1),
+                limits={'checkpoint_unconfirmed_rows': 1, 'checkpoint_unconfirmed_bytes': 65536,
+                        'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
             dataset().materialize()
     assert len(saved) == 1
+    release_source()
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     with RunContext.resume(run.ref):
         rows = dataset().materialize().take_all(max_rows=8, max_bytes=1024**2)
     assert [row['id'] for row in rows if 'reading' in row] == [1, 3, 5, 7]

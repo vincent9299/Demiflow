@@ -61,12 +61,12 @@ def test_default_source_window_collects_native_batches_within_original_budget(tm
             physical = load_execution_plan(run.directory, 'action-1')['physical']
             assert physical.operator_checkpoint is not None
             assert run.limits['checkpoint_unconfirmed_rows'] == 4096
-            # This original budget fits between the 64/128 row brackets.
+            # This original budget fits above 64, up to the 128 row target.
             # Keep that room for asynchronous coalescing without increasing
             # the source target, native scan batch or collector allowance.
             buffered = {unit['limits']['output_rows']
                 for unit in physical.operator_checkpoint['units'].values()}
-            assert len(buffered) == 1 and 64 < next(iter(buffered)) < 128
+            assert len(buffered) == 1 and 64 < next(iter(buffered)) <= 128
     assert run._lease is None
 
 

@@ -129,6 +129,8 @@ class CountedSelection:
 
 @pytest.mark.parametrize('corrupt_bits', [False, True])
 def test_whole_partial_output_cut_retains_selection_and_does_not_reinvoke_when(tmp_path, monkeypatch, corrupt_bits):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.contracts import state_codec
@@ -222,6 +224,8 @@ def test_whole_partial_output_cut_retains_selection_and_does_not_reinvoke_when(t
 
 
 def test_whole_first_publication_rejects_incomplete_or_unconfirmed_producer_image(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from types import SimpleNamespace
     from demiflow.execution.contracts.dataflow_codec import compute_whole_work_id
     from demiflow.execution.outputs.write_operator import GraphWriteService

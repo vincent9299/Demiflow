@@ -251,6 +251,15 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # handler owners remain, alongside the directed close proof above.
         # Earlier sealed formats retain their exact original bound.
         work_copies = 16 if independent_run else 16 + 2 * members
+        if (physical.operator_checkpoint is not None and not physical.chunk_policies
+                and all(unit['limits'].get('progress_revision', 0) >= 3
+                        for unit in physical.operator_checkpoint['units'].values())):
+            # Every independent WorkCompletion enters on its prepaid completion
+            # hold. adopt_completion keeps that same hold until the pending DTO
+            # is dropped; retained_bytes explicitly excludes the adopted DTO.
+            # Its separately retained routing/satisfaction/maps remain charged
+            # above. Earlier sealed proofs keep their duplicate reservation.
+            completion_bytes = 0
         result = (independent_ids + independent_parks + r4 + 4 * fixed + scalar + registration + work_copies * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None

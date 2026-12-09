@@ -82,7 +82,8 @@ def validate_execution_contract(spec):
                 or pending['snapshot_pending'] and (spec.state != 'none'
                     or contract['state_ownership'] != 'none' or contract['instance_scope'] == 'shared_owner')
                 or len(spec.inputs) != 1 or spec.inputs[0].requirement != 'incremental'):
-            raise _invalid('pending invocation image lacks bounded independent inputs and output')
+            raise _invalid('pending invocation image lacks bounded independent inputs and output '
+                f'(kind={spec.kind}, state={spec.state}, effect={spec.effect})')
     row_local = contract['row_local']
     membership = contract['batch_membership']
     owner = contract['state_ownership']

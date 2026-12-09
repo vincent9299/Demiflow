@@ -130,6 +130,7 @@ class _ScopedDeliveryIterator:
         self._scopes = []
         self._rows = 0
         self._failure = None
+        self._cleanup_failure = None
 
     def __iter__(self):
         return self
@@ -201,11 +202,15 @@ class _ScopedDeliveryIterator:
             else:
                 setattr(self, name, None)
         if failure is not None:
-            # A later cleanup retry may release physical owners, but cannot
-            # turn this failed delivery into a completed action receipt.
-            if self._failure is None:
-                self._failure = failure
+            # Retain the failed cleanup separately from a business failure.
+            # A later retry is successful only with the original provider's
+            # actual completion receipt; releasing owners alone is not ACK.
+            if self._cleanup_failure is None:
+                self._cleanup_failure = failure
             raise failure
+        if (self._failure is None and self._cleanup_failure is not None
+                and self._checked is not None and self._checked.execution.record['result'] is None):
+            self._failure = self._cleanup_failure
         if self._checked is not None and self._failure is None:
             self._checked.consumed(rows=self._rows)
         self._checked = None
@@ -226,7 +231,7 @@ class _ScopedDeliveryIterator:
                     failure = cleanup
                 elif cleanup is not failure:
                     failure.add_note('Dataset scope cleanup also failed: ' + str(cleanup))
-        self._failure = self._executor = self._spec = None
+        self._failure = self._cleanup_failure = self._executor = self._spec = None
         if scope_failure is not None:
             raise scope_failure
 

@@ -33,6 +33,26 @@ def _restore_memberships(graph, stages, exchanges):
     return tuple(result)
 
 
+def operator_workspace_kernel(kernel, limits, *, bounds, declared):
+    """Keep consumer append room beside the admitted local producer window."""
+    from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
+    from demiflow.execution.contracts.dataflow import MIN_TERMINAL_INDEX
+    bounded = operator_input_capacity(kernel, limits)
+    reduction = (kernel.configuration.get('codec_min_bytes', 0)
+                 - bounded.configuration.get('codec_min_bytes', 0))
+    memory = kernel.profile.requests['memory_bytes'] - reduction
+    capacity = limits.get('format_capacity_bytes')
+    if capacity is not None and kernel.configuration.get('terminal_memory'):
+        # RecordBlocks retains the input's encoded frame and its original
+        # resident metadata beside the first block/index. A measured terminal
+        # cannot lose this append window to optional checkpoint buffer slack.
+        memory = max(memory, min(declared.profile.requests['memory_bytes'],
+                                 2 * capacity + MIN_TERMINAL_INDEX))
+        return declared.with_memory_bytes(memory, sealed_bounds=bounds)
+    return bounded.with_memory_bytes(memory, sealed_bounds=bounds) if (
+        memory != bounded.profile.requests['memory_bytes']) else bounded
+
+
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
                                       sources, splits, constants_ref=None, source_domains=None):
     """Fit original unit windows and serial verification before optional slack.
@@ -80,7 +100,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=2)
+            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=3)
         if limits is None:
             return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -92,14 +112,15 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 'Independent checkpoint verification cannot fit its original resident budget')
             return None
         proposed = []
-        from demiflow.execution.contracts.operator_checkpoint_spec import operator_input_capacity
         floor_kernels = {node.occurrence_id: node.kernel for node in floor_graph.nodes}
+        declared_kernels = {node.occurrence_id: node.kernel for node in graph.nodes}
         for stage in stages:
             saving, windows = 0, dict(stage.kernel_memory_bytes or {})
             for occurrence in stage.occurrences:
                 kernel = floor_kernels[occurrence]
-                bounded = operator_input_capacity(kernel, limits[occurrence])
-                reduction = kernel.configuration.get('codec_min_bytes', 0) - bounded.configuration.get('codec_min_bytes', 0)
+                bounded = operator_workspace_kernel(kernel, limits[occurrence], bounds=bounds,
+                    declared=declared_kernels[occurrence])
+                reduction = kernel.profile.requests['memory_bytes'] - bounded.profile.requests['memory_bytes']
                 if reduction:
                     windows[occurrence] = windows.get(occurrence, kernel.profile.requests['memory_bytes']) - reduction
                     saving += reduction
@@ -414,7 +435,11 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
             or storage != physical.checkpoint_storage_bytes
             or physical.residency.required_spill_bytes + checkpoint_business_minimum(bounds=physical.bounds)
                 > physical.bounds.max_spill_bytes):
-        raise DataflowError('FENCED', 'Operator checkpoint storage or verification differs from its original owner proof')
+        raise DataflowError('FENCED', 'Operator checkpoint storage or verification differs from its original owner proof '
+            f'(storage={storage}/{physical.checkpoint_storage_bytes}, '
+            f'verification={operation}/{spec["driver_workspace_bytes"]}, '
+            f'spill={physical.residency.required_spill_bytes}+{checkpoint_business_minimum(bounds=physical.bounds)}'
+            f'/{physical.bounds.max_spill_bytes})')
     reservation = PublicationReservation.from_physical(graph, physical)
     if (physical.control_layout is None and completion_bound
             or physical.control_layout is not None

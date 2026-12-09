@@ -14,6 +14,13 @@ from test_checkpoint_automatic_capture import LIMITS as ORIGINAL_LIMITS
 LIMITS = {**ORIGINAL_LIMITS, 'max_control_bytes': 64 << 20, 'max_state_bytes': 32 << 20}
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def projection(physical, works):
     owner = DataflowCheckpointCoordinator.__new__(DataflowCheckpointCoordinator)
     physical.plan_revision = 0

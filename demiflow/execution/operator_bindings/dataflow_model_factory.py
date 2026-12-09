@@ -16,6 +16,14 @@ def owned_operator_factory(declaration):
     constructor: no caller-owned actor, native handle or state hook is copied.
     This fact does not describe unknown classes or make their state recoverable.
     """
+    from demiflow.collect.fetch_declaration import FetchFactory, FetchDeclaration
+    if type(declaration) is CallableSpec and declaration.target is FetchFactory:
+        if (len(declaration.constructor_args) != 1
+                or type(declaration.constructor_args[0]) is not FetchDeclaration
+                or declaration.constructor_kwargs or declaration.call_args or declaration.call_kwargs):
+            raise DataflowError('INVALID_CONTRACT', 'Fetch factory requires its cold data declaration')
+        replace(declaration.constructor_args[0])  # Revalidate the passive policy, without constructing a fetch.
+        return True
     from demiflow.lance.search import VectorSearch, search_declaration
     if type(declaration) is not CallableSpec or declaration.target is not VectorSearch:
         return False

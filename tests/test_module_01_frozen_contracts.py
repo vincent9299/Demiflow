@@ -209,8 +209,9 @@ def test_completion_peaks_use_original_account_and_cancel_closes_binding(tmp_pat
             assert budget.capacities['control'] >= options['control_retained_bytes']
             hold = budget.acquire(('original-completion',), 1, lane='completion')
             try:
+                assert run.bind_driver_control_budget(**options) is original
                 with pytest.raises(DataflowError):
-                    run.bind_driver_control_budget(**options)
+                    run.bind_driver_control_budget(**{**options, 'operation_bytes': 8192})
                 assert not hold.released and run._driver_control_budget is original
             finally:
                 hold.release()

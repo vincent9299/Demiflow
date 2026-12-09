@@ -17,6 +17,13 @@ from test_output_combine_v4 import blocks, add, prepared, rows
 from test_chunk_contract import chunk, work
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # These cases exercise the historical coordinator/chunk custody contract.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def publication(store, bounds, ordinal, values):
     w = work(chunk(ordinal))
     writer = blocks(store, bounds)
