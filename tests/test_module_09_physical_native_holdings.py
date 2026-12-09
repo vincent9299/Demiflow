@@ -67,6 +67,66 @@ def test_parent_union_across_work_and_capture_and_last_release():
     assert 'native' in wake
 
 
+def test_call_native_addition_reports_once_and_replacement_keeps_coexisting_roots(monkeypatch):
+    from demiflow.execution.kernels.concurrent_calls import _CallHoldings
+    from demiflow.execution.worker.arrow_output import _native_batch_records
+    from demiflow.execution.contracts.dataflow import Record
+
+    bounds, frame, _, batch = setup()
+    other = pa.record_batch([pa.array(range(2048))], names=['x'])
+    def rows(value):
+        return _native_batch_records(value.slice(0, 2), owner=value, bounds=bounds,
+            admit=lambda _: None, make_record=lambda i, row, size: Record('f' * 64, {}, None, row, size, i))
+    left, right = rows(batch), rows(other)
+    calls = _CallHoldings(bounds, bounds.max_resident_bytes, frame)
+    report, account = [], frame.account_native
+    def observe(provider, snapshot, **kwargs):
+        result = account(provider, snapshot, **kwargs)
+        report.append((frame._native.body_bytes, dict(calls.roots)))
+        return result
+    monkeypatch.setattr(frame, 'account_native', observe)
+    key = ('input', 0)
+    calls.replace(key, left[:1])
+    assert report == [(batch.get_total_buffer_size(), {})]
+    report.clear()
+    calls.replace(key, left[1:])
+    assert report == [(batch.get_total_buffer_size(), {key: left[:1]})]
+    report.clear()
+    calls.replace(key, right[:1])
+    assert report == [
+        (batch.get_total_buffer_size() + other.get_total_buffer_size(), {key: left[1:]}),
+        (other.get_total_buffer_size(), {key: right[:1]}),
+    ]
+    report.clear()
+    calls.replace(key, ())
+    assert report == [(0, {})]
+
+
+def test_call_native_replacement_cannot_spend_the_still_live_old_parent():
+    from demiflow.execution.kernels.concurrent_calls import _CallHoldings
+    from demiflow.execution.worker.arrow_output import _native_batch_records
+    from demiflow.execution.contracts.dataflow import Record
+
+    bounds, frame, _, batch = setup()
+    other = pa.record_batch([pa.array(range(1024))], names=['x'])
+    def rows(value):
+        return _native_batch_records(value.slice(0, 1), owner=value, bounds=bounds,
+            admit=lambda _: None, make_record=lambda i, row, size: Record('f' * 64, {}, None, row, size, i))
+    left, right = rows(batch), rows(other)
+    calls = _CallHoldings(bounds, bounds.max_resident_bytes, frame)
+    key = ('input', 0)
+    calls.replace(key, left)
+    revision = calls.index.native_revision
+    frame.limit = frame._used() + other.get_total_buffer_size() // 2
+    with pytest.raises(DataflowError, match='physical workspace'):
+        calls.replace(key, right)
+    assert calls.roots == {key: left}
+    assert calls.index.native_revision == revision
+    assert frame._native.body_bytes == batch.get_total_buffer_size()
+    calls.replace(key, ())
+    assert frame._native.body_bytes == 0
+
+
 def test_codec_union_preserves_registered_and_temporary_identity_proofs():
     bounds, frame, _, batch = setup()
     registered = native_buffer_holding_facts(batch.slice(0, 1), bounds=bounds)

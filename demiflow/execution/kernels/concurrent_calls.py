@@ -219,8 +219,13 @@ class _CallHoldings:
             self.roots[key] = records
         else:
             self.roots.pop(key, None)
+        # Admission already published every surviving native block. Publish
+        # again only when actual root replacement retired an old block; an
+        # identical snapshot would only repeat validation and wakeups.
+        retired = not records or any(key not in self.index.blocks for key in old_blocks)
         del old, old_blocks
-        self.index.account_blocks(actual=actual_output)
+        if retired:
+            self.index.account_blocks(actual=actual_output)
         # A returned output already exists. Keep its actual owner even when a
         # producer violated its declared bound; close, not the error, retires it.
         if (size > self.limit or physical_exceeded) and actual_output:
