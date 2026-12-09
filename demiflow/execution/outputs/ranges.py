@@ -59,9 +59,12 @@ def verify_prefix(previous, current, *, store, bounds, schema_ref):
                         or not old_batch.equals(new_batch.slice(0, old_rows), check_metadata=True)):
                     raise DataflowError('CORRUPT_ARTIFACT', 'Native output boundary changed confirmed records')
                 return
-        left, right = (_reader(store, bounds, old, old_rows, schema_ref),
-                       _reader(store, bounds, new, new_rows, schema_ref))
+        left = right = None
         try:
+            left = _reader(store, bounds, old, old_rows, schema_ref,
+                           retained=lambda: 0 if right is None else right.buffered_bytes)
+            right = _reader(store, bounds, new, new_rows, schema_ref,
+                            retained=lambda: left.buffered_bytes)
             for _ in range(old_rows):
                 if left.pop() != right.pop():
                     raise DataflowError('CORRUPT_ARTIFACT', 'Output boundary changed already confirmed records')
@@ -74,11 +77,16 @@ def verify_prefix(previous, current, *, store, bounds, schema_ref):
         except StopIteration as exc:
             raise DataflowError('CORRUPT_ARTIFACT', 'Output boundary has fewer records than its original range') from exc
         finally:
-            left.close()
-            right.close()
+            try:
+                if left is not None:
+                    left.close()
+            finally:
+                if right is not None:
+                    right.close()
+            left = right = None  # Release the two borrowed-reader callbacks.
     verify_segment_prefix(store, ArtifactRef(**previous['data_ref']), ArtifactRef(**current['data_ref']), bounds,
         previous_rows=previous['rows'], previous_bytes=previous['bytes'], current_rows=current['rows'],
-        current_bytes=current['bytes'], compare_boundary=boundary)
+        current_bytes=current['bytes'], compare_boundary=boundary, compare_reblocked=boundary)
 
 
 def _slice_leaf(ref, rows, start, end, *, store, bounds, schema_ref):

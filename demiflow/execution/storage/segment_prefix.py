@@ -37,12 +37,15 @@ def _children(store, entry, bounds):
 
 
 def verify_segment_prefix(store, previous, current, bounds, *, previous_rows,
-                          previous_bytes, current_rows, current_bytes, compare_boundary):
+                          previous_bytes, current_rows, current_bytes, compare_boundary,
+                          compare_reblocked=None):
     """Prove unchanged old bytes; ask 12 only about a partially extended leaf.
 
     Binary append forests preserve all old complete subtrees. Expand only the
     two bounded spines until their digests match. Never walk every old leaf or
     accept a different immutable complete leaf merely because its rows match.
+    A caller owning row semantics may explicitly prove a reblocked prefix by
+    comparing all original records; storage cannot infer that equivalence.
     """
     if current_rows < previous_rows:
         _fail('Confirmed output prefix moved backwards')
@@ -73,6 +76,14 @@ def verify_segment_prefix(store, previous, current, bounds, *, previous_rows,
             continue
         if a['height'] == b['height'] == 0:
             if len(left) != 1 or a['rows'] >= b['rows']:
+                if compare_reblocked is not None:
+                    # Drop traversal metadata before the caller admits two
+                    # original readers. Counts alone never establish equality.
+                    left.clear()
+                    right.clear()
+                    a = b = children = entry = target = None
+                    compare_reblocked(previous, previous_rows, current, current_rows)
+                    return
                 _fail('Confirmed immutable output leaf changed')
             compare_boundary(_ref(a), a['rows'], _ref(b), b['rows'])
             left.pop(0)

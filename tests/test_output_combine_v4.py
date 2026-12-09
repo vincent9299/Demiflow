@@ -189,6 +189,35 @@ def test_prefix_compares_subtree_digests_without_scanning_historical_leaves(tmp_
         assert len(observed) < 12
 
 
+@pytest.mark.parametrize('extension', [[], [2]])
+def test_reblocked_prefix_requires_every_original_record_and_identity(tmp_path, extension):
+    with store_fixture(tmp_path) as (_, store, port):
+        bounds = port._bounds
+        old, current, wrong = (blocks(store, bounds) for _ in range(3))
+        try:
+            for value in (0, 1):
+                add(old, [value], bounds)
+                old.flush()
+            previous = publication(combine([prepared(old, whole(), store, bounds)],
+                                           [whole()], store, bounds), store, bounds)
+            add(current, [0, 1] + extension, bounds)
+            result = combine([prepared(current, whole(), store, bounds)], [whole()], store, bounds, previous)
+            assert rows(result, store, bounds) == [0, 1] + extension
+            assert rows(delta(result, store, bounds), store, bounds) == extension
+            # Same output values with a changed original sequence are also
+            # forbidden; reblocking proves complete records, not row counts.
+            add(wrong, [0], bounds)
+            changed = replace(record({'id': 1}, bounds), sequence=99)
+            wrong.append(changed, encode_frame(changed, bounds))
+            add(wrong, extension, bounds)
+            with pytest.raises(DataflowError, match='confirmed records'):
+                combine([prepared(wrong, whole(), store, bounds)], [whole()], store, bounds, previous)
+        finally:
+            old.close()
+            current.close()
+            wrong.close()
+
+
 @pytest.mark.parametrize('native', [False, True])
 def test_arrow_delta_preserves_native_batches_and_per_work_record_lineage(tmp_path, native):
     import pyarrow as pa

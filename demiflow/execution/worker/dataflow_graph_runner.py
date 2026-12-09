@@ -31,7 +31,8 @@ from demiflow.execution.contracts.transport import TERMINAL_ROUTE_EPOCH
 from demiflow.execution.storage.streams import frame_stream, read_document
 
 
-def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadata, save_owner):
+def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadata, save_owner,
+                            terminal_base=None):
     """Persist one fixed output prefix through the original admitted owner.
 
     The owner supplies accounting and cleanup only; all output identity, roots,
@@ -94,6 +95,36 @@ def _capture_sink_manifests(frozen_outputs, *, services, final, retained_metadat
                 manifest_holds.pop()
         blocks = owner.own(2, restore_record_blocks(capture, services=services,
                               frame_call=captured_call, blocks_type=TerminalBlocks))
+        if terminal_base is not None and not frozen.prepared_sinks and terminal_base.matches(capture):
+            # The prior confirmed head retains this exact material until this
+            # candidate is adopted. The Saver never consults the live runner.
+            from ..storage.block_capture import restore_saved_tail
+            try:
+                raw = captured_call(read_document, terminal_base.reference, services.store, bounds,
+                                    _maximum=bounds.max_control_bytes)
+                base_manifest = captured_call(decode_metadata, raw, bounds)
+                del raw
+                with hold_manifest(base_manifest):
+                    captured_call(admit_workspace, 2 * json_copy_workspace(base_manifest), bounds)
+                    validate_work_manifest(base_manifest, action_id=frozen.action_id, sink_id=sink,
+                                           expected_work=frozen.work, bounds=bounds)
+                    if (base_manifest['rows'], base_manifest['bytes']) != (terminal_base.rows, terminal_base.size):
+                        raise DataflowError('CORRUPT_ARTIFACT', 'Confirmed terminal base changed its original extent')
+                    restore_saved_tail(blocks, capture, base_manifest,
+                        prefix_rows=terminal_base.tail_rows, prefix_bytes=terminal_base.tail_bytes)
+                del base_manifest
+            except DataflowError as error:
+                if error.code != 'BUDGET_EXCEEDED':
+                    raise
+                # No new material has been written. Keep the sealed plan's
+                # original full-prefix path when incremental metadata cannot
+                # fit. Close the real borrowed roots before replacing them.
+                raw = base_manifest = None
+                from .snapshot import _clear_error_stacks
+                _clear_error_stacks(error)
+                owner.close_one(2)
+                blocks = owner.own(2, restore_record_blocks(capture, services=services,
+                                      frame_call=captured_call, blocks_type=TerminalBlocks))
         partitions = blocks.manifest_partitions()
         with hold_manifest(partitions):
             captured_call(admit_workspace, 2048 + (0 if capture.columns is None else 64 + 16 * len(capture.columns)), bounds)

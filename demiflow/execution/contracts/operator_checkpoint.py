@@ -13,6 +13,11 @@ from .recovery_contract import identity
 from .dataflow_errors import DataflowError
 
 
+# Optional reuse proofs per terminal candidate; all other roots still receive
+# the ordinary complete trace. This is not a new output or format limit.
+TERMINAL_PROOF_ROOTS = 32
+
+
 UNIT_SCHEMA = 'demiflow.operator_checkpoint_unit.v1'
 CANDIDATE_SCHEMA = 'demiflow.operator_checkpoint_candidate.v1'
 MANIFEST_SCHEMA = 'demiflow.operator_checkpoint_manifest.v1'

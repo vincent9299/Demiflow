@@ -292,6 +292,51 @@ def restore_record_blocks(capture, *, services, frame_call, blocks_type):
 
 
 @_resident_mutation
+def restore_saved_tail(result, capture, manifest, *, prefix_rows, prefix_bytes):
+    """Replace a saver clone's old scratch prefix with its confirmed forest.
+
+    The caller authenticated the manifest and same scratch identity. Only the
+    clone changes; the live terminal and frozen capture retain their original
+    full extent. Original restore validates every forest and its counters.
+    """
+    tail = capture.tail
+    if (tail is None or capture.native or not 0 <= prefix_rows <= tail.rows
+            or not 0 <= prefix_bytes <= tail.size
+            or (prefix_rows == tail.rows) != (prefix_bytes == tail.size)
+            or (manifest['rows'], manifest['bytes']) != (
+                capture.rows - tail.rows + prefix_rows, capture.size - tail.size + prefix_bytes)):
+        raise DataflowError('FENCED', 'Saved terminal base differs from its captured scratch prefix')
+    result.restore(manifest)
+    result.retain_columns(capture.columns)
+    if prefix_rows < tail.rows:
+        key = result._block(tail.tag)
+        # A full coalesced page folds within the same root allowance. A
+        # smaller page needs one additional root in the original state grant.
+        result._admit_metadata(roots=int(len(result.blocks[key][1].roots) < result.bounds.max_depth + 1),
+                               account=False)
+    # Two bounded index copies cover append/folding and serialization beside
+    # the restored roots (the existing state-copy bound is 4096 per entry).
+    # Check eligibility before any suffix or new index can be written.
+    roots = sum(len(forest.roots) for _, forest in result.blocks.values())
+    index_peak = 2048 + 8192 * (roots + 1)
+    if index_peak > result._metadata_limit:
+        raise DataflowError('BUDGET_EXCEEDED', 'Incremental terminal index exceeds its original metadata window')
+    result._check_workspace(index_peak)
+    if prefix_rows < tail.rows:
+        result._admit_metadata()
+        result._check_workspace(512)
+        result._tail_key = key
+        result._tail = tail.prefix.suffix(prefix_bytes)
+        result._tail_rows, result._tail_bytes = tail.rows - prefix_rows, tail.size - prefix_bytes
+        result._tail_materials = tail.materials
+    result.rows, result.bytes = capture.rows, capture.size
+    result._metadata_revision += 1
+    result._admit_metadata()
+    # Existing bounded index coalescing, including its binary page folding.
+    result._coalesce_indices = True
+
+
+@_resident_mutation
 def _restore_capture(result, capture, services):
     """Keep the original saver reservation until its full projection is installed."""
     try:

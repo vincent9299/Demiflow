@@ -1286,6 +1286,21 @@ class RunJournal:
             allocation_scope_id=allocation_scope_id, bounds=bounds,
             pending_commit_id=pending_commit_id, binding=binding, role=role, workspace_bytes=workspace_bytes)
 
+    def has_reusable_artifact_closure(self, ref, *, role="material"):
+        """Observe an exact live typed proof without taking custody.
+
+        ``ref`` and ``role`` select the original immutable material. The bool
+        only avoids redundant optional registrations; it grants no pin or
+        permission to skip the normal retain's physical/dependency checks.
+        Missing proofs return False; corrupt or reclaiming proofs still fail.
+        """
+        from .artifact_closures import reuse
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        self._artifact_ref_key(ref)
+        if role not in ('material', 'evidence'):
+            raise DataflowError('INVALID_CONTRACT', 'Closure observation requires an exact typed role')
+        return reuse(self, ref, role) is not None
+
     def closure_scope(self, ref, *, owner):
         """Read the exact complete owner's recorded scope; absence is not None."""
         from dataclasses import asdict

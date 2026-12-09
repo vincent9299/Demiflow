@@ -55,6 +55,8 @@ class OperatorSnapshotHandle:
     services: object = None
     demand: object = None
     finite: object = None
+    terminal_base: object = None
+    saved_terminal_base: object = None
     save_roots: list = field(default_factory=list)
     closed: bool = False
 
@@ -68,6 +70,7 @@ class OperatorSnapshotHandle:
             + (0 if self.source is None else self.source.unaccounted_bytes)
             + (0 if self.terminal is None else self.terminal.retained_bytes)
             + (0 if self.finite is None else self.finite.retained_bytes)
+            + sum(base.retained_bytes for base in (self.terminal_base, self.saved_terminal_base) if base is not None)
             + metadata_bytes((self.candidate, self.inputs, self.runtime, self.staged, self.base,
                               self.coverage, self.completion, self.demand)))
 
@@ -106,11 +109,16 @@ class OperatorSnapshotHandle:
                                                  frozen.work, self.deadline)
             saved = _capture_sink_manifests(frozen, services=self.services,
                 final=self.completion is not None, retained_metadata=(self.candidate, self.inputs, self.runtime),
-                save_owner=self)
+                save_owner=self, terminal_base=self.terminal_base)
             sink = frozen.terminal_spec.configuration.get('sink_id', frozen.terminal_spec.kind)
             if set(saved) != {sink}:
                 raise DataflowError('FENCED', 'Terminal snapshot lost its original sink manifest')
             states['terminal'] = asdict(saved[sink])
+            if self.completion is None:
+                from .operator_terminal import TerminalPrefixBase
+                from ..contracts.record_codec import metadata_bytes
+                self.frame_call(admit_workspace, 1024 + metadata_bytes(saved[sink]), self.bounds)
+                self.saved_terminal_base = TerminalPrefixBase.saved(frozen, saved[sink])
         kernel = None
         if self.image is not None:
             from ..contracts.operator_kernel_image import PURE_BYTES, compact_kernel_image
@@ -209,6 +217,7 @@ class OperatorSnapshotHandle:
         self.image = self.source = self.runtime = self.inputs = None
         self.terminal = self.services = None
         self.finite = None
+        self.terminal_base = self.saved_terminal_base = None
         self.staged = self.base = self.coverage = self.completion = None
         self.demand = None
         self.closed = True
@@ -257,6 +266,7 @@ class OperatorSnapshot:
         self.completion = completion
         self.demand = demand
         self.pending = None
+        self.terminal_base = self.pending_terminal_base = None
         self.closed = False
         try:
             previous = decode_operator_outputs(previous, unit_id=unit.slot.unit_id, bounds=bounds)
@@ -270,9 +280,11 @@ class OperatorSnapshot:
         unit.slot.close_capture = lambda handle: handle.close()
         unit.slot.on_confirm = self.confirm
 
-    def _admit_metadata(self, value):
+    def _admit_metadata(self, value, *, terminal_bases=None):
         from ..contracts.control_memory import json_memory
-        if 4096 + 6 * json_memory(value, maximum=self.metadata_bytes) > self.metadata_bytes:
+        bases = (self.terminal_base, self.pending_terminal_base) if terminal_bases is None else terminal_bases
+        retained = sum(base.retained_bytes for base in bases if base is not None)
+        if 4096 + retained + 6 * json_memory(value, maximum=self.metadata_bytes) > self.metadata_bytes:
             raise DataflowError('BUDGET_EXCEEDED', 'Operator coverage exceeds its original metadata workspace')
 
     def capture(self, candidate):
@@ -355,7 +367,8 @@ class OperatorSnapshot:
                 captured -= max(0, self.image_bytes - (0 if image is None else len(image)))
             return OperatorSnapshotHandle(candidate, inputs, runtime, image, source, output, staged,
                 self.previous, coverage, completion, store, bounds, captured, 0,
-                terminal=terminal, limits=unit.outputs.limits, demand=demand, finite=finite)
+                terminal=terminal, limits=unit.outputs.limits, demand=demand, finite=finite,
+                terminal_base=self.terminal_base)
         except BaseException:
             if output is not None:
                 output.close()
@@ -388,7 +401,20 @@ class OperatorSnapshot:
         if handle.candidate != candidate:
             raise DataflowError('FENCED', 'Operator persistence changed its original capture')
         handle.deadline = deadline
-        return handle.persist()
+        reference = handle.persist()
+        base = handle.saved_terminal_base
+        if base is not None:
+            try:
+                self._admit_metadata((self.previous, handle.coverage), terminal_bases=(self.terminal_base, base))
+            except DataflowError as error:
+                if error.code != 'BUDGET_EXCEEDED':
+                    raise
+                # A hint cannot lower the capacity of an already sealed plan.
+                base = None
+        # The original single in-flight slot prevents another capture/confirm
+        # until physical persist AND close have exited and poll posts saved.
+        self.pending_terminal_base = base
+        return reference
 
     def confirm(self, candidate, reference):
         """Advance local coverage only after the original 13/15 confirmation."""
@@ -399,11 +425,14 @@ class OperatorSnapshot:
             self.source_window.acknowledge(key)
         self.previous = self.pending[1]
         self.pending = None
+        self.terminal_base = self.pending_terminal_base
+        self.pending_terminal_base = None
 
     def close(self):
         """Drop metadata after the original controller/Saver has really stopped."""
         if not self.closed:
             self.previous = self.pending = None
+            self.terminal_base = self.pending_terminal_base = None
             self.runtime = self.source = self.terminal = self.completion = self.source_window = self.captured = None
             self.finite = None
             self.workspace.release_queue(self.metadata_bytes)

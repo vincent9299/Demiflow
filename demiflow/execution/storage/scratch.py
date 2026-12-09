@@ -326,14 +326,15 @@ class _ScratchRetention:
                 # Earlier hashing failures still need ordinary physical close.
                 self._closed = self.file._promoting
 
-    def retain(self, size):
+    def retain(self, size, *, start=0):
         with self._lock:
-            if self._closed or self._closing or not 0 <= size <= self.file.size:
+            if (self._closed or self._closing or type(start) is not int
+                    or not 0 <= start <= size <= self.file.size):
                 raise DataflowError('FENCED', 'Scratch prefix has no original live extent')
             if self._stream_closed and not self._prefixes:
                 raise DataflowError('FENCED', 'Scratch prefix cannot reopen a released extent')
             self._prefixes[size] = self._prefixes.get(size, 0) + 1
-        return ScratchPrefix(self, size)
+        return ScratchPrefix(self, size, start=start)
 
     def check_write(self, offset):
         with self._lock:
@@ -404,15 +405,29 @@ class _ScratchRetention:
 
 class ScratchPrefix:
     """Independent read cursor over a fixed original scratch extent."""
-    def __init__(self, owner, size):
-        self._owner, self.size = owner, size
+    def __init__(self, owner, size, *, start=0):
+        self._owner, self._end, self._start = owner, size, start
+        self.size = size - start
         self._io = owner.file.max_io_bytes
         self._position = 0
         self.closed = False
 
     def fork(self):
         self.flush()
-        return self._owner.retain(self.size)
+        return self._owner.retain(self._end, start=self._start)
+
+    @property
+    def extent_id(self):
+        """Passive identity of the original charged inode, never a new lease."""
+        self.flush()
+        return self._owner.file.store.store_id, self._owner.file.operation
+
+    def suffix(self, offset):
+        """Borrow an immutable suffix while retaining the entire original pin."""
+        self.flush()
+        if type(offset) is not int or not 0 <= offset <= self.size:
+            raise ValueError('Scratch suffix exceeds its fixed extent')
+        return self._owner.retain(self._end, start=self._start + offset)
 
     def flush(self):
         if self.closed:
@@ -434,7 +449,7 @@ class ScratchPrefix:
         count = remaining if count is None or count < 0 else min(count, remaining)
         if count > self._io:
             raise DataflowError('BUDGET_EXCEEDED', 'Scratch prefix read exceeds its original I/O window')
-        raw = self._owner.read(self.size, self._position, count) if count else b''
+        raw = self._owner.read(self._end, self._start + self._position, count) if count else b''
         self._position += len(raw)
         return raw
 
@@ -443,7 +458,7 @@ class ScratchPrefix:
             self._owner.drain()
             return
         self.closed = True
-        self._owner.release(self.size)
+        self._owner.release(self._end)
 
 
 class ScratchStream:

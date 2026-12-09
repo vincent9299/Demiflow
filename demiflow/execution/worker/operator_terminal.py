@@ -7,6 +7,45 @@ from .snapshot import freeze_prepared_sinks, frozen_terminal_outputs
 
 
 @dataclass(frozen=True)
+class TerminalPrefixBase:
+    """One confirmed work manifest for a prefix of the same live scratch.
+
+    The existing confirmed head owns the durable material. This is only a
+    bounded local hint; a restarted worker starts without it. No old forest,
+    body, scratch pin or unconfirmed material is retained here.
+    """
+    extent: tuple
+    tail_rows: int
+    tail_bytes: int
+    rows: int
+    size: int
+    reference: object
+
+    @property
+    def retained_bytes(self):
+        from ..contracts.record_codec import metadata_bytes
+        return 256 + metadata_bytes((self.extent, self.tail_rows, self.tail_bytes,
+                                     self.rows, self.size, self.reference))
+
+    @classmethod
+    def saved(cls, frozen, reference):
+        """Describe the exact saved prefix, without declaring it confirmed."""
+        capture = frozen.blocks
+        if capture.tail is None or capture.native or frozen.prepared_sinks:
+            return None
+        tail = capture.tail
+        return cls(tail.prefix.extent_id, tail.rows, tail.size, capture.rows, capture.size, reference)
+
+    def matches(self, capture):
+        tail = capture.tail
+        return (tail is not None and not capture.native and tail.prefix.extent_id == self.extent
+            and tail.rows >= self.tail_rows and tail.size >= self.tail_bytes
+            and (tail.rows == self.tail_rows) == (tail.size == self.tail_bytes)
+            and capture.rows - tail.rows == self.rows - self.tail_rows
+            and capture.size - tail.size == self.size - self.tail_bytes)
+
+
+@dataclass(frozen=True)
 class OperatorTerminalCapture:
     """One immutable terminal prefix and its original sealed assignment.
 

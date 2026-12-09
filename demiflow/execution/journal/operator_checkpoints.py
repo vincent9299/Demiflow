@@ -645,7 +645,7 @@ class OperatorCheckpointJournal:
             if row['status'] != 'confirmed':
                 _fail('candidate material has not been adopted')
             operation = row['retired_head_closure']
-            drain = operation is not None
+            drain = self._release_terminal_roots(db, row, candidate_id) or operation is not None
             if operation is not None:
                 retired = db.execute('SELECT root_document,owner FROM runtime_artifact_closures '
                                      'WHERE operation_id=?', (operation,)).fetchone()
@@ -666,6 +666,28 @@ class OperatorCheckpointJournal:
             from .artifact_closures import _retire_metadata_prefix
             _retire_metadata_prefix(self.journal, db, deadline=retirement_deadline)
         return drain, retirement_cursor
+
+    def _release_terminal_roots(self, db, row, candidate_id):
+        """Transfer bounded temporary subtree custody to the adopted head."""
+        if self.nodes[json.loads(row['unit'])['occurrence_id']].kind != 'terminal':
+            return False
+        from ..contracts.operator_checkpoint import TERMINAL_PROOF_ROOTS
+        from ..contracts.record_codec import admit_workspace, raw_workspace
+        released = False
+        for _ in range(TERMINAL_PROOF_ROOTS + 1):
+            root = db.execute('SELECT operation_id,root_document FROM runtime_artifact_closures '
+                "WHERE owner=? AND operation_id<>? AND status!='released' ORDER BY operation_id LIMIT 1",
+                (candidate_id, row['head_closure'])).fetchone()
+            if root is None:
+                return released
+            operation, raw = root
+            if (_ == TERMINAL_PROOF_ROOTS
+                    or operation != identity(['operator-terminal-root-v1', candidate_id, raw])):
+                _fail('terminal candidate has unexpected temporary closure custody', 'CORRUPT_ARTIFACT')
+            admit_workspace(4096 + 3 * raw_workspace(raw.encode(), typed=False), self.bounds)
+            self.journal._release_artifact_closure(db, ArtifactRef(**json.loads(raw)), owner=candidate_id,
+                operation_id=identity(['operator-terminal-root-release-v1', operation]))
+            released = True
 
     def _finish_committed(self, maintenance, *, retirement_deadline):
         """Publish the scan cursor and drain only after the original commit."""

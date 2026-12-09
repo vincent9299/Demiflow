@@ -28,7 +28,8 @@ from test_operator_checkpoint_worker import controller, receive
 from test_runtime_v3_d import make_record
 
 
-def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_path, monkeypatch):
+@pytest.mark.parametrize('remember', [True, False])
+def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_path, monkeypatch, remember):
     with worker_store(tmp_path, kind='terminal', dataset=data.range(3)) as (
             execution, ledger, candidate, work, client, _, wire):
         bounds = execution._bounds
@@ -78,12 +79,14 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
                 finished=False, closed_inputs=[], closed_outputs=[], emitted_eoi=[],
                 finished_ports=[], input_eoi=[], input_drained=[])
         snapshot = OperatorSnapshot(unit, store=original, workspace=workspace, runtime=runtime,
-            metadata_bytes=256 << 10, image_bytes=0, image_workspace=0,
+            metadata_bytes=256 << 10 if remember else 10240, image_bytes=0, image_workspace=0,
             terminal=lambda: capture_operator_terminal(runner, occurrence))
         controls.add(slot)
         saved, release = threading.Event(), threading.Event()
         actual_persist = OperatorSnapshotHandle.persist
+        bases = []
         def wait_first(handle):
+            bases.append(handle.terminal_base)
             if handle.candidate['version'] == 1:
                 saved.set()
                 assert release.wait(5)
@@ -124,14 +127,29 @@ def test_terminal_keeps_original_prefix_while_next_input_runs_and_restores(tmp_p
                 assert reads.count(terminal_ref) == 1
                 terminal = decode_metadata(read_document(terminal_ref, original, bounds), bounds)
                 assert terminal['rows'] == version and head['inputs'][0]['completed'] == ((0, version),)
+                if remember:
+                    assert snapshot.pending_terminal_base.reference == terminal_ref
+                else:
+                    assert snapshot.pending_terminal_base is None
+                assert snapshot.terminal_base is bases[-1]  # Saving alone confers no confirmation.
                 key, _, _ = persist(execution, ledger, head)
                 assert ledger.confirm(key)
                 ledger.finish(key)
                 controls.confirm(saved_candidate)
+                if remember:
+                    assert snapshot.terminal_base.reference == terminal_ref
+                else:
+                    assert snapshot.terminal_base is None
+                assert snapshot.pending_terminal_base is None
                 previous = head
                 if version == 1:
                     first_head = head
             assert runner._capture_cleanup_roots == []
+            assert bases[0] is None
+            assert bases[1].rows == 1 if remember else bases[1] is None
+            from demiflow.execution.storage.segments import _read
+            index = _read(original, ArtifactRef(**terminal['partitions'][0]['data_ref']), bounds)
+            assert [entry['rows'] for entry in index['children']] == ([1, 1] if remember else [2])
             # Existing terminal restore consumes the exact original persisted prefix.
             restored = TerminalBlocks(services, work.partition_id, partitioned=False, frame_call=frame_call)
             restored.restore(terminal)

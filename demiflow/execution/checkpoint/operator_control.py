@@ -124,6 +124,7 @@ class OperatorCheckpointControl:
             return self._accept_saved(value, candidate_id, reference, workspace=workspace)
 
     def _accept_saved(self, value, candidate_id, reference, *, workspace):
+        self._retain_terminal_roots(value, candidate_id, workspace=workspace)
         # The head owns state, while these independent roots own only the new
         # output deltas. Do not pin the cumulative output history under a head.
         roots = {document(asdict(reference)).decode(): reference}
@@ -143,6 +144,44 @@ class OperatorCheckpointControl:
                 self._source_usage(value, confirmed=False, workspace=workspace)
                 return self.ledger.saved(value, reference=reference, closures=closures, confirm=True,
                     retirement_deadline=workspace.deadline)
+
+    def _retain_terminal_roots(self, value, candidate_id, *, workspace):
+        """Let the existing typed trace reuse immutable terminal subtrees.
+
+        A fixed suffix of immediate roots bounds registrations across retries.
+        Every proof uses the original checksum, physical version and dependency
+        checks. Confirmation releases temporary owners in its existing commit;
+        interrupted candidates use the original physical-exit retirement.
+        """
+        if (value['completion'] is not None or 'terminal' not in value['state_refs']
+                or self.ledger.nodes[value['candidate']['unit']['occurrence_id']].kind != 'terminal'):
+            # A final head has no later local prefix to benefit from a new
+            # subroot proof. Its ordinary trace still reuses prior proofs.
+            return
+        from .operator_validation import _terminal
+        from ..contracts.operator_checkpoint import TERMINAL_PROOF_ROOTS
+        from ..storage.segments import SEGMENTS_MEDIA, _read
+        terminal = _terminal(value, store=self.store, bounds=self.bounds, workspace=workspace)
+        remaining = TERMINAL_PROOF_ROOTS
+        journal = self.ledger.journal
+        with workspace.holding(terminal):
+            for part in reversed(terminal['partitions']):
+                reference = ArtifactRef(**part['data_ref'])
+                node = (_read(self.store, reference, self.bounds, frame_call=workspace.frame_call)
+                        if reference.media_type == SEGMENTS_MEDIA else None)
+                with workspace.holding(node):
+                    roots = (reversed(node['children']) if node is not None else
+                             (dict(ref=part['data_ref']),))
+                    for entry in roots:
+                        root = ArtifactRef(**entry['ref'])
+                        if not journal.has_reusable_artifact_closure(root, role='material'):
+                            raw = document(asdict(root)).decode()
+                            journal.retain_artifact_closure(self.ledger.fence, root, owner=candidate_id,
+                                operation_id=identity(['operator-terminal-root-v1', candidate_id, raw]),
+                                bounds=self.bounds, workspace_bytes=workspace.capacity - workspace.retained)
+                        remaining -= 1
+                        if not remaining:
+                            return
 
     def _source_usage(self, manifest, *, confirmed, workspace):
         uses = saved_source_window_usage(manifest, store=self.store, bounds=self.bounds, workspace=workspace)

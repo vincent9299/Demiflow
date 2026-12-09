@@ -52,6 +52,34 @@ def test_retained_reader_prevents_transfer_without_closing_original_tail(tmp_pat
         tail.close(reconcile=True)
 
 
+@pytest.mark.parametrize('offset', [0, 3, 8])
+def test_suffix_keeps_original_fixed_extent_and_charge_until_last_reader(tmp_path, offset):
+    with store_fixture(tmp_path, ceiling=256) as (run, store, _):
+        tail = ScratchStream(store, max_bytes=128, max_io_bytes=32)
+        before = store.open_file_slots
+        tail.write(b'original')
+        prefix = tail.retain_prefix(8)
+        suffix = prefix.suffix(offset)
+        assert suffix.extent_id == prefix.extent_id
+        tail.write(b' later')
+        prefix.close()
+        tail.seek(0)
+        with pytest.raises(DataflowError, match='immutable captured prefix'):
+            tail.write(b'X')
+        tail.close(reconcile=True)
+        assert consumed(run) == 128
+        fork = suffix.fork()
+        assert suffix.read() == b'original'[offset:]
+        suffix.close()
+        assert fork.read() == b'original'[offset:] and consumed(run) == 128
+        assert fork.seek(0) == 0
+        with pytest.raises(ValueError, match='fixed extent'):
+            fork.suffix(fork.size + 1)
+        fork.close()
+        assert consumed(run) == 0 and store.open_file_slots == before
+        assert not store._io_gate.scratches
+
+
 def test_hash_failure_keeps_original_charge_until_actual_close(tmp_path, monkeypatch):
     from demiflow.execution.storage import scratch
     with store_fixture(tmp_path, ceiling=256) as (run, store, _):
