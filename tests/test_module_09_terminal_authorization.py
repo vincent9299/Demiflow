@@ -32,6 +32,7 @@ def original():
         work=work, assignment_epoch=2, bounds=bounds)
     runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
     executor = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    executor._physical = NS(operator_checkpoint=None)  # Historical terminal-stop reports.
     executor.assignment = assignment
     executor._instance_services = NS(bounds=bounds)
     executor._control_lock = RLock()

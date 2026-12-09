@@ -86,14 +86,15 @@ def test_two_independent_domains_keep_distinct_windows_and_whole_members(tmp_pat
     wrong = replace(b, occurrences=a.occurrences)
     assert checkpoint_work_windows(graph, stages,
         chunk_policies={a.domain_id: a, wrong.domain_id: wrong}, **args) is None
-    # These original larger windows exceed one shared P once reliable saving
-    # is included; that remains a refusal. A smaller distinct-W candidate is
-    # independently checked under exactly the same original bounds.
-    assert chunk_snapshot_overhead(graph, stages, chunk_policies=policies, **args) is None
+    # Measured row proofs admit these windows within the original bounds.
+    # Smaller distinct windows must still reduce the actual snapshot peak.
+    larger = chunk_snapshot_overhead(graph, stages, chunk_policies=policies, **args)
+    assert larger is not None
     a, b = replace(a, max_rows=1, max_pending_chunks=1), replace(b, max_rows=1, max_pending_chunks=2)
     policies = {a.domain_id: a, b.domain_id: b}
     overhead = chunk_snapshot_overhead(graph, stages, chunk_policies=policies, **args)
     assert overhead is not None
+    assert overhead.memory.additional_bytes < larger.memory.additional_bytes
     assert set(overhead.domains) == set(policies)
     assert set(overhead.whole_units) == {stage.stage_id for stage in plans[2].stages}
     assert set(dict(overhead.stage_capture_memory)) == set(windows)

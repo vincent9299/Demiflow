@@ -26,6 +26,9 @@ def reader(services, spec):
         _checkpoint_metadata_bytes=0, _checkpoint_window=None,
         _peer=PeerBuffers(bounds=services.bounds, serve=False))
     runner.e._frame_workspace = FrameWorkspace(services.bounds.max_resident_bytes, lambda _: None)
+    from functools import partial
+    runner._peer.bind_native_accounting(
+        partial(runner.e._frame_workspace.account_native, bounds=services.bounds), bounds=services.bounds)
     runner.input_ready = WorkerGraphRunner.input_ready.__get__(runner)
     runner._edge_eoi = lambda edge, producer: runner._finished_inputs.add((edge, producer))
     runner._frame_call = WorkerGraphRunner._frame_call.__get__(runner)

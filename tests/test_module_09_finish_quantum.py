@@ -41,7 +41,7 @@ def test_original_region_generator_survives_expired_quantum_without_lost_rows(mo
     from test_runtime_v3_k import InputPort, spec, rec
     from test_module_09_kernel_work_binding import bound_services as services
     now = clock(monkeypatch)
-    kernel = OperatorKernel(spec('RepartitionOp', {'occurrence_id': 'c'*64},
+    kernel = OperatorKernel(spec('RepartitionOp', {},
         inputs=[InputPort('main', 'finite_complete')]),
         services=services(), partition_id='p0')
     kernel.start()
@@ -115,7 +115,7 @@ def test_finite_port_eoi_waits_for_every_original_output_handoff():
     from test_runtime_v3_k import InputPort, spec, rec
     from test_module_09_kernel_work_binding import bound_services as services
     from test_module_09_input_quantum import bind_original_handoff
-    kernel = OperatorKernel(spec('RepartitionOp', {'occurrence_id': 'c'*64},
+    kernel = OperatorKernel(spec('RepartitionOp', {},
         inputs=[InputPort('main', 'finite_complete')]), services=services(), partition_id='p0')
     kernel.start()
     for index in range(2):

@@ -60,7 +60,18 @@ class DirectTransport:
 
 
 @contextmanager
-def worker_env(tmp_path, *, rows=None, queue_depth=None):
+def worker_env(tmp_path, *, rows=None, queue_depth=None, store_capabilities=None):
+    """Manual old-cut harness; independent execution has its own driver fixtures."""
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        select_legacy_checkpoint(monkeypatch)
+        with _manual_worker_env(tmp_path, rows=rows, queue_depth=queue_depth,
+                                store_capabilities=store_capabilities) as value:
+            yield value
+
+
+@contextmanager
+def _manual_worker_env(tmp_path, *, rows=None, queue_depth=None, store_capabilities=None):
     _assert_tree_binding()
     ds = data.from_items([{'x': 1}, {'x': 2}] if rows is None else rows).map(_increment, queue_depth=queue_depth)
     workers = []
@@ -75,7 +86,9 @@ def worker_env(tmp_path, *, rows=None, queue_depth=None):
             runner.e._cancel_event.wait()
             return 0
         return original_step_ready(runner)
-    with patch.object(WorkerGraphRunner, '_step_ready', scheduled_step), prepared(tmp_path, ds) as (execution, driver):
+    with patch.object(WorkerGraphRunner, '_step_ready', scheduled_step), prepared(
+            tmp_path, ds, store_capabilities=store_capabilities,
+            options={'fusion': False}) as (execution, driver):
         deliveries = DeliveryExchange(bounds=driver.bounds, physical=execution._physical, store=driver.store)
         def make(kind='source', *, load=True, _automatic=False):
             nodes = {n.occurrence_id: n for n in execution._graph.nodes}

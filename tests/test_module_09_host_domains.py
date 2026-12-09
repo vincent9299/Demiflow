@@ -179,6 +179,7 @@ def test_progress_overflow_cannot_publish_or_consume_another_input():
     runner._track_input_progress = True
     runner._metrics = {'node': {'rows_input': 2**63 - 1, 'rows_output': 2**63 - 1}}
     runner._direct_collection = None
+    runner._outgoing = {}
     runner._dirty_metrics = set()
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
         next(runner._route_output_steps('node', object(), None))

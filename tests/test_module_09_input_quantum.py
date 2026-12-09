@@ -54,7 +54,8 @@ def test_replay_retains_original_context_ranges_and_record_until_handoff_returns
             ctx.reset(token)
         owner = runner._active_input_handoff
         assert owner.reader is replay and owner.record is replay._yielded_record
-        assert owner.extra_record_bytes == 0 and owner.retained_bytes == 4096
+        assert owner.extra_record_bytes == 0
+        assert owner.retained_bytes == 4096 + owner.held_record_bytes and owner.held_record_bytes > 0
         assert replay.remaining() == before and not runner._memory_frontiers
         with pytest.raises(DataflowError, match='input row handoff'):
             snapshot.capture_snapshot(runner, None, deadline=time.monotonic()+1)

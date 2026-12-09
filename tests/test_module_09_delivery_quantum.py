@@ -58,14 +58,6 @@ def test_original_transfer_advances_one_row_without_early_ack_or_rebinding(tmp_p
             snapshot.capture_snapshot(runner, None, deadline=time.monotonic()+1)
         assert runner.try_receive_direct(command, object()) is False
         assert not runner._whole_drained()
-        binding = runner._work_binding
-        runner._work_binding = (binding[0], binding[1] + 1)
-        try:
-            with pytest.raises(DataflowError, match='original work binding'):
-                consumer.worker.step(max_records=1, deadline_ms=50)
-            assert len(accepted) == 1 and runner._active_delivery is owner
-        finally:
-            runner._work_binding = binding
         # The original queued identity still fences retries while its body is
         # out of the queue and its locator has been reduced to completion data.
         _send(consumer.worker, command)
@@ -86,6 +78,23 @@ def test_original_transfer_advances_one_row_without_early_ack_or_rebinding(tmp_p
         ack = [e.payload for e in events if e.kind == 'ack' and e.payload.get('admitted')]
         assert ack and all(a['consumed_rows'] == command['block']['row_count'] for a in ack)
         assert ack[0]['released'] is False and any(a['released'] for a in ack)
+
+
+def test_delivery_binding_failure_keeps_original_owner_and_stops_business(tmp_path, monkeypatch):
+    with delivery(tmp_path, monkeypatch) as (_, consumer, _):
+        runner = consumer.worker._runner
+        assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 1
+        owner, binding = runner._active_delivery, runner._work_binding
+        runner._work_binding = (binding[0], binding[1] + 1)
+        with pytest.raises(DataflowError, match='original work binding'):
+            consumer.worker.step(max_records=1, deadline_ms=50)
+        assert runner._active_delivery is owner and not owner.closed
+        runner._work_binding = binding
+        # Restoring a coordinate cannot authorize further business after failure.
+        assert consumer.worker.step(max_records=1, deadline_ms=50).processed == 0
+        assert runner._active_delivery is owner and not owner.closed
+        runner.close()
+        assert owner.closed and runner._active_delivery is None
 
 
 def test_elapsed_delivery_row_does_not_enter_another_callback(tmp_path, monkeypatch):

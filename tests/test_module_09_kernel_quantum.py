@@ -63,7 +63,8 @@ def test_real_timed_batch_retains_original_inputs_context_and_iterator(monkeypat
         for index in range(5):
             assert runner._advance_kernel(max_records=1, deadline=time.monotonic()+1) == 1
             assert len(runner.rows) == index+1 and runner._active_kernel is owner
-            assert owner.inputs is original_inputs and owner.retained_bytes > owner.input_bytes > 0
+            assert owner.inputs is original_inputs
+            assert owner.retained_bytes > owner.held_record_bytes >= retained_records_bytes(original_inputs, svc.bounds) > 0
             with pytest.raises(DataflowError, match='kernel output iterator'):
                 snapshot.capture_snapshot(runner, None, deadline=time.monotonic()+1)
         assert entered == ['original'] and not kernel._batch
@@ -122,6 +123,7 @@ def test_actual_step_keeps_reservation_and_failed_close_until_real_exit(tmp_path
             calls.append(GROWTH_RESERVATION.get())
             raise expected
         monkeypatch.setattr(kernel, 'poll', poll)
+        monkeypatch.setattr(kernel, 'poll_ready', lambda **kwargs: True)
         monkeypatch.setattr(runner, '_output_steps', lambda *args: iter(()))
         runner._start_kernel(occurrence, kernel, reservation=reservation)
         owner = runner._active_kernel
@@ -130,6 +132,8 @@ def test_actual_step_keeps_reservation_and_failed_close_until_real_exit(tmp_path
         original = owner.results
         allow = [False]
         class Root:
+            def __next__(self):
+                return next(original)
             def close(self):
                 if not allow[0]:
                     raise RuntimeError('real poll root remains')
@@ -156,6 +160,7 @@ def test_actual_step_uses_one_deadline_and_fences_original_poll_binding(tmp_path
         now = [time.monotonic()]
         monkeypatch.setattr(module, 'time', NS(monotonic=lambda: now[0]))
         monkeypatch.setattr(kernel, 'poll', lambda **kw: (rec({'v': i}) for i in range(3)))
+        monkeypatch.setattr(kernel, 'poll_ready', lambda **kwargs: True)
         rows = []
         def output(occurrence, record):
             rows.append(record.inline['v'])
@@ -165,14 +170,17 @@ def test_actual_step_uses_one_deadline_and_fences_original_poll_binding(tmp_path
         assert item.worker.step(max_records=8, deadline_ms=5).processed == 1
         owner = runner._active_kernel
         binding = runner._work_binding
+        for _ in range(2):
+            assert item.worker.step(max_records=8, deadline_ms=5).processed == 1
+        assert rows == [0, 1, 2] and not owner.closed
         runner._work_binding = (binding[0], binding[1]+1)
         with pytest.raises(DataflowError, match='Kernel continuation lost'):
             item.worker.step(max_records=8, deadline_ms=5)
-        assert rows == [0] and runner._active_kernel is owner
+        assert rows == [0, 1, 2] and runner._active_kernel is owner
         runner._work_binding = binding
-        for _ in range(2):
-            assert item.worker.step(max_records=8, deadline_ms=5).processed == 1
+        # A fenced original business loop stays stopped until physical cleanup.
         assert item.worker.step(max_records=8, deadline_ms=5).processed == 0
+        runner.close()
         assert rows == [0, 1, 2] and owner.closed
 
 
@@ -192,6 +200,7 @@ def test_early_satisfaction_waits_for_original_poll_iterator_exit(tmp_path, monk
             finally:
                 closed.append(True)
         monkeypatch.setattr(kernel, 'poll', poll)
+        monkeypatch.setattr(kernel, 'poll_ready', lambda **kwargs: True)
         monkeypatch.setattr(runner, '_output_steps', lambda occurrence, record: (runner._finish_node(occurrence) or iter(())))
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
         assert occurrence not in runner._finished and not closed
@@ -217,6 +226,7 @@ def test_original_output_stop_preempts_a_suspended_unbounded_poll(tmp_path, monk
             finally:
                 closed.append(True)
         monkeypatch.setattr(kernel, 'poll', poll)
+        monkeypatch.setattr(kernel, 'poll_ready', lambda **kwargs: True)
         monkeypatch.setattr(runner, '_output_steps', lambda occurrence, record: iter(()))
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
         owner = runner._active_kernel

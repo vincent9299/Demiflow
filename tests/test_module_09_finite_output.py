@@ -35,6 +35,8 @@ def finite_runner(store):
     runner.e = NS(_work_binding=runner._work_binding, _output_specs=(spec,), _kernels={},
         _channels=ChannelSetState((spec,), bounds=services.bounds),
         _node_specs={'producer': NS(kernel=NS(configuration={}))})
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    runner.e._frame_workspace = FrameWorkspace(runner.bounds.max_resident_bytes, lambda _: None)
     runner.e._channels.routing = RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch)
     runner.events = []
     runner._send = lambda kind, payload: runner.events.append((kind, payload))

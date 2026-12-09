@@ -21,6 +21,8 @@ def write_batch_checkpoint_capability(spec):
     Stateful selection uses its drained semantic owner and original batch
     journal; the latter retains the exact selection and post-selection state.
     """
+    if spec.kind != 'WriteOp':
+        return None
     config = spec.configuration
     facts = config.get('execution_contract', {})
     rows = config.get('batch_size')

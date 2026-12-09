@@ -41,10 +41,12 @@ class PreparationOnly(Exception):
 
 
 @contextmanager
-def prepared(tmp_path, dataset, *, kind="take", arguments=None, limits=None, options=None):
+def prepared(tmp_path, dataset, *, kind="take", arguments=None, limits=None, options=None,
+             store_capabilities=None):
     # An intentionally preparation-only run must never be marked succeeded.
     with pytest.raises(PreparationOnly):
-        with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30), \
+        with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30,
+                                   store_capabilities=store_capabilities), \
                 RunContext.start(tmp_path / "run", limits=limits,
                                  execution=ExecutionConfig(workers=(options or {}).get('max_active_workers', 4),
                                      partitions=(options or {}).get('default_partitions', 4))) as run:
@@ -75,7 +77,8 @@ def prepared(tmp_path, dataset, *, kind="take", arguments=None, limits=None, opt
                         access[source_id] = dict(domain_id=domain, host_ids=hosts,
                             binding_digest=identity([source_id, domain, hosts]))
                     with local_capacity_domain(str(tmp_path / "capacity"), scratch_bytes=1 << 30,
-                                               source_access_bindings=access):
+                                               source_access_bindings=access,
+                                               store_capabilities=store_capabilities):
                         execution.prepare()
                         yield execution, services
                 finally:

@@ -527,7 +527,15 @@ class _KernelContinuation(SuspendedRecords):
                 self.record = None
                 if self.finish_requested or self.inputs_requested:
                     break
-        finally:
+        except BaseException as primary:
+            try:
+                self.results.close()
+            except BaseException as cleanup:
+                primary.add_note(f'Original kernel result cleanup remains pending: {cleanup!r}')
+            else:
+                self.results = None
+            raise
+        else:
             self.results.close()
             self.results = None
         if owner is not None:

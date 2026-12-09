@@ -30,7 +30,11 @@ def _runner(store, value):
         _restored_states={identity(['worker-frontier', 'p']): ref}, _kernels={}, _readers={},
         _frame_workspace=FrameWorkspace(runner.bounds.max_resident_bytes, lambda _: None))
     runner._condition, runner._queue = threading.Condition(), deque()
-    runner._peer = SimpleNamespace(retained_bytes=0)
+    from functools import partial
+    from demiflow.execution.exchange.dataflow_transport import PeerBuffers
+    runner._peer = PeerBuffers(bounds=runner.bounds, serve=False)
+    runner._peer.bind_native_accounting(
+        partial(runner.e._frame_workspace.account_native, bounds=runner.bounds), bounds=runner.bounds)
     runner._checkpoint_window = None
     runner._checkpoint_metadata_bytes = runner._wake_generation = 0
     runner._restore_terminal = lambda: pytest.fail('invalid frontier reached terminal restoration')
@@ -41,12 +45,13 @@ def test_frontier_read_respects_actual_original_physical_owners_before_io(tmp_pa
     with store_fixture(tmp_path) as (_, store, _):
         runner = _runner(store, frontier())
         workspace = runner.e._frame_workspace
-        assert workspace.hold_queue(workspace.limit - 1)
+        occupied = workspace.query() - 1
+        assert workspace.hold_queue(occupied)
         monkeypatch.setattr(store, 'read', lambda *a, **k: pytest.fail('read before physical admission'))
         with pytest.raises(DataflowError, match='Physical codec'):
             runner._read_restore_frontier()
         assert runner._metrics == {'node': {'rows_output': 0}}
-        workspace.release_queue(workspace.limit - 1)
+        workspace.release_queue(occupied)
 
 
 def test_state_document_is_not_silently_narrowed_to_the_row_frame_limit(tmp_path):
@@ -127,6 +132,9 @@ def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_pa
             work=work, assignment_epoch=epoch, check_stop=lambda: None, journal=SimpleNamespace())
         executor = DataflowWorkerExecutor(services=services,
             mailbox=ControlMailbox(bounds=store._bounds, check_stop=lambda: None))
+        # This restore-only component supplies the original physical envelope;
+        # a newly constructed, not-yet-loaded executor correctly starts at zero.
+        executor._frame_workspace.limit = executor._frame_workspace.business_limit = store._bounds.max_resident_bytes
         executor.assignment = assignment
         executor._work_binding = (work, epoch)
         from demiflow.execution.exchange.dataflow_transport import PeerBuffers
@@ -148,7 +156,7 @@ def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_pa
             raw = encode_wire(contribution, type_name='CutContribution', bounds=store._bounds)
             ref = store.put(iter((raw,)), max_bytes=len(raw), media_type='application/x-demiflow-cut-contribution-v4')
             from dataclasses import asdict
-            from demiflow.execution.contracts.restore_index import encode_restore_index, restore_index_binding, MEDIA
+            from demiflow.execution.contracts.restore_index import encode_restore_index, restore_index_binding, LEGACY_MEDIA as MEDIA
             from demiflow.execution.contracts.dataflow_codec import wire_digest
             index = dict(schema='demiflow.participant_restore_index.v1', run_id=assignment.run_id,
                 action_id=assignment.action_id, plan_id=assignment.plan_id, plan_revision=assignment.plan_revision,
@@ -174,7 +182,11 @@ def test_executor_reads_registered_v7_frontier_through_original_workspace(tmp_pa
             workspace.release_queue(occupied)
             executor._restore_work(ref, work=work)
             assert executor._restore_contribution == contribution
-            assert workspace._business_depth == 0 and workspace._business_peak == 0
+            assert workspace._business_depth == 0
+            # An escaped restore failure may retain traceback roots. A later
+            # successful read cannot refund that physical owner's peak;
+            # the original executor teardown below still owns its retirement.
+            assert workspace._business_failed and workspace._business_peak > 0
         finally:
             executor._work_start_thread = None
             executor.close()

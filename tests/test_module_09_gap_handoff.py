@@ -255,7 +255,7 @@ def test_material_capture_saves_selected_rows_without_business_callbacks_and_ret
     notices = []
     executor = DataflowWorkerExecutor(services=services, mailbox=NS(send=notices.append))
     executor.assignment = f.assignment
-    executor._physical, executor._graph = NS(), NS()
+    executor._physical, executor._graph = NS(operator_checkpoint=None), NS()
     executor._frame_workspace = FrameWorkspace(f.bounds.max_resident_bytes, lambda why: None)
     runner = NS(e=executor, services=services, bounds=f.bounds, _work_binding=(f.work, 2),
         _condition=threading.RLock(), _frame_call=frame_call,
@@ -399,7 +399,7 @@ def test_two_selected_captures_coexist_with_business_wait_on_one_real_saver():
         work=f.work, assignment_epoch=2)
     e = DataflowWorkerExecutor(services=services, mailbox=NS(send=notices.append))
     e.assignment = f.assignment
-    e._physical, e._graph = NS(), NS()
+    e._physical, e._graph = NS(operator_checkpoint=None), NS()
     e._frame_workspace = FrameWorkspace(f.bounds.max_resident_bytes, lambda why: None)
     runner = NS(e=e, services=services, bounds=f.bounds, _work_binding=(f.work, 2),
         _condition=threading.RLock(), _frame_call=frame_call, _step_lock=threading.Lock(),
