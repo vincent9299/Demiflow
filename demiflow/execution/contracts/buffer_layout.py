@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 import base64
 import json
 import math
@@ -634,6 +635,18 @@ def _foreign(view, owner):
     return pa.foreign_buffer(raw.address, raw.size, base=owner)
 
 
+@lru_cache(maxsize=1)
+def _primitive_arrow_types():
+    # Fixed engine constants only: no caller schema or backing owner enters.
+    import pyarrow as pa
+    kinds = (pa.bool_(), pa.int8(), pa.int16(), pa.int32(), pa.int64(),
+             pa.uint8(), pa.uint16(), pa.uint32(), pa.uint64(),
+             pa.float16(), pa.float32(), pa.float64(), pa.binary(),
+             pa.large_binary(), pa.string(), pa.large_string(), pa.date32(), pa.date64())
+    return MappingProxyType({base64.b64encode(pa.schema([pa.field('value', kind)])
+        .serialize()).decode('ascii'): kind for kind in kinds})
+
+
 def _value_arrow_type(node):
     """Decode a type from the original block's admitted, frozen descriptor.
 
@@ -642,6 +655,9 @@ def _value_arrow_type(node):
     serialize that same schema again. Wire admission still uses _arrow_type;
     the resulting array's physical buffers are still fully validated below.
     """
+    kind = _primitive_arrow_types().get(node['type_schema'])
+    if kind is not None:
+        return kind
     import pyarrow as pa
     return pa.ipc.read_schema(pa.BufferReader(
         base64.b64decode(node['type_schema'], validate=True))).field(0).type
