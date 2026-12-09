@@ -127,6 +127,42 @@ def test_one_byte_short_rejects_before_exposure_and_retry_keeps_revision():
     assert frame._native.owners['source-work1'][0]==1
 
 
+@pytest.mark.parametrize('codec_basis', [False, True])
+def test_metadata_revision_keeps_native_roots_and_refuses_one_byte_short(codec_basis):
+    bounds, frame, _, batch = setup()
+    facts = native_buffer_holding_facts(batch.slice(0, 1), bounds=bounds)
+    held = (('live', facts),)
+    frame.update_native_holdings('source-work1', NativeHoldingSnapshot(
+        1, held, non_native_retained_bytes=64))
+    native = frame.native_bytes
+    with frame.business_scope():
+        if codec_basis:
+            extra = native_buffer_holding_facts(batch.slice(900, 1), bounds=bounds)
+            included = extra.backing_bytes + extra.layout_bytes
+            frame.claim('business', included + 17, native_basis=(
+                {'facts': extra, 'included_bytes': included},))
+        used = frame._used()
+        snapshot = NativeHoldingSnapshot(2, held, non_native_retained_bytes=4096)
+        proposal = frame._native.prepare('source-work1', snapshot)
+        needed = used + proposal[-1]
+        frame.limit = needed - 1
+        with pytest.raises(DataflowError, match='physical workspace'):
+            frame.update_native_holdings('source-work1', snapshot)
+        assert frame._native.owners['source-work1'][0] == 1
+        assert frame.native_bytes == native and frame._used() == used
+        frame.limit = needed
+        frame.update_native_holdings('source-work1', snapshot)
+        assert frame.native_bytes == native + 4096 - 64
+        assert frame._used() == used + 4096 - 64
+        assert frame._native.body_bytes == batch.get_total_buffer_size()
+        frame.update_native_holdings('source-work1', NativeHoldingSnapshot(
+            3, held, non_native_retained_bytes=0))
+        assert frame.native_bytes == native - 64 and frame._used() == used - 64
+    frame.update_native_holdings('source-work1', NativeHoldingSnapshot(
+        4, (), non_native_retained_bytes=0))
+    assert frame._native.body_bytes == 0
+
+
 def test_original14_capture_uses_same_physical_parent_account_until_last_exit():
     from functools import partial
     from demiflow.execution.storage.segments import RecordBlocks

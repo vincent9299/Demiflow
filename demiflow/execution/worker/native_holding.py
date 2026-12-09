@@ -160,19 +160,23 @@ class NativeHoldings:
 
     def admission_size(self, update, basis):
         """Coexisting proposed roots, including basis already in the same union."""
-        from copy import copy
-        from types import SimpleNamespace
         owner, _, incoming, blocks, spans, *rest = update
         _, old, _, old_residual = self.owners[owner]
         residual = update[-2]
         added = {key for key, value in incoming.items() if old.get(key) != value}
         transient = 256 + 128 * (len(incoming) + len(blocks) + len(spans))
         if added:
+            from types import SimpleNamespace
             facts = tuple(SimpleNamespace(identity=value[0], parent_spans=value[1],
                 backing_bytes=value[2], layout_bytes=value[3], body_charge=value[4])
                 for key, value in incoming.items() if key in added)
             return (self.composed_size((*basis, *facts)) + 512 * len(added)
                     + max(0, residual - old_residual) + transient)
+        if not blocks:
+            # Only the ordinary metadata changed. The physical index and
+            # codec union stay identical; keep the same transient allowance.
+            return self.composed_size(basis) + residual - old_residual + transient
+        from copy import copy
         final = copy(self)
         final.owners, final.blocks = dict(self.owners), dict(self.blocks)
         final.commit(update)

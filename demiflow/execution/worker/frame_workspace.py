@@ -32,9 +32,11 @@ class FrameWorkspace:
         self._codec_basis = {'business': {}, 'save': {}}
         self._business_failed = False
 
-    def _used(self):
+    def _used(self, *, native_bytes=None):
+        if native_bytes is None:
+            native_bytes = self._native_total()
         return (max(self._business, self._business_peak) + sum(self._capture.values())
-                + self._save_peak + self._queued + self._child_control + self._native_total())
+                + self._save_peak + self._queued + self._child_control + native_bytes)
 
     def register_native_owner(self, owner, *, bounds):
         """Register an original physical lifetime before its first exposed hold."""
@@ -62,7 +64,9 @@ class FrameWorkspace:
             if update is None:
                 return self._used() > self.limit
             basis = tuple({**self._codec_basis['business'], **self._codec_basis['save']}.values())
-            needed = self._used() - self._native_total() + self._native.admission_size(update, basis)
+            # Compose the complete proposed native peak once with ordinary
+            # owners; computing and subtracting the old union adds no credit.
+            needed = self._used(native_bytes=self._native.admission_size(update, basis))
             exceeded = needed > self.limit
             if exceeded and not actual:
                 raise self._native_capacity_pending(needed)
