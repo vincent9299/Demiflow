@@ -6,6 +6,8 @@ epoch and target partition. These values describe progress; only the journal's
 fenced confirmation transaction can establish a recoverable version.
 """
 from collections.abc import Mapping
+import hashlib
+import json
 
 from .dataflow import thaw_json
 from .local_boundary import _Budget, _digest, _fields, _freeze, _id, _ref, _uint
@@ -85,7 +87,14 @@ def operator_stream_id(value):
     """Identify a directed logical output stream; grant no route or storage."""
     if not isinstance(value, Mapping):
         _fail('stream must be a closed mapping')
-    return identity(['operator-output-stream-v1', _stream(dict(value))])
+    value = _stream(dict(value))
+    if any(type(key) is not str for key in value):
+        return identity(['operator-output-stream-v1', value])
+    # Closed five-field descriptor: exact ASCII strings (64/128 chars) and
+    # one uint63. The detached scalar tree is <1 KiB; no generic walk needed.
+    raw = json.dumps(['operator-output-stream-v1', value], sort_keys=True,
+                     ensure_ascii=False, allow_nan=False, separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _ranges(value, budget):
