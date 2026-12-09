@@ -25,6 +25,7 @@ from demiflow.forge.development import (
     compact_author_session,
     feedback_current,
     read_scope,
+    review_references,
     review_requested as needs_review,
     run_development_turn,
     session_options,
@@ -1240,6 +1241,13 @@ class Service:
                     default_timeout=float(forge_opts.get('budget', {}).get('seconds', limits.review_seconds)),
                     check_cancel=check_cancel_and_budgets,
                     on_event=_on_progress,
+                    # Reference material the requirement names and the parameter files declare, read like the author.
+                    references=lambda: review_references(
+                        project['root'],
+                        self.store.review_inputs(session_id, include_paths=False)[0],
+                        read_roots=project.get('read_roots') or (),
+                        denied_paths=source_denied,
+                    ),
                 ), lease_fd=lease_fd)
 
                 def _on_review_started() -> None:

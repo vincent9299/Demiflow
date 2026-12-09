@@ -189,7 +189,7 @@
     let viewMode = 'source'; // 'diff' | 'source'
     let viewerHandle = null;
     let loadEpoch = 0;
-    let latestChecks = {native_flow: null, project_layout: null, review: null, reviewDetails: []};
+    let latestChecks = {native_flow: null, project_layout: null, tests: null, review: null, reviewDetails: []};
     let activeCheckKey = null;
 
     // === LEFT SIDEBAR: Project tree (top) + Changed files (bottom, collapsible & resizable split) ===
@@ -462,7 +462,7 @@
       paneMode = mode === 'operator' ? 'operator' : 'file';
       const isOp = paneMode === 'operator';
       tabBar.hidden = isOp;
-      forgeStrip.hidden = isOp || (!latestChecks.native_flow && !latestChecks.project_layout && !latestChecks.review);
+      forgeStrip.hidden = isOp || (!latestChecks.native_flow && !latestChecks.project_layout && !latestChecks.tests && !latestChecks.review);
       forgeDetail.hidden = isOp || !activeCheckKey;
       toolbar.hidden = isOp || !activePath;
       viewport.hidden = isOp;
@@ -660,6 +660,18 @@
         items.push({key: 'project_layout', short: '目录', label: '项目目录检查', text: checkLabel(c.status), tone: checkTone(c.status),
           lines: lines.length ? lines : ['业务目录与角色规范检查通过。']});
       }
+      if (latestChecks.tests && latestChecks.tests.status !== 'not_applicable') {
+        const c = latestChecks.tests;
+        const lines = (c.diagnostics || []).map(d => [d.rule, d.path + (d.line ? ':' + d.line : ''), d.detail].filter(Boolean).join(' · '));
+        // Skipped tests are shown with pytest's reasons; they are not diagnostics, so a rework does not carry them.
+        const skips = (c.run && c.run.skipped_tests) || [];
+        const skipTotal = c.run ? (c.run.skipped || 0) + (c.run.xfailed || 0) : 0;
+        const notes = skips.map(s => [s.kind === 'xfail' ? '预期失败' : '跳过', s.nodeid, s.reason || '未写原因'].join(' · '));
+        if (skipTotal > skips.length) notes.push('另有 ' + (skipTotal - skips.length) + ' 项跳过');
+        items.push({key: 'tests', short: '测试', label: '测试回执',
+          text: c.status === 'passed' && skipTotal ? '通过（有跳过）' : checkLabel(c.status), tone: checkTone(c.status),
+          lines: [c.summary || '平台记录的完整测试运行结果。', ...lines], notes});
+      }
       if (latestChecks.review) {
         const r = latestChecks.review;
         const rText = ({passed:'已通过', invalid:'需修改', incomplete:'未完成', running:'评审中'})[r] || r;
@@ -712,7 +724,7 @@
         headBtns.append(closeDetail);
         head.append(headBtns);
         const list = node('ul', 'dev-forge-detail-list');
-        for (const line of selected.lines) list.append(node('li', null, line));
+        for (const line of [...selected.lines, ...(selected.notes || [])]) list.append(node('li', null, line));
         forgeDetail.append(head, list);
         forgeDetail.hidden = false;
       } else {
@@ -1231,13 +1243,13 @@
 
     function recordChecks(checks) {
       if (disposed || !checks) return;
-      for(const field of ['native_flow','project_layout'])if(checks[field]){
+      for(const field of ['native_flow','project_layout','tests'])if(checks[field]){
         const value=checks[field],prior=latestChecks[field];
         latestChecks[field]=value.details_in_events?{...value,diagnostics:prior?.diagnostics||[]}:value;
       }
       if(checks.checkDetail){
         const {field,item,turn}=checks.checkDetail;
-        if(latestChecks.detailTurn!==turn){latestChecks.detailTurn=turn;for(const name of ['native_flow','project_layout'])latestChecks[name]=null;}
+        if(latestChecks.detailTurn!==turn){latestChecks.detailTurn=turn;for(const name of ['native_flow','project_layout','tests'])latestChecks[name]=null;}
         const target=latestChecks[field]||(latestChecks[field]={status:'incomplete',diagnostics:[]});
         if(target.diagnostics.length<4096)target.diagnostics.push(item);
       }
@@ -1255,7 +1267,7 @@
 
     function clearSessionChanges() {
       observedChanges.clear();
-      latestChecks = {native_flow: null, project_layout: null, review: null, reviewDetails: []};
+      latestChecks = {native_flow: null, project_layout: null, tests: null, review: null, reviewDetails: []};
       activeCheckKey = null;
       renderForgeStrip();
       renderChangedList();

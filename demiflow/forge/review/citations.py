@@ -13,6 +13,7 @@ MAX_REPORT_BYTES = 128 * 1024
 MAX_CHECKS = 256
 MAX_FINDINGS = 256
 MAX_GAPS = 48
+MAX_RUNTIME_CHECKS = 32
 
 
 class ReviewFormatError(ForgeError):
@@ -181,6 +182,17 @@ def _citation(item: Any, files: dict[str, dict[str, Any]], label: str = '引用'
     return dict(topic=item['topic'], path=path, side=side, line=line, quote=quote)
 
 
+def _runtime_check(item: Any, label: str) -> dict[str, Any]:
+    """A behaviour only a real run can confirm: the registered entry, its parameter file and what to observe."""
+    if not isinstance(item, dict):
+        raise _report_error(f'{label} 不是对象')
+    checked = dict(entry=_text(item.get('entry'), 512, f'{label}.entry'))
+    if item.get('params') not in (None, ''):
+        checked['params'] = _text(item.get('params'), 512, f'{label}.params')
+    checked['observe'] = _text(item.get('observe'), 2048, f'{label}.observe')
+    return checked
+
+
 def _checked_report(response: Any, files: dict[str, dict[str, Any]]):
     if not isinstance(response, dict):
         raise _report_error('评审返回顶层结构不是对象')
@@ -229,7 +241,18 @@ def _checked_report(response: Any, files: dict[str, dict[str, Any]]):
     except ForgeError as exc:
         errors.append(str(exc))
         gaps = []
-    return identity, checks, findings, gaps, errors
+    runtime_checks: list[dict[str, Any]] = []
+    try:
+        rows = _items(body.get('runtime_checks', []), MAX_RUNTIME_CHECKS, 'runtime_checks')
+    except ForgeError as exc:
+        errors.append(str(exc))
+        rows = []
+    for idx, row in enumerate(rows, 1):
+        try:
+            runtime_checks.append(_runtime_check(row, f'runtime_checks[{idx}]'))
+        except ForgeError as exc:
+            errors.append(str(exc))
+    return identity, checks, findings, gaps, runtime_checks, errors
 
 
 def missing_target_citations(
@@ -300,7 +323,13 @@ def render_review(report: dict[str, Any]) -> str:
     for row in report['checks']:
         lines.append(f"已审  {_source_location(row)} ({row['side']})  {row['reason']}")
     lines.extend('待核实  ' + gap for gap in report['gaps'])
+    for row in report.get('runtime_checks', ()):
+        target = row['entry'] + (f" · {row['params']}" if row.get('params') else '')
+        lines.append(f"运行时待验证  {target}  {row['observe']}")
     lines.extend('诊断  ' + item['detail'] for item in report['diagnostics'])
+    activity = report.get('activity')
+    if isinstance(activity, dict) and activity.get('total'):
+        lines.append(f"评审执行的命令  {activity['total']} 条，其中运行代码 {activity.get('code_runs', 0)} 条")
     return '\n'.join(lines)
 
 
@@ -345,8 +374,12 @@ class DeliveryReview:
 
 
 def report_events(report: dict[str, Any]):
-    """Emit bounded store events for each finding/gap/diagnostic/check and completion summary."""
-    for field in ('findings', 'gaps', 'diagnostics', 'checks'):
+    """Emit bounded store events for each finding/gap/runtime check/diagnostic/check and completion summary.
+
+    The completion summary carries the review's ``activity`` (the commands the reviewer ran); like the other large
+    summary fields it moves to ``review.material`` parts past 8 KiB.
+    """
+    for field in ('findings', 'gaps', 'runtime_checks', 'diagnostics', 'checks'):
         for item in report.get(field, ()):
             yield 'review.detail', {'field': field, 'item': item}
     completed = {
@@ -368,10 +401,11 @@ def report_events(report: dict[str, Any]):
             'complete',
             'budget',
             'units',
+            'activity',
         )
         if key in report
     }
-    for field in ('goal', 'sources', 'units', 'scope'):
+    for field in ('goal', 'sources', 'units', 'scope', 'activity'):
         value = completed.get(field)
         if value is None or len(_wire(value)) <= 8192:
             continue
@@ -379,10 +413,11 @@ def report_events(report: dict[str, Any]):
         parts = [encoded[offset:offset + 4096] for offset in range(0, len(encoded), 4096)]
         for index, part in enumerate(parts):
             yield 'review.material', dict(field=field, index=index, count=len(parts), json_part=part)
+        kept = {'scope': ('mode', 'entry', 'params', 'base'), 'activity': ('total', 'code_runs')}.get(field, ())
         completed[field] = dict(
             details_in_events=True,
             parts=len(parts),
-            **({k: v for k, v in value.items() if k in ('mode', 'entry', 'params', 'base')} if field == 'scope' else {}),
+            **({k: v for k, v in value.items() if k in kept} if kept else {}),
         )
     yield 'review.completed', completed
 

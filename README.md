@@ -2,94 +2,115 @@
 
 # DemiFlow
 
-**The AI data platform built for the age of AI coding assistants.**
+**Reliable AI data pipelines, written by coding agents.**
 
-The whole path of producing, synthesizing and experimenting with data: start from raw material; clean, label or generate samples; compare data recipes; then check the effect with training and evaluation.<br>
-Pipelines are written by AI coding assistants, constrained by the platform and verified by people.
+Collection, labeling, synthesis, training and evaluation in one Dataset API and one project.<br>
+Agents write the code, the platform keeps it in bounds, people verify the results.
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![Status: beta](https://img.shields.io/badge/status-beta-orange)](#project-status)
-[![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#designed-for-ai-development)
+[![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#1-a-development-system-for-ai-coding-assistants-still-on-track-at-round-thirty)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
-[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#the-engine-one-execution-path-bounded-resources)
+[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#3-streaming-scheduling-and-efficient-transfer-under-bounded-resources-memory-stays-bounded-data-keeps-moving)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
 **English** · [简体中文](README.zh-CN.md)
 
 </div>
 
----
+<p align="center">
+  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow Workbench walkthrough: operator DAG from real Python, node dataflow & source inspection, sealed run & outputs, versioned Data tables, Notebook, and semantic data tools" width="100%" />
+  <br />
+  <sub>The Workbench, recorded live on <a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>: operator graph from real code → node dataflow and source → sealed run and versioned outputs → project Notebook and <code>data_tools</code>.</sub>
+</p>
 
 ## Why DemiFlow
 
-Most data pipelines are now written by AI coding assistants. Generating the first version is easy. What comes after is hard:
+More and more pipelines for training and evaluation data are written by AI coding assistants. The first version is not the hard part. What comes after is:
 
-- After thirty rounds of changes and several assistants, can a new assistant still look up the **real interfaces**, find the **implementations that already exist**, and change only what should change?
-- Does a pipeline written by an assistant quietly swallow failed rows, overrun the model budget, or exhaust memory?
-- How do people know which logic actually ran, and whether this round made the samples better or worse?
+- **Assistants have to maintain pipelines for the long run.** After thirty rounds and several assistants, they still need the real interfaces and the operators and prompts that already exist, instead of rewriting everything each round.
+- **Model calls are expensive and nondeterministic.** They are billed per request and limited by quotas; recomputing after an interruption pays again, and a model asked again may no longer agree with the results already saved.
+- **Resources get out of hand easily.** Images and documents grow after decoding, slow consumers pile up memory, and scaling out multiplies external requests.
 
-Teams that build training and evaluation data change their recipe every day: a new prompt, a different filter threshold, one more synthesis branch. Each change raises three questions:
+DemiFlow builds the answers into the platform:
 
-> **Which rule did this change? Which samples changed because of it? Is the change worth keeping?**
+- **Agents find the real interfaces, and every change gets verified.** `forge context --api` returns the signature and semantics of the installed version; every round of changes goes through checks, an independent review and test receipts bound to the code version.
+- **Model calls are first-class.** The engine owns budgets, failure columns and prompt versions: failed rows stay with their reason, an exceeded budget is a clear error, and nothing is swallowed silently.
+- **No recomputation, no repeat payments.** Checkpoints are saved asynchronously in the background; recovery fills only the gap and reuses confirmed results. After five consecutive interruptions of one run, the output matched an uninterrupted run exactly.
+- **Scaling out never multiplies a quota.** External requests are counted globally per account, egress IP and target service; adding workers or machines does not duplicate a quota.
+- **Bounded memory, fast data movement.** Admission comes before execution and limits trigger backpressure; across processes on one machine, data is read in place from read-only shared memory, and across machines it moves in blocks directly, never through the driver.
+- **From samples to conclusions.** Compare data recipes, train, and score every holdout sample in the same pipeline; every run seals its source, configuration and data versions.
 
-DemiFlow is designed for this way of working: an API that assistants can state clearly and look up, engineering tools that keep assistants on track, a Workbench that takes people from the graph down to single samples, and underneath an execution engine that keeps resources and failures under control.
+**General-purpose engines compute the data. DemiFlow also takes care of who writes the pipeline, what the calls cost, what happens after an interruption, and whether a change is worth keeping.**
 
-## Designed for AI development
+## How it works
 
-### 1. One semantic API: assistants write intent, not glue
+```mermaid
+flowchart LR
+    A["Coding agent"] -->|look up APIs · edit code| F["Forge<br/>checks · review · test receipts"]
+    H["People"] -->|graphs · samples · run comparisons| W["Workbench"]
+    F --> P["Project<br/>flows · operators · prompts · configs"]
+    W --> P
+    P --> E["Execution engine<br/>admission · backpressure · exchange · checkpoints"]
+    E --> M["Models and external services<br/>quotas by real owner"]
+    E --> T["Versioned tables<br/>Lance"]
+```
 
-Every step is declared with the same Dataset API: joins, model calls, multi-turn agents, vector search, web search, fetching, training. Which column a step reads, where its result goes, where failures go and how many requests it may spend are all stated at the call site, with no default behaviour hidden elsewhere.
+Agents and people open the same project directory. Agents look up interfaces and write code through Forge, and their changes are checked and reviewed; people inspect operator graphs, samples and run records in the Workbench. The execution engine runs the pipelines and owns resources, quotas, data exchange and recovery.
+
+## What it is for
+
+- **Machine labeling:** a decision model filters cheaply → a reasoning model labels against a JSON Schema → an agent checks against documents.
+- **Data synthesis:** search and fetch material → generate text or images from templates → quality checks and deduplication.
+- **Evaluation sets and model comparison:** a fixed-version question table → several models or configurations answer → per-sample scoring and comparison.
+- **Multimodal data cleaning:** decode, filter and embed images and documents as a stream, within a memory limit.
+- **Recipe ablations:** register several configurations of one pipeline, keep every result as a version, then confirm the effect with training and evaluation.
+
+## 1. A development system for AI coding assistants: still on track at round thirty
+
+### 1.1 One explicit, queryable API
+
+Every step is declared with the same Dataset API: joins, model calls, agents, vector search, web search, content fetching, training and writing. Which column a step reads, where its result goes, where failures go and how many requests it may send are all stated at the call site.
 
 ```python
+from demiflow.lance import LanceWriteSpec
+
 labeled = (
     questions
     .map_prompt(
         "classify", config="prompts.yaml",          # versioned prompt and reply format
         inputs={"text": "question"}, output="label",
         error_output="label_error",                 # failed rows stay, with their reason
-        concurrency=8, max_requests=1_000,          # concurrency and budget are explicit hard limits
+        concurrency=8, max_requests=1_000,          # concurrency and request budget are hard limits
     )
     .join(reviews, on="case_id", how="left")
+    .write(LanceWriteSpec(out_uri, mode="create"), mode="create")   # a write is a declaration; nothing runs yet
 )
-result = labeled.write_lance(out_uri, mode="create").run()  # run starts consumption and publication
+result = labeled.run()                              # runs here and returns the run identity and write receipts
 ```
 
-The design makes it **hard for an assistant to get wrong** and **easy for a person to review**:
+- **Learn one, know them all.** `inputs`, `output`, `error_output`, `concurrency` and `max_requests` mean the same on model, agent, vector, search and fetch operators.
+- **Behaviour is stated in the open.** The platform never retries, truncates input or switches models silently. Transforms, aggregations and writes are declarations; actions such as `run()`, `take_all()` and `iter_rows()` execute the pipeline. A write only adds compatible new fields and never drops columns or changes types implicitly.
+- **A queryable interface.** Every public interface is registered with its signature, description and semantics: what data it reads and writes, whether it uses the network, whether it is lazy or streaming. Assistants query the installed version, not what their training data remembers.
 
-- **Declarative, with no hidden behaviour.** The platform never retries, truncates or switches models silently. An exceeded budget or an invalid input is a clear error.
-- **One style across all operators.** `inputs`, `output`, `error_output`, `concurrency` and `max_requests` mean the same on model, agent, vector and search operators; learn one and you know them all.
-- **Interfaces can be queried.** Every public interface is registered with its signature, description and semantics (which data it reads and writes, whether it touches the network, whether it streams or batches). An assistant looks them up instead of reading sources or guessing from memory.
+### 1.2 Forge: engineering tools that keep assistants on track
 
-### 2. Forge: the harness for coding assistants
+Forge is a set of command-line tools shared by people and assistants, usable on its own in a terminal or in CI.
 
-Forge is a set of commands that people and assistants share. It answers the questions an assistant runs into in every round:
-
-| What the assistant needs to know | How Forge provides it |
+| What the assistant needs to know | What Forge provides |
 |---|---|
-| What does this project already have? | `forge context`: registered pipelines, directories and configurations on one screen |
-| What does this SDK really provide? | `forge context --api <symbol>`: real signature, description and semantics of the installed version |
-| Where does new code go? | `forge add`: pipelines, operators, prompts and configurations each have a fixed place |
-| Did I get it right? | `forge check`: a static check that runs no code and verifies wiring, parameters, layout and operator descriptions |
-| What did I miss? | `forge review`: an independent read-only review by another model session, with file and line for every finding |
-| How do I finish? | `forge develop`: hands check and review findings back to the original assistant until they pass |
+| What does the project already have? | `forge context`: registered entry points, configurations, directories and coding rules |
+| What does the SDK really provide? | `forge context --api <symbol>`: the real signature, description and semantics of the installed version |
+| What has changed in the platform? | `forge context --topic changes`: platform changes that affect how projects are developed, visible to every assistant that takes over a project |
+| Where does new code go? | `forge add`: flows, operators, prompts and configurations each have a fixed place |
+| Is the change right? | `forge check`: a static check of wiring, parameters and directories that does not run business code, then one execution-plan resolution in a read-only sandbox that reads and writes no data |
+| What was missed? | `forge review`: a separate model session reviews the change read-only, with findings tied to files and lines |
+| How does a round finish? | `forge develop`: the assistant changes the project inside a restricted sandbox, and check and review findings go back to it for rework |
 
-This is real output of `forge context --api` (excerpt). The assistant gets the facts of the current version, not an old impression from its training data:
+Checks guarantee valid wiring and a plan that resolves; the project's own tests verify behaviour. In Workbench development sessions, the platform records a receipt for every test run at the pytest layer and binds it to the code version of that moment: a round that changed code is complete only when a full test run follows the last change.
 
-```text
-## 当前版本 DemiFlow 原生 API   (native API of the current DemiFlow version)
+### 1.3 Operators that document themselves
 
-- demiflow.data:Dataset.map_prompt_async (self, prompt: 'str', *, config: 'str | Path | PromptPack',
-      inputs: 'Mapping[str, str] | Sequence[str]', output: 'Optional[str]' = None, ...)
-  来源：demiflow/data/dataset.py   (source)
-  原生语义：{"contract_id": "demiflow.prompt.stream", "effects": ["network"], "execution": "stream", ...}
-  Native streaming prompt actor, sharing map_prompt's prompt-pack contract. ...
-```
-
-Forge does not need the Workbench and works alone in a terminal or in CI. It looks after compliant wiring and long-term maintainability; business quality is still judged from samples and experiments.
-
-### 3. Self-describing operators: the code is the documentation, the graph is the fact
-
-Every operator in a project declares its fields with types and documents its business meaning, its parameters and one minimal input/output example in the docstring:
+Each operator declares its fields with types, and its docstring states the business meaning, the parameters and one minimal input/output example:
 
 ```python
 class ScoredRow(TypedDict):
@@ -110,132 +131,117 @@ def above_threshold(row: ScoredRow, *, minimum: float) -> bool:
     return row["score"] >= minimum
 ```
 
-The description has three readers: the next assistant finds and reuses the operator through it; `forge check` verifies that it is complete; the Workbench shows it directly on the node of the operator graph. Description and code live together and cannot drift apart unnoticed.
+This docstring has three readers: the next assistant uses it to find and reuse the operator; `forge check` verifies that it is complete; the Workbench shows it on the operator's node in the graph.
 
-## The Workbench: from the operator graph down to single samples
+### 1.4 The Workbench: an interface for people to verify
 
-Assistants write code fast; judging whether the result is right is still up to people. The Workbench is the browser interface for people. It opens the same project directory as Forge, and there is no second copy of the state.
+The Workbench (the recording at the top) is a browser interface that opens the same project directory as Forge; there is no second copy of state.
 
-<p align="center">
-  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow Workbench walkthrough: operator DAG from real Python, node dataflow & source inspection, sealed run & outputs, versioned Data tables, Notebook, and semantic data tools" width="100%" />
-  <br />
-  <sub>Live walkthrough on <a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>: real-code operator DAG → node I/O, example &amp; Python implementation → side-by-side pipeline source → sealed run &amp; versioned outputs → project Notebook &amp; semantic <code>data_tools</code>.</sub>
-</p>
+- **The operator graph comes from real code.** Open a node to see the fields it reads and writes, its actual parameters, its source and any problems the check found.
+- **Runs and tracking.** Choose a configuration, check, submit and follow the logs; cancel, or resume from an interruption, when needed. Every run seals the graph, source, configuration, input versions and output versions of that moment, so two runs can be compared directly.
+- **Data.** Browse tables by version, sample them and look at images; use the built-in Notebook, whose kernel runs inside the project's sandbox and permissions; keep recurring viewing, quality-check and labeling code as the project's `data_tools/`.
+- **Development assistant.** Ask a coding assistant to change the project in conversation. After every round of changes, the platform runs the Forge check and an independent review, and checks the test receipts.
+- **Safe defaults.** The service listens on the local machine only and requires a token. It is read-only by default; runs must be enabled both when a project is registered and when the service starts.
 
-**Understand a pipeline**
+## 2. First-class AI capabilities: the engine owns budgets, failures and versions
 
-- **The operator graph comes from the real code.** It is generated from the Python entry and needs no manual upkeep. Nodes show the business description of their operator.
-- **Open any node** to see the fields it reads and writes, its actual parameters, the Python source behind it and the location of anything a check found.
-- **Several configurations of one pipeline** can be selected side by side, which makes the difference between two recipes easy to see.
+In DemiFlow, model calls, agents, search and fetching are operators the engine understands, not opaque functions wrapped in `map`. The engine can therefore rate-limit them, count them, record their failures and, during recovery, tell which calls were already confirmed.
 
-**Run and trace**
+### 2.1 AI operators
 
-- **A whole run from the interface**: pick a configuration, check, submit, follow progress and logs, cancel or resume after an interruption.
-- **Every run leaves a record**: the graph, source, configuration and input versions it pinned, and the versions of its output tables. Two runs can be compared directly.
-- **Orchestration across projects**: connect registered pipelines of several projects into one graph, with tables or model artifacts published upstream feeding the downstream; rerun from the node you changed.
+| Category | Interface | Purpose |
+|---|---|---|
+| **LLM · decision model (System 1)** | `map_prompt` with a model declared as `transport: systemone` | Ask yes/no questions about text or images and get probabilities from 0 to 1; one request can carry several questions. Suited to large-scale filtering and scoring |
+| **LLM · reasoning model (System 2)** | `map_prompt` | Versioned prompts; replies validated against a JSON Schema and retried when invalid; remote endpoints and managed local models, with per-row routing to different models; image generation and editing |
+| **Agent** | `map_agent` | Multi-turn model and tool use within one row: read documents, query vectors, call the project's own functions; turns, calls and context all have budgets |
+| **Vectors** | `map_embeddings` · `map_search_vectors` | Encode text, images and document chunks; return nearest candidates with distances and sources |
+| **Keyed lookup** | `map_lookup` | Add existing information by key, keeping the row and attaching bounded matches; misses and failures are recorded separately |
+| **Search** | `map_search_web` | Discover web and image links, snippets and sources from more than twenty built-in sources, plus your own; it discovers and does not download bodies |
+| **Fetching** | `map_fetch` | Fetch content by URL or content reference; returns a content reference by default and reads bounded bytes on request; verifies size and digest |
+| **Shared quotas** | `admit_rows` (advanced) | Decide whether to admit a row under deduplication rules and a total quota; the quota is shared globally, not copied per worker |
+| **Training and evaluation** | `fit` → `select` → `map_batches` | Declare training on fixed data versions, select checkpoints, predict on a holdout set with the selected models and score each sample |
 
-**Look at the data**
+Every labeling or generation step carries a prompt version, reply-format validation, a request budget and a failure column. For any batch of machine labels or synthetic data you can find out afterwards which prompt version and which model produced it, which rows failed and why.
 
-- **Browse tables by version**: open exactly the version a run produced, sample it, view images, read samples one by one.
-- **Project notebooks**: Jupyter is built in, and the kernel runs inside the project's sandbox and permissions.
-- **Notebook assistant**: works around the cell you selected; it first looks up which tables and ready-made tools the project has, then writes code and actually runs it to show you the result.
-- **Data tools accumulate**: viewing, quality-check and annotation code that is used again and again is saved as the project's `data_tools/` and called from the tool catalogue next time; annotations stay with the samples.
+Search → fetch → process → write is an ordinary pipeline: the runtime handles queuing, backpressure and any necessary durable hand-off, so the project does not orchestrate task queues itself.
 
-**Let an assistant change the project from the interface**
+### 2.2 Recipe ablations, training and evaluation in one loop
 
-- **Development assistant**: ask a coding assistant in a conversation to change the project. After every round of changes a Forge check runs automatically, and changes to protected files are pointed out.
+A general data engine stops once the table is written. Teams that build data also need to know what a single change, isolated from the rest, actually did.
 
-**Safe defaults**
+- **Change one thing.** Register several configurations for the same pipeline (for example thresholds 0.80 and 0.90); everything else is the same code and the same fixed input version.
+- **Keep both results.** Every run writes its own [Lance](https://github.com/lancedb/lance) table version, so runs never overwrite each other, and each run seals its source, configuration and input versions. `demiflow workbench run compare` compares the records of two runs.
+- **Compare sample by sample.** Read both results back by version and see which samples were kept, which were dropped and whose labels changed.
+- **Then verify the effect.** Train on each dataset, predict on the same holdout set and score each sample.
+- **Redo only what changed.** In an experiment built from several pipelines, rerun from the node that changed; eligible upstream results are reused.
 
-- The service listens locally only and access needs a token; use SSH port forwarding for remote work.
-- Read-only by default. Running and writing configuration each have to be turned on explicitly, both when a project is registered and when the service is started.
+Every change can answer three questions:
 
-How to start it: see the [quick start](#look-at-a-real-pipeline-in-the-browser) and [Forge and the Workbench](docs/en/forge-cli.md).
+- **Which rule changed?** Pipelines are plain Python with fixed places for operators, prompts and parameters, and every run seals its source and configuration.
+- **Which samples changed because of it?** Each run has its own table version, so results can be compared row by row.
+- **Is it worth keeping?** Train, select checkpoints and score each holdout sample in the same pipeline to get a controlled comparison.
 
-## The engine: one execution path, bounded resources
+## 3. Streaming scheduling and efficient transfer under bounded resources: memory stays bounded, data keeps moving
 
-A pipeline written by an assistant can be run with confidence because the engine keeps these things under control.
+DemiFlow treats resource management as the engine's job: admit before executing, and at a limit either wait or fail clearly instead of exhausting the machine.
 
-```mermaid
-flowchart LR
-    API["Dataset API<br/>lazy declaration"] --> PLAN["Compiler<br/>logical → physical plan"]
-    PLAN --> SEAL["Seal<br/>pins code, plan and source versions"]
-    SEAL --> DRIVER["Action driver<br/>the one execution path"]
-    DRIVER --> SCHED["Scheduler<br/>placement and admission"]
-    SCHED --> LOCAL["Local<br/>threads · processes"]
-    SCHED --> RAY["Ray Core"]
-    LOCAL --> OPS["Operators<br/>relational · model · agent · vector · acquisition · training"]
-    RAY --> OPS
-    OPS --> SINK["Outputs<br/>Lance · Parquet · JSON · CSV · queues"]
-    DRIVER <--> CKPT["Checkpoints and run records<br/>resume · reconcile · audit"]
+- **Admission before execution.** Concurrency, buffers, batch sizes, memory and temporary disk all have explicit limits, checked before execution starts. The execution mode, instance limit and resource budget are declared once before the job starts, and the job's total budget is not multiplied by the number of instances.
+- **Streaming with backpressure.** Operators are connected by bounded channels; when a consumer slows down, its producers pause. Joins, grouping, sorting and aggregation spill to disk when the data exceeds memory.
+- **Scheduling quantities counted separately.** Source splits, logical partitions, schedulable units of work, actual worker processes, resident model copies and in-flight calls are each counted on their own: one split does not lock in downstream parallelism, and native prompt and embedding model instances can process several units of work in a row instead of being initialized again for every partition.
+- **Data exchange chosen by actual location.** The engine's own protocol describes, delivers, backpressures and releases data blocks, independent of Ray's object store:
+
+  | Where producer and consumer are | How data moves |
+  |---|---|
+  | Same process, can hand over directly | The reference is passed on; no serialization, no copy |
+  | Same process, must advance independently | A bounded in-memory channel that limits both entry count and data size |
+  | Same machine, different processes, large blocks | Read-only shared memory; the consumer reads arrays and columns in place. Attempted from 1 MiB by default, configurable |
+  | Same machine, different processes, small messages | Reused socket connections with bounded send and receive buffers |
+  | Different machines | Reused connections carry blocks grouped by receiver directly; data is never relayed through the driver |
+
+- **Operator concurrency and external request quotas managed apart.** Operator concurrency is set on the operator with `concurrency` and `node_concurrency`, and several operators can share a limit through `concurrency_group`. External request quotas are declared by their real owner, which can be an account, an egress IP, a target service, a service replica or a replica pool, and operators refer to them with `request_policy`. Adding workers or machines does not duplicate a quota, and every retry and redirect counts.
+- **Observation that does not slow the run.** Run records keep only what recovery needs. Fine-grained timing diagnostics are off by default; when enabled they are sampled and collected asynchronously, and a full buffer drops samples instead of blocking computation.
+- **Lighter deployment.** The base installation includes neither Ray nor DataFusion, and multi-process execution on one machine runs directly. Multi-machine runs can manage remote hosts directly over SSH, or use Ray Core as the worker host.
+
+## 4. Fault tolerance and resume for long LLM jobs: no recomputation, no repeat payments
+
+A synthesis or labeling pipeline may call models for hours. Lineage-based recovery has two problems here: calls that were already paid for are paid for again, and a model asked again may answer differently, so its result no longer matches downstream state that was already saved. DemiFlow makes recovery a capability of the engine itself.
+
+Pipeline code contains no recovery logic. The platform seals and manages each run; after an interruption, click Resume in the Workbench or continue from the stopping point with one command:
+
+```bash
+demiflow workbench run prepare ./project flows/summarize.py:run --params configs/summarize.json --json   # seals source, configuration and data versions; returns RUN_ID and DIGEST
+demiflow workbench run start   ./project RUN_ID --expected DIGEST --wait
+# After the process was killed or the machine restarted, continue from the stopping point
+# (--expected-attempt names the interrupted attempt):
+demiflow workbench run resume  ./project RUN_ID --expected DIGEST --expected-attempt 1 --wait
 ```
 
-- **One owner per responsibility.** The engine consists of 17 modules, and every responsibility has exactly one owning module; every public action takes one execution path, and Local and Ray share the same compilation, sealing, scheduling and recovery. See the [DemiFlow architecture specification](docs/demiflow-architecture.md) (in Chinese).
-- **Resource management is the engine's job, not the user's luck.** Concurrency, queues, batch sizes, memory and temporary disk have explicit limits and are admitted before execution starts; when the downstream slows down, the upstream waits; an exceeded budget fails clearly instead of quietly exhausting the machine.
-- **Every run is sealed.** Source, plan and source versions are pinned before execution, so at any later time you can say exactly what a run used.
-- **Resume where it stopped.** Progress and the outcomes of external calls go into the run record. Resuming with the original run reference reuses confirmed batches, reconciles table writes with the original transaction, and never blindly resends an external call whose outcome is unknown.
-- **Versioned data.** Reads are pinned to an explicit table version; writes support create, append, overwrite and a keyed merge that updates only some columns.
+- **Sealed before execution.** Source, plan and data source versions are fixed, so it is always possible to say what a run used, and resuming verifies that they have not changed.
+- **Checkpoints do not block computation.** An operator hands valid output downstream immediately; checkpoints save input progress, output and internal state at the same processing boundary in the background, without requiring all operators to align at once.
+- **Only truly completed ranges are recorded.** When work completes out of order, only what actually finished counts: if item 82 is done and item 81 is not, progress is not recorded as complete through 82.
+- **Only the gap is redelivered.** If the upstream operator saved through item 100 and the downstream one through item 80, recovery hands items 81–100 downstream. Items 1–80 are not recomputed, and new model answers are never spliced into downstream state that was already saved.
 
-## A rich set of operators, AI operators above all
+Recovery guarantees come in three tiers:
 
-The AI operators are made for **data synthesis** and **machine labeling**, and they are first-class citizens the engine understands, not black boxes wrapped in `map`, which is why the engine can rate-limit, count, record and resume them.
+- **Results inside a Dataset, including graphs with several inputs such as `join` and `union`: exactly-once.** Each logical piece of processing counts once, and duplicate rows that are legitimate in the business data are kept.
+- **Model calls in flight outside a checkpoint: at-least-once.** They may be called again and paid for again; request budgets accumulate across recovery and are not reset by it.
+- **External writes: as strong as the target allows.** When the original commit can be verified (for example Lance create, append and overwrite), recovery does not write twice; when it cannot be determined whether a write took effect, the outcome is reported as unknown rather than as success or failure.
 
-| What you want to do | Which operators |
-|---|---|
-| **Machine labeling**: label, score, classify or extract fields from existing samples | decision models (System 1) for filtering and scoring at volume; thinking models (System 2) for structured labels under a JSON Schema; an agent that checks documents before deciding when verification is needed |
-| **Data synthesis**: generate questions, answers, dialogues, captions, images | thinking models (System 2) generate text samples from a template and a reply format; image output generates or edits images; search and fetching supply source material; an agent handles samples that need several steps of lookup and assembly |
-
-Every labeling or generation step carries a prompt version, reply validation, a request budget and a failure column, so for any batch of machine-labeled or synthetic data you can find out afterwards which prompt version and model produced it and which rows failed.
-
-| Kind | Operators | What for |
-|---|---|---|
-| **LLM · decision models (System 1)** | `map_prompt_async` with `transport: systemone` in the model declaration | Decide directly: ask yes/no questions about a text or an image and get a probability between 0 and 1; one request can carry several questions. Suited to filtering and scoring at volume |
-| **LLM · thinking models (System 2)** | `map_prompt` · `map_prompt_async` | Reason and generate: versioned prompts, replies validated against a JSON Schema and retried when invalid; OpenAI-compatible endpoints and Azure, with per-row routing to different models |
-| **Agents** | `agentmap_async` | Multi-turn tool use within one row: read documents, search vectors, call the project's own functions; turns, calls and context all have budgets |
-| **Vectors** | `map_embeddings` · `search_vectors` | Embedding of text, images and document spans; index building; per-row search |
-| **Images** | `map_prompt_async` (image output) · `encode_image` | Image generation and editing; preparing images as model input |
-| **Search** | `search_web` | More than thirty built-in sources covering web search and image search; your own sources can be plugged in. With caching, rate limits and per-source failure records |
-| **Download** | `fetch` | Downloads the address of each row completely as a raw object and verifies size and digest; HTTP(S) and object storage; task queues let several processes share the work |
-| **Documents** | `read_documents` · `decode_document` · `read_object` | Parses web pages and PDFs into documents organized in blocks and selects the relevant content for a prompt |
-| **Relational and batch** | `join` · `reduce_by_key` · `group_batches` · `sort` · `aggregate` · `exclude_keys` · `lookup_lance` | Joins, grouping, sorting and aggregation, spilling to disk when data exceeds memory |
-| **Training and evaluation** | `fit` → `checkpoints.select` → `predict` | Train on pinned data, pick checkpoints by step, predict on a holdout set and score every sample |
-| **Streaming and queues** | concurrency parameters of `map` / `map_async` · `enqueue` · `read_queue` | Streaming execution over bounded queues; several processes sharing tasks, on SQLite or PostgreSQL |
-
-Decision models and thinking models are two kinds of LLM operators and fit into one pipeline: a decision model cheaply filters out most samples, and what is left goes to a thinking model or an agent for careful work. Every step has its own budget and failure column.
-
-## Data ablation experiments: what a general data engine does not give you
-
-A general data engine is done once the data is computed. A data team also has to know **what this one change, taken alone, actually did.** DemiFlow builds the conditions of an ablation experiment into the platform:
-
-- **Change one thing.** One pipeline can be registered with several configurations (for example thresholds 0.80 and 0.90); everything else is the same code and the same pinned version of the input.
-- **Keep both results.** Every run writes its own table versions and never overwrites another; the source, configuration and input versions of the run are sealed with it. `demiflow workbench run compare` compares the records of two runs.
-- **Compare sample by sample.** Read both results back by version and see which samples were kept, which were dropped and whose labels changed.
-- **Follow up with the effect.** Train on each of the two datasets, predict on the same holdout set and score every sample. When only the downstream scoring rule changes, the finished training is reused.
-- **Redo only what changed.** In an experiment made of several connected pipelines, rerun from the node you changed; upstream results that still qualify are reused.
-
-So each of the three opening questions has a place where it is answered:
-
-| Question | How DemiFlow answers it |
-|---|---|
-| Which rule changed? | Pipelines are plain Python. Operators, prompts and parameters each have a fixed place, and every run seals the source and configuration it used. |
-| Which samples changed? | Data is written as versioned [Lance](https://github.com/lancedb/lance) tables. Two runs have two version numbers and can be compared row by row. |
-| Is it worth keeping? | Train, pick checkpoints, predict on a holdout set and score every sample inside the same pipeline to get a controlled comparison. |
+Recovery has been tested: after five consecutive interruptions of one run, the recovered output matched an uninterrupted run exactly, including order and legitimate duplicate rows; cold-start recovery and recovery on a Ray host have also been verified.
 
 ## Installation
 
-Python 3.10 or newer. This release supports **Linux x86_64 (glibc 2.35+)**.
+Python 3.10 or later is required. This release supports **Linux x86_64 (glibc 2.35 or later)**.
 
 ```bash
-# 1. Lance with two upstream Arrow fixes (see the note below)
+# 1. The Lance build DemiFlow uses
 pip install "https://github.com/vincent9299/demiflow/releases/download/v0.3.0/pylance-12.0.0+demiflow.arrowfix1-cp310-abi3-manylinux_2_35_x86_64.whl"
 # 2. DemiFlow
 git clone https://github.com/vincent9299/demiflow.git
 cd demiflow
 pip install -e ".[llm]"          # core + LLM clients
-# optional extras: ray, embeddings, search, fetch, images, pdf, notebook and more, see pyproject.toml
+# Optional extras: ray, embeddings, search, fetch, images, pdf, notebook, workbench-sql and more; see pyproject.toml
 ```
-
-> **Why a separate Lance?** The official `pylance`, up to 14.0.3, crashes when it writes sliced or nullable nested structs. The wheel above is Lance 12.0.0 plus two fixes that are already merged upstream in Apache Arrow ([#10835](https://github.com/apache/arrow-rs/pull/10835), [#10709](https://github.com/apache/arrow-rs/pull/10709)). Patches and build steps are in [patches/lance-12.0.0](patches/lance-12.0.0/README.md).
 
 ## Quick start
 
@@ -246,30 +252,37 @@ Run this in an empty directory. Suppose a human review changes the score of `c02
 ```python
 from pathlib import Path
 from demiflow import data
+from demiflow.lance import LanceWriteSpec
+
+
+def committed_version(result):
+    (receipt,) = result.write_receipts.values()       # one write in this run
+    return receipt["data"]["committed_version"]
+
 
 uri = str(Path("scores.lance").resolve())
 first = data.from_items([
     {"case_id": "c02", "question": "Which bird is pictured?", "score": 0.7}
-]).write_lance(uri, mode="create", return_receipt=True)
+]).write(LanceWriteSpec(uri, mode="create"), mode="create").run()
 
-reviewed = data.from_items([{"case_id": "c02", "score": 0.9}]).write_lance(
-    uri, mode="merge", on="case_id", update_columns=["score"],
-    expected_version=first.committed_version, return_receipt=True,
-)
+target = LanceWriteSpec(uri, mode="merge", on="case_id", update_columns=["score"],
+                        expected_version=committed_version(first))
+reviewed = data.from_items([{"case_id": "c02", "score": 0.9}]).write(
+    target, mode="merge", on="case_id").run()
 
-for version in (first.committed_version, reviewed.committed_version):
-    row = data.read_lance(uri, version=version).take(1)[0]
+for version in (committed_version(first), committed_version(reviewed)):
+    (row,) = data.read_lance(uri, version=version).take_all(max_rows=10, max_bytes=1 << 20)
     print(version, row["case_id"], row["score"])
 
 # 1 c02 0.7
 # 2 c02 0.9
 ```
 
-`expected_version` keeps this update from overwriting a change someone else has just committed. Put the version numbers into your experiment report and the data of that moment stays readable later. See [Writing Lance tables](docs/en/lance-write.md).
+The write receipt returned by `run()` carries the committed version; `expected_version` keeps this update from overwriting a change someone else has just committed; `take_all` requires row and byte limits and fails rather than truncating when they are exceeded. Put the version numbers into your experiment report and the data of that moment stays readable later. See [Writing Lance tables](docs/en/lance-write.md).
 
 ### Look at a real pipeline in the browser
 
-Run this from the repository root. It creates a self-contained question-filtering project with sample tables and starts the Workbench:
+Run this from the repository root. It creates a standalone question-selection project with sample tables, then starts the Workbench:
 
 ```bash
 pip install -e ".[images]"
@@ -282,123 +295,96 @@ Open the local address printed in the terminal, go to the pipeline list and choo
 
 ```mermaid
 flowchart LR
-    C["read question table<br/>candidates · pinned version"] --> N["normalize_question<br/>normalize the question text"]
-    S["read score table<br/>scores · pinned version"] --> J
+    C["Read questions<br/>candidates · fixed version"] --> N["normalize_question<br/>normalize the text"]
+    S["Read scores<br/>scores · fixed version"] --> J
     N --> J["join<br/>on case_id"]
     J --> T["above_threshold<br/>minimum = 0.80 or 0.90"]
-    T --> K["keep_selected<br/>keep rows that pass"]
-    K --> W["write result table<br/>new version"]
+    T --> K["keep_selected<br/>keep passing rows"]
+    K --> W["Write result table<br/>new version"]
 ```
 
-Open any node to see the fields it reads and writes, its actual parameters and the Python function behind it.
+The example compares thresholds 0.80 and 0.90 on the same input: the first keeps `c01` and `c02`, the second keeps only `c01`. Open the two output versions to see which question was dropped and what its score was. See the [example project](examples/forge_workspace/README.md).
 
-The example compares the thresholds 0.80 and 0.90 on the same input: the first keeps `c01` and `c02`, the second only `c01`. Which question was dropped and what its score was can be read from the two output versions. That is the smallest example of "which samples changed because of it". More in the [example project](examples/forge_workspace/README.md).
-
-### Let a coding assistant use the same project
+### Let a coding assistant take over the same project
 
 ```bash
-demiflow forge context --root "$demo_dir"                                      # overview: registered entries, configurations, directories
-demiflow forge context --root "$demo_dir" --api demiflow.data:Dataset.filter   # the real signature of one interface
+demiflow forge context --root "$demo_dir"                                      # project overview: entry points, configurations, directories
+demiflow forge context --root "$demo_dir" --api demiflow.data:Dataset.filter   # the real signature and semantics of one interface
 ```
 
-These two outputs are what an assistant reads first when it takes over a project: what the project already has, and what the SDK really provides. After a change, `demiflow forge check` checks it statically (without running business code); with a review model configured, `demiflow forge review` starts a separate read-only session that reviews the change. The whole flow, starting from an empty directory, is in [Forge and the Workbench](docs/en/forge-cli.md).
+These two outputs are what an assistant reads first when it takes over a project: what the project already has, and what the SDK really provides. After a change, run `demiflow forge check`; with a review model configured, `demiflow forge review` starts a separate read-only session that reviews the change. The whole flow, starting from an empty directory, is in [Forge and the Workbench](docs/en/forge-cli.md).
 
 ## More examples
 
-### Resume where you stopped
+### Resume an interrupted Dataset run
 
 ```python
-# Declare the same Dataset chain in both processes.
 flow = summaries.write(out_target, mode="create")
 result = flow.run(directory="runs/newsletter")
 
-# After interruption, rebuild that same chain and explicitly continue it.
+# After interruption, rebuild the same Dataset chain and continue the original run.
 result = flow.run(resume="runs/newsletter")
 ```
 
-`directory` creates a new run; `resume` selects an existing interrupted run without changing its ID or total budgets. You can also pass its `RunRef` or `RunResult`. An admitted failure preserves its exception type and exposes `error.run_ref`. Completed runs cannot create another attempt. Execution settings belong to `flow.run(execution=ExecutionConfig(...))`.
+`directory` creates a new run; `resume` accepts its directory, `RunRef`, or `RunResult` and preserves its identity and total budgets. Admitted failures expose `error.run_ref`. Execution settings belong to `flow.run(execution=ExecutionConfig(...))`; `report_run(result)` reads existing run evidence without starting work. `Dataset.run()` is the public explicit start/resume entry; `take`, `take_all`, `materialize`, `iter_rows`, and `iter_batches` remain direct consumption actions.
 
-Read the same run without starting or resuming it:
-
-```python
-from demiflow.execution import report_run
-
-report = report_run(result)  # Or its RunRef, error.run_ref, or "runs/newsletter".
-print(report["state"])
-```
-
-`attempt`, `action_ids`, and `detail="identity" / "summary" / "full"` select existing evidence. Missing facts stay unavailable; current cumulative counters are not presented as historical attempt totals. Reports are bounded and mark truncation explicitly.
-
-Application code uses `Dataset.run()` for explicit new/resume selection. `Pipeline`, deployment backends and `RunContext` are internal host machinery and are not exported by the public SDK. `take`, `take_all`, `materialize`, `iter_rows`, and `iter_batches` remain direct consumption actions; they do not require a preceding `run()` or a Pipeline wrapper. `count()` declares a lazy aggregate whose result is consumed through one of these actions. `PipelineProgram.run(ctx)` remains the managed business callback invoked by the host, rather than an additional user run launcher.
-
-A standalone `Dataset.run()` can automatically continue once after a worker connection is lost, provided the original recovery checks succeed and cleanup has finished. It retains the same run ID and remaining budgets. Cancellation, business failures and unknown external outcomes do not request this retry. If the calling process itself exits, its host must restart it and explicitly resume the original run.
-
-One measurement: a 2,000-row pipeline was killed with `kill -9` at about row 900 and resumed from the original run. The two processes together ran the row function 2,010 times (only the 10 rows in flight at the kill ran again), and the output table has 2,000 rows in a single Lance version. The count is of Python row-function calls. The recovery boundary of model calls is described in [Calling LLMs](docs/en/llm.md): confirmed batches are not called again, and a batch that was not confirmed at the interruption may be.
-
-New runs bundle Python modules imported by name from the same project source root, including imports inside row functions declared directly in a driver script or notebook cell. By-value functions resolve named Python imports on the active module search path. If an older run omitted a required local module, already committed output remains readable. Continuing computation requires a new run because the original source version cannot be verified.
+A standalone run may automatically continue once after verified worker loss and completed cleanup. Cancellation, business failures and unknown external outcomes do not trigger this retry. If the calling process exits, restart it and explicitly resume the original run. Completed runs cannot create another attempt.
 
 ### Train and evaluate in one pipeline
 
 ```python
-fitted = train.fit(recipe=recipe, monitors={"validation": validation})
+fitted = train.fit(recipe=recipe, monitors={"validation": validation})   # declares training, returns a FitRef
 scores = (
-    fitted.checkpoints.select(steps=[400, 800])
-    .predict(on=holdout, inputs={"prompt": "question"})
+    holdout.map_batches(fitted.select(steps=[400, 800]))                   # predict with two checkpoints
     .map(score_sample)
+    .write(LanceWriteSpec(scores_uri, mode="create"), mode="create")
 )
-scores.write_lance(scores_uri, mode="create")
+scores.run()                                                               # training is submitted with the downstream action
 ```
 
-The trainer, the predictor and the scoring rule come from the project. When only the downstream scoring rule or the holdout set changes, a committed training result is reused. See [Training and evaluation](docs/en/dataset-training.md).
+The training recipe (trainer, predictor, save steps) and the scoring rule come from the project. Training is sealed as part of the pipeline, and the identity of the selected model and its training dependency are kept all the way to the scores. See [Training and evaluation](docs/en/dataset-training.md).
 
 ### Connect several pipelines
 
-A generation project publishes a table; an evaluation project runs the same scoring pipeline with two configurations and compares them sample by sample:
+A generation project publishes a table; an evaluation project runs the same scoring pipeline with two configurations; the results are compared sample by sample:
 
 ```mermaid
 flowchart LR
-    G["Generation project · generate samples"] -->|question table, pinned version| A["Evaluation project · baseline scoring"]
+    G["Generation project · generate samples"] -->|question table, fixed version| A["Evaluation project · baseline scoring"]
     G -->|same version| B["Evaluation project · candidate scoring"]
     A --> C["Per-sample comparison"]
     B --> C
 ```
 
-A project declares this graph in `workflows/*.json` and refers to the table or model artifact actually published upstream with `$from`. To redo only the candidate scoring:
+The project declares this graph in `workflows/*.json` and uses `$from` to reference the tables or model artifacts that an upstream project actually published. To redo only the candidate scoring:
 
 ```bash
 demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candidate
 ```
 
-It reruns that node and everything downstream of it and reuses the other successful results that still qualify.
+This reruns the node and everything downstream of it; other eligible successful results are reused.
 
-### A complete experiment you can verify
+### A complete, reproducible controlled experiment
 
-The repository contains a multimodal controlled experiment that asks: **for the same question, does the model do better with a reference image?**
+The repository's multimodal controlled experiment asks: **for the same question, does the model do better when it has a reference image?** It reads concepts, images and their links from three fixed-version tables, generates answers with and without the image from the same question text, and has two scorers read the same answer image. Resuming from the original run yields the same data, with no extra model requests and no new table versions. The example uses a local service that returns preset replies and needs no API keys; it verifies pipeline behaviour, and judging model quality requires real models.
 
-| What keeps the two groups comparable | What the example does |
-|---|---|
-| Do both groups get the same question? | It reads concepts, images and relations from three pinned tables, publishes questions and reference images first, and then generates the with-image and without-image answers from the same question. |
-| Do both scorers see the same answer image? | Two scorers read the same generated image. Failed and undecidable samples are listed separately, and the summary keeps the original denominator. |
-| What if the last table write was confirmed and the outer run then died? | Resuming from the original run record yields the same data; neither the number of model requests nor the versions of the two tables increase. |
+[Pipeline source](examples/refgen_reference_case/flows/reference.py) · [How to run it](examples/refgen_reference_case/README.md) · [Recovery test](tests/test_refgen_reference_case.py)
 
-The example uses a local service that returns preset model replies and needs no keys. What it verifies is pipeline behaviour: compilation, branching, image reads and writes, model requests, table writes and recovery all go through the real engine. Judging model quality needs real models.
-
-[Pipeline source](examples/refgen_reference_case/flows/reference.py) · [How to run it](examples/refgen_reference_case/README.md) · [Recovery tests](tests/test_refgen_reference_case.py)
-
-## What's inside
+## Capabilities at a glance
 
 | Area | Interfaces |
 |---|---|
-| **Read** | `from_items` `range` `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_images` `read_sql` `read_queue` |
-| **Transform** | `map` `flat_map` `filter` `map_batches` `map_async` `batch_map` `select_columns` `sort` `aggregate` `deduplicate` |
-| **Relational** | `join` `exclude_keys` `lookup_lance` `union` `group_batches` `reduce_by_key` |
-| **Models and agents** | `map_prompt` `map_prompt_async` `agentmap_async` `map_embeddings` `search_vectors` `vector_search_lance` · image generation |
-| **Acquisition** | `search_web` `fetch` `read_documents` `decode_document` `encode_image` |
-| **Streaming and queues** | `run_stream` `enqueue` `read_queue` `ack_queue`, on SQLite or PostgreSQL |
-| **Write** | `write_lance` (create / append / overwrite / partial-column merge) `write_parquet` `write_json` `write_csv` `materialize` |
-| **Train and evaluate** | `fit` → `checkpoints.select` → `predict` |
-| **Forge** | `demiflow forge init` · `context` · `add` · `check` · `review` · `develop` |
-| **Workbench** | `demiflow workbench console` · `view` · `run` · `workflow` · `table` |
+| **Reading** | `from_items` `from_arrow` `from_numpy` `from_pandas` `from_iter` `range` `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_records` `read_binary_files` `read_images` `read_sql` `read_datasource` |
+| **Row transforms** | `map` `flat_map` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` |
+| **AI, search and fetching** | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
+| **Batches and keys** | `map_batches` `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` |
+| **Global and partitioning** | `union` `sort` `limit` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` `randomize_block_order` |
+| **Writing** | `write(target, mode=...)`: Lance (create / append / overwrite / keyed merge), file targets, custom Datasinks |
+| **Execution and consumption** | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
+| **Training** | `fit` → `select` → `map` / `map_batches` |
+| **Runs and recovery** | `demiflow workbench run prepare` · `start` · `resume` · `cancel` · `compare` |
+| **Forge** | `demiflow forge init` · `context` · `add` · `check` · `review` · `develop` · `workflow` |
+| **Workbench** | `demiflow workbench console` · `view` · `run` · `table` |
 
 ## Documentation
 
@@ -412,30 +398,21 @@ The example uses a local service that returns preset model replies and needs no 
 | Image generation | [docs/en/image_generation.md](docs/en/image_generation.md) |
 | Embeddings, vector index and vector search | [docs/en/vectors.md](docs/en/vectors.md) |
 | Web search | [docs/en/web-search.md](docs/en/web-search.md) |
-| Fetching, queues and documents | [docs/en/fetch.md](docs/en/fetch.md) |
+| Content fetching and documents | [docs/en/fetch.md](docs/en/fetch.md) |
 | Training and evaluation | [docs/en/dataset-training.md](docs/en/dataset-training.md) |
 | Forge and the Workbench | [docs/en/forge-cli.md](docs/en/forge-cli.md) |
 | Platform and engine architecture (in Chinese) | [DemiFlow architecture specification](docs/demiflow-architecture.md) |
 
 > Every guide has a Chinese version under [docs/](docs/) with the same file name.
 
-## Project status
-
-DemiFlow **0.3** is the first public release and should be treated as beta.
-
-- **Supported surface:** the `demiflow.data` Dataset API, prompt packs, `ExecutionConfig` and the `demiflow` CLI.
-- **May change without notice:** internal modules under `demiflow.execution` and `demiflow.planning`.
-- **Validated environments:** Linux on a single machine, and single-host Ray.
-- **Not yet validated:** multi-host Ray, and paid third-party training providers.
-
 ## Contributing
 
-Issues and pull requests are welcome. Before sending code, please read:
+Issues and pull requests are welcome. Before you submit code, please read:
 
 - [Repository rules](docs/repository-rules.md): branches, review gates and release flow (in Chinese);
-- [Finite-resource constraints](AGENTS.md): every change keeps memory, batch and spill bounds;
-- [DemiFlow architecture specification](docs/demiflow-architecture.md) covers platform boundaries and the 17 engine modules (in Chinese).
+- [Bounded-resource rules](AGENTS.md): every change must respect the limits on memory, batch size and spilling;
+- [DemiFlow architecture specification](docs/demiflow-architecture.md): platform boundaries and engine module responsibilities (in Chinese).
 
 ## License
 
-DemiFlow is licensed under the [Apache License 2.0](LICENSE). The Workbench bundles a few front-end libraries under their own permissive licenses; their notices sit next to the files in `demiflow/workbench/web/`.
+DemiFlow is licensed under the [Apache License 2.0](LICENSE). The Workbench bundles a few front-end libraries under their own permissive licenses; their notices sit next to the corresponding files in `demiflow/workbench/web/`.

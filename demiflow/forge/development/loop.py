@@ -22,7 +22,9 @@ from ..platform_environment import read_bounded
 from ..project import ASSET_DIRS
 from ..project_io import _CONTROL_FILES
 from ..review import MAX_GOAL_BYTES, MAX_REVIEW_CALLS, REVIEW_SECONDS, review_project
+from ..review.activity import ReviewActivity, tool_command
 from ..runtime import session as _session_mod
+from ..runtime.env import redact_dependency_urls
 from ..runtime.session import (
     ManagedSession,
     SessionCallbacks,
@@ -41,6 +43,7 @@ from .guard import (
     enforce_protected_files,
     prepare_control_writes,
 )
+from .testing_evidence import RunLedger
 
 REVIEW_PROGRESS_TEXT = '正在执行回合后静态检查与独立评审… 评审完成前本轮尚未定稿'
 
@@ -293,12 +296,14 @@ def build_development_callbacks(
     on_violation: Callable[[list[str]], None] | None = None,
     on_quick_check: Callable[[str, list[dict[str, Any]]], None] | None = None,
     check_cancel: Callable[[], None] | None = None,
+    on_test_run: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> SessionCallbacks:
     """Build standard Forge `SessionCallbacks` (`on_pre_tool`, `on_post_write`, checked `register_flow`) for developer turns.
 
     `protected_snapshot` turns on the guard after each write. Control files the host publishes over the control
     channel (`forge register`, `forge add ... --register`) are recorded in `control_snapshot`, by default the
-    same snapshot, so the guard that ends the turn keeps them.
+    same snapshot, so the guard that ends the turn keeps them. `on_test_run` records the pytest sessions the
+    sandbox reports (`RunLedger.record`).
     """
     root_path = Path(root).absolute()
 
@@ -362,6 +367,7 @@ def build_development_callbacks(
         check_cancel=check_cancel,
         register_flow=register_flow,
         control_snapshot=protected_snapshot if control_snapshot is None else control_snapshot,
+        on_test_run=on_test_run,
     )
 
 
@@ -390,8 +396,12 @@ def _plan_relevant(paths):
 
 
 def build_rework_prompt(pipeline_checks, review_report, *, project_root=None, project_python=None,
-                        protected_violations=()):
-    """Construct a bounded, deduplicated structured rework prompt for hard check failures or blocking findings."""
+                        protected_violations=(), tests=None):
+    """Construct a bounded, deduplicated structured rework prompt for hard check failures or blocking findings.
+
+    `tests` is the turn's test evidence (`RunLedger.evidence`) when the turn must carry it: a failing complete run,
+    or no complete run after the last change, is reworked like a failed check.
+    """
     issues = []
     for rel in (protected_violations or ()):
         issues.append(
@@ -417,6 +427,19 @@ def build_rework_prompt(pipeline_checks, review_report, *, project_root=None, pr
                         issues.append(f"{line}（共 {count} 处）" if count > 1 else line)
                 else:
                     issues.append(f"- [{label}] 检查未通过，请排查并修复相关改动。")
+    if isinstance(tests, dict) and tests.get('status') == 'failed':
+        failing = '、'.join(d['detail'].removeprefix('测试未通过：') for d in tests.get('diagnostics') or ())
+        issues.append(
+            f"- [测试回执 · DF-07] 最后一次完整测试未通过：{tests.get('summary', '')}"
+            + (f"；未通过的用例：{failing}" if failing else '')
+            + "。请修复后在项目根目录重新完整运行 `python -m pytest`（或 `pytest`）。"
+        )
+    elif isinstance(tests, dict) and tests.get('status') == 'incomplete':
+        issues.append(
+            f"- [测试回执 · DF-07] 最后一次改动后没有跑完整测试：{tests.get('summary', '')}。"
+            "请在项目根目录完整运行一次 `python -m pytest`（或 `pytest`），不加 `-k`/`-m`、不只跑部分文件或用例，"
+            "通过后再交付；平台会自动记下这次运行的结果。"
+        )
     if isinstance(review_report, dict) and review_report.get('status') == 'invalid' and review_report.get('current', True):
         seen_findings = set()
         for f in (review_report.get('findings') or []):
@@ -522,16 +545,32 @@ def _static_review_observation(source, check, definitions, stage):
     return dict(source=source, detail=canonical(detail).decode())
 
 
+def _test_run_observation(tests):
+    """What the reviewer reads of the turn's test evidence: the platform's pytest record bound to this candidate,
+    with the tests it skipped or expected to fail and pytest's reason for each (``run.skipped_tests``)."""
+    run = dict(tests.get('run') or {})
+    detail = dict(status=tests['status'], kind=tests.get('kind'), summary=tests.get('summary', ''),
+                  test_files=tests.get('test_files', 0), run=run or None,
+                  basis='pytest results the platform recorded for the author run on this exact candidate source')
+    while len(canonical(detail)) > 2048 and (run.get('failing') or run.get('skipped_tests')):
+        key = 'skipped_tests' if len(run.get('skipped_tests') or ()) >= len(run.get('failing') or ()) else 'failing'
+        run[key] = run[key][:-1]
+    return dict(source='test_run', detail=canonical(detail).decode()[:2048])
+
+
 def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection=None,
                 auto_review=False, round=0, budget=None, reference=None, exclude=(),
                 reviewer=None, check_cancel=None, source_current=None, protected_violations=(),
                 project_python=None, submission=None, on_review=None, inspect=True, on_budget=None, observations=None,
                 allowed_roots=None, denied_paths=(), on_progress=None, require_candidate=False,
-                previous_review=None, reviewer_identity=None):
+                previous_review=None, reviewer_identity=None, tests=None):
     """Finish one engineering interval and produce a durable, candidate-bound next action.
 
     Serializes post-turn gate: protected-file violations -> `check_project` -> `review_project`.
     Discussion turns without business changes skip review unless explicitly requested (`selection`).
+    `tests` is the turn's test evidence for its final candidate (`RunLedger.evidence`), None when the host collects
+    none. A turn that changed code must carry a complete passing run on its final code; it is checked with the static
+    checks, shown to the reviewer as a host observation, and reworked like a failed check when missing or failing.
     """
     if type(round) is not int or not 0 <= round <= 1:
         raise ForgeError('Invalid engineering repair round', code='invalid_request')
@@ -597,6 +636,13 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
         except (OSError, ValueError, KeyError, RecursionError) as exc:
             incomplete = check_result([diagnostic('DF-01', '', str(exc), status='incomplete')], ())
             receipt['checks'] = dict(status='incomplete', native_flow=incomplete, project_layout=incomplete)
+    tests_required = has_code_changes(changes)
+    if isinstance(tests, dict) and receipt['checks'] is not None:
+        evidence = dict(tests)
+        if not tests_required and evidence['status'] == 'incomplete':
+            evidence.update(status='not_applicable', kind='no_code_changes', summary='本轮没有代码改动，不要求测试回执',
+                            diagnostics=[], diagnostic_count=0)
+        receipt['checks']['tests'] = evidence
     if source_current is not None and not source_current():
         receipt['reason'] = 'SDK 或源码在检查期间改变，需重新核验。'
         return receipt
@@ -622,6 +668,8 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 item = (receipt['checks'] or {}).get(key)
                 if item:
                     obs_rows.append(_static_review_observation(key, item, definitions, stage))
+            if (receipt['checks'] or {}).get('tests'):
+                obs_rows.append(_test_run_observation(receipt['checks']['tests']))
             receipt['review'] = review_project(
                 root,
                 goal=text,
@@ -656,6 +704,7 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
         receipt['reason'] = '候选已变化或评审证据未验真，不能据此自动修改。'
         if not current:
             return receipt
+    evidence = (receipt['checks'] or {}).get('tests') if tests_required else None
     try:
         message = build_rework_prompt(
             receipt['checks'],
@@ -663,14 +712,23 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
             project_root=root,
             project_python=project_python,
             protected_violations=protected_violations,
+            tests=evidence,
         )
+        # A turn whose only issue is that its final code has no complete test run is unverified, not wrong.
+        unverified_only = bool(message) and (evidence or {}).get('status') == 'incomplete' and build_rework_prompt(
+            receipt['checks'],
+            report,
+            project_root=root,
+            project_python=project_python,
+            protected_violations=protected_violations,
+        ) is None
     except ForgeError as exc:
         receipt.update(status='invalid', reason=str(exc))
         return receipt
     checks = receipt['checks'] or {}
     incomplete = any(checks.get(k, {}).get('status') == 'incomplete' for k in ('native_flow', 'project_layout'))
     if message:
-        receipt['status'] = 'invalid'
+        receipt['status'] = 'incomplete' if unverified_only else 'invalid'
         if round == 0:
             receipt['feedback'] = dict(
                 id='forge-' + sha256(receipt['id'].encode()).hexdigest()[:40],
@@ -768,12 +826,15 @@ def build_session_reviewer(
     default_timeout: float = float(REVIEW_SECONDS),
     check_cancel: Callable[[], None] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    references: Callable[[], Sequence[str | Path]] | None = None,
 ) -> Callable[..., dict[str, Any]]:
     """Construct a read-only `runtime.session` reviewer callback with zero client-specific hardcoding.
 
     `grant`: the author session's options; the review then runs read-only under the same granted facts.
     A call's `lease_fd` is the turn's unit lease: the review session's subreaper holds it until the
     review's process tree is reaped, so the turn's unit is released only after the review has stopped.
+    `references` returns the external reference material the review reads like the author does
+    (`sessions.review_references`); it joins the review's scoped read roots when the review starts.
     """
 
     def _reviewer(prompt: str, *, timeout: float | None = None, lease_fd: int | None = None) -> dict[str, Any]:
@@ -786,12 +847,18 @@ def build_session_reviewer(
         if not cfg:
             raise ForgeError('独立评审缺少代理配置。', code='inspection_incomplete')
 
+        # Every command the reviewer's tools run is kept with the review (`activity`), with or without a listener.
+        activity = ReviewActivity()
+
         def _forward_review_event(ev: AgentEvent) -> None:
+            payload = ev.payload or {}
+            activity.observe(ev.kind, payload)
             if on_event is None:
                 return
-            payload = ev.payload or {}
             if ev.kind in {'tool.started', 'tool.completed', 'item.updated'}:
-                title = str(payload.get('title') or payload.get('name') or payload.get('command') or '').strip()
+                title = (tool_command(ev.kind, payload)
+                         or str(payload.get('title') or payload.get('name') or payload.get('command') or '').strip())
+                title = redact_dependency_urls(title)
                 detail = f'{REVIEW_PROGRESS_TEXT}（{title[:96]}）' if title else REVIEW_PROGRESS_TEXT
                 on_event({
                     'type': 'review.progress',
@@ -809,6 +876,10 @@ def build_session_reviewer(
                     'detail': REVIEW_PROGRESS_TEXT,
                 })
 
+        try:
+            extra_reads = tuple(references()) if references is not None else ()
+        except (OSError, ValueError):
+            extra_reads = ()  # ForgeError is a ValueError: the review then reads only its standing scope
         opts = replace(
             grant if grant is not None else SessionOptions(project_root=Path(root).absolute()),
             project_root=Path(root).absolute(),
@@ -818,7 +889,7 @@ def build_session_reviewer(
             agent_config=cfg,
             providers_config=providers,
             project_python=None,
-            read_roots=tuple(Path(p) for p in read_roots),
+            read_roots=tuple(dict.fromkeys(Path(p) for p in (*read_roots, *extra_reads))),
             denied_paths=tuple(Path(p) for p in denied_paths),
             extra_env={},
             resume_session_id=None,
@@ -827,16 +898,19 @@ def build_session_reviewer(
             turn_timeout_seconds=eff_timeout,
             direct_network=False,
         )
-        review_cb = SessionCallbacks(
-            on_event=_forward_review_event if on_event is not None else None,
-            check_cancel=check_cancel,
-        )
-        res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb, lease_fd=lease_fd)
+        review_cb = SessionCallbacks(on_event=_forward_review_event, check_cancel=check_cancel)
+        try:
+            res = _session_mod.run_session_once(opts, prompt, callbacks=review_cb, lease_fd=lease_fd)
+            report = extract_json_report(res.output_text)
+        except Exception as exc:
+            exc.review_activity = activity.summary()  # what the reviewer ran before the call failed
+            raise
         return {
             'provider': res.agent_name or selected_agent,
             'model': res.model or str(cfg.get('model') or 'reviewer'),
             'session_id': res.session_id or ('review-' + uuid4().hex[:16]),
-            'report': extract_json_report(res.output_text),
+            'report': report,
+            'activity': activity.summary(),
         }
 
     return _reviewer
@@ -972,6 +1046,20 @@ def run_development_turn(
         if on_event is not None:
             on_event(event)
 
+    def _watched_now() -> list[str]:
+        """The watch list the turn's final candidate is captured with, as it stands at this moment."""
+        if before_roots is None:
+            return list(watched_list)
+        fresh = sorted(root_entry_names(root_path) - before_roots - set(watched_list) - set(excluded_tuple))
+        return [*watched_list, *fresh]
+
+    # The pytest sessions the sandbox's business Python reports, bound to the source they ran on. Without a business
+    # Python the session cannot run the project's tests and the turn carries no test evidence.
+    test_runs = RunLedger(
+        lambda: capture(root_path, _watched_now(), exclude=excluded_tuple),
+        candidate_identity,
+    ) if guided and project_python else None
+
     callbacks = build_development_callbacks(
         root_path,
         protected_snapshot=protected_snapshot,
@@ -980,6 +1068,7 @@ def run_development_turn(
         on_violation=_record_violation,
         on_quick_check=on_quick_check,
         check_cancel=check_cancel,
+        on_test_run=test_runs.record if test_runs is not None else None,
     )
 
     owns_session = session is None
@@ -1127,8 +1216,14 @@ def run_development_turn(
                 require_candidate=require_candidate,
                 previous_review=previous_review,
                 reviewer_identity=reviewer_identity,
+                tests=test_runs.evidence(final_after) if test_runs is not None else None,
             )
             current_budget = dict(receipt['budget'])
+            review_now = receipt.get('review') or {}
+            if review_now.get('status') == 'passed' and review_now.get('current'):
+                # A rework round that leaves the candidate as it was (for example, only running the tests) keeps this
+                # passing review instead of repeating it.
+                previous_review = review_now
             if receipt.get('feedback'):
                 receipt['feedback']['candidate'] = dict(
                     watch=final_watched,
@@ -1176,6 +1271,7 @@ def run_development_turn(
                 on_violation=_record_violation,
                 on_quick_check=on_quick_check,
                 check_cancel=check_cancel,
+                on_test_run=test_runs.record if test_runs is not None else None,
             )
     finally:
         if owns_session:

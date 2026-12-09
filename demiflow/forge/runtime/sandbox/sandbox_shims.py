@@ -11,7 +11,10 @@ Two strictly separated channels are exposed in a read-only directory on PATH:
    Python. Installs a pure read-only ``demiflow`` SDK fallback loader, qualified
    project-package resolution, live ``pyproject.toml`` single-package B-class
    loading via ``demiflow.forge.runtime``, declared ``shared-sources.json``
-   imports, and sandbox-safe pytest defaults.
+   imports, sandbox-safe pytest defaults, and a pytest plugin (declared as a
+   pytest11 entry point of the site directory) that reports each finished pytest
+   session's own selection and results over the turn's control channel
+   (``forge/tests``), however the session was started.
 """
 from __future__ import annotations
 
@@ -331,6 +334,224 @@ def _install():
 _install()
 """
 
+_PYTEST_PLUGIN = """\
+'''Forge test-run record: this pytest session's own selection and results, sent to the development host.
+
+pytest loads this plugin through the pytest11 entry point the sandbox's business-Python site directory declares,
+so every pytest session there reports, however it was started (`pytest`, `python -m pytest`, `pytest.main`). It
+reads pytest's own results, never the command line text or the terminal output, and sends one bounded record over
+the turn's control channel. Skipped and expected-to-fail tests travel with the reason pytest recorded for them.
+Without an active turn binding it does nothing, and it never changes a run's outcome.
+'''
+import json
+import os
+from pathlib import Path
+import socket
+
+import pytest
+
+_BINDING = Path(__file__).resolve().parent.parent / 'py_binding.json'
+_NAME = 'demiflow-forge-test-run-recorder'
+_FAILING = 20
+_SKIPPED = 20
+_TEXT = 300
+
+
+def _settings():
+    try:
+        cfg = json.loads(_BINDING.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None, None
+    if not isinstance(cfg, dict):
+        return None, None
+    return cfg.get('project_root'), cfg.get('control_binding')
+
+
+def pytest_configure(config):
+    if hasattr(config, 'workerinput') or config.pluginmanager.has_plugin(_NAME):
+        return  # a worker process reports nothing: its controlling session reports the run
+    root, binding = _settings()
+    if not root or not binding:
+        return
+    try:
+        rootpath = Path(str(getattr(config, 'rootpath', None) or config.rootdir)).resolve()
+        if rootpath != Path(root).resolve():
+            return  # a pytest run on another directory, such as a test's own sample project
+    except (OSError, ValueError, AttributeError):
+        return
+    config.pluginmanager.register(_Recorder(config, rootpath, binding), _NAME)
+
+
+class _Recorder:
+    def __init__(self, config, root, binding):
+        self.config = config
+        self.root = root
+        self.binding = binding
+        self.selected = None
+        self.deselected = 0
+        self.collect_errors = 0
+        self.outcomes = dict(passed=0, failed=0, errors=0, skipped=0, xfailed=0, xpassed=0)
+        self.failing = []
+        self.skipped = []
+        self.reported = set()
+        self.answer = None
+
+    def _failed(self, nodeid):
+        if len(self.failing) < _FAILING:
+            self.failing.append(str(nodeid)[:_TEXT])
+
+    def _skipped(self, report):
+        if len(self.skipped) >= _SKIPPED:
+            return
+        if hasattr(report, 'wasxfail'):
+            kind, reason = 'xfail', str(report.wasxfail or '')
+        else:
+            longrepr = report.longrepr
+            kind = 'skip'
+            reason = str(longrepr[2] if isinstance(longrepr, tuple) and len(longrepr) == 3 else longrepr or '')
+            if reason.startswith('Skipped: '):
+                reason = reason[len('Skipped: '):]
+        reason = ' '.join(reason.split())[:_TEXT]
+        self.skipped.append(dict(nodeid=str(report.nodeid)[:_TEXT], kind=kind, reason=reason))
+
+    def pytest_deselected(self, items):
+        self.deselected += len(items)
+
+    def pytest_collectreport(self, report):
+        if report.failed:
+            self.collect_errors += 1
+            self._failed(report.nodeid or '(collection)')
+        elif report.skipped:
+            self.outcomes['skipped'] += 1  # a whole module skipped while collecting; pytest counts it as one skip
+            self._skipped(report)
+
+    def pytest_collection_finish(self, session):
+        self.selected = len(session.items)
+
+    def pytest_runtest_logreport(self, report):
+        self.reported.add(report.nodeid)
+        if report.when == 'call':
+            if hasattr(report, 'wasxfail'):
+                self.outcomes['xfailed' if report.skipped else 'xpassed'] += 1
+                if report.skipped:
+                    self._skipped(report)
+            elif report.passed:
+                self.outcomes['passed'] += 1
+            elif report.failed:
+                self.outcomes['failed'] += 1
+                self._failed(report.nodeid)
+            else:
+                self.outcomes['skipped'] += 1
+                self._skipped(report)
+        elif report.failed:
+            self.outcomes['errors'] += 1
+            self._failed(report.nodeid)
+        elif report.when == 'setup' and report.skipped:
+            self.outcomes['xfailed' if hasattr(report, 'wasxfail') else 'skipped'] += 1
+            self._skipped(report)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, session, exitstatus):
+        try:
+            self.answer = self._send(self._record(session, exitstatus))
+        except Exception:
+            self.answer = None
+
+    def pytest_terminal_summary(self, terminalreporter):
+        notice = (self.answer or {}).get('notice')
+        if isinstance(notice, str) and notice:
+            try:
+                for line in notice.splitlines()[:4]:
+                    terminalreporter.write_line(line[:400])
+            except Exception:
+                pass
+
+    def _record(self, session, exitstatus):
+        config, option = self.config, self.config.option
+        invocation = Path(str(getattr(getattr(config, 'invocation_params', None), 'dir', None) or os.getcwd()))
+        roots, node_ids, outside = [], False, False
+        for raw in list(config.args)[:64]:
+            path_text, separator, _ = str(raw).partition('::')
+            node_ids = node_ids or bool(separator)
+            path = Path(path_text)
+            if not path.is_absolute():
+                path = invocation / path
+            try:
+                relative = path.resolve().relative_to(self.root).as_posix()
+            except (OSError, ValueError):
+                outside = True
+                continue
+            roots.append('' if relative == '.' else relative)
+        selected = self.selected or 0
+        if config.pluginmanager.hasplugin('dsession'):
+            selected = max(selected, len(self.reported))  # with workers the controlling session collects nothing
+
+        def ini(name, limit):
+            try:
+                return [str(value)[:_TEXT] for value in (config.getini(name) or [])][:limit]
+            except (ValueError, KeyError):
+                return []
+
+        return dict(
+            format='demiflow_forge_test_run_v1',
+            pytest=str(getattr(pytest, '__version__', ''))[:32],
+            roots=roots[:32],
+            outside_roots=outside,
+            node_ids=node_ids,
+            keyword=str(getattr(option, 'keyword', '') or '')[:_TEXT],
+            markexpr=str(getattr(option, 'markexpr', '') or '')[:_TEXT],
+            deselected=self.deselected,
+            collect_only=bool(getattr(option, 'collectonly', False)),
+            testpaths=ini('testpaths', 16),
+            python_files=ini('python_files', 16),
+            norecursedirs=ini('norecursedirs', 32),
+            selected=selected,
+            ran=len(self.reported),
+            outcomes=dict(self.outcomes),
+            collect_errors=self.collect_errors,
+            failing=list(self.failing),
+            skipped_tests=list(self.skipped),
+            exitstatus=int(exitstatus),
+            stopped=bool(getattr(session, 'shouldstop', False) or getattr(session, 'shouldfail', False)),
+        )
+
+    def _send(self, record):
+        try:
+            token, turn_id, epoch = json.loads(Path(self.binding).read_text(encoding='utf-8'))
+        except (OSError, ValueError, TypeError):
+            return None
+        endpoint = os.environ.get('DEMIFLOW_CONTROL_ENDPOINT', '')
+        if not (token and turn_id and epoch and endpoint):
+            return None
+        if endpoint.startswith('127.0.0.1:'):
+            port = endpoint.split(':', 1)[1]
+            if not port.isdigit() or not 1 <= int(port) <= 65535:
+                return None
+            connection = socket.create_connection(('127.0.0.1', int(port)), timeout=20)
+        elif endpoint.startswith('/'):
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(20)
+            connection.connect(endpoint)
+        else:
+            return None
+        request = dict(token=token, turn_id=turn_id, epoch=epoch, method='forge/tests', params=record)
+        payload = json.dumps(request, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+        if len(payload) > 65535:
+            return None
+        with connection:
+            connection.sendall(payload + b'\\n')
+            with connection.makefile('rb') as stream:
+                raw = stream.readline(65537)
+        response = json.loads(raw.decode('utf-8'))
+        if not isinstance(response, dict):
+            return None
+        if 'error' in response:
+            detail = str((response.get('error') or {}).get('message', ''))[:200]
+            return dict(notice='[Forge] 本次测试结果未能记录：' + detail)
+        result = response.get('result')
+        return result if isinstance(result, dict) else None
+"""
+
 
 def _declared_shared_modules(configured) -> dict[str, Path]:
     if not configured:
@@ -458,6 +679,7 @@ class SandboxShims:
                 'allowed_read_roots': list(self.allowed_read_roots) if self.allowed_read_roots is not None else None,
                 'denied_paths': list(self.denied_paths),
                 'shared_sources': {name: str(path) for name, path in sorted(shared.items())},
+                'control_binding': str(self._dep_binding_path),
             }
             binding_path.write_text(json.dumps(binding, ensure_ascii=False), encoding='utf-8')
             os.chmod(binding_path, 0o600)
@@ -465,6 +687,20 @@ class SandboxShims:
             sitecustomize = site_dir / 'sitecustomize.py'
             sitecustomize.write_text(_SITECUSTOMIZE, encoding='utf-8')
             os.chmod(sitecustomize, 0o600)
+            test_run_plugin = site_dir / '_demiflow_test_run.py'
+            test_run_plugin.write_text(_PYTEST_PLUGIN, encoding='utf-8')
+            os.chmod(test_run_plugin, 0o600)
+            # pytest loads plugins from the pytest11 entry points of the distributions on sys.path: declaring one
+            # here reaches exactly the processes that import this site directory, and no other interpreter.
+            entry = site_dir / 'demiflow_forge_test_run-1.dist-info'
+            entry.mkdir(mode=0o700)
+            for name, text in (
+                ('METADATA', 'Metadata-Version: 2.1\nName: demiflow-forge-test-run\nVersion: 1\n'
+                             'Summary: Forge development sandbox: reports each pytest session result to the host\n'),
+                ('entry_points.txt', '[pytest11]\ndemiflow-forge-test-run = _demiflow_test_run\n'),
+            ):
+                (entry / name).write_text(text, encoding='utf-8')
+                os.chmod(entry / name, 0o600)
 
             py_script = (
                 '#!/bin/sh\n'
