@@ -695,18 +695,25 @@ def metadata_structure_bound(value):
     """
     from types import MappingProxyType
     count = 0
+    scalar_types = (str, bytes, int, float, bool, type(None))
     def visit(item, depth):
         nonlocal count
         count += 1
         if count > 262144 or depth > 32:
             _fail('BUDGET_EXCEEDED', 'metadata bound exceeds its closed structural window')
-        if type(item) in (dict, MappingProxyType):
-            return 256 + 64 * len(item) + sum(visit(key, depth + 1) + visit(child, depth + 1)
-                                             for key, child in item.items())
-        if type(item) in (tuple, list):
-            return 128 + 16 * len(item) + sum(visit(child, depth + 1) for child in item)
-        if type(item) in (str, bytes, int, float, bool, type(None)):
+        kind = type(item)
+        if kind in scalar_types:
             return sys.getsizeof(item)
+        if kind is dict or kind is MappingProxyType:
+            amount = 256 + 64 * len(item)
+            for key, child in item.items():
+                amount += visit(key, depth + 1) + visit(child, depth + 1)
+            return amount
+        if kind is tuple or kind is list:
+            amount = 128 + 16 * len(item)
+            for child in item:
+                amount += visit(child, depth + 1)
+            return amount
         _fail('INVALID_CONTRACT', 'metadata bound requires a closed platform template')
     try:
         return visit(value, 0)
