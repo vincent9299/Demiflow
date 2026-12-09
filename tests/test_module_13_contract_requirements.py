@@ -31,9 +31,9 @@ def test_one_cut_budget_passes_original_full_graph_and_sources(monkeypatch, one_
     from demiflow.execution.worker import checkpoint_budget as worker
     from demiflow.execution.outputs import sinks
     graph, sources, sealed_policy = object(), (object(), object()), object()
-    stages = (NS(stage_id='s1', partitions=('p1', 'p2')),)
+    stages = (NS(stage_id='s1', occurrences=('a' * 64,), partitions=('p1', 'p2')),)
     if not one_stage:
-        stages += (NS(stage_id='s2', partitions=('p3',)),)
+        stages += (NS(stage_id='s2', occurrences=('b' * 64,), partitions=('p3',)),)
     policies = {value.domain_id: value for value in (policy(), policy('b', memory=True))}
     calls = []
     def work(g, ss, **kw):
@@ -47,11 +47,21 @@ def test_one_cut_budget_passes_original_full_graph_and_sources(monkeypatch, one_
         assert kw['chunk_policies'] is policies
         calls.append('chunk')
         return NS(material_bytes=60, frontier_bytes=70, local_bytes=80, memory=NS(additional_bytes=100))
-    def publication(g, ss, *, bounds):
+    def windows(g, ss, **kw):
+        assert g is graph and ss is stages and kw['sources'] is sources
+        assert kw['chunk_policies'] is policies
+        return {s.stage_id: NS(admission_units=2, entries={'original': NS(terminal_rows=3)}) for s in stages}
+    def row_format(g, **kw):
+        assert g is graph and kw['sources'] is sources and kw['policy'] is sealed_policy
+        return (100, 200, 300, None)
+    def publication(g, ss, *, bounds, terminal_tail_bytes):
         assert g is graph and ss is stages
+        assert terminal_tail_bytes == {s.stage_id: 600 for s in stages}
         calls.append('publication')
         return 500
     monkeypatch.setattr(worker, 'work_snapshot_bounds', work)
+    monkeypatch.setattr(worker, 'checkpoint_work_windows', windows)
+    monkeypatch.setattr(worker, 'checkpoint_row_format_bound', row_format)
     monkeypatch.setattr(worker, 'chunk_snapshot_overhead', chunks)
     monkeypatch.setattr(sinks, 'publication_storage_bound', publication)
     monkeypatch.setattr(sinks, 'completion_business_minimum', lambda **kw: 1)

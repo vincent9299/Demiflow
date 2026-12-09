@@ -474,9 +474,9 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 pending += 1
             elif demand_proof and has_demand:
                 from ..kernels.operator_image_budget import expanding_invocation_output
-                if opaque or expanding_invocation_output(node.kernel, bounds=bounds) is not None:
+                if progress_revision >= 4 or opaque or expanding_invocation_output(node.kernel, bounds=bounds) is not None:
                     # An early stop can interrupt one synchronous input at its
-                    # output yield, including an opaque owner's pure suffix.
+                    # output yield, including an ordinary pure map or Limit.
                     # Its iterator can exit before exhaustion. The final head
                     # must keep that token pending, without a resumable call.
                     # v1-v5 sealed owner arithmetic remains unchanged.

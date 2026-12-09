@@ -101,7 +101,7 @@ def test_failed_service_thread_creation_keeps_admission_closed_and_allows_cleanu
             before = runtime.plan_revision, runtime.assignment
             from demiflow.execution.contracts.worker import make_worker_control_assignment
             pin = item.assignment.sealed.code_pin_ref.digest
-            control = make_worker_control_assignment(item.assignment, grant=runtime.grant,
+            control = make_worker_control_assignment(item.assignment, grant=item.grant,
                 manifest_ref={'manifest_id': pin, 'sha256': pin}, ready_deadline_ms=1000)
             start = threading.Thread.start
             def fail_service(thread):

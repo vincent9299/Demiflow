@@ -40,12 +40,47 @@ def test_absence_history_is_pure_and_never_substitutes_for_current_intent(tmp_pa
         create_absence_history_binding('run', 'action', dict(schema=WRITE_SCHEMA), intent, recorded=binding)
 
 
-def scope(run, store, parent, target, *, batch, mode):
-    work, occurrence = identity('work'), 'writer'
+
+from contextlib import contextmanager
+
+
+@contextmanager
+def sealed_output_store(tmp_path, dataset=None):
+    """Current material publication uses its actual sealed parent and domain."""
+    from types import SimpleNamespace
+    from demiflow import data
+    from test_module_14_runtime_fixture import prepared
+    with prepared(tmp_path, data.range(1) if dataset is None else dataset,
+            limits={'max_row_bytes': 8192, 'max_batch_bytes': 8192},
+            options={'max_active_workers': 1, 'fusion': True}) as execution:
+        node = next((n for n in execution._graph.nodes if n.kernel.kind == 'WriteOp'), None)
+        port = SimpleNamespace(_action=execution._action,
+            _bounds=execution._bounds if node is None else execution._graph_write.bounds_for(node),
+            occurrence='writer' if node is None else node.occurrence_id)
+        yield execution._action.context, execution._store, port
+
+
+def material_root(store, row, *, materials=()):
+    from demiflow.execution.contracts.record_codec import encode_frame
+    from demiflow.execution.storage.segments import MATERIAL_RECORDS_MEDIA
+    from test_module_14_runtime_fixture import record
+    frame = encode_frame(record(row, store._bounds, materials=materials), store._bounds)
+    return store.put(iter((frame,)), max_bytes=len(frame), media_type=MATERIAL_RECORDS_MEDIA)
+
+
+def stage_object_root(owner, store, raw):
+    from demiflow.execution.contracts.dataflow_codec import decode_record_material_reference
+    reply = owner.objects.stage_material(raw, store=store, bounds=store._bounds)
+    root = material_root(store, {'object': reply['value']},
+                         materials=(decode_record_material_reference(reply['material_ref']),))
+    return reply['value'], root
+
+def scope(run, store, parent, target, *, batch, mode, occurrence='writer', input_root=None):
+    work = identity('work')
     key = write_scope_id(parent.action_id, occurrence, work, 0)
     # The read-only inspector must not recreate or read legitimately retired
     # input bodies. The original target preparation below still uses real rows.
-    old = ArtifactRef('f' * 64, 100, store.store_id, 'f' * 64, 'application/x-demiflow-records-v1')
+    old = input_root or ArtifactRef('f' * 64, 100, store.store_id, 'f' * 64, 'application/x-demiflow-records-v1')
     options = dict(mode=mode, commit_scope='batch' if batch else 'whole')
     body = dict(schema=WRITE_SCHEMA, scope=options['commit_scope'], work_id=work,
         partition='part', invocation=_invocation(occurrence, work, 0), ordinal=0,
@@ -123,16 +158,23 @@ def test_current_fixed_batch_history_verifies_original_recorded_native_receipt(t
     from demiflow.collect.document_library_target import DocumentLibraryTarget
     from demiflow.collect.document_publication import DocumentPublicationSink
     from demiflow.execution.outputs.lance_sink import _BatchSink, LanceSink
-    with _output_store(tmp_path) as (run, store, port):
-        target = (DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'), 'request')
-                  if material else LanceWriteSpec(str(tmp_path / 'output.lance'), mode='create', commit_scope='batch'))
+    from demiflow import data
+    target = (DocumentLibraryTarget(DocumentLibrary(tmp_path / 'index.sqlite', tmp_path / 'objects'), 'request',
+                    max_bytes=4096, max_document_bytes=4096, max_receipt_bytes=4096, index_cache_mb=1)
+              if material else LanceWriteSpec(str(tmp_path / 'output.lance'), mode='create', commit_scope='batch'))
+    context = (sealed_output_store(tmp_path, data.from_items([{}]).write(target, mode='append'))
+               if material else _output_store(tmp_path))
+    with context as (run, store, port):
         declared = target.recovery_identity() if material else describe(target)
-        action, work = scope(run, store, port._action, declared, batch=True, mode='append' if material else 'create')
-        sink = _BatchSink(action, action.declaration, store=store, bounds=store._bounds,
+        root = material_root(store, {}) if material else None
+        action, work = scope(run, store, port._action, declared, batch=True, mode='append' if material else 'create',
+                             occurrence=port.occurrence if material else 'writer', input_root=root)
+        sink_id = action.declaration['sink_id']
+        sink = _BatchSink(action, action.declaration, store=store, bounds=port._bounds,
                           parent_action_id=port._action.action_id)
         try:
             rows = iter([{}]) if material else [pa.table({'id': [1]})]
-            fact = CommitCoordinator(action).commit(1, outputs={'writer': (sink, rows)},
+            fact = CommitCoordinator(action).commit(1, outputs={sink_id: (sink, rows)},
                                                     position=SourcePosition(work, 1))
         finally:
             sink.close()
@@ -141,7 +183,13 @@ def test_current_fixed_batch_history_verifies_original_recorded_native_receipt(t
         for cls in (_BatchSink, DocumentPublicationSink if material else LanceSink):
             monkeypatch.setattr(cls, 'prepare', forbidden)
             monkeypatch.setattr(cls, 'commit', forbidden)
-        assert inspect_original(run, store, port._action, action, fact) == fact['receipts']['writer']
+        if root is not None:
+            read = store.read
+            def without_retired_input(ref, **kwargs):
+                assert ref != root, 'History reopened the original input body'
+                return read(ref, **kwargs)
+            monkeypatch.setattr(store, 'read', without_retired_input)
+        assert inspect_original(run, store, port._action, action, fact) == fact['receipts'][sink_id]
 
 
 def test_historical_stream_scope_keeps_full_original_wrapper_without_writer_revival(tmp_path, monkeypatch):
@@ -179,19 +227,20 @@ def test_current_callback_history_uses_original_receipt_without_loading_business
         def write(self, blocks, context):
             calls.append(context.commit_id)
             return WriteResult(written_rows=1)
-    with _output_store(tmp_path) as (run, store, port):
+    with (sealed_output_store(tmp_path) if owned_objects else _output_store(tmp_path)) as (run, store, port):
         target = Target()
         action, work = scope(run, store, port._action, target.recovery_identity(), batch=False, mode='append')
         sink = _CallbackSink(target, action, sink_id='callback')
         rows = pa.table({'id': [1]})
         if owned_objects:
-            from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_for_write_scope
+            from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_for_write_scope, write_scope_deadline
             owner = ObjectRowsSink(port._action, object_specs={str(tmp_path / 'assets'): 4096})
             port._action.object_sinks = owner.object_sinks
-            ref = owner.objects.stage(b'original callback object')
+            ref, root = stage_object_root(owner, store, b'original callback object')
             rows = pa.Table.from_pylist([{'id': 1, 'object': ref}])
             sink = object_rows_for_write_scope(port._action, action, sink,
-                blocks_factory=lambda bounds: iter((rows,)), bounds=store._bounds)
+                material_roots=(root,), bounds=store._bounds,
+                deadline=write_scope_deadline(run, store._bounds))
         fact = CommitCoordinator(action).commit(1, outputs={'callback': (sink, iter((rows,)))},
                                                 position=SourcePosition(work, 1))
         assert inspect_original(run, store, port._action, action, fact) == fact['receipts']['callback']
@@ -214,16 +263,17 @@ def test_current_empty_selection_history_never_opens_target(tmp_path, monkeypatc
 
 def test_current_object_history_checks_native_target_beside_object_receipts(tmp_path, monkeypatch):
     from demiflow.execution.outputs.lance_sink import LanceSink
-    from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_for_write_scope
-    with _output_store(tmp_path) as (run, store, port):
+    from demiflow.execution.outputs.object_sink import ObjectRowsSink, object_rows_for_write_scope, write_scope_deadline
+    with sealed_output_store(tmp_path) as (run, store, port):
         owner = ObjectRowsSink(port._action, object_specs={str(tmp_path / 'assets'): 4096})
         port._action.object_sinks = owner.object_sinks
-        ref = owner.objects.stage(b'original object')
+        ref, root = stage_object_root(owner, store, b'original object')
         rows = pa.Table.from_pylist([{'id': 1, 'object': ref}])
         spec = LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create')
         action, work = scope(run, store, port._action, describe(spec), batch=False, mode='create')
         sink = object_rows_for_write_scope(port._action, action, LanceSink(action, spec),
-            blocks_factory=lambda bounds: iter((rows,)), bounds=store._bounds)
+            material_roots=(root,), bounds=store._bounds,
+            deadline=write_scope_deadline(run, store._bounds))
         fact = CommitCoordinator(action).commit(1, outputs={'lance': (sink, iter((rows,)))},
                                                 position=SourcePosition(work, 1))
         assert inspect_original(run, store, port._action, action, fact) == fact['receipts']['lance']

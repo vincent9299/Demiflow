@@ -12,9 +12,10 @@ from demiflow.execution.outputs.drained_validation import verify
 from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
 from demiflow.execution.outputs.terminals import TerminalSubscription
 from demiflow.execution.storage.reading import read_sink_json
-from test_checkpoint_plan_storage import prepared as plan, root_for
+from _checkpoint_protocol_fixtures import prepared_cut_storage as plan
+from test_checkpoint_plan_storage import root_for
 from test_chunk_contract import chunk, work
-from test_drained_terminal_output import prepare_args
+from test_drained_terminal_output import prepare_args, qualified_prefix
 from test_output_combine_v4 import blocks, add, prepared
 
 
@@ -55,6 +56,8 @@ def test_terminal_stop_checks_actual_prefix_after_original_confirmed_rows(tmp_pa
             sub.mark_consumed(prior + 1)
             args = prepare_args(root, 1, completion='terminal_satisfied')
             args['end_cursors'] = dict(args['start_cursors'])
+            args['terminal_prefix'] = qualified_prefix(original, args, store, bounds,
+                start=prior, end=prior + 1, confirmed_work=confirmed)
             output = sub.prepare_drained_output(**args, confirmed_work=confirmed)
             kwargs = dict(confirmed_work=confirmed, store=store, bounds=bounds, action_id='action-1')
             assert verify(output, facts, **kwargs) == {current.work_id}

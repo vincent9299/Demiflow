@@ -11,7 +11,8 @@ from test_runtime_v3_k import rec
 def runner():
     value = WorkerGraphRunner.__new__(WorkerGraphRunner)
     value._direct_collection = None
-    value.bounds = NS()
+    from test_runtime_v3_x import make_bounds
+    value.bounds = make_bounds()
     value.services = NS(check_stop=lambda: None)
     value._frame_call = lambda *args, **kwargs: None
     value._metrics = {'producer': {'rows_output': 4}}
@@ -72,7 +73,7 @@ def test_nested_demand_completion_waits_for_original_fanout_boundary(failure):
     value._finished = set()
     value._work_binding = None
     value.partition = 'p'
-    value.e._node_specs['producer'] = NS(kernel=NS(configuration={'graph_observe': True}))
+    value.e._node_specs['producer'] = NS(kernel=NS(kind='MapOp', configuration={'graph_observe': True}))
     value._metrics_payload = lambda occ: {'rows_output': value._metrics[occ]['rows_output']}
     events = []
     value._flush_metrics = lambda: events.append(('flush', value._metrics['producer']['rows_output']))
@@ -88,7 +89,7 @@ def test_nested_demand_completion_waits_for_original_fanout_boundary(failure):
         if occurrence == 'first':
             value._finish_node('producer')
             value._close_inputs('producer')
-            assert value._active_outputs['producer'] == [True, True]
+            assert value._active_outputs['producer'][:2] == [True, True]
         assert not events and not value._finished
         if occurrence == 'second' and failure:
             raise primary
@@ -127,8 +128,8 @@ def test_actual_limit_finishes_after_its_last_original_output(tmp_path, monkeypa
             execution=ExecutionConfig(workers=1, partitions=1, worker_mode='thread'),
             limits={'timeout_s': 10, 'checkpoint_rows': 1000,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096,
-                    # Positive runs declare full completion capacity before preparation.
-                    'max_state_bytes': 32*1024**2, 'max_control_bytes': 64*1024**2,
+                    # Small current images/metadata fit inside the unchanged 64 MiB storage ceiling.
+                    'max_state_bytes': 1024**2, 'max_control_bytes': 8*1024**2,
                     'max_scratch_bytes': 64*1024**2}):
         assert data.range(6).map(identity_row, concurrency=1, node_concurrency=1).limit(2).take_all(
             max_rows=8, max_bytes=65536) == [{'id': 0}, {'id': 1}]

@@ -13,6 +13,16 @@ def identity_row(row):
 
 @contextmanager
 def prepared(tmp_path, dataset, *, limits, options):
+    # These queries describe legacy chunk windows and their global capture.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    with pytest.MonkeyPatch.context() as patch:
+        select_legacy_checkpoint(patch)
+        with _prepared(tmp_path, dataset, limits=limits, options=options) as value:
+            yield value
+
+
+@contextmanager
+def _prepared(tmp_path, dataset, *, limits, options):
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution

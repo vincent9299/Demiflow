@@ -528,7 +528,9 @@ def test_no_effect_material_history_keeps_original_inspection_close_owner(tmp_pa
     # The 4 KiB closed receipt adds 4 KiB of typed Record framing. Keep the
     # original memory/storage grants; describe that actual publication row.
     with prepared(tmp_path / 'run', data.from_items([{}]).write(target, mode='append'),
-            limits={'max_row_bytes': 8192, 'max_batch_bytes': 8192}) as ex:
+            limits={'max_row_bytes': 8192, 'max_batch_bytes': 8192,
+                    'max_state_bytes': 1024**2, 'max_control_bytes': 8*1024**2},
+            options={'max_active_workers': 1, 'fusion': True}) as ex:
         run, store, action = ex._action.context, ex._store, ex._action
         node = next(node for node in ex._graph.nodes if node.kernel.kind == 'WriteOp')
         writer = node.occurrence_id

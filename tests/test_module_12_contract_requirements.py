@@ -168,7 +168,8 @@ def test_publication_bound_covers_every_legal_terminal_without_multiplying_share
     bounds = _bounds()
 
     def stage(occurrences, partitions):
-        return SimpleNamespace(occurrences=tuple(occurrences), partitions=tuple(range(partitions)))
+        return SimpleNamespace(stage_id='stage-' + '-'.join(occurrences),
+                               occurrences=tuple(occurrences), partitions=tuple(range(partitions)))
     one = _graph([_node('s', 'source', 'range'), _node('t', 'terminal', 'take')], [('s', 't')])
     single = publication_storage_bound(one, (stage(['s', 't'], 1),), bounds=bounds)
     assert type(single) is int and single > 0
@@ -383,7 +384,8 @@ def test_output_custody_reports_real_holding_through_read_takeover_fix_and_ack(t
     from contextlib import nullcontext
     from demiflow import data
     from demiflow.execution.outputs.terminals import TerminalSubscription
-    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from _checkpoint_protocol_fixtures import prepared_cut_storage as plan
+    from test_checkpoint_plan_storage import root_for
     from test_chunk_contract import chunk, work
     from demiflow.execution.contracts.dataflow_codec import _project_payload
     from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
@@ -769,7 +771,8 @@ def test_a_cut_takes_only_its_own_range_and_later_accepted_output_does_not_block
     from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
     from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.storage.reading import read_sink_json
-    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from _checkpoint_protocol_fixtures import prepared_cut_storage as plan
+    from test_checkpoint_plan_storage import root_for
     from test_chunk_contract import chunk, work
     from test_drained_terminal_output import prepare_args
     from test_output_combine_v4 import blocks, add, prepared, rows as stored_rows
@@ -852,7 +855,7 @@ def test_real_chain_staged_object_is_registered_projected_published_and_reclaime
     from demiflow.lance.model import LanceWriteSpec
     from test_write_object_commit import child
 
-    with fixture.prepared(tmp_path, data.range(1), options={'max_active_workers': 1}) as execution:
+    with fixture.prepared(tmp_path, data.range(1), options={'max_active_workers': 1, 'fusion': True}) as execution:
         parent, store, bounds = execution._action, execution._store, execution._bounds
         run = parent.context
         owner = ObjectRowsSink(parent, rows_sink=BlockSink(parent), object_specs={str(tmp_path / 'assets'): 4096})
@@ -924,7 +927,8 @@ def _member_scene(tmp_path, body, contents=((0, 1), (2, 3), (4, 5))):
     from demiflow.execution.outputs.manifests import MANIFEST_MEDIA
     from demiflow.execution.outputs.terminals import TerminalSubscription
     from demiflow.execution.storage.reading import read_sink_json
-    from test_checkpoint_plan_storage import prepared as plan, root_for
+    from _checkpoint_protocol_fixtures import prepared_cut_storage as plan
+    from test_checkpoint_plan_storage import root_for
     from test_chunk_contract import chunk, work, done
     from test_drained_terminal_output import prepare_args
     from test_output_combine_v4 import blocks, add, prepared
@@ -1373,7 +1377,7 @@ def test_real_cold_result_replay_runs_under_the_new_codec_callback_with_unchange
         sub = TerminalSubscription(bounds, None, batch_commands=nullcontext, store=store)
         del charges[:]
         try:
-            with _codec_reports_native_basis(basis):
+            with _codec_reports_native_basis(basis) as injected:
                 sub.append_publication(dict(work_id=w.work_id, chunk=project(w.chunk, bounds), manifest=manifest),
                                        work=w, action_id='action-1', sink_id='sink')
                 rows = sub.read_admitted(max_records=16, deadline_ms=1000)
@@ -1382,13 +1386,13 @@ def test_real_cold_result_replay_runs_under_the_new_codec_callback_with_unchange
             values = [row.inline for row in rows]
         finally:
             sub.close()
-        return values, list(charges)
+        return values, list(charges), injected
     with plan(tmp_path, data.range(6)) as (execution, _):
         store, bounds = execution._store, execution._bounds
-        plain, plain_charges = replay(store, bounds, 0, ())
-        named, named_charges = replay(store, bounds, 1, ({'facts': None, 'included_bytes': 1},))
+        plain, plain_charges, _ = replay(store, bounds, 0, ())
+        named, named_charges, injected = replay(store, bounds, 1, ({'facts': None, 'included_bytes': 1},))
     assert len(plain) == len(named) == 3 and plain == named
     # The codec really admitted through the callback, and a named basis changes no charge.
     assert plain_charges and plain_charges == named_charges
     # The second replay really received the named basis (only where the stand-in supplies the call).
-    assert seen == [(), ({'facts': None, 'included_bytes': 1},)] or not seen
+    assert seen == ([(), ({'facts': None, 'included_bytes': 1},)] if injected else [()])

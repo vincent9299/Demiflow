@@ -13,7 +13,11 @@ class StepPredictor:
 
     def __call__(self, batch):
         values = batch[self.column].to_pylist()
-        return pa.table({'x': values, 'step': [self.step] * len(values)})
+        result = pa.table({'x': values, 'step': [self.step] * len(values)})
+        from demiflow.data.training_schema import PREDICTION_ROW_ID
+        if PREDICTION_ROW_ID in batch.column_names:
+            result = result.append_column(PREDICTION_ROW_ID, batch[PREDICTION_ROW_ID])
+        return result
 
 
 def managed_trainer(request, context):

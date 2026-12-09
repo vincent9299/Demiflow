@@ -355,6 +355,15 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     else:
         snapshots = work_snapshot_bounds(graph, stages, exchanges=exchanges, sources=sources,
             splits=splits, policy=policy, bounds=bounds, chunk_policies=chunk_policies)
+        if snapshots is not None and any(s.stage_id not in snapshots for s in stages) and not chunk_policies:
+            # Completed finite prefixes are deliberately absent from the
+            # capture set. Their stop/completion still names the original
+            # cursors and routes; use the existing natural-boundary grammar
+            # for those members only, preserving every suffix capture proof.
+            prefixes = _natural_frontier_bounds(graph, stages, exchanges, sources, splits,
+                bounds=bounds, policy=policy)
+            if prefixes is not None:
+                snapshots = {**prefixes, **snapshots}
         if snapshots is None and not chunk_policies:
             from .checkpoint_budget import checkpoint_work_windows
             windows = checkpoint_work_windows(graph, stages, exchanges=exchanges, sources=sources,

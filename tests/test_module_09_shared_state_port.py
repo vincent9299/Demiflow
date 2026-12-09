@@ -93,6 +93,7 @@ def group(tmp_path):
         kernel._instance, kernel._shared_actor, kernel._services = view, shared, services
         kernel._occurrence, kernel._spec = occ, NS(state='bounded')
         kernel._measured_task = kernel._task_rows = False
+        kernel._operator_inputs = False  # This fixture exercises the historical shared v1 image.
         kernels[occ] = kernel
     return kernels, shared, actor, predicate
 

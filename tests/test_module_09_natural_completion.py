@@ -5,6 +5,8 @@ import pytest
 @pytest.mark.parametrize('count', [0, 3])
 @pytest.mark.parametrize('defer_native', [False, True])
 def test_actual_whole_completion_binds_its_original_state_and_terminal(tmp_path, monkeypatch, count, defer_native):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)  # This test authenticates the original WorkCompletion v5.
     from demiflow import data
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.pipeline.execution_config import ExecutionConfig

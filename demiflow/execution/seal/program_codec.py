@@ -100,14 +100,14 @@ def _environment():
 
 
 def _reference(value):
-    """Reference already-loaded platform declarations without importing code."""
+    """Reference already-loaded platform/stdlib declarations without imports."""
     if type(value) not in (type, abc.ABCMeta, enum.EnumMeta, types.FunctionType, types.BuiltinFunctionType):
         return None
     module = getattr(value, '__module__', None)
     name = getattr(value, '__qualname__', None)
     if not module or not name or '<locals>' in name:
         return None
-    if module != 'builtins' and not module.startswith('demiflow.'):
+    if module.split('.')[0] not in sys.stdlib_module_names and not module.startswith('demiflow.'):
         return None
     current = sys.modules.get(module)
     for part in name.split('.'):
@@ -119,7 +119,7 @@ def _reference(value):
 
 def _resolve(module, name):
     if (type(module) is not str or type(name) is not str or
-            (module != 'builtins' and not module.startswith('demiflow.'))):
+            (module.split('.')[0] not in sys.stdlib_module_names and not module.startswith('demiflow.'))):
         _fail('Program reference is outside the passive declaration profile')
     value = sys.modules.get(module)
     for part in name.split('.'):

@@ -37,7 +37,7 @@ def original_provider(tmp_path):
     root = tmp_path / 'provider'
     root.mkdir()
     with prepared(tmp_path, data.range(1).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as execution:
+                  options={'max_active_workers': 1, 'fusion': True}) as execution:
         arguments = original(execution)
         journal = execution._action.context.journal
         before = journal.storage_usage()
@@ -252,7 +252,7 @@ def test_original_preparer_proves_one_namespace_and_binds_each_sealed_occurrence
     root = tmp_path / 'provider'
     root.mkdir()
     with prepared(tmp_path, data.range(1).map(external_reader(root)).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as ex:
+                  options={'max_active_workers': 1, 'fusion': True}) as ex:
         journal = ex._action.context.journal
         before = journal.storage_usage()
         args = dict(graph=ex._graph, hosts=ex.services.hosts, store=ex._store,

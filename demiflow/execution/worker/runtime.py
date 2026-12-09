@@ -396,7 +396,7 @@ class WorkerRuntime:
             self._v3_build_owner = None
 
     def activate_assignment(self, assignment: "WorkerAssignment") -> None:
-        from demiflow.execution.contracts.worker import make_worker_control_assignment
+        from demiflow.execution.contracts.worker import make_worker_control_assignment, bind_worker_payload
         deadline = time.monotonic() + assignment.bounds.timeout_ms / 1000
         def remaining_ms():
             remaining = int((deadline - time.monotonic()) * 1000)
@@ -405,6 +405,8 @@ class WorkerRuntime:
             return remaining
         def command(kind, payload):
             remaining_ms()
+            if assignment.physical_binding is not None and kind in ('VerifyArtifactAndCapabilities', 'Restore', 'Activate'):
+                payload = bind_worker_payload(kind, payload, assignment=assignment)
             result = self._local_command(kind, payload, int(time.time() * 1000))
             remaining_ms()
             return result
@@ -416,17 +418,21 @@ class WorkerRuntime:
         v3_config = getattr(self, "_v3_config", None)
         if v3_config is not None:
             v3_config["assignment"] = assignment
-        control = make_worker_control_assignment(
-            assignment, grant=grant, manifest_ref=manifest_ref,
-            ready_deadline_ms=remaining_ms())
         command("VerifyArtifactAndCapabilities",
                       {"artifact_manifest_ref": manifest_ref, "required_capabilities": []})
+        # Verification already loaded and authenticated the original grant.
+        # K3's nine-field launch projection does not carry composition_id.
+        control_grant = (self._v3_executor._instance_services.journal._grant()
+                         if assignment.physical_binding is not None else grant)
+        control = make_worker_control_assignment(
+            assignment, grant=control_grant, manifest_ref=manifest_ref,
+            ready_deadline_ms=remaining_ms())
         command("Restore", {"assignment_ref": assignment.action_id,
                                   "restore_point": control["restore_point"], "state_refs": []})
         command("Activate", {"grant_ref": grant["grant_id"],
                                    "controller_epoch": assignment.attempt,
                                    "operation_id": uuid.uuid4().hex})
-        control = make_worker_control_assignment(assignment, grant=grant, manifest_ref=manifest_ref,
+        control = make_worker_control_assignment(assignment, grant=control_grant, manifest_ref=manifest_ref,
                                                   ready_deadline_ms=remaining_ms())
         command("Assign", {"assignment": control})
 

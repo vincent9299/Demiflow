@@ -18,7 +18,7 @@ def assignment_v10(item, bindings):
 
 def client_for(item):
     return WorkerJournalClient(transport=item.transport, lease=item.assignment.lease,
-        bounds=item.assignment.bounds, action_id=item.assignment.action_id)
+        bounds=item.assignment.bounds, action_id=item.assignment.action_id, assignment=item.assignment)
 
 
 def bind_work(item, client, epoch):
@@ -128,45 +128,47 @@ def test_runtime_services_install_the_same_explicit_noquota_stage_bindings(tmp_p
             services.store.close()
 
 
-def test_load_uses_neutral_assignment_version_and_required_bindings():
+def test_load_uses_neutral_assignment_version_and_required_bindings(tmp_path):
     from copy import copy
-    from test_chunk_assignment import assignment
+    from test_runtime_v3_b import worker_env
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
-    historical, _ = assignment()
-    stage = historical.stages[0]
-    historical = replace(historical, attempt=1, lease=replace(historical.lease,
-        stage_id=stage.stage_id, partition_ids=stage.partitions))
-    current = replace(historical, schema='demiflow.dataflow_assignment.v10',
-                      request_bindings=RequestBindings({}, {}, {}))
-    worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
-    worker._validate_assignment(current)
-    worker._validate_assignment(historical)
-    for field, value in (('schema', 'demiflow.dataflow_assignment.v999'), ('request_bindings', None)):
-        corrupted = copy(current)
-        object.__setattr__(corrupted, field, value)
-        with pytest.raises(DataflowError):
-            worker._validate_assignment(corrupted)
+    with worker_env(tmp_path) as env:
+        item = env.make(load=False)
+        historical = replace(item.assignment, schema='demiflow.dataflow_assignment.v9',
+                             chunk_policies={}, request_bindings=None)
+        current = replace(historical, schema='demiflow.dataflow_assignment.v10',
+                          request_bindings=RequestBindings({}, {}, {}))
+        worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+        worker._validate_assignment(current)
+        worker._validate_assignment(historical)
+        for field, value in (('schema', 'demiflow.dataflow_assignment.v999'), ('request_bindings', None)):
+            corrupted = copy(current)
+            object.__setattr__(corrupted, field, value)
+            with pytest.raises(DataflowError):
+                worker._validate_assignment(corrupted)
 
 
-def test_load_rejects_changed_original_services_before_sealed_read(monkeypatch):
+def test_load_rejects_changed_original_services_before_sealed_read(tmp_path, monkeypatch):
+    from copy import copy
     import threading
     from types import SimpleNamespace
-    from test_chunk_assignment import assignment
+    from test_runtime_v3_b import worker_env
     from demiflow.execution.worker.dataflow_execution import DataflowWorkerExecutor
     from demiflow.execution.seal import plan
-    original, _ = assignment()
-    stage = original.stages[0]
-    original = replace(original, schema='demiflow.dataflow_assignment.v10', attempt=1,
-                       lease=replace(original.lease, stage_id=stage.stage_id, partition_ids=stage.partitions),
-                       request_bindings=RequestBindings({}, {}, {}))
-    worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
-    worker._state = 'constructed'
-    worker._control_lock = threading.RLock()
-    worker._services = SimpleNamespace(assignment=original, request_bindings=original.request_bindings)
-    monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: pytest.fail('changed owner reached storage'))
-    with pytest.raises(DataflowError, match='original physical services'):
-        worker.load(replace(original, run_id='other-run'))
-    worker._services.request_bindings = None
-    with pytest.raises(DataflowError, match='original physical sender'):
-        worker.load(original)
-    assert worker._state == 'constructed' and not hasattr(worker, '_cache')
+    with worker_env(tmp_path) as env:
+        original = assignment_v10(env.make(load=False), RequestBindings({}, {}, {}))
+        worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+        worker._state = 'constructed'
+        worker._control_lock = threading.RLock()
+        changed_services = copy(original)
+        object.__setattr__(changed_services, 'run_id', 'other-run')
+        worker._services = SimpleNamespace(assignment=changed_services,
+                                           request_bindings=original.request_bindings)
+        monkeypatch.setattr(plan, 'load_sealed_dataflow', lambda *a, **k: pytest.fail('changed owner reached storage'))
+        with pytest.raises(DataflowError, match='original physical services'):
+            worker.load(original)
+        worker._services.assignment = original
+        worker._services.request_bindings = None
+        with pytest.raises(DataflowError, match='original physical sender'):
+            worker.load(original)
+        assert worker._state == 'constructed' and not hasattr(worker, '_cache')

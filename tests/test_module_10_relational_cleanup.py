@@ -12,6 +12,19 @@ from test_module_12_followthrough import _output_store
 from test_runtime_v3_k import rec, rid, spec, rows_of
 
 
+def group_services(run, store, *, check_stop):
+    """Component's explicit work/spill identity; actual grant admission is separate."""
+    from demiflow.execution.contracts.kernel_spill import make_kernel_spill_scope
+    work = SimpleNamespace(work_id=rid('original-work'))
+    scope = make_kernel_spill_scope(dict(schema='demiflow.kernel_spill_scope.v1',
+        run_id=run.ref.run_id, action_id=store._journal._action.action_id,
+        plan_id=rid('component-plan'), plan_revision=1, allocation_id='allocation', boot_id='boot',
+        work_id=work.work_id, assignment_epoch=1, stage_id='stage', occurrence_id=rid('occ-groups'),
+        kernel_spill_bytes=store._bounds.max_spill_bytes), bounds=store._bounds)
+    return SimpleNamespace(store=store, bounds=store._bounds, assignment=None,
+        check_stop=check_stop, work=work, kernel_spill_scope=scope)
+
+
 def observe_runs(store, monkeypatch):
     created, released = [], []
     put, release = store.put, store.release
@@ -37,8 +50,7 @@ def test_region_group_sort_releases_its_original_runs(tmp_path, monkeypatch, fin
             if stopped:
                 raise TimeoutError('original work cancelled')
             run.check_stop()
-        svc = SimpleNamespace(store=store, bounds=store._bounds, assignment=None,
-            check_stop=check, work=SimpleNamespace(work_id='original-work'))
+        svc = group_services(run, store, check_stop=check)
         created, released = observe_runs(store, monkeypatch)
         runtime = object.__new__(relational_region.RelationalRegionRuntime)
         runtime.services, runtime.counters = svc, defaultdict(int)

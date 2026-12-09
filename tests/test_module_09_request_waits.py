@@ -20,7 +20,10 @@ from test_runtime_v3_x import make_bounds
 def client(monkeypatch, *, maximum=8):
     bounds = make_bounds(max_pending_events=maximum)
     lease = replace(make('WorkerLease'), expires_at_ms=int(time.time()*1000)+60000)
-    root = WorkerJournalClient(transport=object(), lease=lease, bounds=bounds, action_id='action')
+    assignment = make('WorkerAssignment', lease=lease, bounds=bounds, action_id='action',
+        stages=(make('StageSpec', stage_id=lease.stage_id, partitions=lease.partition_ids),))
+    root = WorkerJournalClient(transport=object(), lease=lease, bounds=bounds, action_id='action',
+        assignment=assignment)
     root._grant_doc = dict(run_id='run', attempt=1, fence='fence', scope_id='scope')
     root.bind_request_policy_refs({'occurrence': ('policy',)})
     work = PartitionWork('demiflow.partition_work.v1', 'a' * 64, lease.stage_id,

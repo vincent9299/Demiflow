@@ -32,9 +32,8 @@ def prepared(tmp_path, dataset, *, limits=None, options=None):
     with pytest.raises(PreparationOnly):
         with RunContext.start(tmp_path / 'run', execution=configuration,
                 limits={'checkpoint_rows': 2, 'max_scratch_bytes': 64 * 1024**2,
-                    # Full current completion/capture envelopes need more than
-                    # the obsolete fixture's 1 MiB, without changing row limits.
-                    'max_state_bytes': 32 * 1024**2, 'max_control_bytes': 64 * 1024**2,
+                    # Small fixture documents share the unchanged 64 MiB storage grant.
+                    'max_state_bytes': 1024**2, 'max_control_bytes': 8*1024**2,
                     'max_row_bytes': 4096, 'max_batch_bytes': 4096, **(limits or {})}) as run:
             declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
                 arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)

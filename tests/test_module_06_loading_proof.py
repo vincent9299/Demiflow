@@ -76,6 +76,27 @@ def test_reducer_and_same_extent_allocation_attack_never_execute():
         codec.analyse(raw, maximum=32 * 1024**2)
 
 
+def test_stdlib_declarations_keep_original_identity_without_reconstructing_native_types():
+    from contextlib import contextmanager
+    from itertools import count
+
+    @contextmanager
+    def scope(value):
+        yield value
+
+    def callback(value):
+        with scope(value) as start:
+            return next(count(start))
+
+    raw, retained, peak = codec.encode((callback, count), maximum=32 * 1024**2)
+    restored, counter = codec.decode(raw, loading_bytes=peak, deadline=time.monotonic() + 30,
+        retained_bytes=retained, decode_peak_bytes=peak)
+    assert restored(7) == 7 and counter is count
+    # An artifact cannot ask the decoder to import even a stdlib module.
+    with pytest.raises(DataflowError, match='already-loaded'):
+        codec._resolve('itertools.not_loaded', 'count')
+
+
 def test_expired_original_deadline_prevents_any_reconstruction(monkeypatch):
     raw, retained, peak = codec.encode(closure(), maximum=32 * 1024**2)
     monkeypatch.setattr(codec, 'analyse', lambda *a, **k: pytest.fail('decoded after deadline'))

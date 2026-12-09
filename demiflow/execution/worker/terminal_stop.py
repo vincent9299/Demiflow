@@ -42,7 +42,7 @@ def receive_terminal_stop(runner, command):
             local = scoped and facts['kind'] == 'local_limit'
             expected = (None if terminal is None else terminal.kernel.configuration.get('limit') if local
                         else terminal.kernel.configuration.get('arguments', {}).get('limit'))
-            consumer_close = facts['kind'] == 'consumer_close'
+            consumer_close = scoped and facts['kind'] == 'consumer_close'
             from ..contracts.operator_checkpoint_spec import CLOSE_SCHEMAS
             if (consumer_close and (runner.e._physical.operator_checkpoint or {}).get('schema')
                     not in CLOSE_SCHEMAS):

@@ -343,7 +343,13 @@ def operator_declaration_facts(operation, *, bounds, concurrency):
     target = callable_spec.target if type(callable_spec) is ops.CallableSpec else None
     from .dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory
     deferred = declaration is not None and declaration.target in (CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory)
-    deferred = deferred or fixed_batch_cache_predicates(callable_spec) is not None
+    if fixed_batch_cache_predicates(callable_spec) is not None:
+        # This sealed carrier always constructs the exact platform wrapper.
+        # Its hooks delegate to the original predictor after construction;
+        # the wrapper's lifecycle itself is statically known. State remains
+        # runtime-validated by that wrapper before capture or restoration.
+        from demiflow.data.result_cache import CachedFixedBatch
+        target, deferred = CachedFixedBatch, False
     lifecycle = operator_lifecycle_facts(target, after_construct=deferred)
     native = collect_fixed_residency(operation, concurrency=concurrency)
     share = operator_instance_resident_bytes(operation)

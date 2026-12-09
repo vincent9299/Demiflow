@@ -219,6 +219,9 @@ def _start(worker):
                                      (work.work_id, other.epoch)),
             _transport_endpoint=endpoint, send_business=current.receive,
             binding_snapshot=lambda current=current, endpoint=endpoint: _binding_snapshot(current, endpoint))
+        from demiflow.execution.hosts.endpoints import _EndpointBase
+        other.delivery_endpoint.input_dispatch_ready = lambda command, endpoint=other.delivery_endpoint: (
+            _EndpointBase.input_dispatch_ready(endpoint, command))
         from demiflow.execution.hosts.configuration import driver_control_raw_window
         control = execution._control_residency.budget.capacities
         policy = execution._policy
@@ -322,17 +325,21 @@ def _launch(item, tmp_path, *, cache=True):
     return {'directory': str(tmp_path), 'run_id': item.assignment.run_id,
             'scope_id': item.grant['scope_id'], 'allocation_id': item.grant['allocation_id'],
             'boot_id': item.grant['boot_id'], 'controller_epoch': item.grant['controller_epoch'],
-            'capabilities': ['cpu'], 'grant': {k: v for k, v in item.grant.items() if k != 'plan_revision'},
+            'capabilities': ['cpu'], 'grant': {k: item.grant[k] for k in (
+                'grant_id', 'run_id', 'attempt', 'fence', 'scope_id', 'allocation_id',
+                'boot_id', 'controller_epoch', 'expires_at_ms')},
             'artifact_digest_observed': item.assignment.sealed.code_pin_ref.digest, 'dataflow_v3': config}
 
 
 def _activate(runtime, item):
     pin = item.assignment.sealed.code_pin_ref.digest
     runtime._execute('VerifyArtifactAndCapabilities',
-        {'artifact_manifest_ref': {'manifest_id': pin, 'sha256': pin}, 'required_capabilities': ['cpu']},
+        {'artifact_manifest_ref': {'manifest_id': pin, 'sha256': pin}, 'required_capabilities': ['cpu'],
+         'physical_binding': item.assignment.physical_binding},
         int(time.time() * 1000))
-    runtime._execute('Restore', {'state_refs': []}, int(time.time() * 1000))
-    runtime._execute('Activate', {'grant_ref': item.grant['grant_id']}, int(time.time() * 1000))
+    runtime._execute('Restore', {'state_refs': [], 'physical_binding': item.assignment.physical_binding}, int(time.time() * 1000))
+    runtime._execute('Activate', {'grant_ref': item.grant['grant_id'],
+        'physical_binding': item.assignment.physical_binding}, int(time.time() * 1000))
 
 
 def test_b001(tmp_path):

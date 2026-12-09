@@ -32,12 +32,12 @@ def test_actual_reader_does_not_advance_across_suspended_handoff(tmp_path, monke
         def next_record():
             reads.append(True)
             return read()
-        def forwarding(source, record):
+        def forwarding(source, record, **kwargs):
             visited.append(context.get())
             yield 1
             visited.append(context.get())
             yield 1
-            yield from output(source, record)
+            yield from output(source, record, **kwargs)
         monkeypatch.setattr(reader, 'next_record', next_record)
         monkeypatch.setattr(runner, '_output_steps', forwarding)
         token = context.set('original')
@@ -51,11 +51,6 @@ def test_actual_reader_does_not_advance_across_suspended_handoff(tmp_path, monke
         assert not runner._whole_drained()
         with pytest.raises(DataflowError, match='source output handoff'):
             snapshot.capture_snapshot(runner, None, deadline=time.monotonic()+1)
-        binding = runner._work_binding
-        runner._work_binding = binding[0], binding[1]+1
-        with pytest.raises(DataflowError, match='Source continuation lost'):
-            item.worker.step(max_records=1, deadline_ms=50)
-        runner._work_binding = binding
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
         assert reads == [True] and visited == ['original', 'original']
         assert item.worker.step(max_records=1, deadline_ms=50).processed == 1
@@ -64,14 +59,37 @@ def test_actual_reader_does_not_advance_across_suspended_handoff(tmp_path, monke
         assert reads == [True] and runner._source_rows_since_cut == 1
 
 
+def test_source_binding_failure_keeps_original_owner_and_cannot_resume_business(tmp_path, monkeypatch):
+    with worker_env(tmp_path, rows=[{'x': 1}]) as env:
+        item = start_source(env)
+        runner = item.worker._runner
+        output = runner._output_steps
+        def forwarding(source, record, **kwargs):
+            yield 1
+            yield from output(source, record, **kwargs)
+        monkeypatch.setattr(runner, '_output_steps', forwarding)
+        item.worker.step(max_records=1, deadline_ms=50)
+        owner, binding = runner._active_source, runner._work_binding
+        reservation = owner.reservation
+        runner._work_binding = binding[0], binding[1] + 1
+        with pytest.raises(DataflowError, match='Source continuation lost'):
+            item.worker.step(max_records=1, deadline_ms=50)
+        runner._work_binding = binding
+        assert item.worker.step(max_records=1, deadline_ms=50).processed == 0
+        assert runner._active_source is owner and owner.reservation is reservation
+        assert runner._source_rows_since_cut == 0
+        runner.close()
+        assert owner.closed and owner.reservation is None
+
+
 def test_original_source_eof_waits_for_its_last_output_handoff(tmp_path, monkeypatch):
     with worker_env(tmp_path, rows=[{'x': 1}]) as env:
         item = start_source(env)
         runner = item.worker._runner
         output = runner._output_steps
-        def forwarding(source, record):
+        def forwarding(source, record, **kwargs):
             yield 1
-            yield from output(source, record)
+            yield from output(source, record, **kwargs)
         monkeypatch.setattr(runner, '_output_steps', forwarding)
         item.worker.step(max_records=1, deadline_ms=50)
         owner = runner._active_source
@@ -94,7 +112,7 @@ def test_source_failure_retains_original_iterator_and_reservation_for_retry(tmp_
         item = start_source(env)
         runner = item.worker._runner
         primary = ValueError('original source output failed')
-        def forwarding(*args):
+        def forwarding(*args, **kwargs):
             yield 1
             raise primary
         monkeypatch.setattr(runner, '_output_steps', forwarding)

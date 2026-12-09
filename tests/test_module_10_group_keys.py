@@ -55,8 +55,8 @@ def test_group_output_null_keys_and_owned_sort_runs_cleanup(tmp_path, monkeypatc
     from test_runtime_v3_k import rec, rid, spec, rows_of
     rows = [{'value': 'missing'}, {'k': None, 'value': 'null'}, {'k': 1, 'value': 'one'}]
     with _output_store(tmp_path) as (run, store, _):
-        services = SimpleNamespace(store=store, bounds=store._bounds, check_stop=run.check_stop,
-                                   work=SimpleNamespace(work_id='original-work'))
+        from test_module_10_relational_cleanup import group_services
+        services = group_services(run, store, check_stop=run.check_stop)
         created, released = [], []
         put, release = store.put, store.release
         def write(*args, **kwargs):
