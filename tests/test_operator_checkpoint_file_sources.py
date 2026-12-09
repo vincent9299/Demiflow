@@ -204,10 +204,14 @@ def test_native_file_cold_resume_reuses_confirmed_paid_rows(
     original, confirmed = dataflow.DataflowExecution._pump_once, set()
     def interrupt(owner, **kwargs):
         result = original(owner, **kwargs)
+        paid_occurrence, = (node.occurrence_id for node in owner._graph.nodes
+                            if node.kernel.kind == 'MapOp')
         with owner._action.context.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
-        head = next((head for head in heads if ('kernel' in head['state_refs'] or 'kernel' in head)
+        head = next((head for head in heads
+            if head['candidate']['unit']['occurrence_id'] == paid_occurrence
+            and ('kernel' in head['state_refs'] or 'kernel' in head)
             and head['completion'] is None and any(item['completed'] for item in head['inputs'])), None)
         if head is not None:
             for item in head['inputs']:

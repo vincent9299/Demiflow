@@ -382,6 +382,15 @@ def invoke_unary(
         fields = row.field_map or tuple((key, key) for key in row)
         schema_ref = schemas.project(record.schema_ref,
             columns=[by_source[source] for _, source in fields], names=[name for name, _ in fields])
+        if (row is record.inline and record.block_partition is None
+                and record.payload_ref is None and schema_ref == record.schema_ref):
+            # An identity projection creates neither a body nor a Record shell.
+            # Keep the current row limit and complete original schema identity;
+            # changed partitions still use the ordinary output below.
+            from demiflow.execution.contracts.record_codec import record_body_facts
+            record_body_facts(record, services.bounds, need='encoded')
+            yield record
+            return
         retained = retained_record_bytes(record, services.bounds) + (state_bytes() if state_bytes else 0)
         yield _output_record(record.record_id, record.source_position, row, record.sequence, services,
             schema_ref=schema_ref, retained=retained, material_refs=record.material_refs)
