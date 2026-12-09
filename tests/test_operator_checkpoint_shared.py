@@ -260,9 +260,14 @@ def test_shared_original_and_intermediate_node_restore_one_atomic_version(
         return result
     method = 'saved' if fault == 'saved' else 'confirm'
     monkeypatch.setattr(OperatorCheckpointJournal, method, interrupt)
-    # Default placement can stage the source before admitting this shared
-    # group. Its ordinary bounded output window forces nonfinal Actor saves;
-    # holding source grants here would prevent the group from starting.
+    # Seal actual output pressure instead of assuming the compiler's current
+    # optional window is smaller than this test. Default placement can stage
+    # the source first, so holding source grants could prevent group startup.
+    from demiflow.execution.worker import operator_plan
+    original_limits = operator_plan.operator_checkpoint_limits
+    def bounded_output(*args, **kwargs):
+        return original_limits(*args, **{**kwargs, 'output_rows': 8})
+    monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', bounded_output)
     log = tmp_path / 'actor.jsonl'
     def pipeline():
         actor = (HistoryCounter if default_resources else Counter)(log)

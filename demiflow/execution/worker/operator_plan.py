@@ -369,8 +369,17 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             if demand is not None:
                 state_capture += demand.peak_bytes
                 state_save += demand.peak_bytes
+            # Same-work routes assign dense stream ordinals before enqueue;
+            # LocalOperatorHandoff claims each original FIFO head and the
+            # runner owns only one graph continuation at a time. Restoration
+            # fills the missing original prefix before new work. Thus each
+            # local represented stream has at most one range. Pending calls
+            # can still split completed ranges and keep their full own bound.
+            # Remote inputs and sealed revisions 0/1 retain the general proof.
+            input_ranges = (incoming if progress_revision == 2 and not remote_inputs[occurrence]
+                else 0 if not incoming else 2 * (incoming + pending + output_rows))
             result[occurrence] = operator_unit_memory(bounds=bounds,
-                input_streams=incoming, input_ranges=0 if not incoming else 2 * (incoming + pending + output_rows),
+                input_streams=incoming, input_ranges=input_ranges,
                 pending_inputs=pending, output_streams=outgoing, output_rows=output_rows,
                 # Saved output-only windows coexist until this unit reaches
                 # its next state boundary. Every segment's route selections

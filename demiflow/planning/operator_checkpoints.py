@@ -75,7 +75,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None, progress_revision=1)
+            attempt_only_proof=capacity is not None, progress_revision=2)
         if limits is None:
             return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,

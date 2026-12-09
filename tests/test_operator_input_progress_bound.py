@@ -9,7 +9,7 @@ from demiflow.execution.contracts.record_codec import metadata_bytes, raw_worksp
 from test_runtime_v3_x import make_bounds
 
 
-@pytest.mark.parametrize('revision', [0, 1])
+@pytest.mark.parametrize('revision', [0, 1, 2])
 @pytest.mark.parametrize('streams', [0, 1, 2, 8])
 @pytest.mark.parametrize('ranges', [0, 1, 23, 128])
 @pytest.mark.parametrize('pending', [0, 1, 16])
@@ -50,27 +50,28 @@ def test_original_proof_arithmetic_is_unchanged_and_unknown_revisions_reject():
     original=control_value_format_bound(encoded_bytes=4096*(streams+1)+64*pairs+128*pending,
         nodes=32*(streams+1)+3*pairs+3*pending)
     assert operator_input_progress_bound(streams=streams,ranges=ranges,pending=pending,bounds=bounds)==original
-    for revision in (True, -1, 2, '1'):
+    for revision in (True, -1, 3, '1'):
         with pytest.raises(DataflowError,match='unknown input progress'):
             operator_input_progress_bound(streams=streams,ranges=ranges,pending=pending,
                                           bounds=bounds,revision=revision)
 
 
-def test_old_sealed_progress_resumes_with_new_compiler_default(tmp_path,monkeypatch,operator_store_capability):
+@pytest.mark.parametrize('revision', [0, 1])
+def test_old_sealed_progress_resumes_with_new_compiler_default(tmp_path,monkeypatch,operator_store_capability,revision):
     from demiflow.execution.compiler_support import capabilities
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     import test_operator_checkpoint_execution as fixture
     query=capabilities.operator_checkpoint_unit_limits
     def original_proof(*args,**kwargs):
-        kwargs['progress_revision']=0
+        kwargs['progress_revision']=revision
         return query(*args,**kwargs)
     monkeypatch.setattr(capabilities,'operator_checkpoint_unit_limits',original_proof)
     resume=RunContext.resume
     selected=[]
     def new_resume(reference,**kwargs):
         physical=load_execution_plan(reference.directory,'action-1')['physical']
-        assert all('progress_revision' not in unit['limits']
+        assert all(unit['limits'].get('progress_revision',0)==revision
                    for unit in physical.operator_checkpoint['units'].values())
         selected.append(physical.plan_id)
         monkeypatch.setattr(capabilities,'operator_checkpoint_unit_limits',query)
@@ -80,7 +81,7 @@ def test_old_sealed_progress_resumes_with_new_compiler_default(tmp_path,monkeypa
         tmp_path,monkeypatch,None,True)
     physical=load_execution_plan(tmp_path/'run','action-1')['physical']
     assert selected==[physical.plan_id]
-    assert all('progress_revision' not in unit['limits']
+    assert all(unit['limits'].get('progress_revision',0)==revision
                for unit in physical.operator_checkpoint['units'].values())
 
 
@@ -98,12 +99,14 @@ def test_new_sealed_proof_is_bound_to_its_exact_budget_revision(tmp_path,operato
         assert data.range(4).select_columns(['id']).take_all(max_rows=4,max_bytes=1<<20)==[{'id':i} for i in range(4)]
     sealed=load_execution_plan(run.directory,'action-1')
     physical,graph=sealed['physical'],sealed['graph']
-    assert all(unit['limits']['progress_revision']==1
+    assert all(unit['limits']['progress_revision']==2
+               for unit in physical.operator_checkpoint['units'].values())
+    assert all(unit['limits']['input_ranges']==unit['limits']['input_streams']
                for unit in physical.operator_checkpoint['units'].values())
     validate_operator_checkpoint_resources(graph,physical)
     def freeze(spec):
         return freeze_operator_checkpoint_spec(spec,stages=physical.stages,bounds=physical.bounds)
-    for revision in (0,2,True,'1'):
+    for revision in (0,3,True,'1'):
         value=thaw_json(physical.operator_checkpoint)
         for unit in value['units'].values():unit['limits']['progress_revision']=revision
         with pytest.raises(DataflowError,match='proof revision'):
@@ -118,6 +121,10 @@ def test_new_sealed_proof_is_bound_to_its_exact_budget_revision(tmp_path,operato
     old=freeze(value)
     with pytest.raises(DataflowError,match='original owner proofs'):
         validate_operator_checkpoint_resources(graph,replace(physical,operator_checkpoint=old))
+    value=thaw_json(physical.operator_checkpoint)
+    for unit in value['units'].values():unit['limits']['progress_revision']=1
+    with pytest.raises(DataflowError,match='original owner proofs'):
+        validate_operator_checkpoint_resources(graph,replace(physical,operator_checkpoint=freeze(value)))
 
 
 from test_operator_checkpoint_execution import operator_store_capability

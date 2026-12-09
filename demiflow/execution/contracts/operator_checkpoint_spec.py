@@ -144,7 +144,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'spool_index_roots')
         if 'progress_revision' in limits:
             fields = (*fields, 'progress_revision')
-            if type(limits['progress_revision']) is not int or limits['progress_revision'] != 1:
+            if type(limits['progress_revision']) is not int or limits['progress_revision'] not in (1, 2):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown input progress memory proof revision')
         _fields(limits, fields)
         for name, count in limits.items():
