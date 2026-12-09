@@ -168,8 +168,11 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         finite_inputs = sum(exchange.mode == 'finite_sealed'
             and edges_by_id[exchange.edge_id].consumer in stage.occurrences
             and edges_by_id[exchange.edge_id].producer not in stage.occurrences for exchange in exchanges)
+        # A legal control character occupies six encoded JSON bytes, wider
+        # than a four-byte Unicode scalar. Keep older sealed proofs unchanged.
+        reference_key = ('\x00' if progress_revision >= 3 else '\U0010ffff') * 1024
         references = tuple(ArtifactRef(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
-            key='\U0010ffff' * 1024, media_type=SEAL_MEDIA_TYPE) for _ in range(finite_inputs))
+            key=reference_key, media_type=SEAL_MEDIA_TYPE) for _ in range(finite_inputs))
         for index, partition in enumerate(stage.partitions):
             work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, partition,
                 tuple(split.split_id for occ in stage.occurrences

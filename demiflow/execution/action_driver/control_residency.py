@@ -110,6 +110,9 @@ def driver_control_retained_bound(graph, physical, *, bounds):
     from ..contracts.operator_checkpoint_spec import RUN_CLOSE_SCHEMAS
     independent_run = (physical.operator_checkpoint is not None
         and physical.operator_checkpoint['schema'] in RUN_CLOSE_SCHEMAS)
+    independent_control_proof = (physical.operator_checkpoint is not None and not physical.chunk_policies
+        and all(unit['limits'].get('progress_revision', 0) >= 3
+                for unit in physical.operator_checkpoint['units'].values()))
     try:
         # Count DTO/string/container shapes rather than measuring a runtime
         # sample. Nonunique control sizing bounds all copies of shared values.
@@ -144,8 +147,12 @@ def driver_control_retained_bound(graph, physical, *, bounds):
                 from ..contracts.whole_registration import whole_input_reference_limit
                 refs = whole_input_reference_limit(
                     finite_channels=sum(e.mode == 'finite_sealed' for e in inputs),
-                    durable_producers=sum(len(e.producer_partitions) for e in inputs
-                                          if e.mode == 'durable_incremental'),
+                    # Independent _fixed_whole_work admits finite seals only.
+                    # Durable replay belongs to selected operator dependencies,
+                    # not old common-cut parked carriers in PartitionWork.
+                    # Their existing O-lane verification stays reserved.
+                    durable_producers=0 if independent_control_proof else sum(
+                        len(e.producer_partitions) for e in inputs if e.mode == 'durable_incremental'),
                     max_pending_events=bounds.max_pending_events)
                 # Work enters original work/owner/start/restore/registration
                 # maps; one input also retains its original delivery mapping.
@@ -251,9 +258,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # handler owners remain, alongside the directed close proof above.
         # Earlier sealed formats retain their exact original bound.
         work_copies = 16 if independent_run else 16 + 2 * members
-        if (physical.operator_checkpoint is not None and not physical.chunk_policies
-                and all(unit['limits'].get('progress_revision', 0) >= 3
-                        for unit in physical.operator_checkpoint['units'].values())):
+        if independent_control_proof:
             # Every independent WorkCompletion enters on its prepaid completion
             # hold. adopt_completion keeps that same hold until the pending DTO
             # is dropped; retained_bytes explicitly excludes the adopted DTO.

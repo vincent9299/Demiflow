@@ -240,6 +240,8 @@ def test_actual_ray_renewal_keeps_original_rpc_and_reply_budget_until_retirement
     residency = DriverControlResidency(execution, budget)
     endpoint = RayHostEndpoint.__new__(RayHostEndpoint)
     endpoint._lease, endpoint._lease_renewal = lease, None
+    endpoint._stop_pending = endpoint._pending_pull = None
+    endpoint._pending_work_send = endpoint._pending_k3_command = None
     endpoint._activated = True
     endpoint._closed_flag = endpoint._cleanup_completed = False
     endpoint._assignment = NS(run_id='run', attempt=1, fence='fence')

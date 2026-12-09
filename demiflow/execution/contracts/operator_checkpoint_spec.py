@@ -176,7 +176,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             if limits['spool_index_roots'] != MAX_ROOTS or unit['state_adapter'] != 'kernel':
                 raise DataflowError('FENCED', 'Output index requires its sealed original kernel owner')
         from .operator_checkpoint_control import operator_checkpoint_control_bound
-        request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'])
+        request = operator_checkpoint_control_bound(work_wire_bytes=limits['work_wire_bytes'],
+            canonical_work_wire=limits.get('progress_revision', 0) >= 3)
         if (request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
                 or limits['control_bytes'] < 4096 + request.peak_bytes):
             raise DataflowError('RESOURCE_INFEASIBLE', 'Operator unit omits its original asynchronous control owners')

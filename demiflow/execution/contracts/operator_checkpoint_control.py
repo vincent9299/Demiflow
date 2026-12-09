@@ -17,7 +17,7 @@ CONTROL_SCHEMA = 'demiflow.operator_checkpoint_control.v1'
 CONTROL_KIND = 'operator_checkpoint'
 
 
-def operator_checkpoint_control_bound(*, work_wire_bytes):
+def operator_checkpoint_control_bound(*, work_wire_bytes, canonical_work_wire=False):
     """Bound one local candidate and its original RPC reconstruction copies.
 
     The wire envelope/event add 18 value nodes to the 25-node base request.
@@ -28,13 +28,19 @@ def operator_checkpoint_control_bound(*, work_wire_bytes):
     4096 bytes cover the base fields (13 ASCII identifiers <=128 characters,
     four digests, fixed keys/literals and int63s). Saved adds <=8192 bytes for
     a ref including a maximally escaped 1024-character key. Captured's two
-    closed grants also fit that allowance. Only register carries work_wire;
-    its sixfold JSON escape bound never coexists with the saved ref. Six
+    closed grants also fit that allowance. Only register carries work_wire.
+    encode_wire emits compact UTF-8 JSON with control characters already
+    escaped. Nesting it escapes only quotes/backslashes, at most doubling
+    its bytes; other UTF-8 bytes are unchanged. Historical proofs retain
+    their sixfold arbitrary-string bound. Neither coexists with the saved ref. Six
     resident copies still include descriptors, validation and encoding work.
     """
     from .completion_bounds import control_value_format_bound
     _uint(work_wire_bytes, positive=True)
-    return control_value_format_bound(encoded_bytes=max(12288, 4096 + 6 * work_wire_bytes), nodes=64)
+    if type(canonical_work_wire) is not bool:
+        raise DataflowError('INVALID_CONTRACT', 'Work wire proof requires an explicit canonical encoding choice')
+    expansion = 2 if canonical_work_wire else 6
+    return control_value_format_bound(encoded_bytes=max(12288, 4096 + expansion * work_wire_bytes), nodes=64)
 
 
 def validate_operator_checkpoint_control(value, *, identity=None):

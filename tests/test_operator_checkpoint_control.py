@@ -23,7 +23,8 @@ from demiflow.execution.worker.operator_checkpoint_channel import OperatorCheckp
 from demiflow.execution.worker.operator_checkpoints import OperatorCheckpointSlot, OperatorCheckpoints
 from demiflow.execution.worker.frame_workspace import FrameWorkspace
 from demiflow.execution.worker.snapshot import CheckpointSaver
-from test_checkpoint_plan_storage import prepared, pure
+from test_checkpoint_plan_storage import pure
+from _operator_ledger_fixture import prepared
 from test_operator_checkpoint_journal import participants, saved_value, output, persist, cursor
 from test_operator_checkpoint_contract import manifest as sample_manifest
 from test_runtime_v3_x import make_bounds
@@ -186,8 +187,9 @@ def test_control_wire_is_closed_versioned_and_bound_to_original_work():
 
 
 @pytest.mark.parametrize('phase', ['register', 'captured', 'saved', 'confirm'])
-def test_closed_control_bound_covers_maximum_legal_fields(phase):
-    from demiflow.execution.contracts.dataflow import PartitionWork
+@pytest.mark.parametrize('canonical_work_wire', [False, True])
+def test_closed_control_bound_covers_maximum_legal_fields(phase, canonical_work_wire):
+    from demiflow.execution.contracts.dataflow import ArtifactRef, PartitionWork
     from demiflow.execution.contracts.control_memory import control_frame_memory
     from demiflow.execution.contracts.operator_checkpoint_control import operator_checkpoint_control_bound
     bounds, maximum = make_bounds(), 2**63 - 1
@@ -201,9 +203,11 @@ def test_closed_control_bound_covers_maximum_legal_fields(phase):
     candidate.update(version=maximum, expected_version=maximum-1)
     work_size, extra = 1, {}
     if phase == 'register':
+        references = tuple(ArtifactRef(digest='f' * 64, size_bytes=maximum, store_id='s' * 128,
+            key=key * 1024, media_type=MANIFEST_MEDIA) for key in ('"', '\x00', '\U0010ffff'))
         work = PartitionWork('demiflow.partition_work.v1', candidate['origin']['work_id'],
             's' * 128, candidate['unit']['partition_id'],
-            tuple(str(i).zfill(128) for i in range(32)), ())
+            tuple(str(i).zfill(128) for i in range(32)), references)
         raw = encode_wire(work, type_name='PartitionWork', bounds=bounds)
         work_size, extra = len(raw), dict(work_wire=raw.decode())
     elif phase == 'captured':
@@ -220,7 +224,8 @@ def test_closed_control_bound_covers_maximum_legal_fields(phase):
     def nodes(value):
         return 1 + sum(nodes(v) for v in (value.values() if isinstance(value, dict)
                        else value if isinstance(value, list) else ()))
-    proof = operator_checkpoint_control_bound(work_wire_bytes=work_size)
+    proof = operator_checkpoint_control_bound(work_wire_bytes=work_size,
+        canonical_work_wire=canonical_work_wire)
     assert nodes(json.loads(raw)) <= 64
     assert len(raw) <= proof.encoded_bytes
     assert control_frame_memory(raw) <= proof.decode_peak_bytes

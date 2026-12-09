@@ -11,7 +11,8 @@ from demiflow.execution.exchange.operator_replay import OperatorReplay
 from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.storage.objects import readonly_run_store
-from test_checkpoint_plan_storage import prepared, pure
+from test_checkpoint_plan_storage import pure
+from _operator_ledger_fixture import prepared
 from test_operator_checkpoint_journal import participants, output, persist, saved_value, cursor
 
 

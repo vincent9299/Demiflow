@@ -3,7 +3,8 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.contracts.operator_checkpoint import operator_unit_id
-from test_checkpoint_plan_storage import prepared, pure
+from test_checkpoint_plan_storage import pure
+from _operator_ledger_fixture import prepared
 from test_operator_checkpoint_journal import participants, output, persist, saved_value, cursor
 
 

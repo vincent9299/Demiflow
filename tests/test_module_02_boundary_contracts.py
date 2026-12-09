@@ -3,7 +3,8 @@
 TEST DOUBLES ONLY: 01 checked scope, 03 runtime/handle, 12 delivery and 15
 metadata are replaced at their existing ports. Dataset, config selection,
 ActionRequest, observation, both M02 iterators and 01 bind_iteration are real.
-No journal, physical grant, checkpoint, source ACK or result proof is created.
+No journal, physical grant, checkpoint, source ACK or physical result proof is created.
+Scripted completion is attached to the original checked action association.
 These results are module contract evidence, never physical integration evidence.
 The handle exposes only the public execution association from
 M03-X-D16-owner-ports-5; M02 must not require the provider's private layout.
@@ -70,8 +71,8 @@ class ContractRuntime:
         scope = (nullcontext(run_context.current_run()) if run_context.current_run() is not None
                  else self.scope(selected.execution_config))
         with scope as run:
-            action = SimpleNamespace(context=run, action_id='test-action')
-            consumption = SimpleNamespace(source=source, plan=plan,
+            action = SimpleNamespace(context=run, action_id='test-action', record={'result': None})
+            consumption = SimpleNamespace(source=source, plan=plan, execution=action,
                 consumed=lambda *, rows: self.consumed.append(rows),
                 value=lambda rows: self.consumed.append(len(rows)))
             with run_context.action_scope(action):
@@ -112,6 +113,8 @@ class ContractRuntime:
             raise RuntimeError('original terminal still borrows its parent')
         self.released[step] += 1
         self.events.append(step)
+        if step == 'handle' and self.read_error is None and self.delivery_error is None:
+            self.requests[-1].action.record['result'] = {'done': True}
 
     def execute(self, request, *, policy, bounds, after_prepare=None):
         self.requests.append(request)

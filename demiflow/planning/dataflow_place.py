@@ -1124,7 +1124,8 @@ def completion_control_layout(graph, physical, *, execution=None, hosts=()):
         from demiflow.execution.contracts.operator_checkpoint_control import operator_checkpoint_control_bound
         from demiflow.execution.contracts.operator_park import operator_work_park_bound
         from demiflow.execution.contracts.control_memory import SMALL_REPLY_BYTES
-        requests = [operator_checkpoint_control_bound(work_wire_bytes=unit['limits']['work_wire_bytes'])
+        requests = [operator_checkpoint_control_bound(work_wire_bytes=unit['limits']['work_wire_bytes'],
+                        canonical_work_wire=unit['limits'].get('progress_revision', 0) >= 3)
                     for unit in physical.operator_checkpoint['units'].values()]
         requests.extend(operator_work_park_bound(units=len(stage.occurrences)) for stage in physical.stages)
         # Original candidate/quiet messages must fit even when completion and
@@ -1132,7 +1133,8 @@ def completion_control_layout(graph, physical, *, execution=None, hosts=()):
         # bounds reconstruction copies; add the carrier and reply coexistence.
         ingress = max(proof.peak_bytes for proof in requests) + 4096 + 3 * carrier['raw_window_bytes'] + SMALL_REPLY_BYTES
         if ingress > layout['ingress_bytes']:
-            raise _error('RESOURCE_INFEASIBLE', 'Independent control requests exceed their original receive lane')
+            raise _error('RESOURCE_INFEASIBLE', 'Independent control requests exceed their original receive lane '
+                f"(required={ingress}, available={layout['ingress_bytes']})")
     if sealed is not None and sealed != layout:
         raise _error('FENCED', 'Original completion/control layout differs from its sealed owner proofs')
     return layout

@@ -101,11 +101,12 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
     # their six-copy arithmetic. Coverage/spool progress keeps its own proof.
     # Candidate, slot and one asynchronous RPC coexist until confirmation.
     # Registration embeds the original work wire as a JSON string; its worst
-    # escape expansion is six. The closed candidate/event/ref grammar adds
+    # escape expansion follows the sealed proof revision. The closed candidate/event/ref grammar adds
     # <=64 value nodes. Existing mailbox capacity remains independently
     # enforced; this hold covers the new local owners and codec copies too.
     from ..contracts.operator_checkpoint_control import operator_checkpoint_control_bound
-    request = operator_checkpoint_control_bound(work_wire_bytes=work_wire_bytes)
+    request = operator_checkpoint_control_bound(work_wire_bytes=work_wire_bytes,
+        canonical_work_wire=progress_revision >= 3)
     if request is None or request.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator request exceeds its original control format window')
     control_bytes = 4096 + request.peak_bytes
