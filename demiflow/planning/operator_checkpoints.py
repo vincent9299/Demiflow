@@ -75,7 +75,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None)
+            attempt_only_proof=capacity is not None, progress_revision=1)
         if limits is None:
             return None
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
@@ -371,6 +371,9 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     capacities = {value.get('format_capacity_bytes') for value in actual.values()}
     if len(capacities) != 1 or (spec['schema'] in CAPACITY_SCHEMAS) != (None not in capacities):
         raise DataflowError('FENCED', 'Operator capacities differ from their original proof version')
+    progress_revisions = {value.get('progress_revision', 0) for value in actual.values()}
+    if len(progress_revisions) != 1:
+        raise DataflowError('FENCED', 'Operator input progress mixes proof revisions')
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
         output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS,
@@ -382,7 +385,8 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         input_capacity_proof=spec['schema'] in INPUT_CAPACITY_SCHEMAS,
         spool_index_proof=spec['schema'] in SPOOL_INDEX_SCHEMAS,
         value_dependency_proof=bool(graph.jobs) and spec['schema'] in VALUE_DEPENDENCY_SCHEMAS,
-        attempt_only_proof=spec['schema'] == ATTEMPT_ONLY_SCHEMA)
+        attempt_only_proof=spec['schema'] == ATTEMPT_ONLY_SCHEMA,
+        progress_revision=next(iter(progress_revisions)))
     if expected is None or expected != actual:
         raise DataflowError('FENCED', 'Operator unit windows differ from their original owner proofs')
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,

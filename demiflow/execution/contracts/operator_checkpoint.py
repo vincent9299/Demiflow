@@ -325,7 +325,7 @@ def decode_operator_inputs(value, *, unit, bounds):
         lambda item: (operator_stream_id(item['stream']), item['input_port'])))
 
 
-def operator_input_progress_bound(*, streams, ranges, pending, bounds):
+def operator_input_progress_bound(*, streams, ranges, pending, bounds, revision=0):
     """Prove the complete live/captured input-position metadata grammar.
 
     Counts are sealed maxima, not observations. One stream has five bounded
@@ -335,7 +335,9 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds):
     capture; one extra range covers the pre-admitted input continuation.
     Business Records and kernel images have separate original owners.
     """
-    from .completion_bounds import control_value_format_bound
+    from .completion_bounds import control_value_format_bound, CompletionFormatBound
+    if type(revision) is not int or revision not in (0, 1):
+        _fail('unknown input progress memory proof')
     if (any(type(v) is not int or v < 0 for v in (streams, ranges, pending))
             or streams > bounds.max_pending_events or ranges > bounds.max_pending_events
             or pending > bounds.max_pending_events or streams == 0 and (ranges or pending)
@@ -349,6 +351,20 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds):
     if (proof is None or proof.encoded_bytes > min(bounds.max_control_bytes, bounds.max_state_bytes)
             or proof.peak_bytes > bounds.max_resident_bytes):
         _fail('input progress has no complete original metadata workspace', 'RESOURCE_INFEASIBLE')
+    if revision == 1:
+        # This closed grammar has only ASCII identifiers and uint63 pairs.
+        # A stream/port descriptor fits 1024 encoded bytes; a pair plus its
+        # separator fits 48, and a pending digest/ordinal token fits 128.
+        # 1536 resident bytes cover each pair, both ints and the parent slot
+        # even under json_memory's conservative scalar/container accounting.
+        # Include separate stream/index shells, pending-token owners and all
+        # six simultaneous trees/four raw copies. Never discount aliases.
+        encoded = 1024 * (streams + 1) + 48 * pairs + 128 * pending
+        resident = min(proof.decoded_resident_bytes,
+            16384 * (streams + 1) + 1536 * pairs + 2048 * pending + 4 * encoded)
+        peak = 6 * resident + 4 * encoded
+        return CompletionFormatBound(encoded, resident, peak, peak)
+    # Absent revision in a sealed plan keeps its original exact arithmetic.
     return proof
 
 

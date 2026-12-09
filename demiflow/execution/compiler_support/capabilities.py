@@ -9,7 +9,7 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
                                     payload_proof=False, demand_proof=False, close_proof=False,
                                     format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                     finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
-                                    value_dependency_proof=False, attempt_only_proof=False):
+                                    value_dependency_proof=False, attempt_only_proof=False, progress_revision=0):
     """Read complete original state/format owner limits without running them."""
     from demiflow.execution.worker.operator_plan import operator_checkpoint_limits
     return operator_checkpoint_limits(graph, stages=stages, exchanges=exchanges, sources=sources,
@@ -19,7 +19,8 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
         format_capacity_bytes=format_capacity_bytes, state_capacity_proof=state_capacity_proof,
         image_capacity_proof=image_capacity_proof, finite_replay_proof=finite_replay_proof,
         input_capacity_proof=input_capacity_proof, spool_index_proof=spool_index_proof,
-        value_dependency_proof=value_dependency_proof, attempt_only_proof=attempt_only_proof)
+        value_dependency_proof=value_dependency_proof, attempt_only_proof=attempt_only_proof,
+        progress_revision=progress_revision)
 
 
 def operator_checkpoint_stage_memory(units, *, groups=()):

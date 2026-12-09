@@ -15,7 +15,7 @@ def join_rows(left_count=9):
     left = [dict(k=i % 3, a=i) for i in range(left_count)]
     right = [dict(k=i % 3, b=i) for i in range(6)]
     result = data.from_items(left).join(data.from_items(right), on='k').take_all(
-        max_rows=max(1, 2 * left_count), max_bytes=65536)
+        max_rows=max(1, 2 * left_count), max_bytes=1 << 20)
     return sorted((row['k'], row['a'], row['b']) for row in result)
 
 
@@ -25,8 +25,8 @@ def expected(left_count=9):
 
 @pytest.mark.parametrize('fused', [False, True])
 @pytest.mark.parametrize(('mode', 'workers', 'restore', 'left_count'), [
-    # 80 joined rows exceed the original 64-row output window. Smaller finite
-    # work may legally coalesce its entire result into one final checkpoint.
+    # The restore case seals a small output window below; it must observe
+    # partial output independently of the compiler's current optional window.
     ('thread', 4, False, 9), ('thread', 1, False, 0), ('process', 1, True, 40)])
 def test_join_retains_both_original_ports_and_partial_output(
         tmp_path, monkeypatch, operator_store_capability, mode, workers, restore, left_count,
@@ -37,6 +37,12 @@ def test_join_retains_both_original_ports_and_partial_output(
     from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
         compile_operator_checkpoint_dataflow if fused else independent_finite)
+    if restore:
+        from demiflow.execution.worker import operator_plan
+        original_limits = operator_plan.operator_checkpoint_limits
+        def bounded_output(*args, **kwargs):
+            return original_limits(*args, **{**kwargs, 'output_rows': 8})
+        monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', bounded_output)
     def forbidden(*args, **kwargs):
         raise AssertionError('Independent join requested a common cut')
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)

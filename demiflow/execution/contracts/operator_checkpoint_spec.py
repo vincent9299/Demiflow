@@ -142,6 +142,10 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'input_resident_bytes')
         if value['schema'] in SPOOL_INDEX_SCHEMAS:
             fields = (*fields, 'spool_index_roots')
+        if 'progress_revision' in limits:
+            fields = (*fields, 'progress_revision')
+            if type(limits['progress_revision']) is not int or limits['progress_revision'] != 1:
+                raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown input progress memory proof revision')
         _fields(limits, fields)
         for name, count in limits.items():
             _uint(count)
@@ -189,6 +193,8 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             + limits['source_window_bytes'])
         stage['capture_bytes'] = max(stage['capture_bytes'], limits['capture_bytes'])
         stage['save_bytes'] = max(stage['save_bytes'], limits['save_bytes'], limits['image_workspace_bytes'])
+    if len({unit['limits'].get('progress_revision', 0) for unit in value['units'].values()}) > 1:
+        raise DataflowError('FENCED', 'Operator input progress mixes proof revisions')
     if value['schema'] in RESTORE_SCHEMAS:
         for stage_id, stage in expected.items():
             members = [unit['limits'] for unit in value['units'].values() if unit['stage_id'] == stage_id]

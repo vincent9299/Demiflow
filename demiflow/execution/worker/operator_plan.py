@@ -15,7 +15,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                                payload_proof=False, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
-                               value_dependency_proof=False, attempt_only_proof=False):
+                               value_dependency_proof=False, attempt_only_proof=False, progress_revision=0):
     """Compose each original local unit's complete finite state and output owners.
 
     Output rows/segments are bounded buffering capacity, never a coordinated
@@ -390,7 +390,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed
                     or (value_dependency_proof or opaque) and dense,
                 indexed_replay=occurrence in indexed or any(producer in indexed
-                    for producer in remote_inputs[occurrence]))
+                    for producer in remote_inputs[occurrence]), progress_revision=progress_revision)
             if indexed or value_dependency_proof or opaque:
                 result[occurrence]['spool_index_roots'] = MAX_ROOTS if occurrence in indexed else 0
             if expansion_proof:

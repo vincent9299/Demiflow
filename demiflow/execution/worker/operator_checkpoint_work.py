@@ -155,7 +155,8 @@ class OperatorCheckpointWork:
             issued_version=0 if selected is None else selected['issued_version'])
         inputs = OperatorInputProgress(key, bounds=self.bounds, max_streams=limits['input_streams'],
             max_ranges=limits['input_ranges'], max_pending=limits['pending_inputs'], admit=self._hold,
-            initial=() if head is None else head['inputs'])
+            initial=() if head is None else head['inputs'],
+            progress_revision=limits.get('progress_revision', 0))
         if inputs.reserved_bytes != limits['progress_bytes']:
             raise DataflowError('FENCED', 'Operator input proof differs from its sealed original owner')
         outputs = OperatorOutputBuffer(unit_id=slot.unit_id, bounds=self.bounds, memory_bytes=limits['output_bytes'],

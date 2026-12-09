@@ -35,9 +35,10 @@ class OperatorInputProgress:
     lifetime; captures additionally belong to the original Saver workspace.
     """
 
-    def __init__(self, unit, *, bounds, max_streams, max_ranges, max_pending, admit, initial=()):
+    def __init__(self, unit, *, bounds, max_streams, max_ranges, max_pending, admit, initial=(),
+                 progress_revision=0):
         proof = operator_input_progress_bound(streams=max_streams, ranges=max_ranges,
-                                              pending=max_pending, bounds=bounds)
+                                              pending=max_pending, bounds=bounds, revision=progress_revision)
         admit(proof.peak_bytes)
         self.unit, self.bounds = decode_operator_unit(unit, bounds=bounds), bounds
         self.max_streams, self.max_ranges, self.max_pending = max_streams, max_ranges, max_pending

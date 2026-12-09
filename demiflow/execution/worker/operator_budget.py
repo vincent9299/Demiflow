@@ -15,7 +15,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          work_wire_bytes, cursor_bytes=0, cursor_nodes=0, source_window=False,
                          state_capture_bytes=0, state_save_bytes=0, restore_proof=True, remote_inputs=0,
                          extra_state_refs=0, output_body_bytes=None, bounded_replay_ranges=False,
-                         replay_roots=None, metadata_copies=6, dense_output_metadata=False, indexed_replay=False):
+                         replay_roots=None, metadata_copies=6, dense_output_metadata=False, indexed_replay=False,
+                         progress_revision=0):
     """Compose complete declared limits, preserving each image's full size.
 
     Input progress uses 16's existing six-copy proof. A stream descriptor has
@@ -48,7 +49,7 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
             + 5 * output_ranges + output_segments + 1 > bounds.max_pending_events):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator manifest ranges exceed the original combined envelope')
     progress = operator_input_progress_bound(streams=input_streams, ranges=input_ranges,
-        pending=pending_inputs, bounds=bounds)
+        pending=pending_inputs, bounds=bounds, revision=progress_revision)
     from ..contracts.execution_shares import source_unit_window_bound
     source = source_unit_window_bound(bounds=bounds) if source_window else None
     if source_window and source is None:
@@ -141,6 +142,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
         snapshot_metadata_bytes=snapshot, spool_metadata_bytes=spool_bytes,
         image_bytes=image_bytes, image_workspace_bytes=image_workspace_bytes,
         capture_bytes=capture, save_bytes=save)
+    if progress_revision:
+        result['progress_revision'] = progress_revision
     if restore_proof:
         from ..contracts.operator_replay_index import PAGE_ITEMS, MAX_ROOTS
         if replay_roots is not None and (type(replay_roots) is not int or not 0 < replay_roots <= MAX_ROOTS):
