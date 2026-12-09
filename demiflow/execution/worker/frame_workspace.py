@@ -70,9 +70,15 @@ class FrameWorkspace:
             exceeded = needed > self.limit
             if exceeded and not actual:
                 raise self._native_capacity_pending(needed)
+            # A validated revision may describe exactly the same complete
+            # holdings and residual. Commit its fence without reporting false
+            # capacity readiness; additions, removals and residual changes keep
+            # their original notification and physical admission.
+            capacity_changed = bool(update[3]) or update[-2] != self._native.owners[owner][3]
             self._native.commit(update)
             self._generation += 1
-        self._wake('native')
+        if capacity_changed:
+            self._wake('native')
         return exceeded
 
     def retire_native_owner(self, owner):
