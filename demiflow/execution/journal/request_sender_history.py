@@ -73,19 +73,29 @@ def _identity(value):
         raise DataflowError('FENCED', 'Request sender identity differs from its original birth')
 
 
+def _sealed_identity(db, action_id, bounds):
+    """Read the original scalar identity without decoding the graph's seal."""
+    from .recovery_read_budget import preflight
+    query = ('SELECT CASE WHEN length(CAST(document AS BLOB))<='
+        "(SELECT json_extract(document,'$.limits.max_control_bytes') FROM runtime_identity) "
+        "AND json_valid(document) THEN json_object('schema',json_extract(document,'$.schema'),"
+        "'run_id',json_extract(document,'$.run_id'),'action_id',json_extract(document,'$.action_id'),"
+        "'plan_id',json_extract(document,'$.plan_id')) END AS value "
+        'FROM runtime_sources WHERE action_id=?')
+    args = (action_id + '-dataflow-sealed',)
+    limit = min(MAX_DOCUMENT_BYTES, bounds.max_control_bytes, bounds.max_state_bytes)
+    preflight(db, [(query, args)], bounds=bounds, maximum=limit, max_documents=1)
+    row = db.execute(query, args).fetchone()
+    return _read(row[0], limit) if row and row[0] is not None else None
+
+
 def _coordinates(db, value, *, exited, bounds, fact=None):
     """M15 authenticates sealed identity; M08 alone interprets resource facts."""
     if fact is None:
         fact = resource_fact('read_worker_resource_fact', db, allocation_id=value['allocation_id'], bounds=bounds)
     if fact is None:
         return False
-    limit = min(MAX_DOCUMENT_BYTES, bounds.max_control_bytes, bounds.max_state_bytes)
-    from .recovery_read_budget import preflight
-    preflight(db, [('SELECT document AS value FROM runtime_sources WHERE action_id=?',
-                   (value['action_id'] + '-dataflow-sealed',))], bounds=bounds, maximum=limit, max_documents=1)
-    row = db.execute('SELECT document FROM runtime_sources WHERE action_id=?',
-                      (value['action_id'] + '-dataflow-sealed',)).fetchone()
-    seal = _read(row[0], limit) if row else None
+    seal = _sealed_identity(db, value['action_id'], bounds)
     if (seal is None or seal.get('schema') not in {'demiflow.dataflow_seal.v3', 'demiflow.dataflow_seal.v4'}
             or (seal.get('run_id'), seal.get('action_id')) != (value['run_id'], value['action_id'])
             or type(seal.get('plan_id')) is not str

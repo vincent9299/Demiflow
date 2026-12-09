@@ -65,7 +65,7 @@ def test_saved_original_must_fit_its_cold_reader_before_confirmation(tmp_path):
         INLINE_MANIFEST_SCHEMA, encode_operator_manifest, operator_manifest_media,
     )
     from demiflow.execution.contracts.operator_runtime import compact_operator_runtime
-    from test_checkpoint_plan_storage import prepared
+    from _operator_ledger_fixture import prepared
     from test_operator_checkpoint_compact import runtime
     from test_operator_checkpoint_journal import participants, output, saved_value, cursor
     with prepared(tmp_path, data.range(1)) as (execution, _):

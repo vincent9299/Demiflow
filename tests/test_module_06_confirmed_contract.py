@@ -23,6 +23,30 @@ from test_module_06_unified_decisions import (
 )
 
 
+@pytest.mark.parametrize('historical', [False, True])
+def test_native_projection_keeps_explicit_workspace_deadline_and_original_seal(env, monkeypatch, historical):
+    from dataclasses import replace
+    import time
+    from demiflow.execution.seal import plan
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan, sealed_read_bounds
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_module_06_unified_decisions import ACTION
+    _, physical, sealed = prepared_plan(env, historical=historical)
+    bounds = replace(sealed_read_bounds(), max_resident_bytes=32 * 1024**2)
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Read material before workspace/deadline admission')
+    with monkeypatch.context() as patch:
+        patch.setattr(plan, 'read_sealed_chunks', forbidden)
+        with pytest.raises(DataflowError):
+            load_sealed_plan(env.run_dir, ACTION, bounds=replace(bounds, max_resident_bytes=1))
+        with pytest.raises(DataflowError, match='deadline'):
+            load_sealed_plan(env.run_dir, ACTION, bounds=bounds, _deadline=time.monotonic()-1)
+    result = load_sealed_plan(env.run_dir, ACTION, bounds=bounds, _deadline=time.monotonic()+30)
+    assert result['physical']['plan_id'] == physical.plan_id
+    assert result['physical']['bounds'] == physical.bounds
+    assert result['sealed'] == sealed
+
+
 @pytest.fixture(autouse=True)
 def physical_inventory_contract(monkeypatch):
     from demiflow.execution.worker import checkpoint_budget

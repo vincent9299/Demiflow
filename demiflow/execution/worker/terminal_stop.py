@@ -47,7 +47,10 @@ def receive_terminal_stop(runner, command):
             if (consumer_close and (runner.e._physical.operator_checkpoint or {}).get('schema')
                     not in CLOSE_SCHEMAS):
                 raise DataflowError('FENCED', 'Consumer close lacks its original independent owner proof')
-            kinds = ('iter_rows', 'iter_batches') if consumer_close else ('LimitOp',) if local else ('take',)
+            from ..contracts.operator_checkpoint_spec import RUN_CLOSE_SCHEMAS
+            close_kinds = ('iter_rows', 'iter_batches') + (('run',) if
+                (runner.e._physical.operator_checkpoint or {}).get('schema') in RUN_CLOSE_SCHEMAS else ())
+            kinds = close_kinds if consumer_close else ('LimitOp',) if local else ('take',)
             if (terminal is None or terminal.kernel.kind not in kinds
                     or not local and terminal.kind != 'terminal'
                     or not consumer_close and expected != facts['limit']

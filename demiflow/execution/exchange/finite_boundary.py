@@ -396,7 +396,10 @@ def project_finite_input_boundary(*, spec, producer_partition, target_partition,
             or type(manifest_ref) is not ArtifactRef
             or type(total_frames) is not int or not 0 <= total_frames <= bounds.max_output_rows
             or type(position) is not int or not 0 <= position <= total_frames):
-        _fail('input projection differs from its original sealed cursor', 'FENCED')
+        _fail('input projection differs from its original sealed cursor '
+              f'(mode={spec.mode}, producer_member={producer_partition in spec.producer_partitions}, '
+              f'target_member={target_partition in exchange_stream_targets(spec, producer_partition)}, '
+              f'manifest_type={type(manifest_ref).__name__}, total={total_frames}, position={position})', 'FENCED')
     stream = dict(kind='edge', edge_id=spec.edge_id, producer_partition=producer_partition,
                   target_partition=target_partition, route_epoch=spec.route_epoch)
     ref = asdict(manifest_ref)

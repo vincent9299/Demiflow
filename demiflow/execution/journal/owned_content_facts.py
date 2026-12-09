@@ -86,12 +86,16 @@ def _physical_version(value, size):
 
 
 def _sealed_store(db, action_id, artifact_store_id, bounds):
-    row = db.execute('SELECT CASE WHEN length(CAST(document AS BLOB))<=? AND json_valid(document) '
+    # The original seal belongs to the run's control budget. A retained
+    # object's lookup window bounds the scalar projection, not that seal.
+    row = db.execute('SELECT CASE WHEN length(CAST(document AS BLOB))<='
+                     "(SELECT json_extract(document,'$.limits.max_control_bytes') FROM runtime_identity) "
+                     'AND json_valid(document) '
                      'THEN CASE WHEN json_type(document,\'$.physical_ref.store_id\')=\'text\' '
-                     'AND length(json_extract(document,\'$.physical_ref.store_id\'))<=128 '
+                     'AND length(json_extract(document,\'$.physical_ref.store_id\'))<=? '
                      'THEN json_extract(document,\'$.physical_ref.store_id\') END END '
                      'FROM runtime_sources WHERE action_id=?',
-                     (bounds.max_control_bytes, action_id + '-dataflow-sealed')).fetchone()
+                     (min(128, bounds.max_control_bytes), action_id + '-dataflow-sealed')).fetchone()
     if row != (artifact_store_id,):
         raise DataflowError('FENCED', 'Owned content has no original sealed artifact store')
 

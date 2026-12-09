@@ -27,6 +27,10 @@ def business_wait_declaration(declaration, spec):
     from demiflow.data.plan import CallableSpec
     from demiflow.collect.fetch_declaration import FetchFactory
     from .dataflow_model_factory import PromptFactory, EmbeddingFactory
+    if spec.kind == 'SearchWebOp':
+        # The original child HTTP/session owner must physically drain before
+        # a completed search result can become a local checkpoint image.
+        return 'work_retirement'
     if (spec.kind == 'reduce' and spec.inputs
             and all(port.requirement == 'finite_complete' for port in spec.inputs)):
         return 'finite_finish'
@@ -77,6 +81,11 @@ def pending_image_declaration(declaration, spec):
             return None
         # The original transport, scratch writer and transfer quota must exit
         # before capture. Only their completed material-bearing row is saved.
+        members, snapshot_pending = 1, False
+    elif spec.kind == 'SearchWebOp' and spec.state in ('none', 'adapter'):
+        # Search returns exactly its original row plus bounded results. Its
+        # predicate state is saved by NativeSearchCall after the call drains;
+        # active HTTP requests are never represented as replayable inputs.
         members, snapshot_pending = 1, False
     elif (spec.kind == 'MapOp' and spec.state == 'none'
             and (_document_reader(declaration) or declaration.target is LanceLookup)):

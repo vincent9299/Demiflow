@@ -25,6 +25,14 @@ from demiflow.execution.storage.owned_content import (
 from test_module_14_runtime_fixture import prepared
 
 
+@pytest.fixture(autouse=True)
+def original_storage_history(monkeypatch):
+    # Exercise original registered content and deletion histories at their
+    # original 64 MiB storage ceiling, without admitting new async buffers.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 @contextmanager
 def original_body(tmp_path, *, limits=None):
     with prepared(tmp_path, data.range(1), options={'max_active_workers': 1}, limits=limits) as execution:

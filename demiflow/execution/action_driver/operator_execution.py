@@ -15,12 +15,30 @@ def activate(execution):
     """Bind the original journal service before any original worker dispatch."""
     from ..journal.operator_checkpoints import OperatorCheckpointJournal
     from ..checkpoint.operator_control import OperatorCheckpointControl
+    from dataclasses import replace
     from functools import partial
     from .work_satisfaction import require_original_operator_demand
-    ledger = OperatorCheckpointJournal(execution._action.context.journal, execution._fence(),
-                                       execution._action.action_id)
-    ledger.activate()
     specification = execution._physical.operator_checkpoint
+    size = specification['driver_workspace_bytes']
+    hold = execution._control_residency.acquire(size, lane='operation')
+    if hold is None:
+        raise DataflowError('CAPACITY_PENDING', 'Checkpoint startup workspace is still occupied', retryable=True)
+    try:
+        # These serial reads precede worker dispatch and use the already
+        # admitted operation lane, including its original startup deadline.
+        bounds = replace(execution._bounds, max_resident_bytes=size)
+        ledger = OperatorCheckpointJournal(execution._action.context.journal, execution._fence(),
+            execution._action.action_id, bounds=bounds, deadline=execution._preparation_deadline)
+        if (execution._physical.checkpoint_storage_bytes is not None
+                and execution._action.record['result'] is None):
+            ledger.reserve_storage()
+    finally:
+        hold.release()
+    # A completed action already owns its sealed protocol and confirmed
+    # heads. Recovery reads and authenticates those existing facts; it must
+    # not try to admit an unfinished checkpoint plan a second time.
+    if execution._action.record['result'] is None:
+        ledger.activate()
     execution._services.journal_service.bind_operator_checkpoints(OperatorCheckpointControl(
         execution._action, ledger=ledger, store=execution._store,
         workspace_bytes=specification['driver_workspace_bytes'], deadline=None,
@@ -234,7 +252,8 @@ def _accept_publication(execution, fact, *, replay=False, satisfied=False):
         execution._terminal.restore(publication, store=execution._store)
         execution._terminal_seen = publication['manifest']['total_rows']
     rows = publication['manifest']['total_rows']
-    completion = ('terminal_satisfied' if satisfied or execution._request.kind == 'take'
+    completion = ('cancelled' if satisfied and execution._request.kind == 'run'
+        else 'terminal_satisfied' if satisfied or execution._request.kind == 'take'
         and execution._limit is not None and rows >= execution._limit else 'source_exhausted')
     from ..journal.dataflow_stage_facts import confirmed_write_receipts
     receipts = confirmed_write_receipts(execution._action.context.journal,
@@ -305,7 +324,8 @@ def require_final_live_result(execution):
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
                 deadline=execution._preparation_deadline).scope() as memory:
-            heads = execution._operator_checkpoint.final_heads(workspace=memory)
+            heads = execution._operator_checkpoint.final_heads(workspace=memory,
+                read_only=execution._action.record['result'] is not None)
             if heads is None:
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Attempt-only live program has no complete independent result')
             with memory.holding(heads):
@@ -335,6 +355,27 @@ def prepare_recovery(execution):
         raise DataflowError('CAPACITY_PENDING', 'Independent recovery awaits its original operation workspace')
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds, deadline=deadline).scope() as memory:
+            if execution._action.record['result'] is not None:
+                # Graph writes have already run their original target
+                # reconciliation in prepare(). A completed parent now reads
+                # its final ACK; it cannot reopen a restore selection, reserve
+                # checkpoint space or submit another publication transaction.
+                from ..checkpoint.operator_publication import confirmed_publication
+                publication = confirmed_publication(execution._action,
+                    physical=execution._physical, graph=execution._graph,
+                    store=execution._store, sinks=execution._sinks,
+                    sink_id=execution._terminal_sink_id, bounds=execution._bounds, deadline=deadline)
+                if publication is None:
+                    raise DataflowError('INCOMPATIBLE_HISTORY', 'Completed action lacks its original final publication')
+                completed = frozenset(occ for stage in execution._physical.stages for occ in stage.occurrences)
+                if execution._graph_write is not None:
+                    execution._graph_write.verify_completed(None, completed_occurrences=completed)
+                if execution._fit is not None:
+                    execution._fit.verify_completed(None, completed_occurrences=completed)
+                from ..contracts.recovery_contract import identity
+                fact = run.journal.execution_commit(identity([run.ref.run_id, execution._action.action_id, 1]))
+                _accept_publication(execution, fact, replay=True, satisfied=publication[3] in ('terminal_satisfied', 'cancelled'))
+                return True
             retire_previous_operator_restore(execution._action, ledger=ledger, store=execution._store,
                 deadline=deadline, workspace=memory)
             heads = ledger.final_heads(workspace=memory)
@@ -384,8 +425,7 @@ def prepare_recovery(execution):
                         execution._control_residency.reserve_retained(work)
                         execution._works[work.work_id] = work
                         execution._operator_completed_work.add(work.work_id)
-                    for fact in routes:
-                        execution._exchange.restore_operator_prefix(fact)
+                    _restore_routes(execution, routes)
                     for sink_id, prefix in prefixes:
                         if sink_id == execution._terminal_sink_id:
                             rows = execution._terminal.restore_confirmed_work_prefix(prefix, work=work,
@@ -401,8 +441,24 @@ def prepare_recovery(execution):
     if getattr(execution, '_terminal_close_rows', None) is not None:
         # The selected confirmed heads retain the old consumer decision.
         # Resume only the remaining independent save/close work, never demand.
-        execution.satisfy_terminal()
+        execution.satisfy_terminal(completion='cancelled' if execution._request.kind == 'run'
+                                   else 'terminal_satisfied')
     return False
+
+
+def _restore_routes(execution, routes):
+    """Restore transport progress and the same authenticated natural EOI.
+
+    A completed producer will not send its old EOI again. Its persisted
+    emitted_eoi fact must also reach the original write-finish gate. A closed
+    output alone is withdrawal, and grants no natural batch finish.
+    """
+    for fact in routes:
+        execution._exchange.restore_operator_prefix(fact)
+        if execution._graph_write is not None and fact.get('emitted_eoi', False):
+            spec = next(edge for edge in execution._physical.exchanges
+                if edge.edge_id == fact['stream']['edge_id'])
+            execution._graph_write.observe_eoi(spec, fact['producer_partition'])
 
 
 def prepare_phase_work(execution, work, *, lease):
@@ -450,8 +506,7 @@ def prepare_phase_work(execution, work, *, lease):
             finally:
                 if not selection.active:
                     execution._operator_restore_selection = None
-            for fact in routes:
-                execution._exchange.restore_operator_prefix(fact)
+            _restore_routes(execution, routes)
             # This same-attempt terminal subscription already received the
             # prior phase's original outputs. Only the new Worker restores its
             # writer prefix; resetting 12's reader would deliver it twice.

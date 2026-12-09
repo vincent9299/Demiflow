@@ -29,7 +29,7 @@ def whole_write_checkpoint_capability(spec):
         and config.get('reference_kind') != 'material'
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'finite_complete'
-        and not config.get('write_selection') and not config.get('shared_binding')
+        and not config.get('write_selection') and not config.get('shared_actor')
         and config.get('callable_scope') != 'worker' and not config.get('task_batch_rows'))
 
 

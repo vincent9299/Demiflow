@@ -107,6 +107,9 @@ def driver_control_retained_bound(graph, physical, *, bounds):
     if graph.dag_id != physical.dag_id:
         raise DataflowError('FENCED', 'Driver bound changed the original graph')
     maximum = 2**63 - 1
+    from ..contracts.operator_checkpoint_spec import RUN_CLOSE_SCHEMAS
+    independent_run = (physical.operator_checkpoint is not None
+        and physical.operator_checkpoint['schema'] in RUN_CLOSE_SCHEMAS)
     try:
         # Count DTO/string/container shapes rather than measuring a runtime
         # sample. Nonunique control sizing bounds all copies of shared values.
@@ -203,7 +206,7 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # Other completion fields (source cursors, channel/state/sink roots)
         # stay in completion_bytes; R4 does not copy those unrelated members.
         r4 = 0
-        if any(node.kernel.kind == 'LimitOp' for node in graph.nodes):
+        if independent_run or any(node.kernel.kind == 'LimitOp' for node in graph.nodes):
             r4 = 8 * satisfaction_bytes
             if physical.chunk_policies:
                 r4 += 4 * len(graph.edges) * satisfaction_bytes
@@ -243,7 +246,12 @@ def driver_control_retained_bound(graph, physical, *, bounds):
         # Six 512-byte string/container slots include replacement, iteration,
         # and one current quiet completion generation per occupied Worker.
         independent_ids = members * 6 * 512 if physical.operator_checkpoint is not None else 0
-        result = (independent_ids + independent_parks + r4 + 4 * fixed + scalar + registration + (16 + 2 * members) * work_bytes
+        # The run-close format never creates a common capture request for
+        # every work containing all peer works. Its fixed dispatch/restore/
+        # handler owners remain, alongside the directed close proof above.
+        # Earlier sealed formats retain their exact original bound.
+        work_copies = 16 if independent_run else 16 + 2 * members
+        result = (independent_ids + independent_parks + r4 + 4 * fixed + scalar + registration + work_copies * work_bytes
                   + completion_bytes + capture + 2 * SMALL_REPLY_BYTES)
         return result if 0 <= result < 2**63 else None
     except DataflowError as error:

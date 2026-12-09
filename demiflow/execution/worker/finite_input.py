@@ -267,11 +267,15 @@ class FiniteInputDrain:
 
     def checkpoint_positions(self, spec):
         """One original reader/finished borrower projection for all boundaries."""
+        from ..exchange.streams import exchange_stream_targets
         state = self._states.get(spec.edge_id)
         if state is not None:
-            return dict(state['positions'])
-        entries, complete = self._borrowed_checkpoint_entries(spec)
-        return {entry['producer']: entry['total_rows'] if complete else 0 for entry in entries}
+            positions = state['positions']
+        else:
+            entries, complete = self._borrowed_checkpoint_entries(spec)
+            positions = {entry['producer']: entry['total_rows'] if complete else 0 for entry in entries}
+        return {producer: position for producer, position in positions.items()
+                if self.runner.partition in exchange_stream_targets(spec, producer)}
 
     def checkpoint_inputs(self):
         """Read only this drain's adopted manifests and actual consumed cursors."""
@@ -288,9 +292,14 @@ class FiniteInputDrain:
                     entries, complete = self._borrowed_checkpoint_entries(spec)
                     states.append((spec.edge_id, entries,
                                    {entry['producer']: entry['total_rows'] if complete else 0 for entry in entries}))
+        from ..exchange.streams import exchange_stream_targets
         for edge_id, entries, positions in states:
             edge, spec = self._edge(edge_id)
             for entry in entries:
+                # The seal authenticates every producer. Forward peers with
+                # no route to this work are not consumed input streams.
+                if self.runner.partition not in exchange_stream_targets(spec, entry['producer']):
+                    continue
                 stream, coverage, gap = project_finite_input_boundary(spec=spec,
                     producer_partition=entry['producer'], target_partition=self.runner.partition,
                     manifest_ref=entry['manifest_ref'], total_frames=entry['total_rows'],

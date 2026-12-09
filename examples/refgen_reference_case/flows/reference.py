@@ -97,9 +97,8 @@ def _execute(*, sources, output_root, models, execution_kind='fixture', max_conc
             max_requests=max_concepts * 2, concurrency=1, queue_depth=1, options={**text_options, 'model_revision': models['finalize']['revision']}, label='合成图看图定稿 v4.1')
         .map(op.finalized_pair, label='保留合成来源与四项实际看图检查'))
     delivery = (reused.union(synthetic, blocked).map(op.lock_pair, label='冻结题面与图片内容绑定')
-        .save_lance(root / 'questions.lance', schema=op.PAIR_SCHEMA, key='pair_id', stage='fixed_questions',
-                    mode='append', max_batch=2, queue_depth=1, flush_interval=0.05, output_ref='delivery',
-                    max_rows=8, max_row_bytes=256 * 1024, max_index_bytes=1024 * 1024))
+        .write_lance(str(root / 'questions.lance'), schema=op.PAIR_SCHEMA,
+                     mode='create', commit_scope='batch', output_ref='delivery'))
     answers = (delivery.flat_map(op.expand_arms)
         .map_fetch(request='input_reference', output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(objects))),
             layout='bytes', concurrency=1, max_bytes=64 * 1024, label='读取有参组固定参考图')
@@ -125,7 +124,7 @@ def _execute(*, sources, output_root, models, execution_kind='fixture', max_conc
     scores = concept_scores.union(alignment_scores)
     summaries = (scores.reduce_by_key(['concept_id', 'conditioning_mode', 'tier', 'rubric'], op.summary_fold, initial=None)
         .map(op.summary_result, label='汇总对照与完整失败分母'))
-    # Sole action: no earlier count/take/materialize/write_lance. Shared author,
+    # Sole action: both writes above/below are lazy declarations. Shared author,
     # image generation and scoring prefixes are the same actual Dataset objects.
     return scores.union(summaries).write_lance(str(root / 'results.lance'), mode='create',
-                                             schema=op.RESULT_SCHEMA, return_receipt=True)
+                                             schema=op.RESULT_SCHEMA).run()

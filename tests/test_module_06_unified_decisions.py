@@ -173,7 +173,7 @@ def prepared_plan(env, *, historical=False, compiled=None, seal_plan=True):
     physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits),
         policy=policy, hosts=(host,), bounds=bounds, constants_ref=constants,
         source_domains={source: 'local' for source in graph.sources},
-        execution=env.run.execution)
+        execution=env.run.execution, _operator_checkpoints=not historical)
     if historical:
         # Build the entire unpublished historical carrier consistently. v5
         # loading facts did not exist in this fixture's original tiny budget.

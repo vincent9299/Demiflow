@@ -946,7 +946,8 @@ def _owned_reclamation_fault(name, operation_id):
     """Internal crash seam, never a caller-selected reclamation policy."""
 
 
-def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure, deadline, materialized_release=None):
+def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure, deadline, materialized_release=None,
+                                  plan_cache=None):
     """Settle one original body's actual deletion using the existing ledger.
 
     Original publication exclusion spans physical phases; each authority check
@@ -958,7 +959,7 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
     from collections.abc import Mapping
     from contextlib import closing
     from pathlib import Path
-    from ..contracts.dataflow import Bounds
+    from ..contracts.dataflow import Bounds, thaw_json
     from ..seal.sealed_plans import load_sealed_plan, sealed_read_bounds
     from .objects import readonly_run_store
     from .lease import _LOCAL
@@ -985,15 +986,36 @@ def reclaim_engine_owned_content(journal, fence, reference, *, retiring_closure,
     if initial['done']:
         return 0  # 15 authenticated the original closure's definitive receipt.
     binding = initial['binding']
-    sealed = load_sealed_plan(journal.directory, binding['action_id'],
-        _max_carrier_bytes=bootstrap.max_control_bytes, _deadline=deadline)
-    if (sealed.get('version') not in ('v3', 'v4')
-            or sealed['sealed'].physical_ref.store_id != binding['artifact_store_id']
-            or type(sealed['physical'].get('bounds')) is not Bounds):
-        raise DataflowError('FENCED', 'Owned reclamation lacks its original sealed storage bounds')
-    bounds = sealed['physical']['bounds']
+    from dataclasses import replace
+    from ..contracts.record_codec import codec_workspace_limit
+    # Cleanup reads within the original run's limits, narrowed by a live
+    # verification owner's remaining window when called from a save. The
+    # independent reader's file cap is not its decoded-plan heap allowance.
+    read_bounds = replace(bootstrap, max_resident_bytes=codec_workspace_limit(
+        journal.recovery_identity()['limits']['memory_bytes']))
     store_id = binding['artifact_store_id']
-    del sealed, initial, binding
+    key = (str(journal.directory), binding['action_id'], store_id)
+    cached = None if plan_cache is None else plan_cache.get('plan')
+    if cached is not None and cached[0] == key:
+        if journal.source_binding(binding['action_id'] + '-dataflow-sealed') != cached[1]:
+            raise DataflowError('FENCED', 'Owned reclamation changed its authenticated original seal')
+        bounds = cached[2]
+    else:
+        if plan_cache is not None:
+            plan_cache.clear()  # At most one original plan per bounded drain.
+        sealed = load_sealed_plan(journal.directory, binding['action_id'],
+            _max_carrier_bytes=bootstrap.max_control_bytes, _deadline=deadline, bounds=read_bounds)
+        if (sealed.get('version') not in ('v3', 'v4')
+                or sealed['sealed'].physical_ref.store_id != store_id
+                or type(sealed['physical'].get('bounds')) is not Bounds):
+            raise DataflowError('FENCED', 'Owned reclamation lacks its original sealed storage bounds')
+        bounds = sealed['physical']['bounds']
+        if plan_cache is not None:
+            from ..contracts.record_codec import admit_workspace, metadata_bytes
+            admit_workspace(4096 + 4 * metadata_bytes(sealed['facts']), read_bounds)
+            plan_cache['plan'] = (key, thaw_json(sealed['facts']), bounds)
+        del sealed
+    del initial, binding, cached
     with closing(readonly_run_store(journal.directory, store_id=store_id, bounds=bounds,
                                    journal=journal)) as store:
         check()

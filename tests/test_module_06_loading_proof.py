@@ -100,6 +100,20 @@ def test_real_staging_query_and_loading_use_the_same_proof(env, monkeypatch):
     monkeypatch.setattr(env.store, 'read', lambda *a, **k: pytest.fail('pure loading query did IO'))
     proof = seal.program_loading_bound(graph, stages, constants_ref=constants, bounds=bounds)
     assert proof is not None and proof['loading_bytes'] > constants.size_bytes
+    from demiflow.execution.seal.loading import compilation_loading_proofs
+    occurrence, fact = next(iter(graph.program_loads.items()))
+    changed_ref = replace(fact.manifest_ref, size_bytes=fact.manifest_ref.size_bytes + 1024)
+    changed = replace(graph,
+        nodes=tuple(replace(node, program_ref=changed_ref) if node.occurrence_id == occurrence else node
+                    for node in graph.nodes),
+        program_loads={**graph.program_loads, occurrence: replace(fact, manifest_ref=changed_ref)})
+    changed_proof = seal.program_loading_bound(changed, stages, constants_ref=constants, bounds=bounds)
+    assert changed_proof != proof
+    with compilation_loading_proofs():
+        for _ in range(2):
+            assert seal.program_loading_bound(graph, stages, constants_ref=constants, bounds=bounds) == proof
+            assert seal.program_loading_bound(changed, stages, constants_ref=constants, bounds=bounds) == changed_proof
+    assert seal.program_loading_bound(graph, stages, constants_ref=constants, bounds=bounds) == proof
     with pytest.raises(TypeError):
         proof['loading_bytes'] = 0
     monkeypatch.setattr(env.store, 'read', read)

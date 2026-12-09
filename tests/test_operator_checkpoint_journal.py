@@ -20,7 +20,8 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal, roots
 from demiflow.execution.storage.gc import journal_material_closure_members
 from demiflow.execution.storage.segments import SegmentForest
-from test_checkpoint_plan_storage import prepared, pure, root_for
+from test_checkpoint_plan_storage import pure, root_for
+from _operator_ledger_fixture import prepared
 from test_runtime_v3_d import make_record
 
 
@@ -120,6 +121,38 @@ def persist(execution, ledger, value):
 def cursor(candidate, end):
     return dict(split_id=candidate['unit']['scope_id'], offset={'position': end}, next_sequence=end,
                 end_of_input=False, lease_ref=None, pending_refs=[])
+
+
+def test_original_storage_view_reuses_seal_but_checks_live_ownership(tmp_path, monkeypatch):
+    from demiflow.execution.seal import sealed_plans
+    from demiflow.errors import ExecutionConflict
+    with prepared(tmp_path, data.range(3)) as (execution, _):
+        journal = execution._action.context.journal
+        ledger = OperatorCheckpointJournal(journal, execution._fence(), execution._action.action_id)
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Storage refill reloaded the complete immutable plan')
+        with monkeypatch.context() as patch:
+            patch.setattr(sealed_plans, 'load_execution_plan', forbidden)
+            key = ledger.reserve_storage()
+            assert ledger.reserve_storage() == key
+            assert ledger.ensure_storage_capacity()
+            fence = ledger.fence
+            ledger.fence = 'wrong-owner'
+            try:
+                with pytest.raises(ExecutionConflict):
+                    ledger.ensure_storage_capacity()
+            finally:
+                ledger.fence = fence
+            marker = ledger.action_id + '-dataflow-sealed'
+            with journal.execution_guard(ledger.fence) as db:
+                original = db.execute('SELECT document FROM runtime_sources WHERE action_id=?', (marker,)).fetchone()[0]
+                db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?', ('{}', marker))
+            try:
+                with pytest.raises(DataflowError, match='sealed facts'):
+                    ledger.ensure_storage_capacity()
+            finally:
+                with journal.execution_guard(ledger.fence) as db:
+                    db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?', (original, marker))
 
 
 def test_local_heads_wait_only_for_actual_inputs_and_keep_original_material(tmp_path):

@@ -39,7 +39,7 @@ def write_batch_checkpoint_capability(spec):
             or type(rows) is not int or not 0 < rows < 2**63
             or type(config.get('concurrency', 1)) is not int or config.get('concurrency', 1) != 1
             or config.get('callable_scope') == 'worker' or config.get('task_batch_rows')
-            or config.get('shared_binding') or config.get('flush_interval')):
+            or config.get('shared_actor') or config.get('flush_interval')):
         return None
     return dict(input_rows=rows, material_refs=int(config.get('reference_kind') == 'material'
         and config.get('output_ref') is not None))

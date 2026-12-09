@@ -51,6 +51,7 @@
    "ModelSelection",
    "NativeOperation",
    "PredictOp",
+   "StreamGroupBatchesOp",
    "Sum",
    "UnionSource",
    "WriteOp"
@@ -227,7 +228,8 @@
     "execution/worker/diagnostics.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_place.py",
-    "planning/dataflow_thread_fusion.py"
+    "planning/dataflow_thread_fusion.py",
+    "planning/operator_checkpoints.py"
    ],
    "columns": [
     "execution/contracts/relational_region.py",
@@ -461,6 +463,9 @@
     "execution/operator_bindings/checkpoint.py",
     "execution/operator_bindings/dataflow_embedding_journal.py"
    ],
+   "max_groups": [
+    "execution/worker/operator_plan.py"
+   ],
    "max_requests": [
     "execution/operator_bindings/dataflow_embedding_journal.py",
     "execution/operator_bindings/dataflow_prompt_journal.py"
@@ -660,6 +665,7 @@
    ],
    "row_result": [
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/worker/checkpoint_budget.py"
    ],
    "run_id": [
@@ -678,6 +684,7 @@
    "shared_actor": [
     "execution/contracts/dataflow.py",
     "execution/kernels/operator.py",
+    "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/work.py",
     "execution/worker/diagnostics.py",
     "planning/dataflow_configuration.py",
@@ -685,9 +692,6 @@
    ],
    "shared_auxiliary_state": [
     "execution/kernels/shared.py"
-   ],
-   "shared_binding": [
-    "execution/kernels/operator_image_budget.py"
    ],
    "shuffle": [
     "execution/kernels/block_partition.py",

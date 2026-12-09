@@ -69,6 +69,13 @@ def test_current_carrier_omits_queue_and_reads_only_empty_historical_queue_state
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.pipeline.run_context import RunContext
 
+    # This guards the original v5/v6 cut reader. New independent runs do not
+    # emit that carrier; explicitly construct its historical protocol here.
+    from functools import partial
+    from demiflow.execution.action_driver import dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
+        partial(dataflow.compile_physical_dataflow, _operator_checkpoints=False))
+
     observed = []
     finish = DataflowExecution._finish_publication
 

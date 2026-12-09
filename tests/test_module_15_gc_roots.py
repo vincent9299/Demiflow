@@ -156,14 +156,35 @@ def test_original_write_preparation_and_receipt_are_selected_by_participant(tmp_
             list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
 
 
-def test_unknown_original_sink_preparation_still_blocks_gc(tmp_path):
+@pytest.mark.parametrize('large_run', [False, True])
+def test_unknown_original_sink_preparation_still_blocks_gc(tmp_path, large_run):
     with stored(tmp_path) as (journal, store, bounds):
+        if large_run:
+            with journal.execution_guard('fence') as db:
+                db.execute('UPDATE runtime_actions SET declaration=? WHERE action_id=?',
+                    (json.dumps(dict(kind='run', operations=['x' * 100000])), 'action'))
         fact = journal.begin_commit('fence', 'action', 1,
             dict(position={}, sinks=['custom'], states=[], requires_ack=False))
         journal.prepare_commit('fence', fact['commit_id'], dict(state={},
             sinks={'custom': dict(business=asdict(put(store, b'unknown native material')))}))
         with pytest.raises(UnprovenGC, match='registered output material grammar'):
             list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds))
+
+
+def test_large_run_projects_actual_prepared_roots_without_decoding_business_plan(tmp_path):
+    with stored(tmp_path) as (journal, store, bounds):
+        material = put(store, b'original prepared output')
+        unrelated = put(store, b'lookalike business reference')
+        with journal.execution_guard('fence') as db:
+            db.execute('UPDATE runtime_actions SET declaration=? WHERE action_id=?',
+                (json.dumps(dict(kind='run', operations=['x' * 100000], arbitrary=asdict(unrelated))), 'action'))
+        fact = journal.begin_commit('fence', 'action', 1,
+            dict(position={}, sinks=['sink'], states=[], requires_ack=False))
+        journal.prepare_commit('fence', fact['commit_id'], dict(state={}, sinks={'sink': dict(
+            ref=asdict(material), sink_id='sink', rows=1, bytes=material.size_bytes,
+            manifest={'schema':'demiflow.dataflow_sink_manifest.v3'})}))
+        assert list(gc_root_documents(journal, max_document_bytes=65536, bounds=bounds)) == [
+            dict(role='material', reference=asdict(material))]
 
 
 def test_bound_external_cache_cap_survives_run_gc_but_unowned_caps_still_block(tmp_path):

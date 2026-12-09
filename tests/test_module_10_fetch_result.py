@@ -9,7 +9,7 @@ from demiflow.collect import FetchPolicy, HttpSource
 from demiflow.collect.fetch_declaration import FetchDeclaration
 from demiflow.collect.fetch_flow import fetch_facts
 from demiflow.collect.raw_contract import validate_result
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.pipeline.run_context import RunContext
 from test_raw_fetch import origin_server, BODY
 
@@ -64,7 +64,7 @@ def test_actual_http_success_and_failure_have_closed_verified_receipts(tmp_path,
     policy = FetchPolicy(max_attempts=1, max_object_bytes=131072, http=HttpSource(allow_private=True))
     declaration = FetchDeclaration('request', 'result', policy, 1, layout=layout)
     assert declaration.result_protocol == fetch_facts(declaration)['arguments']['result_protocol'] == 'content-v2'
-    with origin_server() as (url, calls), RunContext.start(tmp_path / 'run'), local_execution(worker_mode='thread'):
+    with origin_server() as (url, calls), RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode='thread')):
         requests = [dict(uri=url + '/file', expected_size=len(BODY), expected_sha256=digest),
                     dict(uri=url + '/missing', expected_sha256=digest)]
         rows = data.from_items([{'request': value} for value in requests]).map_fetch(

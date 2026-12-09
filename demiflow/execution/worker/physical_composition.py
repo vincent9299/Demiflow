@@ -1,6 +1,23 @@
 """Consume the sealed physical composition before any program or business IO."""
 from types import MappingProxyType
+from contextlib import contextmanager
+from contextvars import ContextVar
 from demiflow.execution.contracts.dataflow_errors import DataflowError
+
+
+_compilation_inventory = ContextVar('demiflow_compilation_inventory', default=None)
+
+
+@contextmanager
+def compilation_inventory_proofs():
+    """Reuse exact immutable inventories only during one pure compilation."""
+    cache = {}
+    token = _compilation_inventory.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _compilation_inventory.reset(token)
 
 
 def _instance_inventory(graph, stages, *, bounds, constants_ref):
@@ -24,6 +41,16 @@ def _instance_inventory(graph, stages, *, bounds, constants_ref):
     control_query = getattr(configuration, 'instance_control_requirements', None)
     if not callable(loading_query) or not callable(control_query):
         return None
+    cache = _compilation_inventory.get()
+    key = tuple(stage.stage_id for stage in stages)
+    if cache is not None:
+        basis = (graph, bounds, constants_ref, loading_query, control_query)
+        if cache.get('basis') != basis:
+            cache.clear()
+            cache.update(basis=basis, stages={}, members=0)
+        previous = cache['stages'].get(key)
+        if previous is not None and previous[0] == stages:
+            return previous[1]
     loading = loading_query(graph, stages, constants_ref=constants_ref, bounds=bounds)
     control = control_query(graph, stages, bounds=bounds)
     if loading is None or control is None:
@@ -43,8 +70,16 @@ def _instance_inventory(graph, stages, *, bounds, constants_ref):
         loading_bytes = loading['loading_bytes'] + 2 * metadata
         if max(control_bytes, loading_bytes, control_bytes + loading_bytes) >= 2**63:
             return None
-        return MappingProxyType(dict(control_bytes=control_bytes, loading_bytes=loading_bytes,
-                                     program_loading_bytes=loading['loading_bytes']))
+        result = MappingProxyType(dict(control_bytes=control_bytes, loading_bytes=loading_bytes,
+                                       program_loading_bytes=loading['loading_bytes']))
+        if cache is not None:
+            if key not in cache['stages']:
+                if cache['members'] + len(stages) > bounds.max_nodes:
+                    cache['stages'].clear()
+                    cache['members'] = 0
+                cache['members'] += len(stages)
+            cache['stages'][key] = (stages, result)
+        return result
     except DataflowError as error:
         if error.code not in ('BUDGET_EXCEEDED', 'UNSUPPORTED_CAPABILITY'):
             raise

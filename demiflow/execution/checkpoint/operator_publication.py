@@ -122,7 +122,8 @@ def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bou
         return None
     if time.monotonic() >= deadline:
         raise DataflowError('DEADLINE_EXCEEDED', 'Independent final-result verification expired')
-    ledger = OperatorCheckpointJournal(action.context.journal, action.context.fence, action.action_id)
+    ledger = OperatorCheckpointJournal(action.context.journal, action.context.fence, action.action_id,
+        bounds=bounds, deadline=deadline)
     heads = ledger.final_heads(read_only=True, bounds=bounds)
     if heads is None:
         return None
@@ -152,4 +153,6 @@ def confirmed_publication(action, *, physical, graph, store, sinks, sink_id, bou
     limit = action.declaration.get('arguments', {}).get('limit')
     satisfied |= (action.declaration.get('kind') == 'take' and type(limit) is int
                   and publication['manifest']['total_rows'] >= limit)
-    return reference, publication, (), 'terminal_satisfied' if satisfied else 'source_exhausted'
+    completion = ('cancelled' if satisfied and action.declaration.get('kind') == 'run'
+                  else 'terminal_satisfied' if satisfied else 'source_exhausted')
+    return reference, publication, (), completion

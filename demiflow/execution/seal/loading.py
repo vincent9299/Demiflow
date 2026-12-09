@@ -1,12 +1,52 @@
 """Program-owned loading facts and the pure physical-instance projection."""
 from collections.abc import Mapping
 from types import MappingProxyType
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.dataflow_codec import artifact_reference_fields, artifact_reference_from_fields
 from demiflow.execution.contracts.record_codec import json_metadata_memory_bound
 from demiflow.execution.contracts.recovery_contract import document
 from .program_codec import PROFILE, LIVE_PROFILE
+
+
+_compilation_sizes = ContextVar('demiflow_compilation_loading_sizes', default=None)
+
+
+@contextmanager
+def compilation_loading_proofs():
+    """Reuse immutable loading-format sizes only inside one pure compilation.
+
+    At most one entry per declared node retains existing facts and a scalar
+    size. The scope releases every reference on exit; runtime loaders and
+    unrelated compilations never share this temporary table.
+    """
+    sizes = {}
+    token = _compilation_sizes.set(sizes)
+    try:
+        yield
+    finally:
+        sizes.clear()
+        _compilation_sizes.reset(token)
+
+
+def _loading_pin_bytes(fact, bounds):
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.contracts.program_loading import program_load_manifest_projection
+    sizes = _compilation_sizes.get()
+    previous = None if sizes is None else sizes.get(id(fact))
+    if previous is not None and previous[0] is fact and previous[1] == bounds:
+        return previous[2]
+    value = (fact.manifest_ref.size_bytes - len(document(
+        thaw_json(program_load_manifest_projection(fact, bounds=bounds))))
+        - (0 if fact.payload_ref is None else len(document(artifact_reference_fields(fact.payload_ref))))
+        - len(document({name: artifact_reference_fields(ref) for name, ref in fact.source_refs.items()})))
+    if sizes is not None:
+        if len(sizes) >= bounds.max_nodes:
+            sizes.clear()
+        sizes[id(fact)] = (fact, bounds, value)
+    return value
 
 
 def identity_workspace(code_identity, sources):
@@ -88,7 +128,7 @@ def program_loading_bound(graph, stages, *, constants_ref, bounds):
     every graph program. None means the supplied original graph cannot prove
     loading, never a free load or a substitute physical grant.
     """
-    from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, DataflowGraph, StageSpec, thaw_json
+    from demiflow.execution.contracts.dataflow import ArtifactRef, Bounds, DataflowGraph, StageSpec
     from demiflow.execution.contracts.program_loading import validate_program_load_facts
     if type(graph) is not DataflowGraph or type(bounds) is not Bounds or type(constants_ref) is not ArtifactRef:
         raise DataflowError('INVALID_CONTRACT', 'Loading query requires original typed inputs')
@@ -121,15 +161,10 @@ def program_loading_bound(graph, stages, *, constants_ref, bounds):
         return 4096 + 4 * n + 3 * json_metadata_memory_bound(n)
     # The future pin consists of a fixed header and each original manifest's
     # code_identity, so the sum of complete manifest extents dominates it.
-    from demiflow.execution.contracts.program_loading import program_load_manifest_projection
     # The loading subtree is authenticated and available without IO. It is
     # deliberately absent from the future code pin; exclude those exact bytes
     # rather than charging a second copy of source/material facts as code.
-    pin = 1024 + sum(f.manifest_ref.size_bytes - len(document(
-        thaw_json(program_load_manifest_projection(f, bounds=bounds))))
-        - (0 if f.payload_ref is None else len(document(artifact_reference_fields(f.payload_ref))))
-        - len(document({name: artifact_reference_fields(ref) for name, ref in f.source_refs.items()}))
-        for f in facts.values())
+    pin = 1024 + sum(_loading_pin_bytes(fact, bounds) for fact in facts.values())
     bridge = 1024 + 1024 * len(nodes)
     metadata = json_peak(pin) + max(json_peak(bridge), json_peak(constants_ref.size_bytes),
         max((json_peak(f.manifest_ref.size_bytes) for f in facts.values()), default=0))

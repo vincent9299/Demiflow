@@ -689,6 +689,9 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
     if materialized_release is not None:
         deadline = min(deadline, materialized_release._deadline)
     remaining = MAXIMUM * 3
+    # One immutable seal/bounds projection for this drain only. Each body
+    # still rechecks the live seal, ownership, physical version and fence.
+    plan_cache = {}
     while remaining:
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Closure retirement remains safely held')
@@ -722,7 +725,8 @@ def drain(journal, *, fence=None, deadline=None, materialized_release=None):
             from .owned_content_facts import retire_member
             from demiflow.execution.storage.owned_content import reclaim_engine_owned_content
             kwargs = {} if authority is None else {'materialized_release': authority}
-            reclaim_engine_owned_content(journal, fence, owned, retiring_closure=row[0], deadline=deadline, **kwargs)
+            reclaim_engine_owned_content(journal, fence, owned, retiring_closure=row[0], deadline=deadline,
+                                         plan_cache=plan_cache, **kwargs)
             with journal.execution_guard(fence) if fence is not None else journal._transaction() as db:
                 if authority is not None:
                     validate(journal, db, authority, operation=row[0], reference=owned, bounds=sealed_read_bounds())

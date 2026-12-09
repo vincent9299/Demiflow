@@ -79,18 +79,39 @@ def sealed_read_bounds():
 
 
 
-def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_bytes=None, _deadline=None):
+def _caller_read_bounds(bounds):
+    """Keep carrier/structure caps while honoring an explicit caller heap."""
+    from dataclasses import fields
+    from demiflow.execution.contracts.dataflow import Bounds
+    from demiflow.execution.contracts.dataflow_codec import _check_bounds
+    original = sealed_read_bounds()
+    if bounds is None:
+        return original
+    _check_bounds(bounds)
+    return Bounds(**{field.name: (bounds.max_resident_bytes if field.name == 'max_resident_bytes'
+        else min(getattr(original, field.name), getattr(bounds, field.name))) for field in fields(Bounds)})
+
+
+def _load_sealed_v3(directory, action_id, marker, *, _reader=None, _max_carrier_bytes=None, _deadline=None,
+                    bounds=None):
     """The native query bundle contains only a read-only physical projection."""
     from demiflow.execution.seal.plan import read_sealed_projection, _validate_seal_marker
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
     _validate_seal_marker(marker)
     ref = decode_history_reference(marker["physical_ref"], "physical_ref")
-    bounds = sealed_read_bounds()
+    explicit = bounds is not None
+    bounds = _caller_read_bounds(bounds)
+    budget = None
+    if explicit:
+        from .read_budget import SealReadBudget
+        budget = SealReadBudget(bounds, deadline=_deadline, max_carrier_bytes=_max_carrier_bytes)
+        budget.retain(marker)
     store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
     try:
         result = read_sealed_projection(Path(directory), action_id, store=store, bounds=bounds,
-            _reader=_reader, _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline)
+            _reader=_reader, _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline,
+            _read_budget=budget)
         return dict(version="v4" if marker["schema"] == "demiflow.dataflow_seal.v4" else "v3", **result)
     finally:
         store.close()
@@ -114,25 +135,15 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
     from demiflow.execution.contracts.dataflow_codec import decode_history_reference
     from demiflow.execution.storage.objects import readonly_run_store
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
-    from dataclasses import fields
-    from demiflow.execution.contracts.dataflow import Bounds
-    from demiflow.execution.contracts.dataflow_codec import _check_bounds
     from .read_budget import SealReadBudget
     _validate_load_purpose(purpose)
     _check_action_id(action_id)
     if _max_carrier_bytes is not None and (type(_max_carrier_bytes) is not int or _max_carrier_bytes <= 0):
         raise DataflowError('INVALID_CONTRACT', 'Invalid carrier read budget')
-    read_bounds = sealed_read_bounds()
+    read_bounds = _caller_read_bounds(bounds)
     budget = None
-    if bounds is not None:
-        _check_bounds(bounds)
-        # Serialized carrier limits remain independent from the caller's
-        # admitted heap for concurrent decoded values and validation copies.
-        # The default reader's 4 MiB file cap cannot replace an explicitly
-        # supplied remaining workspace (which may also be smaller).
-        read_bounds = Bounds(**{field.name: (bounds.max_resident_bytes if field.name == 'max_resident_bytes'
-                                else min(getattr(read_bounds, field.name), getattr(bounds, field.name)))
-                                for field in fields(Bounds)})
+    # Carrier caps remain independent from the explicitly supplied remaining
+    # decoded workspace, which can be smaller or larger than the file cap.
     # Validate even the default caller's explicit deadline before journal I/O.
     checked = SealReadBudget(read_bounds, deadline=deadline, max_carrier_bytes=_max_carrier_bytes)
     if bounds is not None:
@@ -159,7 +170,8 @@ def load_execution_plan(directory, action_id, *, _max_carrier_bytes=None,
         store.close()
 
 
-def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_carrier_bytes=None, _deadline=None) -> dict:
+def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_carrier_bytes=None, _deadline=None,
+                     bounds=None) -> dict:
     """Read the original F1 sealed plan; readable even without execution bindings.
 
     The native branch returns an authenticated read-only projection; the v1/v2 F1 path below is preserved byte-for-byte (its
@@ -167,8 +179,12 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
     selects the original F1 v1/v2 family for a legacy reader; ``'v3'`` selects
     the native v3 carrier. An explicit selection never falls back or rewrites
     the other format, even when both carriers belong to the same action.
+    Explicit bounds account the native reader's concurrent decoded workspace;
+    omitting them keeps the original independent reader's limits.
     """
     _check_action_id(action_id)
+    if bounds is not None:
+        _caller_read_bounds(bounds)  # Validate before any historical journal I/O.
     if version not in (None, 'v2', 'v3', 'v4'):
         raise PlanContractError('invalid_contract', 'Unknown sealed plan version')
     from math import isfinite
@@ -205,7 +221,7 @@ def load_sealed_plan(directory, action_id, *, version=None, _reader=None, _max_c
         if generation is None or version is not None and version != generation:
             raise PlanContractError('invalid_contract', 'Requested native seal generation differs')
         return _load_sealed_v3(directory, action_id, v3_marker, _reader=journal,
-                               _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline)
+                               _max_carrier_bytes=_max_carrier_bytes, _deadline=_deadline, bounds=bounds)
     if version in ('v3','v4'):
         raise PlanContractError('missing_plan', 'action has no native sealed plan')
     facts = read_fact(journal.source_binding, action_id + _SEALED_PLAN_KEY)

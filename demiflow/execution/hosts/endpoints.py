@@ -662,9 +662,10 @@ class _EndpointBase:
 
                 if event.payload.get('kind') in PROGRAM_SCRATCH_CLEANUP_KINDS:
                     return  # The original program scratch owner is checked by 15.
-            if event.kind in {'request_share_return', 'execution_share_return'} and event.work_id is not None:
-                # The original authority checks the exact held grant, including
-                # while the physical shell is between work assignments.
+            if event.kind in {'request_share_return', 'execution_share_return', 'child_process_retired'} and event.work_id is not None:
+                # The original authority checks the exact grant or observed child
+                # exit proof, including between work assignments. Retirement
+                # grants no admission to a new child or logical work.
                 return
             if event.kind == 'ack' and event.work_id is not None and event.payload is not None:
                 from demiflow.execution.contracts.transport import validate_transport_ack

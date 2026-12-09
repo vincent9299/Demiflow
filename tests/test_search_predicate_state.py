@@ -90,30 +90,33 @@ def test_sdk_restores_when_from_the_original_nonfinal_kernel_checkpoint(tmp_path
     import json
     from demiflow import data
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
-    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution import ExecutionConfig
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.collect import SearchConfig
     from demiflow.collect.session import WebSession
     saved = []
-    original = DataflowCheckpointCoordinator.commit
-    def crash(coordinator, *args, **kwargs):
-        image = original(coordinator, *args, **kwargs)
-        if saved or image.cut.final:
-            return image
-        for contribution in image.contributions:
-            for ref in contribution.operator_states.values():
-                if ref.media_type != 'application/x-demiflow-kernel-image-v3':
-                    continue
-                raw = b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes))
-                state = state_codec.loads(raw, max_bytes=ref.size_bytes).get('state', {})
-                value = state.get('value', {})
-                if value.get('schema') == 'demiflow.search_predicate_state.v1':
-                    count = value['value']['count']
-                    if 0 < count < 8:
-                        saved.append(count)
-                        raise RuntimeError('confirmed-search-when-crash')
-        return image
-    monkeypatch.setattr(DataflowCheckpointCoordinator, 'commit', crash)
+    original = dataflow.DataflowExecution._pump_once
+    def crash(execution, **kwargs):
+        result = original(execution, **kwargs)
+        with execution._action.context.journal._connection() as db:
+            head = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
+                "(json_extract(head,'$.state_refs.kernel') IS NOT NULL OR json_extract(head,'$.kernel') IS NOT NULL) "
+                "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL LIMIT 1").fetchone()
+        if head and not saved:
+            count = json.loads(head[0])['inputs'][0]['completed'][0][1]
+            assert 0 < count < 8
+            saved.append(count)
+            raise RuntimeError('confirmed-search-when-crash')
+        return result
+    def forbidden(*args, **kwargs):
+        pytest.fail('Search predicate recovery requested a global cut')
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', crash)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
     def dataset():
         # Empty query membership makes this a pure predicate-state/recovery test;
         # the separate D12 tests exercise real child HTTP and billing.
@@ -124,10 +127,13 @@ def test_sdk_restores_when_from_the_original_nonfinal_kernel_checkpoint(tmp_path
             requests='queries', output='found', session=web,
             when=_RecoveringPredicate(tmp_path / 'restores'), concurrency=1, queue_depth=1)
     with pytest.raises(RuntimeError, match='confirmed-search-when-crash'):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 1,
-                'checkpoint_interval_ms': 1, 'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=1, partitions=1),
+                limits={'checkpoint_unconfirmed_rows': 1, 'checkpoint_unconfirmed_bytes': 65536,
+                        'max_row_bytes': 65536, 'max_batch_bytes': 131072}) as run:
             dataset().materialize()
     assert len(saved) == 1
+    release_source()
+    monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     with RunContext.resume(run.ref):
         rows = dataset().materialize().take_all(max_rows=8, max_bytes=1024**2)
     assert [row['id'] for row in rows if row.get('found') is not None] == [1, 3, 5, 7]

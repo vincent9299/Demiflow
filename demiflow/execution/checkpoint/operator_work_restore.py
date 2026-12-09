@@ -110,7 +110,8 @@ def prepare_operator_work_restore(action, *, physical, graph, work, ledger, stor
                                 producer_partition=work.partition_id, bounds=ledger.bounds)
                             through, finished = confirmed_output_prefix(head, runtime, stream, bounds=ledger.bounds)
                             routes.append(dict(stream=stream, producer_partition=work.partition_id,
-                                through=through, finished=finished))
+                                through=through, finished=finished,
+                                emitted_eoi=spec.edge_id in runtime['emitted_eoi']))
                         del runtime
                 if edge.consumer not in own_occurrences:
                     continue

@@ -75,6 +75,14 @@ def root_for(execution, suffix):
         reserved_bytes=physical.checkpoint_storage_bytes, logical_units=sorted(units, key=lambda v: v['unit_id']))
 
 
+@pytest.fixture(autouse=True)
+def original_global_cut_protocol(monkeypatch):
+    # This module tests original cut reservation/transfer histories. Imported
+    # preparation helpers do not change the default independent protocol.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 @pytest.mark.parametrize('complete_budget', [False, True])
 def test_actual_sdk_compilation_seals_positive_p_and_preserves_execution_progress(tmp_path, complete_budget):
     from demiflow.execution.seal.sealed_plans import load_execution_plan

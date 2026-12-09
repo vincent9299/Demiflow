@@ -55,7 +55,15 @@ def _write_roots(db, action, commit, prepared, *, limit, bounds):
             or any(type(sink) is not str for sink in sinks) or len(set(sinks)) != len(sinks)
             or set(sinks) != set(prepared['sinks'])):
         raise UnprovenGC('Write roots differ from their original sink participants')
-    declaration = db.execute('SELECT ' + _column('declaration') +
+    # A Dataset.run declaration contains the complete business plan, but its
+    # roots are the seal and the actual participant preparations/receipts.
+    # Project only this known rootless declaration kind; write-scope grammars
+    # still require their complete bounded original documents below.
+    projection = ("CASE WHEN json_valid(declaration) THEN CASE WHEN "
+        "json_type(declaration)='object' AND json_extract(declaration,'$.kind')='run' "
+        "AND json_type(declaration,'$.schema') IS NULL THEN '{}' ELSE declaration END "
+        "ELSE declaration END")
+    declaration = db.execute('SELECT ' + _column(projection) +
         ' FROM runtime_actions WHERE action_id=?', (min(limit, 65536), action)).fetchone()
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
         scope = db.execute('SELECT parent_action_id,' + _column('declaration') +

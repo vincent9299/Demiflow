@@ -14,7 +14,8 @@ from demiflow.execution.contracts.recovery_contract import identity
 from demiflow.execution.storage.staging import StagingLease, staging_paths
 from demiflow.execution.worker.runtime import WorkerJournalClient
 from test_checkpoint_capture_registration import _amounts
-from test_checkpoint_plan_storage import prepared, pure
+from test_checkpoint_plan_storage import pure
+from _operator_ledger_fixture import prepared
 from test_operator_checkpoint_journal import participants, persist, saved_value
 
 

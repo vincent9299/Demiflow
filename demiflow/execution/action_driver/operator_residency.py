@@ -72,8 +72,28 @@ def advance_phase(execution):
                 return
     finally:
         hold.release()
-    # No new business commands enter the old cohort after its quiet receipt.
-    execution._retire_phase_workers(set(), parked_images=parks)
+    # A released shell has no live work state to park. Reuse the original
+    # single-stage allocation for the next partition of that same stage;
+    # its resident model instance and charged grant stay with that owner.
+    # Live/parked works still require the original physical retirement below.
+    keep = set()
+    if next_index is not None:
+        members = set(phase.partition_groups[next_index]) - completed
+        needed = {stage.stage_id: len(set(stage.partitions) & members)
+                  for stage in execution._physical.stages}
+        for allocation, endpoint in execution._endpoints.items():
+            view = endpoint.execution_view()
+            stages = view.assignment.stages
+            last = execution._last_released_work.get(allocation)
+            if (len(stages) == 1 and not view.assignment.capture_cohort
+                    and endpoint.logical_worker_identity[1] is None and last is not None
+                    and last[0] in execution._operator_completed_work
+                    and needed.get(stages[0].stage_id, 0) > 0
+                    and set(stages[0].partitions).intersection(members, view.lease.partition_ids)):
+                keep.add(allocation)
+                needed[stages[0].stage_id] -= 1
+    # No new business commands enter old live works after their quiet receipt.
+    execution._retire_phase_workers(keep, parked_images=parks)
     execution._exchange.retire_independent_phase_receivers()
     # This is the same finished-head rule as cold isolation: the original
     # scheduler has now joined the parked physical owner. No completion writer
@@ -104,7 +124,8 @@ def advance_phase(execution):
     execution._operator_finishing.clear()
     execution._restored_window_frontiers.clear()
     execution._started_works.clear()
-    execution._last_released_work.clear()
+    execution._last_released_work = {key: value for key, value in execution._last_released_work.items()
+                                     if key in keep}
     execution._by_partition.clear()
     execution._whole_pending.clear()
     execution._lease_by_operation.clear()

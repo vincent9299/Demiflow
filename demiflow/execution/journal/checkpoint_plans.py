@@ -31,11 +31,18 @@ def _sealed(journal, action_id, physical_digest, *, admitted=False):
     if (physical is None or physical.schema not in ('demiflow.physical_dataflow.v6', 'demiflow.physical_dataflow.v7', 'demiflow.physical_dataflow.v8', 'demiflow.physical_dataflow.v9')
             or physical.plan_id != physical_digest or physical.checkpoint_storage_bytes is None):
         raise DataflowError('INVALID_CONTRACT', 'Checkpoint plan requires its original sealed positive P')
+    return _reservation(journal, action_id, physical, sealed['facts'])
+
+
+def _reservation(journal, action_id, physical, facts):
+    """Project storage ownership from an already authenticated journal plan."""
+    limits = journal.recovery_identity()['limits']
+    physical_digest = physical.plan_id
     key = identity(['checkpoint-plan-reservation-v1', journal.recovery_identity()['run_id'], action_id, physical_digest])
     value = dict(schema='demiflow.checkpoint_plan.v1', action_id=action_id,
                  physical_digest=physical_digest, reserved_bytes=physical.checkpoint_storage_bytes)
     raw = document(value, min(limits['max_control_bytes'], physical.bounds.max_control_bytes)).decode()
-    return key, raw, sealed['facts'], physical.bounds
+    return key, raw, facts, physical.bounds
 
 
 def _check(db, action_id, facts):
@@ -71,7 +78,11 @@ def remaining(db):
 
 def reserve(journal, fence, action_id, *, physical_digest):
     """Reserve the sealed P before business dispatch, once on the original ledger."""
-    key, raw, facts, bounds = _sealed(journal, action_id, physical_digest)
+    return _reserve(journal, fence, action_id, _sealed(journal, action_id, physical_digest))
+
+
+def _reserve(journal, fence, action_id, binding):
+    key, raw, facts, bounds = binding
     amount = json.loads(raw)['reserved_bytes']
     with journal.execution_guard(fence) as db:
         _check(db, action_id, facts)
@@ -101,7 +112,12 @@ def ensure(journal, fence, action_id, *, physical_digest):
     # The original reservation is checked in the same refill transaction.
     # Authenticate its sealed bytes; do not rerun placement/capture admission
     # while the already admitted workers need their control replies.
-    key, raw, facts, bounds = _sealed(journal, action_id, physical_digest, admitted=True)
+    return _ensure(journal, fence, action_id,
+                   _sealed(journal, action_id, physical_digest, admitted=True))
+
+
+def _ensure(journal, fence, action_id, binding):
+    key, raw, facts, bounds = binding
     required = json.loads(raw)['reserved_bytes']
     try:
         with journal.execution_guard(fence) as db:

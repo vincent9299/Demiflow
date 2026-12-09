@@ -69,7 +69,9 @@ def declare_fetch(*, request, output, policy, layout, max_bytes, concurrency, qu
     from demiflow.execution.contracts.execution_shares import ExecutionLimits
     ExecutionLimits(concurrency, node_concurrency, concurrency_group)
     integer(max_bytes, 'max_bytes', 1, 2**63-1)
-    identifier(label)
+    # This is the ordinary map's display label, not an execution identity.
+    # Dataset.map validates it alongside all other map labels (including
+    # Chinese labels); request-policy and field identities remain separate.
     declaration = FetchDeclaration(request, output, policy, concurrency, request_policy, layout, max_bytes)
     depth = concurrency if queue_depth is None else integer(queue_depth, 'queue_depth', 1, 256)
     return declaration, depth

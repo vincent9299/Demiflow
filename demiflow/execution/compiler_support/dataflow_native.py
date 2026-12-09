@@ -269,7 +269,7 @@ def _cardinality(spec, ordinary_fetch):
     if spec.kind == 'MapOp' and spec.configuration.get('streaming_map'):
         return 'at_most_one'
     if ordinary_fetch or spec.kind in {'MapOp', 'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp',
-                                      'WriteOp', 'union'}:
+                                      'WriteOp', 'union', 'SearchWebOp', 'DeduplicateOp'}:
         return 'one'
     if spec.kind in {'FilterOp', 'RandomSampleOp', 'LimitOp', 'exclude_keys'}:
         return 'at_most_one'

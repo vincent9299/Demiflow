@@ -43,6 +43,30 @@ def projection(monkeypatch, proof):
     monkeypatch.setattr(history,'resource_fact',read)
 
 
+def test_child_owner_reads_large_original_seal_in_small_identity_window(original):
+    from dataclasses import replace
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    service, journal, _ = recovery(original, child_count=0, legacy=False)
+    small = replace(service._bounds, max_control_bytes=8192, max_state_bytes=8192,
+                    max_resident_bytes=1024 * 1024)
+    key = 'action-1-dataflow-sealed'
+    sealed = journal.source_binding(key)
+    raw = json.dumps({**sealed, 'programs': ['p' * 32768]})
+    with journal.execution_guard('next') as db:
+        db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?', (raw, key))
+        sender = json.loads(db.execute("SELECT request_sender FROM resource_allocations WHERE allocation_id='a'").fetchone()[0])
+        assert history._coordinates(db, sender, exited=True, bounds=small)
+    owner = journal.request_child_process_owner('next', allocation_id='a', bounds=small)
+    assert owner['scope_id'] == SCOPE and owner['attempt'] == 1 and owner['fence'] == 'fence'
+    with journal.execution_guard('next') as db:
+        db.execute("UPDATE runtime_sources SET document=json_set(document,'$.run_id','foreign') WHERE action_id=?", (key,))
+        assert not history._coordinates(db, sender, exited=True, bounds=small)
+    with pytest.raises(DataflowError, match='original sealed action'):
+        journal.request_child_process_owner('next', allocation_id='a', bounds=small)
+    with journal.execution_guard('next') as db:
+        db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?', (json.dumps(sealed), key))
+
+
 @pytest.mark.parametrize('child_count,legacy',[(0,False),(3,False),(3,True),(0,True)])
 def test_verified_original_inventory_reopens_only_after_whole_unit_proof(original,monkeypatch,child_count,legacy):
     service,journal,proof=recovery(original,child_count=child_count,legacy=legacy)
@@ -145,7 +169,7 @@ def test_actual_m08_recovery_appends_unit_proof_before_original_share_gate(origi
         def recover():
             return recover_execution_resources(journal,journal.recovery_identity(),'next',deadline=time.monotonic()+3,
                 file_slots=file_slots,control_memory=lambda size:budget.acquire(('original-recovery',next(holds)),size),
-                max_bytes=service._bounds.max_resident_bytes)
+                max_bytes=budget.available())
         before=state.read_cleanup_allocation(SCOPE,'a')['document']
         assert not check()
         # A complete zero census still has its live original parent. Nonzero

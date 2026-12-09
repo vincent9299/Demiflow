@@ -1,5 +1,5 @@
 """Public run returns original commit facts through the one action lifetime."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from dataclasses import replace
 import json
 from pathlib import Path
@@ -103,7 +103,7 @@ def test_run_projection_preserves_unknown_count_and_never_claims_complete():
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_real_run_uses_one_action_and_original_callbacks(tmp_path, worker_mode):
     observed = []
-    with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode=worker_mode):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode=worker_mode)) as run:
         result = data.range(5).run(on_drain=observed.append)
         assert result.run_ref == run.ref and result.action_id == 'action-1'
         assert run.position == 1
@@ -116,7 +116,7 @@ def test_real_run_uses_one_action_and_original_callbacks(tmp_path, worker_mode):
 
 def test_run_whole_write_receipt_is_original_acked_scope(tmp_path):
     path = tmp_path/'rows.jsonl'
-    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(workers=3, worker_mode='thread')) as run:
         result = data.range(3).write(data.FileWriteTarget('json', str(path)), mode='overwrite').run()
         receipt, = result.write_receipts.values()
         fact = run.journal.execution_commit(receipt['commit_id'])
@@ -128,7 +128,7 @@ def test_run_whole_write_receipt_is_original_acked_scope(tmp_path):
 
 def test_run_preserves_two_distinct_write_occurrences(tmp_path):
     first, second = tmp_path/'first.jsonl', tmp_path/'second.jsonl'
-    with RunContext.start(tmp_path/'run') as run, _local_execution(workers=3, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run', execution=ExecutionConfig(workers=3, worker_mode='thread')) as run:
         flow = data.range(3).write(data.FileWriteTarget('json', str(first)), mode='create')
         result = flow.write(data.FileWriteTarget('json', str(second)), mode='create').run()
         assert len(result.write_receipts) == 2
@@ -140,11 +140,16 @@ def test_run_preserves_two_distinct_write_occurrences(tmp_path):
     assert result.committed_output_rows == 3
 
 
-def identity_row(row):
-    return row
+from dataset_run_fixture import identity_row, fail_row
 
 
 def test_run_retains_original_positive_checkpoint_window(tmp_path, monkeypatch):
+    # This asserts the historical four-slot cut window. New default local
+    # save windows are guarded separately by test_operator_checkpoint_default.
+    from functools import partial
+    from demiflow.execution.action_driver import dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
+        partial(dataflow.compile_physical_dataflow, _operator_checkpoints=False))
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.worker.checkpoint_budget import checkpoint_work_windows
     seen = []
@@ -153,14 +158,15 @@ def test_run_retains_original_positive_checkpoint_window(tmp_path, monkeypatch):
         value = prepare(execution)
         physical = execution._physical
         windows = checkpoint_work_windows(execution._graph, physical.stages,
-            exchanges=physical.exchanges, splits=physical.splits, policy=physical.policy, bounds=physical.bounds)
+            exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
+            policy=physical.policy, bounds=physical.bounds)
         seen.append((physical.checkpoint_storage_bytes, windows))
         return value
     monkeypatch.setattr(DataflowExecution, 'prepare', inspect)
     limits = dict(checkpoint_rows=2, max_scratch_bytes=64*1024**2,
-        max_state_bytes=1024**2, max_control_bytes=1024**2, max_row_bytes=4096, max_batch_bytes=4096)
-    with RunContext.start(tmp_path/'run', limits=limits), _local_execution(
-            workers=8, partitions=1, worker_mode='thread'):
+        max_state_bytes=1024**2, max_control_bytes=8*1024**2, max_row_bytes=4096, max_batch_bytes=4096)
+    with RunContext.start(tmp_path/'run', limits=limits, execution=ExecutionConfig(
+            workers=8, partitions=1, worker_mode='thread')):
         result = data.range(8).map(identity_row, concurrency=1, node_concurrency=1).run()
     assert result.committed_output_rows == 8
     assert seen and all(capacity is not None and windows for capacity, windows in seen)
@@ -169,12 +175,11 @@ def test_run_retains_original_positive_checkpoint_window(tmp_path, monkeypatch):
 
 def test_run_batch_receipt_keeps_finish_and_previous_native_evidence(tmp_path):
     import pyarrow as pa
-    from demiflow.lance.model import LanceWriteSpec
-
-    target = LanceWriteSpec(str(tmp_path/'rows.lance'), mode='create', schema=pa.schema([('id', pa.int64())]))
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes': 512*1024**2}) as run, _local_execution(
-            workers=3, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2):
-        result = data.range(5).write(target, mode='create', commit_scope='batch').run()
+    target = str(tmp_path/'rows.lance')
+    with RunContext.start(tmp_path/'run', limits={'memory_bytes': 512*1024**2}, execution=ExecutionConfig(
+            workers=3, worker_mode='thread', batch_rows=2, memory_bytes=512*1024**2)) as run:
+        result = data.range(5).write_lance(target, mode='create', schema=pa.schema([('id', pa.int64())]),
+                                          commit_scope='batch').run()
         occurrence, = result.write_receipts
         receipt = result.write_receipts[occurrence]
         fact = run.journal.execution_commit(receipt['commit_id'])
@@ -199,23 +204,24 @@ def test_run_batch_receipt_keeps_finish_and_previous_native_evidence(tmp_path):
     assert prefix[occurrence]['commit_id'] != receipt['commit_id']
 
 
-def test_run_cancellation_preserves_confirmed_prefix(tmp_path):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_run_cancellation_preserves_confirmed_prefix(tmp_path, monkeypatch, mode):
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
     token = SimpleNamespace(requested=False)
     observed = []
     def progress(stats):
-        if stats.emitted >= 2:
+        if any((stage['in'] or 0) >= 2 for stage in stats.stages.values()):
             token.requested = True
-    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}) as run, _local_execution(
-            worker_mode='thread', batch_rows=1):
-        result = data.range(200).run(on_progress=progress, on_drain=observed.append, cancellation=token)
+            release_source()
+    with RunContext.start(tmp_path/'run', limits={'checkpoint_rows': 2}, execution=ExecutionConfig(
+            worker_mode=mode, batch_rows=1)) as run:
+        result = data.range(200).run(on_progress=progress, on_drain=observed.append, cancellation=token,
+                                    log_every=1)
         assert result.completion == 'cancelled'
         assert 0 < result.committed_output_rows < 200
         assert any(fact['status'] == 'acked' for fact in run.journal.execution_commits('action-1'))
     assert len(observed) == 1
-
-
-def fail_row(row):
-    raise ValueError('original business failure')
 
 
 def test_run_cleanup_does_not_hide_business_failure(tmp_path):
@@ -224,7 +230,7 @@ def test_run_cleanup_does_not_hide_business_failure(tmp_path):
         drained.append(stats)
         raise RuntimeError('drain failure')
     with pytest.raises(ValueError, match='original business failure'):
-        with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')):
             data.range(1).map(fail_row).run(on_drain=drain)
     assert len(drained) == 1
 
@@ -239,32 +245,78 @@ def test_run_external_cancel_without_confirmed_result_still_raises(tmp_path, mon
         return pump(execution, **kwargs)
     monkeypatch.setattr(DataflowExecution, 'pump', cancel)
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', execution=ExecutionConfig(worker_mode='thread')):
             data.range(5).run()
     assert failure.value.code == 'CANCELLED'
 
 
 def test_run_reuses_confirmed_prefix_on_cold_resume(tmp_path, monkeypatch):
-    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.action_driver import dataflow
+    from test_operator_checkpoint_state import hold_source_after
 
     class Interrupted(Exception):
         pass
-    commit = DataflowCheckpointCoordinator.commit
-    def interrupt(coordinator, *args, **kwargs):
-        result = commit(coordinator, *args, **kwargs)
-        if not result.cut.final:
+    pump = dataflow.DataflowExecution._pump_once
+    def interrupt(execution, **kwargs):
+        result = pump(execution, **kwargs)
+        terminal, = execution._graph.terminals
+        with execution._action.context.journal._connection() as db:
+            head = db.execute("SELECT head FROM runtime_operator_checkpoints WHERE "
+                "json_extract(head,'$.candidate.unit.occurrence_id')=? "
+                "AND json_extract(head,'$.inputs[0].completed[0][1]')>0 "
+                "AND json_extract(head,'$.completion') IS NULL", (terminal,)).fetchone()
+        if head:
             raise Interrupted()
         return result
-    limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+    release_source = hold_source_after(monkeypatch, 2, max_grant_rows=2)
+    limits = {'checkpoint_unconfirmed_rows': 2}
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(worker_mode='thread'):
+        with RunContext.start(tmp_path/'run', limits=limits, execution=ExecutionConfig(worker_mode='thread')) as run:
             ref = run.ref
             with monkeypatch.context() as patch:
-                patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupt)
+                patch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
                 data.range(8).run()
-    with RunContext.resume(ref) as run, _local_execution(worker_mode='thread'):
+    release_source()
+    with RunContext.resume(ref, execution=ExecutionConfig(worker_mode='thread')) as run:
         before = run.journal.execution_commits('action-1')
         result = data.range(8).run()
         assert run.journal.execution_commits('action-1')[:len(before)] == before
     assert result.run_ref == ref and result.committed_output_rows == 8
     assert result.completion == 'source_exhausted'
+
+
+def test_cancelled_independent_heads_recover_without_starting_more_source_work(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver import operator_execution
+    from test_operator_checkpoint_state import hold_source_after
+    release = hold_source_after(monkeypatch, 2, max_grant_rows=2)
+    token = SimpleNamespace(requested=False)
+    def progress(stats):
+        if any((stage['in'] or 0) >= 2 for stage in stats.stages.values()):
+            token.requested = True
+            release()
+    publish = operator_execution._publish
+    def interrupt(owner, heads, capacity):
+        assert any(head['candidate']['unit']['occurrence_id'] in owner._graph.terminals
+                   and head['completion']['reason'] == 'demand_satisfied' for head in heads)
+        raise RuntimeError('after independently saved cancellation')
+    monkeypatch.setattr(operator_execution, '_publish', interrupt)
+    execution = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
+    with pytest.raises(RuntimeError, match='independently saved cancellation'):
+        with RunContext.start(tmp_path/'run', execution=execution) as run:
+            reference = run.ref
+            data.range(200).run(on_progress=progress, log_every=1, cancellation=token)
+    monkeypatch.setattr(operator_execution, '_publish', publish)
+    from demiflow.execution.sources.source_readers import RangeReader
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Saved cancellation reopened its input')
+    monkeypatch.setattr(RangeReader, '_advance', forbidden)
+    # Fail after reading the completed action so the second attempt must
+    # replay its original ACK. A wholly succeeded run cannot open a new attempt.
+    with pytest.raises(RuntimeError, match='after cancelled result'):
+        with RunContext.resume(reference, execution=execution):
+            result = data.range(200).run(log_every=1)
+            raise RuntimeError('after cancelled result')
+    assert result.completion == 'cancelled'
+    assert 0 < result.committed_output_rows < 200
+    with RunContext.resume(reference, execution=execution):
+        assert data.range(200).run(log_every=1) == result

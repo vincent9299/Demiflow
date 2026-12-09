@@ -189,7 +189,7 @@ def request_sender_facts_page(db, *, after='', limit=32, bounds):
     try:
         if not _namespace(db) or not _sender_column(db):
             return MappingProxyType(dict(available=False, items=(), next_after=None))
-        items, retained = [], 8192
+        items, retained, encoded = [], 8192, 0
         while len(items) < limit:
             row = db.execute('SELECT typeof(allocation_id),length(CAST(allocation_id AS BLOB)),'
                 'typeof(request_sender),length(CAST(request_sender AS BLOB)) '
@@ -200,7 +200,8 @@ def request_sender_facts_page(db, *, after='', limit=32, bounds):
             _shape(*row[:2], 256)
             _shape(*row[2:], maximum)
             retained += 1024 + 8*(row[1]+row[3])
-            if retained > bounds.max_control_bytes:
+            encoded += row[1] + row[3]
+            if encoded > bounds.max_control_bytes:
                 raise ResourceError('QUOTA_EXCEEDED', 'Sender page exceeds its original control budget')
             _admit(bounds, retained)
             raw = db.execute('SELECT '+_cell('allocation_id',256)+','+_cell('request_sender',maximum)+

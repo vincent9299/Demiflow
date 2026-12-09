@@ -30,6 +30,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # What may cross a package or module boundary, and the inventories that record it.
 GUARDS = (
+    # The approved public entry and professional lazy writes replace the old
+    # retired-entry assertions; default execution must never request a cut.
+    'tests/test_dataset_run_entry.py',
+    'tests/test_professional_write_api.py',
+    'tests/test_public_run_report.py',
+    'tests/test_operator_checkpoint_default.py',
     'tests/test_resource_passive_mapping.py',
     'tests/test_passive_operator_identity.py',
     'tests/test_package_dependency_ratchet.py',

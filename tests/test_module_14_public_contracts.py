@@ -385,6 +385,7 @@ def test_owned_release_authority_is_opaque_and_same_at_all_three_phases(tmp_path
     class Journal:
         directory=tmp_path
         _check_maintenance_deadline=lambda self:None
+        recovery_identity=lambda self:dict(limits={'memory_bytes':b.max_resident_bytes})
         _publication_lease=staticmethod(context)
         def engine_owned_reclamation_status(self,*a,**k):return dict(binding=binding,intent=None,done=False)
     journal=Journal()

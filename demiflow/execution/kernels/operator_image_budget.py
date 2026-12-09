@@ -54,7 +54,7 @@ def drained_stateless_calls(spec):
         and type(config.get('concurrency')) is int and 1 <= config['concurrency'] <= 65536
         and (config['concurrency'] > 1 or fixed and config.get('flush_interval') is not None)
         and config.get('callable_scope') != 'worker'
-        and not config.get('task_batch_rows') and not config.get('shared_binding')
+        and not config.get('task_batch_rows') and not config.get('shared_actor')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
         and operator_scalar_layout(spec))
 
@@ -99,7 +99,8 @@ def measured_operator_state(spec):
         and type(config.get('concurrency', 1)) is int
         and 0 < config.get('concurrency', 1) <= 65536
         and (task or not config.get('task_batch_rows'))
-        and not config.get('shared_binding')
+        # Shared semantic owners use this same image bound; placement and
+        # the Saver require their original atomic shared_actor group.
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
         and operator_scalar_layout(spec))
 
@@ -136,7 +137,11 @@ def attempt_only_state(spec):
     """Existing opaque callback state: durable outputs, never partial resume."""
     from ..contracts.dataflow_kinds import kinds_with
     facts = spec.configuration.get('execution_contract', {})
-    return (spec.state == 'nonrecoverable' and spec.effect == 'pure'
+    # Native deduplication already owns a durable external admission journal,
+    # but no snapshot of its live delivered set. Keep ordinary execution and
+    # confirmed-output replay; never claim that its partial state can resume.
+    effect = spec.effect == 'pure' or spec.kind == 'DeduplicateOp' and spec.effect == 'committing'
+    return (spec.state == 'nonrecoverable' and effect
         and spec.kind in kinds_with('instance') and facts.get('snapshot_mode') == 'unsupported'
         and facts.get('batch_membership') in ('row', 'fixed')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental')
@@ -202,6 +207,12 @@ def operator_scalar_layout(spec):
     # incoming block identity. Scalar inputs therefore remain scalar outputs.
     if spec.kind == 'union' or finite_spool_state(spec) or streaming_group_state(spec):
         return True
+    if spec.kind in ('SearchWebOp', 'DeduplicateOp'):
+        # Both original row adapters preserve the input Record's block
+        # coordinates and emit one mapping. Domain state/effects are checked
+        # separately; this proves only the existing output representation.
+        return (spec.configuration.get('row_result') == 'mapping'
+                and spec.configuration.get('execution_contract', {}).get('output_cardinality') == 'one')
     if write_batch_checkpoint_capability(spec) is not None:
         return True
     if spec.kind in kinds_with('keeps_layout') and spec.kind != 'RandomShuffleOp':
@@ -231,7 +242,7 @@ def finite_spool_state(spec):
     return (structural and spec.state == 'none'
         and spec.effect == 'pure' and bool(spec.inputs)
         and all(port.requirement == 'finite_complete' for port in spec.inputs)
-        and not spec.configuration.get('shared_binding'))
+        and not spec.configuration.get('shared_actor'))
 
 
 def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,

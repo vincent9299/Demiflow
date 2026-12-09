@@ -53,13 +53,25 @@ def execute(path):
 
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
-def test_callback_success_preserves_rows_and_reuses_recorded_receipt(tmp_path, worker_mode):
+def test_callback_success_preserves_rows_and_reuses_recorded_receipt(tmp_path, worker_mode, monkeypatch):
     path = tmp_path / 'rows.jsonl'
     with pytest.raises(RuntimeError, match='later'):
         with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode=worker_mode)) as run:
             reference = run.ref
             assert execute(path) == [{'id': i} for i in range(3)]
+            from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+            ledger = OperatorCheckpointJournal(run.journal, run.fence, 'action-1')
+            # Allowing completed cleanup must not reopen capture authority.
+            from demiflow.execution.contracts.dataflow_errors import DataflowError
+            with pytest.raises(DataflowError, match='unfinished'):
+                ledger.activate()
             raise RuntimeError('later')
+    def forbidden(*args, **kwargs):
+        pytest.fail('Completed write recovery attempted a new checkpoint or publication')
+    from demiflow.execution.journal.operator_checkpoints import OperatorCheckpointJournal
+    monkeypatch.setattr(OperatorCheckpointJournal, 'activate', forbidden)
+    monkeypatch.setattr(OperatorCheckpointJournal, 'begin_recovery_selection', forbidden)
+    monkeypatch.setattr(commit.CommitCoordinator, 'commit', forbidden)
     with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode=worker_mode)):
         assert execute(path) == [{'id': i} for i in range(3)]
     assert path.read_text().count('\n') == 3

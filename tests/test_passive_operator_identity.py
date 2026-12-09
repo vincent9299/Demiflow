@@ -76,15 +76,19 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     encoded = json.loads(actual['ok']['canonical'])
     mode = encoded['payload']['configuration']['execution_contract'].pop('business_wait', None)
     expected_wait = ('work_retirement' if name in {'map_prompt:0', 'map_prompt_async_options:0',
-        'map_embeddings:0', 'map_embeddings_options:0', 'agentmap_async:0'} else None)
+        'map_embeddings:0', 'map_embeddings_options:0', 'agentmap_async:0',
+        'map_fetch:0', 'map_fetch_bytes:0', 'map_search_web:0'} else None)
     assert mode == expected_wait
     pending = encoded['payload']['configuration']['execution_contract'].pop('pending_image', None)
     shapes = {'map_prompt:0': (1, 1), 'map_prompt_async_options:0': (1, 2),
-              'map_embeddings:0': (16, 1), 'map_embeddings_options:0': (4, 2)}
+              'map_embeddings:0': (16, 1), 'map_embeddings_options:0': (4, 2),
+              'agentmap_async:0': (1, 1), 'map_lookup_lance:0': (1, 1),
+              'map_fetch:0': (1, 1), 'map_fetch_bytes:0': (1, 1), 'map_search_web:0': (1, 1)}
     expected_shape = shapes.get(name)
     assert pending == (None if expected_shape is None else dict(input_rows=expected_shape[0],
         output_rows=expected_shape[0], concurrent_calls=expected_shape[1], material_refs=64,
-        snapshot_pending=True))
+        snapshot_pending=name in {'map_prompt:0', 'map_prompt_async_options:0',
+                                  'map_embeddings:0', 'map_embeddings_options:0'}))
     # M10's explicit lifecycle/process facts are additions to the kernel
     # declaration, not changes to the fixed historical business identity.
     deferred = name in {'map_prompt:0', 'map_prompt_async_options:0', 'agentmap_async:0',
@@ -104,6 +108,11 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
         [{'count': 1, 'inherited_files': 0, 'ipc_limit': 2 << 20}] if name == 'map_search_web:0' else [])
     config = encoded['payload']['configuration']
     original = json.loads(before['kernel']['ok']['canonical'])['payload']
+    if encoded['payload']['kind'] in ('SearchWebOp', 'DeduplicateOp'):
+        # These native row adapters return one original mapping. Their new
+        # local image proof does not change the fixed business identity.
+        assert config['execution_contract']['output_cardinality'] == 'one'
+        config['execution_contract']['output_cardinality'] = original['configuration']['execution_contract']['output_cardinality']
     # Explicit reviewed physical-contract evolution; historical fixture bytes
     # and every unrelated semantic field remain fixed.
     if name == 'sort_descending:0':
@@ -119,6 +128,17 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
         assert config.pop('shared_instance_resident_bytes') == (8 if name == 'map_lookup_lance:0' else 10) << 20
     if name == 'map_search_web:0':
         assert encoded['payload']['profile']['requests']['memory_bytes'] == 143134720
+        encoded['payload']['profile']['requests']['memory_bytes'] = original['profile']['requests']['memory_bytes']
+    if name == 'map_lookup_lance:0':
+        # Fixed-version handles/cache are reconstructible; a stateless lookup
+        # has no mutable semantic snapshot or default 256 MiB state allowance.
+        assert encoded['payload']['state'] == 'none'
+        encoded['payload']['state'] = original['state']
+        for key, expected in {'instance_scope': 'work', 'snapshot_mode': 'none',
+                              'state_ownership': 'none'}.items():
+            assert config['execution_contract'][key] == expected
+            config['execution_contract'][key] = original['configuration']['execution_contract'][key]
+        assert encoded['payload']['profile']['requests']['memory_bytes'] == original['profile']['requests']['memory_bytes'] - (256 << 20)
         encoded['payload']['profile']['requests']['memory_bytes'] = original['profile']['requests']['memory_bytes']
     if name in _FETCH_ADDITIONS:
         from demiflow.execution.contracts.recovery_contract import identity

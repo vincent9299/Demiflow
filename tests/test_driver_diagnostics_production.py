@@ -16,10 +16,10 @@ def slow_identity(row):
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_real_sdk_exports_partial_and_reuses_same_control_account(tmp_path, mode):
-    config = ExecutionConfig(workers=2, worker_mode=mode,
+    config = ExecutionConfig(workers=2, worker_mode=mode, memory_bytes=512 << 20,
         diagnostics=(('callback_timing', 1.),), diagnostic_buffer_bytes=65536)
     with RunContext.start(tmp_path/'run', execution=config,
-            limits={'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
+            limits={'memory_bytes': 512 << 20, 'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
         result = data.range(12).map(slow_identity).run()
         assert result.committed_output_rows == 12
         report = run.report(detail='full')['diagnostics']
@@ -102,10 +102,10 @@ def test_blocked_original_exporter_cannot_escape_next_unknown_native_reply_with_
         assert release.wait()  # The test finally block releases the actual blocked writer.
         return write(store, value)
     monkeypatch.setattr(Telemetry, 'write', blocked)
-    config = ExecutionConfig(worker_mode='thread', diagnostics=(('callback_timing', 1.),),
+    config = ExecutionConfig(worker_mode='thread', memory_bytes=512 << 20, diagnostics=(('callback_timing', 1.),),
                              diagnostic_buffer_bytes=65536)
     with RunContext.start(tmp_path/'run', execution=config,
-            limits={'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
+            limits={'memory_bytes': 512 << 20, 'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
         try:
             assert data.range(8).map(slow_identity).run().committed_output_rows == 8
             assert entered.is_set()
@@ -299,6 +299,8 @@ def test_dispatch_maps_are_admitted_before_original_work_side_effects(tmp_path, 
 
 
 def test_actual_cold_completed_work_metadata_borrows_original_control_owner(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.action_driver.control_residency import DriverControlResidency
     stopped, reads = [], []

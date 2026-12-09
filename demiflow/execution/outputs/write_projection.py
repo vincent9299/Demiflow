@@ -1,6 +1,5 @@
 """Original write selection and receipt projection; neither advances a frontier."""
 from collections.abc import Mapping
-from dataclasses import replace
 import json
 
 from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
@@ -94,9 +93,9 @@ def project_record(record, *, selected, reference, spec, services, schemas, sele
         if ref not in materials:
             materials = (*materials, ref)
     value = {**row, field: reference} if selected and reference is not None else row
-    result = _output_record(record.record_id, record.source_position,
-        value, record.sequence, services, schema_ref=schemas.put(schema), material_refs=materials)
-    return replace(result, block_partition=record.block_partition)
+    return _output_record(record.record_id, record.source_position,
+        value, record.sequence, services, schema_ref=schemas.put(schema), material_refs=materials,
+        block_partition=record.block_partition)
 
 
 def read_selection(ref, *, store, bounds):

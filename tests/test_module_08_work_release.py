@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from demiflow.execution.contracts.dataflow import ArtifactRef, WorkerEvent, WORK_COMPLETION_MEDIA
+from demiflow.execution.contracts.dataflow import ArtifactRef, WorkerEvent, WORK_COMPLETION_MEDIA, thaw_json
 from demiflow.execution.contracts.dataflow_codec import decode_wire, encode_wire
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity
@@ -50,3 +50,32 @@ def test_exact_released_event_retry_preserves_the_next_work_binding(mode):
             endpoint._check_event_identity(invalid)
         assert error.value.code == 'FENCED'
         assert (endpoint._work_binding, endpoint._work_dispatch, endpoint._last_released_work) == before
+
+
+def test_original_child_exit_crosses_released_work_without_reopening_admission():
+    from test_module_09_child_journal import client, birth, exit_proof
+    root, view, work, events, _ = client()
+    root._grant_doc['controller_epoch'] = root._grant_doc['attempt']
+    view.child_process_intent(intent_id='child', occurrence_id='c'*64)
+    fact = birth(root)
+    view.child_process_birth(intent_id='child', birth=fact)
+    view.close_work()
+    view.child_process_retired(intent_id='child', exit_proof=exit_proof(fact))
+    retired = events[-1]
+    endpoint = object.__new__(_EndpointBase)
+    endpoint._assignment = SimpleNamespace(run_id=retired.run_id, attempt=retired.attempt,
+        fence=retired.fence, plan_revision=retired.plan_revision)
+    endpoint._allocation_id, endpoint._boot_id, endpoint._scope_id = (
+        retired.allocation_id, retired.boot_id, retired.scope_id)
+    endpoint._work_binding = None
+    endpoint._last_released_work = (work.work_id, 1, None)
+    for binding in (None, ('e'*64, 2)):
+        endpoint._work_binding = binding
+        endpoint._check_event_identity(retired)
+        assert endpoint._work_binding == binding
+        with pytest.raises(DataflowError, match='FENCED'):
+            endpoint._check_event_identity(replace(retired, payload=thaw_json(retired.payload), boot_id='foreign'))
+        # New intent/birth are business admission and remain tied to live work.
+        for admission in events[:2]:
+            with pytest.raises(DataflowError, match='FENCED'):
+                endpoint._check_event_identity(admission)

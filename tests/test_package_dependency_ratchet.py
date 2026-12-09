@@ -106,14 +106,18 @@ PRE_V3_MODULES = {
         'demiflow.execution.seal.plan',
         'demiflow.execution.journal.sealed_plan_facts', 'demiflow.execution.seal.sealed_plans',
         'demiflow.workbench.runs.facts'},
-    'demiflow.execution.hosts.local': {'demiflow.execution'},
-    'demiflow.execution.hosts.ray': {'demiflow.execution'},
+    # Dataset.run is the public launcher. Backend selection moved from the
+    # SDK root to this existing internal host assembly; no new owner exists.
+    'demiflow.execution.hosts.local': {'demiflow.execution.hosts'},
+    'demiflow.execution.hosts.ray': {'demiflow.execution.hosts'},
 }
 
 # Execution modules the plan compiler imports today. Plan compilation and run
 # orchestration are one module by intent, so this dependency is allowed; what
 # must not happen is the compiler learning about yet another runtime module.
 PLANNING_MAY_IMPORT = {
+    'demiflow.execution.contracts.operator_routes',  # 16 pure sealed stream/route membership
+    'demiflow.execution.contracts.value_dependencies',  # 16 passive row/value ownership projection
     'demiflow.execution.contracts.buffer_layout',  # 16 closed byte-layout proof
     'demiflow.execution.contracts.control_layout',  # 16 immutable control composition
     'demiflow.execution.contracts.control_memory',  # 16 closed reply-size constant

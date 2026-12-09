@@ -1,5 +1,5 @@
 """One explicitly allowed real local GPU, native Dataset/cache/cancel paths."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 import json
 import os
 from pathlib import Path
@@ -97,8 +97,8 @@ def test_real_managed_gpu_uses_original_uuid_grant_and_releases_tree(tmp_path, g
             fixture['events'].with_suffix('.release').touch()
 
     def execute():
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(
-                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
+        with RunContext.start(tmp_path / 'run', limits=limits, execution=ExecutionConfig(
+                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3})) as run:
             ds = dataset(fixture, tmp_path, cached=mode == 'normal')
             thread = threading.Thread(target=observe, args=(run.ref,)); thread.start()
             try:
@@ -118,8 +118,8 @@ def test_real_managed_gpu_uses_original_uuid_grant_and_releases_tree(tmp_path, g
     released = _released(fixture)
     if mode == 'normal':
         fixture['script'].unlink()
-        with RunContext.start(tmp_path / 'replay', limits=limits), _local_execution(
-                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
+        with RunContext.start(tmp_path / 'replay', limits=limits, execution=ExecutionConfig(
+                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3})):
             assert dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['call']['reused']
         assert sum(r['event'] == 'start' for r in events(fixture)) == 1
         _released(fixture)
@@ -147,8 +147,8 @@ def test_gpu_service_rejects_ambiguous_or_undeployed_devices_before_launch(tmp_p
         monkeypatch.setenv('CUDA_DEVICE_ORDER', 'PCI_BUS_ID')
     with pytest.raises(DataflowError, match='PCI_BUS_ID' if missing == 'device_order' else 'explicit deployment inventory'):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 4*1024**3,
-                'max_rss_bytes': 2*1024**3}), _local_execution(
-                memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3}):
+                'max_rss_bytes': 2*1024**3}, execution=ExecutionConfig(
+                memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 2*1024**3})):
             dataset(fixture, tmp_path).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert events(fixture) == []
 
@@ -180,8 +180,8 @@ def test_real_gpu_service_tree_rss_exhaustion_stops_and_releases_original_grant(
     fixture = gpu_service
     with pytest.raises(Exception):
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 4*1024**3,
-                'max_rss_bytes': 1024**3, 'timeout_s': 60}), _local_execution(
-                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 1024**3}):
+                'max_rss_bytes': 1024**3, 'timeout_s': 60}, execution=ExecutionConfig(
+                workers=4, memory_bytes=4*1024**3, native_resources={'max_rss_bytes': 1024**3})):
             dataset(fixture, tmp_path, cached=False).take_all(max_rows=1_000_000, max_bytes=1024**3)
     log = fixture['service'].log_path.read_text()
     assert 'worker/service tree exceeds its original max_rss_bytes grant' in log

@@ -1,5 +1,5 @@
 """Full reference Dataset graph; only external model transport is synthetic."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from collections import Counter
 import importlib.util
 import json
@@ -17,9 +17,14 @@ from demiflow.objects import ObjectRef
 
 
 EXAMPLE = Path(__file__).resolve().parents[1] / 'examples' / 'refgen_reference_case'
-LIMITS = {'memory_bytes': 384 * 1024**2, 'max_row_bytes': 256 * 1024,
+# The full graph includes finite joins, independent saved results and two
+# native targets across 52 units. Its retained control proof plus concurrent
+# replies requires 192 MiB. These are shared ceilings, not per-node grants;
+# the ordinary small-run guards separately retain their 256 MiB run budget.
+LIMITS = {'memory_bytes': 2 * 1024**3, 'max_row_bytes': 256 * 1024,
+          'max_control_bytes': 192 * 1024**2,
           'max_batch_bytes': 1024 * 1024, 'max_output_bytes': 32 * 1024**2,
-          'max_scratch_bytes': 64 * 1024**2, 'checkpoint_rows': 64,
+          'max_scratch_bytes': 64 * 1024**3, 'checkpoint_rows': 64,
           'checkpoint_unconfirmed_bytes': 32 * 1024**2}
 
 
@@ -68,8 +73,8 @@ def test_full_case_capture_is_one_real_action_with_shared_model_prefixes(case_mo
     kinds = Counter(node.kernel.kind for node in graph.nodes)
     print('Compiled reference graph:', dict(kinds), 'nonrecoverable:',
           [node.kernel.kind for node in graph.nodes if node.kernel.state == 'nonrecoverable'])
-    assert captured.kind == 'write_lance' and len(graph.terminals) == 1
-    assert kinds['SaveLanceOp'] == 1 and kinds['join'] == 3 and kinds['union'] >= 3
+    assert captured.kind == 'run' and len(graph.terminals) == 1
+    assert kinds['WriteOp'] == 2 and kinds['join'] == 3 and kinds['union'] >= 3
     assert kinds['reduce'] == 2 and kinds['FilterOp'] == 5
     assert view['dag_id'] == graph.dag_id and not root.exists()
     assert len(view['nodes']) == len(graph.nodes) and len(view['edges']) == len(graph.edges)
@@ -90,11 +95,11 @@ def test_full_case_real_http_objects_fixed_delivery_and_history_replay(case_modu
         # Exercise the actual recovery case: action ACK exists, outer run failed
         # before it could finalize. Resume must return that authenticated result.
         with pytest.raises(InterruptedAfterFinalAck):
-            with RunContext.start(root / 'run', limits=LIMITS) as run:
-                with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
-                    receipt = flow._execute(**config)
+            with RunContext.start(root / 'run', limits=LIMITS, execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread', memory_bytes=LIMITS['memory_bytes'])) as run:
+                receipt = flow._execute(**config)
                 raise InterruptedAfterFinalAck('controlled interruption after the final action ACK')
-        assert receipt.status == 'committed'
+        assert receipt.completion == 'source_exhausted'
+        assert all(item['status'] == 'committed' for item in receipt.write_receipts.values())
         assert not server['errors'], server['errors']
         assert server['counts'] == Counter(quality=2, focus=1, author=1, synthesis=1,
                                           finalize=1, boogu=12, concept=12, alignment=12)
@@ -131,10 +136,9 @@ def test_full_case_real_http_objects_fixed_delivery_and_history_replay(case_modu
         assert all(len(_image_inputs(request)) == 1 for request in server['requests'] if request['stage'] in ('concept', 'alignment', 'finalize'))
         before_counts = dict(server['counts'])
         before_versions = {name: lance.dataset(str(root / name)).version for name in ('questions.lance', 'results.lance')}
-        with RunContext.resume(run.ref):
-            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
-                replay = flow._execute(**config)
-        assert replay.status == 'committed'
+        with RunContext.resume(run.ref, execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread', memory_bytes=LIMITS['memory_bytes'])):
+            replay = flow._execute(**config)
+        assert replay == receipt
         assert server['counts'] == before_counts
         assert {name: lance.dataset(str(root / name)).version for name in before_versions} == before_versions
         assert _records(root) == rows
@@ -145,9 +149,8 @@ def test_failed_generation_keeps_both_score_positions_and_fixed_denominators(cas
     root = tmp_path / 'failed-case'
     with fixture.model_transport(fail_boogu_at=1) as server:
         config = fixture.create_inputs(root, base=server['base'])
-        with RunContext.start(root / 'run', limits=LIMITS):
-            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
-                flow._execute(**config)
+        with RunContext.start(root / 'run', limits=LIMITS, execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread', memory_bytes=LIMITS['memory_bytes'])):
+            flow._execute(**config)
         assert not server['errors'], server['errors']
         assert server['counts'] == Counter(quality=2, focus=1, author=1, synthesis=1,
                                           finalize=1, boogu=12, concept=11, alignment=11)
@@ -186,10 +189,10 @@ def test_unreadable_inputs_preserve_failed_scores_without_model_calls(case_modul
         config = fixture.create_inputs(root, base=server['base'])
         for image in (root / 'input-images').glob('*.png'):
             image.unlink()
-        with RunContext.start(root / 'run', limits=LIMITS):
-            with _local_execution(workers=4, partitions=1, worker_mode='thread', memory_bytes=384 * 1024**2):
-                receipt = flow._execute(**config)
-        assert receipt.status == 'committed'
+        with RunContext.start(root / 'run', limits=LIMITS, execution=ExecutionConfig(workers=4, partitions=1, worker_mode='thread', memory_bytes=LIMITS['memory_bytes'])):
+            receipt = flow._execute(**config)
+        assert receipt.completion == 'source_exhausted'
+        assert all(item['status'] == 'committed' for item in receipt.write_receipts.values())
         assert not server['requests'] and not server['errors']
         rows = _records(root)
         scores = [row for row in rows if row['record_kind'] == 'score']

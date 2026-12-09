@@ -60,6 +60,31 @@ def test_original_binding_read_is_immutable_and_does_not_change_charge(original)
     assert journal.storage_usage() == 16
 
 
+def test_small_binding_window_preserves_original_seal_budget_and_identity(original):
+    from dataclasses import replace
+    journal, reference, binding, bounds = original
+    # A large graph seal remains in SQLite; this reader returns one bounded
+    # store identifier alongside the small original object binding.
+    raw = json.dumps({'physical_ref': {'store_id': 'artifact-store'}, 'programs': ['p' * 32768]})
+    with journal.execution_guard('fence') as db:
+        db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?',
+                   (raw, 'action-dataflow-sealed'))
+    small = replace(bounds, max_control_bytes=8192, max_state_bytes=8192, max_resident_bytes=512 * 1024)
+    assert len(raw) > small.max_control_bytes
+    assert journal.engine_owned_content_binding(reference, bounds=small)['fact'] == binding['fact']
+    with journal.execution_guard('fence') as db:
+        db.execute("UPDATE runtime_sources SET document=json_set(document,'$.physical_ref.store_id','foreign') "
+                   "WHERE action_id='action-dataflow-sealed'")
+    with pytest.raises(DataflowError, match='original sealed artifact store'):
+        journal.engine_owned_content_binding(reference, bounds=small)
+    with journal.execution_guard('fence') as db:
+        db.execute('UPDATE runtime_sources SET document=? WHERE action_id=?', (raw, 'action-dataflow-sealed'))
+        db.execute("UPDATE runtime_identity SET document=json_set(document,'$.limits.max_control_bytes',8192)")
+    with pytest.raises(DataflowError, match='original sealed artifact store'):
+        journal.engine_owned_content_binding(reference, bounds=small)
+    assert journal.storage_usage() == 16
+
+
 @pytest.mark.parametrize('column,value', [
     ('external_binding', b'{}'), ('external_binding', 1),
     ('external_reclamation', b'{}'), ('external_reclamation', '[]'),

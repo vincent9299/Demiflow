@@ -21,7 +21,7 @@ def work_completion_member_limits(graph, physical, *, stage, work):
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
     from demiflow.execution.sources.chunk_metadata import source_chunk_metadata_bounds, source_control_memory_bound, source_control_node_bound
-    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMAS
+    from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS, CLOSE_SCHEMAS, CAPACITY_SCHEMAS, RUN_CLOSE_SCHEMAS
 
     bounds = physical.bounds
     if (type(work) is not PartitionWork or work.chunk is not None
@@ -39,13 +39,14 @@ def work_completion_member_limits(graph, physical, *, stage, work):
             in DEMAND_SCHEMAS,
         consumer_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
             in CLOSE_SCHEMAS,
+        run_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema') in RUN_CLOSE_SCHEMAS,
         delivery_blocks=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
             not in CAPACITY_SCHEMAS)
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
                    partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None,
-                   independent=False, finite_extents=False, consumer_close=False, delivery_blocks=True):
+                   independent=False, finite_extents=False, consumer_close=False, run_close=False, delivery_blocks=True):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -117,7 +118,7 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
     # scalar fields; a singleton map/array adds one node. Source usage has
     # an array, two objects, one grant ID and four integer leaves (8 nodes).
     mapping_wire = ref_wire + 128 + 16
-    demand_frontier = independent and any(node.kernel.kind in (
+    demand_frontier = independent and any(node.kernel.kind in (('run',) if run_close else ()) + (
         ('LimitOp', 'take', 'iter_rows', 'iter_batches') if consumer_close else ('LimitOp', 'take'))
         for node in graph.nodes)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, all_splits,
@@ -127,7 +128,7 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         return None
     satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
-        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers, consumer_close=consumer_close)
+        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers, consumer_close=consumer_close, run_close=run_close)
     if satisfaction is None:
         return None
     limits = dict(
@@ -288,7 +289,7 @@ def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bound
 
 
 def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
-                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None, consumer_close=False):
+                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None, consumer_close=False, run_close=False):
     """Complete v2/v3 provenance widths from the finite original sealed graph.
 
     Every possible origin and directed consumer edge is included. Work and
@@ -301,7 +302,8 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     from ..exchange.gap_capture import checkpoint_transfer_metadata_bound
     from ..exchange.streams import exchange_stream_targets
     nodes = {node.occurrence_id: node for node in graph.nodes}
-    terminal_kinds = ('take', 'iter_rows', 'iter_batches') if consumer_close else ('take',)
+    terminal_kinds = (('run',) if run_close else ()) + (
+        ('take', 'iter_rows', 'iter_batches') if consumer_close else ('take',))
     limits = [node for node in graph.nodes if node.kernel.kind in ('LimitOp', *terminal_kinds)]
     if not limits:
         return Limit(0, 0, 0)

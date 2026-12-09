@@ -8,6 +8,7 @@ admitted budgets. ``resources/contracts.py`` is byte-frozen and only consumed.
 from __future__ import annotations
 
 from demiflow.execution.contracts.dataflow_kinds import MANAGED_HTTP_DEVICES_FIELD
+from demiflow.execution.compiler_support.capabilities import compilation_proofs as _compilation_proofs
 
 import json
 import logging
@@ -1682,6 +1683,9 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     reservation = PublicationReservation(graph, stages, bounds)
     preferred_targets = {stage.stage_id: stage.replica_target for stage in stages}
+    # Transport trials often retain the exact same immutable stage. Keep only
+    # its last original fixed-inventory proof, bounded by this layout's stages.
+    fixed_inventory = {}
 
     def solve_candidate(candidate, selected_exchanges, **arguments):
         # Candidate selection must include the same fixed inventory that 09
@@ -1693,8 +1697,13 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
             from .dataflow_compositions import physical_instance_overhead
             charged = []
             for stage in candidate:
-                fixed = physical_instance_overhead(composition_graph if composition_graph is not None else graph, (stage,), bounds=bounds,
-                                                   constants_ref=constants_ref)
+                prior = fixed_inventory.get(stage.stage_id)
+                if prior is not None and prior[0] == stage:
+                    fixed = prior[1]
+                else:
+                    fixed = physical_instance_overhead(composition_graph if composition_graph is not None else graph,
+                        (stage,), bounds=bounds, constants_ref=constants_ref)
+                    fixed_inventory[stage.stage_id] = (stage, fixed)
                 charged.append(replace(stage, resident_bytes=stage.resident_bytes + fixed,
                     work_buffer_bytes=(stage.work_buffer_bytes + fixed
                         if stage.work_buffer_bytes is not None else None),
@@ -1986,6 +1995,7 @@ def _join_arrow_snapshots(graph, snapshots, splits, stages):
     return snapshots
 
 
+@_compilation_proofs()
 def compile_physical_dataflow(
     graph: DataflowGraph,
     snapshots: tuple[SourceSnapshot, ...],
@@ -2882,7 +2892,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     if operator_limits is not None:
         from .operator_checkpoints import operator_checkpoint_declaration
         operator_declaration = operator_checkpoint_declaration(declared_graph, stages=stages,
-            chunk_policies={}, unit_limits=operator_limits, driver_workspace_bytes=operator_workspace, bounds=bounds)
+            chunk_policies={}, unit_limits=operator_limits, driver_workspace_bytes=operator_workspace, bounds=bounds,
+            run_close_proof=any(node.kernel.kind == 'run' for node in declared_graph.nodes))
     physical = PhysicalDataflow(
         schema="demiflow.physical_dataflow.v8", native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
         checkpoint_storage_bytes=checkpoint_bytes, operator_checkpoint=operator_declaration,

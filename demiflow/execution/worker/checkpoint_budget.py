@@ -179,6 +179,9 @@ def checkpoint_output_bundle_memory(graph, *, exchanges, sources, splits, policy
     options = _row_shape_options(graph, exchanges)
     meta = _closed_record_metadata(policy=policy, block_partition=options['block_partition'],
                                   material_refs=options['material_refs'])
+    # IteratorReader uses the same bounded scalar Record construction as
+    # ItemsReader. Its attempt-only replay policy is independent of that
+    # layout proof and still forbids restoring a nonfinal cursor.
     snapshots = {source.source_id: source for source in sources}
     source_bytes = max((source_chunk_metadata_bounds(snapshots[split.source_id], split, bounds=bounds)[1]
                         for split in splits), default=0)
@@ -227,7 +230,7 @@ def _native_source_formats(graph, *, sources, splits, bounds):
         return None
     facts = {}
     for node in graph.nodes:
-        if node.kind != 'source' or node.kernel.kind in {'range', 'items', 'materialized'}:
+        if node.kind != 'source' or node.kernel.kind in {'range', 'items', 'materialized', 'iterable'}:
             continue
         source = snapshots.get(node.occurrence_id)
         members = [split for split in splits if split.source_id == node.occurrence_id]

@@ -316,7 +316,7 @@ def _authorize_terminal_frontier(ex, item):
     consumer_close = close_rows is not None
     declared = [node.occurrence_id for node in ex._graph.nodes
         if node.occurrence_id in ex._graph.terminals and (
-            node.kernel.kind == ex._request.kind and node.kernel.kind in ('iter_rows', 'iter_batches')
+            node.kernel.kind == ex._request.kind and node.kernel.kind in ('iter_rows', 'iter_batches', 'run')
             if consumer_close else node.kernel.kind == 'take'
             and node.kernel.configuration.get('arguments', {}).get('limit') == ex._limit)]
     if not declared:

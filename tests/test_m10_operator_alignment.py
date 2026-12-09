@@ -261,6 +261,26 @@ def test_native_arrow_batch_borrows_contiguous_original_arrays():
     assert _callback_table((rows[0], rows[2]), svc, zero_copy=True) is None
 
 
+def test_write_reference_preserves_nested_finite_progress():
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.outputs.write_projection import project_record
+    from test_runtime_v3_k import services, rec
+    svc = services()
+    progress = {'dataflow_task': {'stage': 'finite-reducer', 'inputs': [1, 2]}}
+    record = replace(rec({'a': 1}), source_position=progress)
+    schemas = SimpleNamespace(read=lambda ref: None, put=lambda schema: None)
+    spec = SimpleNamespace(configuration={'output_ref': 'snapshot', 'reference_kind': 'lance'})
+    reference = {'uri': '/original-target.lance', 'version': 1}
+    result = project_record(record, selected=True, reference=reference,
+        spec=spec, services=svc, schemas=schemas)
+    assert thaw_json(result.source_position) == progress
+    assert result.block_partition == record.block_partition
+    assert dict(result.inline)['snapshot'] == reference
+    assert 'snapshot' not in record.inline
+
+
 def test_write_finish_requires_real_eoi_and_publication_before_output(monkeypatch):
     from types import SimpleNamespace
     from demiflow.execution.kernels.dataflow import finish_kernel

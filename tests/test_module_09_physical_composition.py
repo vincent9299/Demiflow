@@ -8,11 +8,14 @@ from types import SimpleNamespace as NS
 import pytest
 from demiflow.execution.contracts.dataflow import PartitionWork
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.worker.physical_composition import physical_instance_overhead, work_window, original_work_stage
+from demiflow.execution.worker.physical_composition import (
+    physical_instance_overhead, work_window, original_work_stage, compilation_inventory_proofs,
+)
 from test_runtime_v3_c import make
 from test_runtime_v3_x import make_bounds
 
 
+@compilation_inventory_proofs()
 def test_original_provider_bounds_and_metadata_are_charged_once_before_business(monkeypatch):
     from demiflow.execution.seal import plan
     from demiflow.execution.hosts import configuration
@@ -29,6 +32,8 @@ def test_original_provider_bounds_and_metadata_are_charged_once_before_business(
     monkeypatch.setattr(plan,'program_loading_bound',loading,raising=False)
     monkeypatch.setattr(configuration,'instance_control_requirements',controls)
     value=physical_instance_overhead(graph,stages,bounds=b,constants_ref=ref)
+    assert seen==['06','08']
+    assert physical_instance_overhead(graph,stages,bounds=b,constants_ref=ref)==value
     assert seen==['06','08']
     assert value['loading_bytes']>4096 and value['control_bytes']>8192
     with pytest.raises(TypeError):value['control_bytes']=0

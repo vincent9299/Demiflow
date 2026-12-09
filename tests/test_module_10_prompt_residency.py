@@ -10,8 +10,10 @@ from runtime_v3_managed_http_scenarios import assert_reaped
 def test_managed_prompt_keeps_actual_service_across_logical_works(tmp_path, monkeypatch, request):
     value = fixture(tmp_path / 'service', monkeypatch, request)
     config = ExecutionConfig(workers=1, partitions=3, worker_mode='process', memory_bytes=1024**3)
+    # Three logical works require a 13 MiB proven control/reply floor.
+    # Fund it inside the same 1 GiB run; never widen a live reservation.
     limits = dict(memory_bytes=config.memory_bytes, max_row_bytes=65536,
-        max_control_bytes=8 * 1024**2, max_scratch_bytes=16 * 1024**3)
+        max_control_bytes=16 * 1024**2, max_scratch_bytes=16 * 1024**3)
     with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
         result = data.range(12).map_prompt('enrich', config=value['pack'], inputs={'payload': 'id'},
             output='answer', service=value['service'], concurrency=1, max_requests=12,

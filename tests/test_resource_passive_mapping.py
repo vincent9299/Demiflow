@@ -39,3 +39,18 @@ def test_control_consumers_reject_caller_proxy_before_inspecting_fields(consumer
     validate = validate_artifact_read if consumer == 'artifact' else validate_operator_checkpoint_control
     with pytest.raises(DataflowError, match='INVALID_CONTRACT'):
         validate(MappingProxyType(CallerMapping()))
+
+
+def test_frozen_metadata_rejects_caller_hooks_and_cycles_but_detaches_builtin_proxy():
+    from demiflow.execution.contracts.recovery_contract import _document_size, RecoveryContractError
+
+    original = {'nested': [1, {'value': 'original'}]}
+    detached = _document_size(MappingProxyType(original), 4096, frozen=True, detach=True)
+    original['nested'][1]['value'] = 'changed'
+    assert detached == {'nested': [1, {'value': 'original'}]}
+    with pytest.raises(RecoveryContractError, match='builtin mapping backing'):
+        _document_size(MappingProxyType(CallerMapping()), 4096, frozen=True, detach=True)
+    cycle = {}
+    cycle['self'] = MappingProxyType(cycle)
+    with pytest.raises(RecoveryContractError, match='cyclic'):
+        _document_size(cycle['self'], 4096, frozen=True, detach=True)

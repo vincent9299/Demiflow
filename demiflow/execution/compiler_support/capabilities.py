@@ -4,12 +4,25 @@ from __future__ import annotations
 VERSION = "demiflow_execution_capabilities_v1"
 
 
+from contextlib import contextmanager
+
+
+@contextmanager
+def compilation_proofs():
+    """Scope 06/09's bounded immutable size proofs to one pure compilation."""
+    from demiflow.execution.seal.loading import compilation_loading_proofs
+    from demiflow.execution.worker.operator_plan import compilation_budget_proofs
+    from demiflow.execution.worker.physical_composition import compilation_inventory_proofs
+    with compilation_loading_proofs(), compilation_budget_proofs(), compilation_inventory_proofs():
+        yield
+
+
 def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                     output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                     payload_proof=False, demand_proof=False, close_proof=False,
                                     format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                     finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
-                                    value_dependency_proof=False, attempt_only_proof=False, progress_revision=0):
+                                    value_dependency_proof=False, attempt_only_proof=False, run_close_proof=False, progress_revision=0):
     """Read complete original state/format owner limits without running them."""
     from demiflow.execution.worker.operator_plan import operator_checkpoint_limits
     return operator_checkpoint_limits(graph, stages=stages, exchanges=exchanges, sources=sources,
@@ -20,6 +33,7 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
         image_capacity_proof=image_capacity_proof, finite_replay_proof=finite_replay_proof,
         input_capacity_proof=input_capacity_proof, spool_index_proof=spool_index_proof,
         value_dependency_proof=value_dependency_proof, attempt_only_proof=attempt_only_proof,
+        run_close_proof=run_close_proof,
         progress_revision=progress_revision)
 
 

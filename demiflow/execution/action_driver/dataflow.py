@@ -509,6 +509,13 @@ class DataflowExecution:
                 self._terminal_close_rows = consumed_rows
             elif not self._action.replaying or consumed_rows is not None and consumed_rows != restored:
                 raise DataflowError('FENCED', 'Consumer close changed its confirmed original position')
+        if self._operator_checkpoint is not None and completion == 'cancelled':
+            from ..contracts.operator_checkpoint_spec import RUN_CLOSE_SCHEMAS
+            if (self._request.kind != 'run'
+                    or self._physical.operator_checkpoint['schema'] not in RUN_CLOSE_SCHEMAS):
+                raise DataflowError('UNSUPPORTED_CAPABILITY', 'Run close lacks its sealed demand budget')
+            if getattr(self, '_terminal_close_rows', None) is None:
+                self._terminal_close_rows = self._terminal_seen
         progress = self._terminal.publication_progress() if self._terminal is not None else None
         if progress is not None:
             observed = dict(work_id=progress[0], consumed_rows=progress[1])
@@ -546,8 +553,8 @@ class DataflowExecution:
         # return their original permits during an authenticated successful
         # take. Revoking the holder here races those existing control messages;
         # final physical cleanup still stops this action's share authority.
-        draining_take = (completion == 'terminal_satisfied' and (self._limit is not None
-                         and self._terminal_seen == self._limit or self._draining_operator_demand()))
+        draining_take = (self._draining_operator_demand() or completion == 'terminal_satisfied'
+                         and self._limit is not None and self._terminal_seen == self._limit)
         if self._services.execution_shares is not None and not draining_take:
             admissions.append(lambda: self._services.execution_shares.stop_action(self._action.action_id))
         if self._fit:
@@ -572,7 +579,7 @@ class DataflowExecution:
         # Existing callbacks may return demand/permits while cleaning up, and
         # parked assignments start paused. Model admission is already stopped.
         return (self._operator_checkpoint is not None
-            and self._stopping and self._terminal_completion == 'terminal_satisfied'
+            and self._stopping and self._terminal_completion in ('terminal_satisfied', 'cancelled')
             and (self._limit is not None and self._terminal_seen == self._limit
                  or getattr(self, '_terminal_close_rows', None) is not None))
 
@@ -593,8 +600,8 @@ class DataflowExecution:
         endpoint.send_business({"kind": "pause"})
         # A declared take or an authenticated iterator close withdraws only
         # this action's demand. Each original unit still saves independently.
-        if (self._terminal_completion == 'terminal_satisfied' and (self._limit is not None
-                and self._terminal_seen >= self._limit or self._draining_operator_demand())):
+        if (self._draining_operator_demand() or self._terminal_completion == 'terminal_satisfied'
+                and self._limit is not None and self._terminal_seen >= self._limit):
             satisfaction = getattr(self, '_terminal_satisfaction', None)
             if satisfaction is not None:
                 from ..contracts.terminal_prefix import terminal_satisfied_command
@@ -720,12 +727,32 @@ class DataflowExecution:
                 if targets and not set(stage.partitions).intersection(edge.producer_partitions):
                     counts[stage.stage_id] = max(counts[stage.stage_id], len(targets))
         demands = []
+        # Independent phase transitions can retain an idle, fully released
+        # single-stage shell. It already owns its original placement budget;
+        # asking for a second shell here would wait on that same allocation.
+        reusable = {}
+        if self._operator_checkpoint is not None:
+            for allocation, endpoint in self._endpoints.items():
+                view = endpoint.execution_view()
+                last = self._last_released_work.get(allocation)
+                if (view.activated and len(view.assignment.stages) == 1
+                        and not view.assignment.capture_cohort
+                        and endpoint.logical_worker_identity[1] is None and last is not None
+                        and last[0] in self._operator_completed_work):
+                    reusable[allocation] = view
         for stage in stages:
             count = counts[stage.stage_id]
             if count > stage.replica_max:
                 raise DataflowError('RESOURCE_INFEASIBLE',
                     'Sealed memory routes require more concurrent readers than this stage allows')
             for ordinal in range(count):
+                partition = remaining[stage.stage_id][ordinal]
+                existing = next((allocation for allocation, view in reusable.items()
+                    if view.assignment.stages[0].stage_id == stage.stage_id
+                    and partition in view.lease.partition_ids), None)
+                if existing is not None:
+                    del reusable[existing]
+                    continue  # The original scheduler still admits the logical work below.
                 operation = identity(['driver-instance-preparation-v1', self._action.action_id,
                     self._physical.plan_revision, stage.stage_id, ordinal, tuple(remaining[stage.stage_id])])
                 demand = ReadyWork(stage_id=stage.stage_id,
@@ -1592,7 +1619,8 @@ class DataflowExecution:
         else:
             from .operator_execution import activate
             activate(self)
-        if physical.checkpoint_storage_bytes is not None and self._action.record['result'] is None:
+        if (physical.operator_checkpoint is None and physical.checkpoint_storage_bytes is not None
+                and self._action.record['result'] is None):
             self._action.context.journal.reserve_checkpoint_plan(self._fence(), self._action.action_id,
                 physical_digest=physical.plan_id)
         barriers = tuple(node for node in graph.nodes if 'completion_barrier' in node.kernel.configuration)
@@ -1944,7 +1972,11 @@ class DataflowExecution:
             # Pure finite phases also retire through independent local heads;
             # they cannot wait for the legacy common cut to move the cohort.
             from demiflow.execution.action_driver.durable_residency import DurableResidency
-            if any(source.replay == 'attempt_only' for source in self._physical.sources):
+            # Pure finite phases start a live memory cohort only after its
+            # finite predecessors complete. That does not restore the live
+            # iterator. Durable incremental handoffs can park such an owner
+            # and still require an actual replayable source.
+            if durable and any(source.replay == 'attempt_only' for source in self._physical.sources):
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'attempt-only source cannot park and restore within an action')
             if prior is not None:
                 self._exchange.restore_finite(prior['finite_seals'])
@@ -2030,7 +2062,8 @@ class DataflowExecution:
         # Placement is still the original scheduler's decision. This bounded
         # descriptor cannot turn a planned-but-absent peer into a live owner;
         # capture starts only after _await_work_starts confirms this phase.
-        self._phase_capture_cohort = checkpoint_capture_cohort(self._graph, self._physical, members)
+        self._phase_capture_cohort = (() if self._operator_checkpoint is not None else
+            checkpoint_capture_cohort(self._graph, self._physical, members))
         ready = []
         waiting = DataflowError('CAPACITY_PENDING', 'Original worker resources are pending', retryable=True)
         while pending:
@@ -4229,8 +4262,11 @@ class DataflowExecution:
     def _ensure_checkpoint_capacity(self):
         if self._physical.checkpoint_storage_bytes is None:
             return True
-        available = self._action.context.journal.ensure_checkpoint_plan_capacity(self._fence(), self._action.action_id,
-            physical_digest=self._physical.plan_id)
+        if self._operator_checkpoint is not None:
+            available = self._operator_checkpoint.ensure_storage_capacity()
+        else:
+            available = self._action.context.journal.ensure_checkpoint_plan_capacity(self._fence(), self._action.action_id,
+                physical_digest=self._physical.plan_id)
         if available:
             return True
         if self._storage_pause_round is None:

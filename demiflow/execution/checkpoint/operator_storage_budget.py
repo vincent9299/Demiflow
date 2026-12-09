@@ -5,7 +5,7 @@ from ..contracts.dataflow_errors import DataflowError
 
 
 def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, splits, exchanges, policy,
-                                finite_tails=False):
+                                finite_tails=False, run_close_proof=False):
     """Bound new material for one pending candidate per declared local unit.
 
     Existing confirmed bodies remain actually charged. They are never counted
@@ -24,6 +24,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     from ..contracts.value_dependencies import reference_only_sources
     refs = reference_only_sources(graph)
     value_dependencies = bool(graph.jobs)
+    local_material = run_close_proof and all('format_capacity_bytes' in value for value in unit_limits.values())
     nodes = tuple(node for node in graph.nodes if node.occurrence_id not in refs)
     if (not stages or set(unit_limits) != {node.occurrence_id for node in nodes}):
         return None
@@ -60,7 +61,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     extent = staging_growth_step(bounds.max_spill_bytes)
     total = 0
     partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
-    has_demand = any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
+    has_demand = run_close_proof or any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     try:
         for node in nodes:
             before = total
@@ -68,10 +69,17 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # v14's measured source/image owners bound these local runtime
             # and manifest documents before capture. Two copies of the full
             # global state ceiling are not two new local documents. Native
-            # terminal/index material retains its separate bound below.
+            # terminal/index material retains its separate bound below. The
+            # run-close format uses these same owners; sealed older run plans
+            # keep their exact original arithmetic.
             local_document = (min(document, max(limits['capture_bytes'], limits['save_bytes']))
-                if value_dependencies else document)
-            rows = limits['output_rows'] * limits['output_segments']
+                if value_dependencies or local_material else document)
+            # Indexed roots refer to previously written, still charged bodies.
+            # The serial Saver appends one bounded delta per stream; reserving
+            # every retained root as new output duplicates those old bodies.
+            segments = (limits['output_streams'] if local_material and limits.get('spool_index_roots', 0)
+                        else limits['output_segments'])
+            rows = limits['output_rows'] * segments
             from ..kernels.operator_image_budget import streaming_group_state
             if streaming_group_state(node.kernel) and outputs.get(node.occurrence_id) is not None:
                 # Every original group is nonempty and removes its members.
@@ -86,7 +94,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # changed indexes. Route fan-out is overcounted, never discounted.
             frames = frame * rows
             if limits.get('output_payload_bytes'):
-                frames = limits['output_segments'] * checkpoint_output_frame_bytes(
+                frames = segments * checkpoint_output_frame_bytes(
                     row_frame_bytes=frame, rows=limits['output_rows'],
                     payload_bytes=limits['output_payload_bytes'], bounds=bounds)
             if 'format_capacity_bytes' in limits:
@@ -100,7 +108,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             material = chunk_storage_bound(payload_bytes=frames, record_count=rows, bounds=bounds)
             # One typed position carrier per segment, one runtime carrier and
             # one local manifest. Store.put can retain its next staging extent.
-            total += material + limits['output_segments'] * position_carrier
+            total += material + segments * position_carrier
             total += 2 * local_document + limits['image_bytes'] + extent
             if limits.get('spool_index_roots', 0):
                 # One leaf and a binary carry write at most the original
@@ -121,13 +129,13 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 # that same charge into the durable object atomically. It
                 # does not allocate another copy at publication. Preserve the
                 # old sealed reservation arithmetic outside the v14 proof.
-                total += ((1 if value_dependencies else 2) * tail(node)
+                total += ((1 if value_dependencies or local_material else 2) * tail(node)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                     + bounds.max_control_bytes + extent)
             for exchange in exchanges:
                 if (exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
                         and edge.producer == node.occurrence_id for edge in graph.edges)):
-                    total += ((1 if value_dependencies else 2) * tail(node)
+                    total += ((1 if value_dependencies or local_material else 2) * tail(node)
                         + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                         + bounds.max_control_bytes + extent)
             # Each original partition may own a candidate concurrently.

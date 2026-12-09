@@ -113,7 +113,7 @@ def _output_record(
     row: object,
     sequence: int,
     services: RuntimeServices,
-    *, schema_ref=None, retained=None, material_refs=(),
+    *, schema_ref=None, retained=None, material_refs=(), block_partition=None,
 ) -> Record:
     from demiflow.execution.contracts.buffer_layout import BufferRowRef
     if retained is not None:
@@ -137,6 +137,7 @@ def _output_record(
         encoded_bytes=0,
         sequence=sequence,
         schema_ref=schema_ref,
+        block_partition=block_partition,
         material_refs=material_refs,
         _transport_hold=row.block.owner if type(row) is BufferRowRef else None,
     )

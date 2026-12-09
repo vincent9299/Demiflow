@@ -114,6 +114,23 @@ def test_sender_column_insert_count_and_conflict_share_original_transaction(fact
     assert end['available'] and end['items']==() and end['next_after'] is None
 
 
+def test_sender_page_distinguishes_encoded_limit_from_retained_heap(facts):
+    db, _, bounds = facts
+    db.execute('BEGIN')
+    raw = json.dumps({'sender': 'x' * 600})
+    State.bind_request_sender_fact(db, allocation_id='a', document=raw, bounds=bounds)
+    db.execute("INSERT INTO resource_allocations SELECT 'b',scope_id,phase,cleanup,document,request_sender "
+               "FROM resource_allocations WHERE allocation_id='a'")
+    small = replace(bounds, max_control_bytes=1024, max_state_bytes=1024, max_resident_bytes=128 * 1024)
+    page = State.request_sender_facts_page(db, limit=1, bounds=small)
+    assert page['next_after'] == 'a' and page['items'][0]['document'] == raw
+    assert State.request_sender_facts_page(db, after='a', limit=1, bounds=small)['next_after'] == 'b'
+    with pytest.raises(ResourceError, match='control budget'):
+        State.request_sender_facts_page(db, limit=2, bounds=small)
+    with pytest.raises(ResourceError):
+        State.request_sender_facts_page(db, limit=1, bounds=replace(small, max_resident_bytes=4096))
+
+
 def test_sender_page_never_skips_bad_rows_or_expands_original_budget(facts):
     db, _, bounds = facts
     db.execute('BEGIN')

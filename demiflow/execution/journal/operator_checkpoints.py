@@ -116,10 +116,11 @@ class OperatorCheckpointJournal:
     candidate admission also verifies the existing work/birth binding.
     """
 
-    def __init__(self, journal, fence, action_id):
+    def __init__(self, journal, fence, action_id, *, bounds=None, deadline=None):
         from demiflow.execution.seal.sealed_plans import load_execution_plan
         self.journal, self.fence, self.action_id = journal, fence, action_id
-        sealed = load_execution_plan(journal.directory, action_id, purpose='confirmed_results')
+        sealed = load_execution_plan(journal.directory, action_id, purpose='confirmed_results',
+                                     bounds=bounds, deadline=deadline)
         self.graph, self.physical, self.facts = sealed['graph'], sealed['physical'], sealed['facts']
         self.bounds = self.physical.bounds
         self.run = journal.recovery_identity()
@@ -131,6 +132,18 @@ class OperatorCheckpointJournal:
             physical=self.physical, facts=self.facts, maximum=self.bounds.max_control_bytes)
         self.maximum = min(self.run['limits']['max_artifacts'], 16384)
         self.metadata_limit = min(self.bounds.max_state_bytes, self.run['limits']['max_control_bytes'])
+
+    def reserve_storage(self):
+        """Reserve original P using this view's authenticated immutable plan."""
+        from .checkpoint_plans import _reservation, _reserve
+        return _reserve(self.journal, self.fence, self.action_id,
+            _reservation(self.journal, self.action_id, self.physical, self.facts))
+
+    def ensure_storage_capacity(self):
+        """Check live ownership/free bytes without reloading the same graph."""
+        from .checkpoint_plans import _reservation, _ensure
+        return _ensure(self.journal, self.fence, self.action_id,
+            _reservation(self.journal, self.action_id, self.physical, self.facts))
 
     def _check(self, db, *, unfinished=True):
         from .checkpoint_plans import _check
@@ -1063,7 +1076,10 @@ class OperatorCheckpointJournal:
         # One bounded page shares the same fence, consumer heads and commit.
         # Advance the local scan cursor only after the transaction succeeds.
         with self.journal.execution_guard(self.fence) as db:
-            self._check(db)
+            # Completed actions still need physical cleanup. The original
+            # seal, fence and confirmed consumer coverage remain mandatory;
+            # retirement grants no new computation or checkpoint authority.
+            self._check(db, unfinished=False)
             complete, cursor = self._retire_output_page(db, deadline=deadline, limit=limit, restart=restart)
         self._retirement_cursor = cursor
         from .artifact_closures import drain

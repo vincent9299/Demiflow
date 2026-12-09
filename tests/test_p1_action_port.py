@@ -84,6 +84,14 @@ def boundary(monkeypatch):
     monkeypatch.setattr(dataflow_api, 'make_action_request', request)
     monkeypatch.setattr(dataflow_api, 'run_dataset_action', run)
     monkeypatch.setattr(dataset_runtime, 'observe_action', observe)
+    # This fixture owns the checked-action seam only. Dataset.run's real
+    # start/resume admission is covered by test_dataset_run_entry; do not
+    # manufacture a real run around this deliberately in-memory Host.
+    from demiflow.execution.executors import run_entry
+    @contextmanager
+    def run_scope(executor, spec, **kwargs):
+        yield executor
+    monkeypatch.setattr(run_entry, 'dataset_run_scope', run_scope)
     from demiflow.execution.action_driver import stream as dataflow_stream
     monkeypatch.setattr(dataflow_stream,'run_stream_action',stream)
     return state
@@ -136,7 +144,7 @@ def test_nonfetch_metadata_does_not_open_an_action(boundary):
     assert boundary.events == []
 
 
-@pytest.mark.parametrize('name',['size_bytes','columns','require_columns','write_datasink','write_lance','write_json','run_stream'])
+@pytest.mark.parametrize('name',['size_bytes','columns','require_columns','run_stream'])
 def test_retired_actions_cannot_reopen_an_execution(boundary,name):
     with pytest.raises(AttributeError):
         getattr(boundary.dataset,name)

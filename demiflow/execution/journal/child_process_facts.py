@@ -221,7 +221,7 @@ def page_in_transaction(db, *, allocation_id, after=None, limit=32, bounds, chec
 def owner(journal, fence, *, allocation_id, bounds):
     """Original pre-business coverage, falling back to the original sender row."""
     from .resource_fact_ports import resource_fact
-    from .request_sender_history import _identity, _coordinates, _read as read_sender
+    from .request_sender_history import _identity, _coordinates, _sealed_identity, _read as read_sender
     from demiflow.execution.contracts.dataflow_codec import runtime_scope_id
     if type(bounds) is not Bounds:
         raise DataflowError('INVALID_CONTRACT','Child owner projection requires original bounds')
@@ -237,7 +237,7 @@ def owner(journal, fence, *, allocation_id, bounds):
                     or type(value.get('attempt')) is not int or not 1<=value['attempt']<=attempt):
                 raise DataflowError('FENCED','Child owner lost its original birth coordinates')
             for key in ('action_id','fence','boot_id'):identifier(value.get(key))
-            sealed=_read(db,value['action_id']+'-dataflow-sealed',bounds)
+            sealed=_sealed_identity(db,value['action_id'],bounds)
             if (sealed is None or sealed.get('schema') not in ('demiflow.dataflow_seal.v3','demiflow.dataflow_seal.v4')
                     or (sealed.get('run_id'),sealed.get('action_id'))!=(run,value['action_id'])):
                 raise DataflowError('FENCED','Child owner lost its original sealed action')

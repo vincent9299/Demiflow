@@ -60,7 +60,7 @@ def test_public_union_reads_each_input_and_keeps_duplicates(tmp_path, ordered, c
         {'id': 1}, {'id': 1}, {'id': 2}, {'id': 3}]
 
 
-def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_is_unproved(tmp_path, monkeypatch):
+def test_default_small_mapped_inputs_use_independent_saved_progress(tmp_path, monkeypatch):
     prepared = []
     prepare = DataflowExecution.prepare
     def observed(execution, *args, **kwargs):
@@ -73,8 +73,9 @@ def test_default_small_mapped_inputs_use_original_finite_fallback_when_capture_i
         rows = data.range(3).map(identity).union(
             data.from_items([{'id': 7}, {'id': 8}]).map(identity), ordered=True).take_all(max_rows=5, max_bytes=65536)
     assert rows == [{'id': i} for i in (0, 1, 2, 7, 8)]
-    assert any('ordered_port_requires_finite_material' in edge.reason
-               for physical in prepared for edge in physical.exchanges)
+    assert prepared and all(physical.operator_checkpoint is not None for physical in prepared)
+    assert not any('ordered_port_requires_finite_material' in edge.reason
+                   for physical in prepared for edge in physical.exchanges)
 
 
 def _ordered_ranges():
@@ -82,6 +83,8 @@ def _ordered_ranges():
 
 
 def test_original_multiport_budget_does_not_grant_unfunded_async_capture(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from test_runtime_v3_real_seams import PreparationOnly
     def inspect(execution):
         assert execution._physical.bounds.max_resident_bytes == 256 << 20
@@ -124,7 +127,8 @@ def test_finite_prefix_reaches_downstream_before_live_tail_can_produce(tmp_path,
         if row['id'] == 1:
             ready.write_text('seen')
         return row
-    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 60}, execution=ExecutionConfig()):
+    with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'timeout_s': 60,
+            'memory_bytes': 512 << 20}, execution=ExecutionConfig(memory_bytes=512 << 20)):
         dataset = data.from_items([{'id': i} for i in range(1, prefix_rows + 1)]).union(
             data.from_iter(tail), ordered=True).map(observed)
         with local_source_access(dataset, tmp_path / 'source-capacity'):
@@ -151,7 +155,8 @@ def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
             ready.write_text('seen')
         return row
     with pytest.raises(RecoveryContractError, match='[Cc]ancel'):
-        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 20}, execution=ExecutionConfig()) as run:
+        with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60, 'memory_bytes': 512 << 20},
+                execution=ExecutionConfig(memory_bytes=512 << 20)) as run:
             def cancel():
                 until = time.monotonic() + 10
                 while not ready.exists() and time.monotonic() < until:
@@ -173,6 +178,8 @@ def test_ordered_live_tail_cancellation_keeps_original_run_completion(tmp_path):
 
 @pytest.mark.parametrize('worker_mode', ['thread', 'process'])
 def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tmp_path, monkeypatch, worker_mode):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from test_checkpoint_window_sdk import separated
     from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
     separated(monkeypatch, 'ephemeral')
@@ -202,6 +209,8 @@ def test_multiport_original_capture_and_cold_resume_keep_order_and_exact_rows(tm
 
 
 def test_original_multiport_window_advances_during_slow_save_without_growing_future_port(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     import threading
     from test_checkpoint_window_sdk import separated
     from demiflow.execution.storage.objects import RunArtifactStore
@@ -277,7 +286,9 @@ def test_shared_source_is_not_reexecuted_and_empty_inputs_do_not_block_order(tmp
         with open(seen, 'a') as output:
             output.write(str(row['id']) + '\n')
         return row
-    with RunContext.start(tmp_path / 'run', limits=LIMITS, execution=ExecutionConfig(
+    # Each independently retained finite edge needs its declared material
+    # extent, including empty routes; this case tests shared computation.
+    with RunContext.start(tmp_path / 'run', limits={**LIMITS, 'max_scratch_bytes': 4 << 30}, execution=ExecutionConfig(
             workers=4, partitions=1, worker_mode='thread')):
         shared = data.range(5).map(note)
         empty = data.range(0)
@@ -349,6 +360,8 @@ def test_unbound_public_readers_compose_lazily_but_bound_runs_do_not_mix(tmp_pat
 
 
 def test_repeated_cold_restore_does_not_grow_unread_future_port(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from test_checkpoint_window_sdk import separated
     from test_whole_work_sdk_recovery import InterruptedAfterAcknowledgement
     from demiflow.execution.contracts.local_boundary import decode_local_boundary

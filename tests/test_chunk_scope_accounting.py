@@ -23,6 +23,13 @@ from test_host_domain_proofs import declaration
 
 @contextmanager
 def original_source(tmp_path, monkeypatch):
+    # Exercise the retained historical chunk protocol explicitly. New SDK
+    # execution defaults to independent whole-operator saves; it must not be
+    # globally switched back merely to construct this legacy custody fixture.
+    from functools import partial
+    from demiflow.execution.action_driver import dataflow
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow',
+        partial(dataflow.compile_physical_dataflow, _operator_checkpoints=False))
     # Select an actual validated durable candidate for this journal component
     # test; the ordinary optimizer may now keep whole on an equal-width tie.
     from demiflow.planning import dataflow_chunks

@@ -108,9 +108,8 @@ def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, 
             add(len(repr(item)))
             return item
         if frozen and kind is types.MappingProxyType:
-            from demiflow.resources.contracts import _plain_mapping
-            item = _plain_mapping(item)
-            if item is None:
+            from demiflow.resources.contracts import is_plain_mapping
+            if not is_plain_mapping(item):
                 raise RecoveryContractError("Execution metadata requires a builtin mapping backing")
             kind = dict
         if kind not in (dict, list, tuple):

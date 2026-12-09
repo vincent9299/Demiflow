@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import logging
 
-from demiflow.data.execution_contract import _use_executor
+from demiflow.execution.pipeline.local_kernel import dataset_executor_scope
 from demiflow.execution.contracts.dataflow import RunResult
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, RunRef, identifier
 from demiflow.execution.pipeline.execution_config import ExecutionConfig, _path
@@ -97,7 +97,7 @@ def dataset_run_scope(executor, spec, *, expected_state=None):
                RunContext.start(directory, entry_identity=_ENTRY, execution=execution))
     entered = False
     try:
-        with _use_executor(executor if borrow else None), context as run:
+        with dataset_executor_scope(executor if borrow else None), context as run:
             entered = True
             _LOG.info('Dataset run %s, attempt %s, directory %r', run.ref.run_id, run.attempt, run.ref.directory)
             yield executor if borrow else run.default_executor
