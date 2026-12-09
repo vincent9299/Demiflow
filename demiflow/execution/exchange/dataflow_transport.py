@@ -345,7 +345,11 @@ def _record_body_views(records):
             continue
         seen.add(id(value))
         if type(value) is BufferRowRef:
-            views.extend(value.block.buffers)
+            # Every row keeps the complete block alive. Its same views need
+            # enter this physical union only once, regardless of row count.
+            if id(value.block) not in seen:
+                seen.add(id(value.block))
+                views.extend(value.block.buffers)
         elif type(value) in (bytes, np.ndarray, memoryview):
             if type(value) is not np.ndarray or value.flags.c_contiguous:
                 views.append(memoryview(value))
