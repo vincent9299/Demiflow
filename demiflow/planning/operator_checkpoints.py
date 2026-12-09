@@ -174,7 +174,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             return None
         return proposed, selected_exchanges, residency, limits, operation, storage
     # Rows and bytes describe retained buffers, never a save trigger.
-    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (64, 32, 16, 8, 4, 2, 1)):
+    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (128, 64, 32, 16, 8, 4, 2, 1)):
         if rows > bounds.max_pending_events:
             continue
         selected = fit(capacity, rows)
