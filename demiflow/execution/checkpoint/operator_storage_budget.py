@@ -146,7 +146,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             unit_storage[node.occurrence_id] = total - before
             # Historical plans reserve a candidate for every partition.
             total += (partitions[node.occurrence_id] - 1) * (total - before)
-        if windowed:
+        if windowed and policy.max_active_workers is not None:
             # A Worker owns one current work, and parking/reassignment requires
             # quiet confirmed heads with no unfinished candidate. Keep every
             # unit's next material inside that work, including shared groups,
@@ -154,6 +154,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
             # not also write candidates. Previously saved bodies stay actually
             # charged; the existing v2 append window refills only from free
             # storage and never refunds those bodies or bypasses the ceiling.
+            # Passive plans without a worker ceiling keep the full reserve.
             work_peak = max(sum(unit_storage[occ] for occ in stage.occurrences) for stage in stages)
             total = min(total, policy.max_active_workers * work_peak)
         terminal_tails = {stage.stage_id: max(tail(node) for node in graph.nodes
