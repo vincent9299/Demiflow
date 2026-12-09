@@ -30,6 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # What may cross a package or module boundary, and the inventories that record it.
 GUARDS = (
+    'tests/test_resource_passive_mapping.py',
     'tests/test_passive_operator_identity.py',
     'tests/test_package_dependency_ratchet.py',
     'tests/test_package_cold_imports.py',
@@ -122,7 +123,9 @@ GUARDS = (
 # retired together with their SDK/driver/wire consumers by decision D15.
 FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
  'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
- 'demiflow/resources/contracts.py': 'c67ea1d5acbcfbd7f61a4161d8c7779f1016d84d24dd52b4ce9feb04909d6829'}
+ # Additive passive is_plain_mapping port: returns bool, never a resource or
+ # mutable backing. The guard above rejects custom mappings without hooks.
+ 'demiflow/resources/contracts.py': '3b31db09374f687d8c9f2090a38ff612befdc91087904e1c722406c380ee20e2'}
 
 PRIVATE_DIRECTORIES = {'DEMIFLOW_RESOURCE_ROOT': 'resources', 'DEMIFLOW_RESOURCE_HOME': 'home',
                        'DEMIFLOW_FORGE_DOMAIN': 'forge', 'DEMIFLOW_LOCATION_CACHE': 'locations'}
