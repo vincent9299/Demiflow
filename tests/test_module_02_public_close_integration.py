@@ -72,6 +72,7 @@ def terminal_fault(monkeypatch):
             state['closes'] += 1
             if not release.is_set():
                 raise OSError('original terminal reader pending')
+            state['action'].complete({'done': True})
             state['completed_closes'] += 1
             state['finished'].set()
     def make(executor, source, plan, *, kind, arguments):

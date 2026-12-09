@@ -85,6 +85,12 @@ async def predicate(row, *, client):
     return (await client.request('GET', row['url'])).text == 'xx'
 
 
+async def fail_before_second_request(row, *, client):
+    if row['ordinal']:
+        raise ValueError('unfinished original request pipeline')
+    return await fetch(row, client=client)
+
+
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 @pytest.mark.parametrize('kind', ['map', 'bound_map', 'flat_map', 'filter'])
 def test_public_policy_uses_original_request_client_and_one_real_request(tmp_path, mode, kind):
@@ -107,4 +113,50 @@ def test_public_policy_uses_original_request_client_and_one_real_request(tmp_pat
                         [{**row, 'value': 'xx'}] if kind == 'bound_map' else [{'value': 'xx'}])
             assert actual == expected
             assert run.position == 1 and run.journal.budget_consumed('requests') == 1
+        assert len(calls) == 1 and client._runtime is None
+
+
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+@pytest.mark.parametrize('boundary', ['partial', 'final_heads', 'final_commit'])
+def test_unknown_request_effect_reads_only_complete_original_result(tmp_path, monkeypatch, mode, boundary):
+    from contextlib import nullcontext
+    from demiflow.execution.action_driver import dataflow, operator_execution
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+
+    client = RequestClient('policy')
+    with server() as (origin, calls):
+        execution = config(origin, mode)
+        def pipeline():
+            rows = [{'url': origin + '/ok', 'ordinal': i}
+                    for i in range(2 if boundary == 'partial' else 1)]
+            return data.from_items(rows).map(fail_before_second_request,
+                fn_kwargs={'client': client}, request_policy='policy').take_all(max_rows=3, max_bytes=65536)
+        def interrupt(*args, **kwargs):
+            raise RuntimeError('interrupt before original request publication')
+        expected = (pytest.raises(ValueError, match='unfinished original request pipeline') if boundary == 'partial'
+            else pytest.raises(RuntimeError, match='before original request publication') if boundary == 'final_heads'
+            else pytest.raises(RuntimeError, match='after original action commit'))
+        with monkeypatch.context() as patch, expected:
+            if boundary == 'final_heads':
+                patch.setattr(operator_execution, '_publish', interrupt)
+            with RunContext.start(tmp_path / 'run', execution=execution,
+                    limits={'max_requests': 2, 'max_row_bytes': 65536}) as run:
+                reference = run.ref
+                assert pipeline() == [{'value': 'xx'}]
+                if boundary == 'final_commit':
+                    # The action is confirmed but the enclosing run failed
+                    # before completion. A completed run cannot resume.
+                    raise RuntimeError('interrupt after original action commit')
+        assert len(calls) == 1 and client._runtime is None
+        sealed = load_execution_plan(reference.directory, 'action-1')
+        assert sealed['physical'].recovery == 'delivery_only'
+        assert any(node.kernel.effect == 'unknown_replay_forbidden' for node in sealed['graph'].nodes)
+        def forbidden(*args, **kwargs):
+            raise AssertionError('Request recovery recompiled the original plan')
+        monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+        expected = (pytest.raises(DataflowError, match='delivery-only.*no complete independent result')
+                    if boundary == 'partial' else nullcontext())
+        with expected, RunContext.resume(reference, execution=execution):
+            assert pipeline() == [{'value': 'xx'}]
         assert len(calls) == 1 and client._runtime is None

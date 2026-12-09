@@ -1314,7 +1314,7 @@ class RunContext:
                 pending_error = RecoveryContractError('Native writer or iterator is isolated while draining; run lease is retained')
                 remember('Run has live owned cleanup', pending_error)
 
-            def drain_owned_resources():
+            def drain_owned_resources(*, propagate=False):
                 join_failed = set()
                 try:
                     pending = workers
@@ -1351,6 +1351,8 @@ class RunContext:
                     finish_owned_resources()
                 finally:
                     self._drain_failure = failure
+                if propagate and failure is not None:
+                    raise failure
 
             with self._lifecycle_lock:
                 existing_drain = getattr(self, '_drain_finalizer', None)
@@ -1361,6 +1363,15 @@ class RunContext:
                     self._drain_resume = drain_owned_resources
                     if exc is None and failure is not None:
                         raise failure
+                    return False
+                if (failure is None and not workers and len(pending_owners) == 1
+                        and pending_owners[0] is _ITERATION_OWNER.get()
+                        and pending_owners[0]._owns_run and pending_owners[0]._operating):
+                    # Normal implicit close is waiting only for this same
+                    # stack to remove its iterator registration. Its close
+                    # immediately resumes the original final gates below;
+                    # no background thread or delayed lease release is needed.
+                    self._drain_resume = lambda: drain_owned_resources(propagate=True)
                     return False
                 self._drain_finalizer = threading.Thread(target=drain_owned_resources,
                     name='demiflow-owned-writer-drain', daemon=True)

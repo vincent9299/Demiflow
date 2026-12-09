@@ -217,7 +217,7 @@ def test_public_iterator_reuses_one_real_action_and_closes_before_metadata(tmp_p
             assert rows == [{'id': i} for i in range(5)]
         assert run.position == 1 and len(handles) == len(records) == 1
         assert run.journal.execution_action('action-2') is None
-        assert not run._bound_iterators
+        assert not run._cleanup_owners
 
 
 @pytest.mark.parametrize('batches', [False, True])
@@ -254,7 +254,7 @@ def test_observer_start_failure_still_closes_real_action(tmp_path, monkeypatch, 
                         if batches else data.range(5).iter_rows())
             next(iterator)
     assert run.position == 1 and len(records) == 1 and closed
-    assert not run._bound_iterators
+    assert not run._cleanup_owners
 
 
 @pytest.mark.parametrize('row_count', [None, 0, 3])

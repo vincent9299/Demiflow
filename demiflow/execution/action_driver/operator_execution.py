@@ -395,9 +395,10 @@ def prepare_recovery(execution):
                 fact, satisfied = _publish(execution, heads, size)
                 _accept_publication(execution, fact, replay=True, satisfied=satisfied)
                 return True
-            if execution._physical.recovery == 'attempt_only':
+            if execution._physical.recovery in ('attempt_only', 'delivery_only'):
                 raise DataflowError('INCOMPATIBLE_HISTORY',
-                    'Original attempt-only execution has no complete independent result; start a new run')
+                    f"Original {execution._physical.recovery.replace('_', '-')} execution "
+                    'has no complete independent result; start a new run')
             for stage in execution._physical.stages:
                 for partition in stage.partitions:
                     work = execution._initial_work(stage, partition)

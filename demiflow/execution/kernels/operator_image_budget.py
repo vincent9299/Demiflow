@@ -37,24 +37,37 @@ def expanding_invocation_output(spec, *, bounds):
 
 
 def drained_stateless_calls(spec):
-    """Prove an ordinary concurrent row/batch image after actual call exit.
+    """Prove an ordinary row/batch image after actual call exit.
 
     State-free callbacks still require their original call-slot permutation
     and progress counters. Active calls have no snapshot here; their exact
     inputs remain pending until the existing queue and callbacks drain.
     """
     facts, config = spec.configuration.get('execution_contract', {}), spec.configuration
+    external = spec.effect == 'unknown_replay_forbidden'
     row = (facts.get('batch_membership') == 'row'
-        and facts.get('output_cardinality') in ('one', 'at_most_one'))
+        and (facts.get('output_cardinality') in ('one', 'at_most_one') or external))
     fixed = (spec.kind == 'MapBatchesOp' and facts.get('batch_membership') == 'fixed'
         and type(config.get('batch_size')) is int and config['batch_size'] > 0)
-    return (spec.state == 'none' and spec.effect == 'pure'
+    from ..contracts.dataflow_kinds import kinds_with
+    # The original serial task adapter already records its exact input
+    # frontier and task ordinal in this full image. A state-free external
+    # callback needs that same framework image after the call has exited.
+    task = (external and row and spec.kind in kinds_with('task')
+        and type(config.get('task_batch_rows')) is int
+        and 0 < config['task_batch_rows'] < 2**63
+        and config.get('callable_scope') is None and not config.get('streaming_map')
+        and config.get('concurrency') == 1)
+    # An unknown external effect can still save a drained framework image
+    # and its original output. This is no permission to invoke it again:
+    # delivery-only recovery requires a complete original result before work.
+    return (spec.state == 'none' and (spec.effect == 'pure' or external)
         and facts.get('state_ownership') == 'none' and facts.get('snapshot_mode') == 'none'
         and (row or fixed) and facts.get('instance_scope') == 'work'
         and type(config.get('concurrency')) is int and 1 <= config['concurrency'] <= 65536
-        and (config['concurrency'] > 1 or fixed and config.get('flush_interval') is not None)
+        and (external or config['concurrency'] > 1 or fixed and config.get('flush_interval') is not None)
         and config.get('callable_scope') != 'worker'
-        and not config.get('task_batch_rows') and not config.get('shared_actor')
+        and (task or not config.get('task_batch_rows')) and not config.get('shared_actor')
         and len(spec.inputs) == 1 and spec.inputs[0].requirement == 'incremental'
         and operator_scalar_layout(spec))
 

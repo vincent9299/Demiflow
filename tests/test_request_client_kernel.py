@@ -8,6 +8,7 @@ import pytest
 from demiflow import RequestClient, data
 from demiflow.execution.contracts.request_shares import QuotaLimit, RequestPolicyDeclaration, RequestResourceDeclaration
 from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+from request_client_fixture import fetch_batch
 from test_request_client_resource import server, fetch
 
 
@@ -121,7 +122,7 @@ def test_shared_actor_default_windows_reject_before_any_http_or_lifecycle(tmp_pa
     client = RequestClient('policy')
     actor = SharedClientActor(tmp_path / 'lifecycle')
     with server() as (origin, calls):
-        with pytest.raises(DataflowError, match='Shared actor closure does not fit') as failure:
+        with pytest.raises(DataflowError, match='resident budget') as failure:
             with RunContext.start(tmp_path / 'run', execution=config(origin, 'thread')) as run:
                 pipeline = (data.from_items([{'url': origin + '/ok'}])
                     .map(actor, fn_kwargs={'client': client})
@@ -130,7 +131,7 @@ def test_shared_actor_default_windows_reject_before_any_http_or_lifecycle(tmp_pa
                     pipeline.take_all(max_rows=4, max_bytes=65536)
                 finally:
                     assert run.journal.budget_consumed('requests') == 0
-        assert failure.value.code == 'BUDGET_EXCEEDED'
+        assert failure.value.code == 'RESOURCE_INFEASIBLE'
         assert calls == [] and client._runtime is None
     assert not Path(actor.log).exists()
 
@@ -207,13 +208,6 @@ def test_shared_occurrences_start_later_resources_on_same_base_loop():
     assert thread.is_alive() and events == [('start', 'one'), ('start', 'two')]
     second.close()
     assert not thread.is_alive() and events[-2:] == [('close', 'two'), ('close', 'one')]
-
-
-async def fetch_batch(rows, *, client):
-    from demiflow.execution.worker.row_scope import current_row_scope
-    scope = current_row_scope()
-    assert len(scope.record_ids) == len(rows) and scope.ordinal >= 0
-    return [{'value': (await client.request('GET', row['url'])).text} for row in rows]
 
 
 def test_public_batch_resource_uses_original_fixed_call_members(tmp_path):

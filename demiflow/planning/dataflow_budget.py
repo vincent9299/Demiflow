@@ -535,6 +535,14 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
                 and kernel.configuration.get('commit_scope') == 'batch'):
             from demiflow.execution.compiler_support.dataflow_native import write_selection_workspace
             selection_workspace = write_selection_workspace(bounds=bounds)
+        if operation is not None:
+            from demiflow.execution.compiler_support.dataflow_native import declaration_facts
+            # _with_operator_facts adds these original resource owners after
+            # the generic profile. Match both endpoints with the same fixed
+            # bytes so only codec slack remains elastic; none of the request
+            # client's resident resources can be redistributed.
+            selection_workspace += declaration_facts(operation, bounds=bounds,
+                concurrency=kernel.configuration.get('concurrency', 1))['additional_instance_bytes']
         expected = default_profile(operation, bounds=bounds, state=kernel.state,
                                    additional_instance_bytes=selection_workspace)
         minimum = default_profile(operation, bounds=bounds, state=kernel.state,

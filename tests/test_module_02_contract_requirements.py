@@ -130,12 +130,13 @@ def delivery_fixture(monkeypatch, *, kind, failing='delivery', business_failure=
     active = ContextVar('m02_test_scope', default=False)
     state = {'blocked': True, 'delivery': 0, 'handle': 0, 'metadata': 0, 'reads': 0}
     original = ValueError('original business failure')
+    execution = SimpleNamespace(record={'result': None})
     @contextmanager
     def action(kind, source, plan, **kwargs):
         token = active.set(True)
         events.append('enter')
         try:
-            yield SimpleNamespace(source=source, plan=plan,
+            yield SimpleNamespace(source=source, plan=plan, execution=execution,
                 consumed=lambda **values: events.append(('consumed', values['rows'])))
         except BaseException as exc:
             events.append(('failed', exc))
@@ -149,6 +150,8 @@ def delivery_fixture(monkeypatch, *, kind, failing='delivery', business_failure=
         state[step] += 1
         if state['blocked'] and step == failing:
             raise RuntimeError(step + ' cleanup failed')
+        if step == 'handle' and not business_failure and not observation_failure:
+            execution.record['result'] = {'done': True}
     class Delivery:
         def __iter__(self):
             return self

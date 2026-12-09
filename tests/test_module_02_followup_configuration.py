@@ -178,19 +178,27 @@ def test_unstarted_public_iterator_closes_without_action_or_business_rebind(
 @pytest.mark.parametrize('kind,early', [('iter_rows', False), ('iter_rows', True),
     ('iter_batches', False), ('iter_batches', True), ('business_failure', False)])
 def test_real_run_preserves_config_accounts_and_closes(
-        tmp_path, explicit, kind, early, observe_original_handoffs):
+        tmp_path, explicit, kind, early, observe_original_handoffs, monkeypatch):
+    from threading import Thread
+    started = []
+    start = Thread.start
+    def start_original(thread):
+        started.append(thread.name)
+        return start(thread)
+    monkeypatch.setattr(Thread, 'start', start_original)
     seen = observe_original_handoffs
     port = LocalDatasetExecutor(workers=1, block_size=2, resource_root=tmp_path / 'capacity')
     config = (ExecutionConfig(worker_mode='thread', workers=1, partitions=1,
                               batch_rows=2, block_size=2, resource_root=tmp_path / 'capacity')
               if explicit else port.execution_config)
     scope = RunContext.start(tmp_path / 'run', execution=config) if explicit else dataset_executor_scope(port)
+    failure = (pytest.raises(Exception, match='M02 original business failure')
+               if kind == 'business_failure' else nullcontext())
     try:
-        with scope:
+        with failure, scope:
             source = data.range(7)
             if kind == 'business_failure':
-                with pytest.raises(Exception, match='M02 original business failure'):
-                    source.map(fail_business).take_all(max_rows=7, max_bytes=65536)
+                source.map(fail_business).take_all(max_rows=7, max_bytes=65536)
             else:
                 values = source.iter_rows() if kind == 'iter_rows' else source.iter_batches(
                     batch_size=2, batch_format='pyarrow')
@@ -206,6 +214,8 @@ def test_real_run_preserves_config_accounts_and_closes(
         assert len(seen['requests']) == 1 and seen['compiled']
         run = seen['requests'][0].action.context
         assert run.execution is config and not run.active
+        if not explicit and kind != 'business_failure':
+            assert 'demiflow-owned-writer-drain' not in started
         assert current_run() is None
         assert len(seen['accounts']) >= 2, 'business execution never rebound the original cleanup account'
         assert not any(seen['accounts'][0].usage().values())
