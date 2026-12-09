@@ -31,6 +31,7 @@ def test_completed_chunk_cannot_reopen_a_worker_business_capture(monkeypatch):
     monkeypatch.setattr(checkpoint_control, 'decode_checkpoint_capture_command',
                         lambda value, *, bounds: command)
     worker = DataflowWorkerExecutor.__new__(DataflowWorkerExecutor)
+    worker._physical = None  # Historical completed-chunk capture boundary.
     worker._instance_services = NS(bounds=bounds)
     assert not hasattr(worker, '_request_completed_material_capture')
     with pytest.raises(DataflowError, match='admitted driver save slot'):

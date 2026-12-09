@@ -83,8 +83,18 @@ def test_real_driver_binds_the_sealed_layout_on_the_recovered_run_account(tmp_pa
         assert account.capacities['completion'] == layout['completion_peak_bytes'] + 2*(64<<10)
         hold = account.acquire(('original-work',), layout['completion_bytes'], lane='completion')
         assert hold is not None
+        usage = account.usage()
+        assert bind_control_budget(run, physical=physical,
+            actual_execution=run.execution, reservation=reservation) is account
+        assert account.usage() == usage
+        changed = dict(layout)
+        changed['capacity_bytes'] += 1
+        changed['control_retained_bytes'] += 1
+        from demiflow.execution.scheduler.driver_control import prepare_control_budget
         with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-            bind_control_budget(run, physical=physical, actual_execution=run.execution, reservation=reservation)
+            prepare_control_budget(account, **{name: changed[name] for name in (
+                'capacity_bytes', 'raw_window_bytes', 'operation_bytes',
+                'completion_peak_bytes', 'control_retained_bytes')})
         assert not hold.released
         hold.release()
         assert bind_control_budget(run, physical=physical,

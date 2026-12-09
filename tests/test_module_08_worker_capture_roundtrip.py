@@ -31,7 +31,7 @@ def test_original_endpoint_waits_for_real_material_installation_and_retains_rele
     notices = deque()
     executor = DataflowWorkerExecutor(services=services, mailbox=NS(send=notices.append))
     executor.assignment = f.assignment
-    executor._physical, executor._graph = NS(), NS()
+    executor._physical, executor._graph = NS(operator_checkpoint=None), NS()
     executor._frame_workspace = FrameWorkspace(f.bounds.max_resident_bytes, lambda why: None)
     runner = NS(e=executor, services=services, bounds=f.bounds, _work_binding=(f.work, 2),
         _condition=threading.RLock(), _step_lock=threading.Lock(), _inputs_sealed=True,

@@ -91,11 +91,14 @@ def test_memory_input_permission_does_not_grant_away_reliable_capture(tmp_path):
         assert chunk_snapshot_overhead(g, p.stages, chunk_policy=replace(durable, max_input_bytes=logical), **durable_args) is None
 
 
-def test_original_one_mib_completion_control_refuses_before_business(tmp_path):
+def test_original_one_mib_completion_control_refuses_before_business(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError, match='Whole completion exceeds'):
+    with pytest.raises(DataflowError, match='Original control reservation cannot hold') as failure:
         with prepared(tmp_path, data.range(8).map(identity_row), limits={
                 'memory_bytes': 1024**3, 'max_scratch_bytes': 512*1024**2,
                 'max_row_bytes': 128, 'max_state_bytes': 1024**2, 'max_control_bytes': 1024**2},
                 options={'max_active_workers': 3, 'default_partitions': 1}):
             pytest.fail('An unadmitted completion reached the prepared plan')
+    assert failure.value.code == 'RESOURCE_INFEASIBLE'

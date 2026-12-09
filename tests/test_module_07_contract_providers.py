@@ -42,7 +42,10 @@ def compile_with_contract_costs(monkeypatch, *, missing=None):
     graph, _, original, hosts, domains = whole()
     # The compiler-only helper expresses CPU in cores. This public host
     # observation double uses 08's cpu_millis units at the identical capacity.
-    hosts = tuple(replace(host, logical_resources={
+    # The declaration fixture's kernel refs live in its separate test store.
+    # The scheduler checks every original root, beyond compiler capacity facts.
+    kernel_stores = {ref.store_id for stage in original.stages for ref in stage.kernel_refs}
+    hosts = tuple(replace(host, store_domains=tuple(sorted(set(host.store_domains) | kernel_stores)), logical_resources={
         'cpu_millis': 1000 * host.logical_resources['cpu'],
         'memory_bytes': host.logical_resources['memory_bytes']}) for host in hosts)
 
@@ -61,7 +64,7 @@ def compile_with_contract_costs(monkeypatch, *, missing=None):
     assert physical.sources == original.sources and physical.splits == original.splits
     assert [(s.stage_id, s.partitions) for s in physical.stages] == [
         (s.stage_id, s.partitions) for s in original.stages]
-    assert physical.control_layout['capacity_bytes'] == 32 * MIB
+    assert physical.control_layout['capacity_bytes'] - physical.control_layout['operation_bytes'] == 32 * MIB
     assert physical.control_layout['completion_peak_bytes'] > 2 * 65536
     assert all(c['fixed_bytes'] > 2 * 65536 for c in physical.physical_compositions.values())
     return graph, physical, hosts, domains

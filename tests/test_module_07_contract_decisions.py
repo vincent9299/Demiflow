@@ -33,8 +33,11 @@ def test_layout_and_live_account_share_exact_partitions_without_touching_holds(o
     assert budget.acquire(('completion', 'work'), 100000, lane='completion') is held
     assert driver_control.control_budget_layout(**args) == layout
     assert not held.released
+    usage = budget.usage()
+    assert driver_control.prepare_control_budget(budget, **args) is budget
+    assert budget.usage() == usage and budget.capacities == expected.capacities
     with pytest.raises(DataflowError, match='Previous control consumers'):
-        driver_control.prepare_control_budget(budget, **args)
+        driver_control.prepare_control_budget(budget, **dict(args, capacity_bytes=args['capacity_bytes'] + 1))
     assert budget.acquire(('completion', 'work'), 100000, lane='completion') is held
     held.release()
     assert driver_control.prepare_control_budget(budget, **args) is budget
@@ -117,12 +120,11 @@ def test_real_compiler_uses_original_32mib_and_complete_owner_proofs_without_an_
     physical = compile_physical_dataflow(graph, candidate.sources, candidate.splits,
         policy=candidate.policy, bounds=candidate.bounds, hosts=hosts,
         constants_ref=candidate.constants_ref, source_domains=domains, execution=execution)
-    reservation = PublicationReservation(graph, physical.stages, physical.bounds,
-        declared=physical.residency.control_reserved_bytes,
-        checkpoint_workspace_bytes=physical.residency.checkpoint_workspace_bytes)
+    reservation = PublicationReservation.from_physical(graph, physical)
     layout = completion_control_layout(graph, physical, execution=execution)
     assert layout == physical.control_layout == completion_control_layout(graph, physical)
-    assert layout['capacity_bytes'] == reservation.base == 32 << 20
+    assert layout['capacity_bytes'] == reservation.base
+    assert reservation.base - reservation.operation_bytes == 32 << 20
     assert layout['completion_peak_bytes'] == completion_peak_bytes(graph, physical)
     assert layout['completion_bytes'] >= layout['completion_peak_bytes'] > 2*65536
     carrier = control_carrier_requirements(execution, bounds=physical.bounds)

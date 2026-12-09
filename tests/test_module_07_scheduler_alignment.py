@@ -635,10 +635,13 @@ def test_memory_release_summaries_compact_without_inventing_a_cut(tmp_path, monk
     from test_chunk_work_authority import actual_memory_plan
     from demiflow.execution.contracts.dataflow import ChunkFrontier
     from demiflow.execution.contracts.dataflow_codec import compute_chunk_work_id
+    from test_module_07_physical_compositions import ObservedResources, actual_binding
     with actual_memory_plan(tmp_path, monkeypatch) as (ex, policy, stage, original):
-        resources = ResourceObservations()
+        resources = ObservedResources()
+        resources.state.runtime_revision = ex.services.resources.state.runtime_revision
         sched = DataflowScheduler(ex._physical, action_id=ex._action.action_id, resources=resources,
-                                  sealed=ex._sealed, hosts=ex.services.hosts)
+                                  sealed=ex._sealed, hosts=ex.services.hosts,
+                                  source_domains=ex._source_access_domains)
         sched._bounds = replace(sched._bounds, max_pending_events=1)
         allocation = None
         for ordinal in range(3):
@@ -654,6 +657,9 @@ def test_memory_release_summaries_compact_without_inventing_a_cut(tmp_path, monk
             if allocation is not None:
                 assert lease.allocation_id == allocation
             allocation = lease.allocation_id
+            binding = actual_binding(sched, resources, lease)
+            binding['action_id'] = ex._action.action_id
+            sched.confirm_physical_binding(lease, binding, deadline_ms=1000)
             epoch = sched.assign_work(lease, work, chunk_frontiers={policy.domain_id: frontier})
             with pytest.raises(DataflowError):
                 sched.retire_memory_releases(work_ids=(work.work_id,))

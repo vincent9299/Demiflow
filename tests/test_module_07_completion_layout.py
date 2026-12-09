@@ -85,8 +85,11 @@ def test_two_concurrent_completions_charge_the_proven_sum_and_keep_stop_room():
     assert budget.usage()['completion'] == 7*MIB
     stop = budget.acquire(('stop',), SMALL_REPLY_BYTES, lane='failure')
     assert stop is not None
+    usage = budget.usage()
+    assert control.prepare_control_budget(budget, **args) is budget
+    assert budget.usage() == usage and not first.released and not second.released
     with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-        control.prepare_control_budget(budget, **args)
+        control.prepare_control_budget(budget, **dict(args, capacity_bytes=args['capacity_bytes'] + 1))
     # Decoding/handler transfer retains the original hold, never refunds on send.
     assert budget.transfer(first, lane='completion', size=3*MIB)
     assert budget.acquire(('work', 'a'), 3*MIB, lane='completion') is first

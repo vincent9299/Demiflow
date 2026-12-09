@@ -191,6 +191,7 @@ def test_native_row_without_held_backing_is_rejected():
     from demiflow.execution.contracts.dataflow import BufferRowRef
     reader = sr.RangeReader.__new__(sr.RangeReader)
     reader._native_source_block = None
+    reader._measure_row_copies = False
     row = BufferRowRef.__new__(BufferRowRef)
     object.__setattr__(row, 'block', object())
     with pytest.raises(DataflowError, match='not held by its original owner'):

@@ -23,6 +23,8 @@ from test_module_07_physical_compositions import ObservedResources, actual_bindi
 
 @contextmanager
 def actual_memory_plan(tmp_path, monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.planning import dataflow_chunks
     # Select the actual chunk candidate inside the original compiler search.
     # Its completion/control and composition proofs must still be sealed by

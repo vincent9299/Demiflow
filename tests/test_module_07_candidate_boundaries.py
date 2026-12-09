@@ -125,8 +125,11 @@ def test_same_prepaid_completion_owner_is_not_charged_again_during_control_proce
     assert reply is not None
     assert budget.acquire(('next-work',), 1, lane='completion') is None
     reply.release()
+    usage = budget.usage()
+    assert prepare_control_budget(budget, **args) is budget
+    assert budget.usage() == usage and not hold.released
     with pytest.raises(DataflowError, match='CAPACITY_PENDING'):
-        prepare_control_budget(budget, **args)
+        prepare_control_budget(budget, **dict(args, capacity_bytes=args['capacity_bytes'] + 1))
     hold.release()
     assert prepare_control_budget(budget, **args) is budget
 

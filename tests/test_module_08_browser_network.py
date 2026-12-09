@@ -81,13 +81,19 @@ with sync_playwright() as p:
  print(json.dumps(dict(title=page.title(),namespace=os.readlink('/proc/self/ns/net'))),flush=True)
  browser.close()
 """
+    # IPC intentionally discards stderr; preserve a failed browser's traceback
+    # in the original bounded reply so EOF cannot hide the actual cause.
+    from textwrap import indent
+    script = ('import traceback,json\ntry:\n' + indent(script, ' ') +
+              '\nexcept Exception:\n print(json.dumps({"error":traceback.format_exc()}),flush=True)\n raise\n')
     async def run():
         handle=await original.control.spawn_ipc([sys.executable,'-B','-c',script],
             cwd=str(original.marker.parent),env=dict(os.environ),shutdown_timeout_s=3,
             limit=8192,deadline=time.monotonic()+15,network_policy='deny_external_v1')
         try:
             reply=json.loads(await handle.stdout.readline(deadline=time.monotonic()+20))
-            assert reply['title']=='original-isolated-browser'
+            assert 'error' not in reply, reply.get('error')
+            assert reply.get('title')=='original-isolated-browser', reply
             assert reply['namespace']=='net:['+handle.network_binding['isolation_id'][4:]+']'
         finally:
             await original.control.close(handle,shutdown_timeout_s=3)
