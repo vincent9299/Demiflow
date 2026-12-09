@@ -110,18 +110,17 @@ def test_confirmed_nondeterministic_results_are_replayed_without_new_calls(
             raise RuntimeError('interrupt after paid result confirmation')
         return result
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
-    if default_resources:
-        from demiflow.execution.worker.operator_unit import OperatorUnitBinding
-        ready = OperatorUnitBinding.ready_for_input
-        def hold_original_prefix(unit, **kwargs):
-            # Keep a real partial result available until its asynchronous
-            # confirmation. Fault timing must not depend on twelve cheap
-            # callbacks finishing before the ordinary coalescing delay.
-            if (unit.kernel is not None and unit.kernel._spec.kind == 'MapOp'
-                    and unit.kernel._emitted >= 3 and unit.slot.version == 0):
-                return False
-            return ready(unit, **kwargs)
-        monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', hold_original_prefix)
+    from demiflow.execution.worker.operator_unit import OperatorUnitBinding
+    ready = OperatorUnitBinding.ready_for_input
+    def hold_original_prefix(unit, **kwargs):
+        # Both budgets must expose a partial result until its asynchronous
+        # confirmation. Fault injection cannot depend on twelve cheap calls
+        # taking longer than the ordinary local coalescing delay.
+        if (unit.kernel is not None and unit.kernel._spec.kind == 'MapOp'
+                and unit.kernel._emitted >= 3 and unit.slot.version == 0):
+            return False
+        return ready(unit, **kwargs)
+    monkeypatch.setattr(OperatorUnitBinding, 'ready_for_input', hold_original_prefix)
     with pytest.raises(RuntimeError, match='interrupt after paid result confirmation'):
         with RunContext.start(tmp_path / 'run', limits={} if default_resources else {
                 'max_scratch_bytes': 128 << 20, 'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,

@@ -180,6 +180,20 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
         selected = fit(capacity, rows)
         if selected is None:
             continue
+        if rows < 128:
+            # Halving can leave almost half the admitted row buffer unused.
+            # Refine only this successful bracket with the same complete
+            # memory, cold-reader and storage proofs. The physical format
+            # already accepts any bounded row count, including older plans.
+            low_rows, high_rows = rows, min(2 * rows, 128, bounds.max_pending_events + 1)
+            while high_rows - low_rows > 1:
+                middle_rows = (low_rows + high_rows) // 2
+                refined = fit(capacity, middle_rows)
+                if refined is None:
+                    high_rows = middle_rows
+                else:
+                    low_rows, selected = middle_rows, refined
+            rows = low_rows
         if capacity is not None:
             # Halving finds a feasible bracket cheaply, but can strand almost
             # half the available codec window. Refine only this successful
