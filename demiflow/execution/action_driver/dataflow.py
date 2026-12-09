@@ -5399,13 +5399,16 @@ class DataflowExecution:
                 raise _retain_cleanup_error(cleanup_error, pending)
         for endpoint in self._endpoints.values():
             cleanup(lambda: control.discard_exited_worker_replies(endpoint.execution_view().assignment.lease))
+        from ..storage.staging import recover_staging
+        # Physical exit and settled RPCs are already proved. Reconcile the
+        # original writer leases while their birth bindings still exist;
+        # producer closure retirement requires these settlements first.
+        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         # The actual driver dispatch can outlive the worker that sent it.
         # Its settled reply still needs the original birth binding to retire;
         # only then may that binding and the stopped writer's staging leave.
         for endpoint in self._endpoints.values():
             cleanup(endpoint.discard_prepared)
-        from ..storage.staging import recover_staging
-        cleanup(lambda: recover_staging(self._request.action, bounds=self._bounds))
         from .restore_index import release_unused
         indexes_released, _ = cleanup(lambda: release_unused(self, physical_closed=True))
         unconfirmed_cuts_cleared = False

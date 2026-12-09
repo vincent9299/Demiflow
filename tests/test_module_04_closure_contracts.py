@@ -158,9 +158,12 @@ def test_original_control_keeps_prepaid_completion_and_independent_reply_room(mo
     monkeypatch.setattr(checkpoint_budget, 'physical_instance_overhead', lambda *a, **k:
         MappingProxyType(dict(control_bytes=4096, loading_bytes=4096)))
     def compile():
+        # The supplied frozen completion proof predates local-head requests.
+        # Check its original allocation boundary, with no new protocol costs.
         return compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, bounds=bounds,
             constants_ref=constants(graph), hosts=hosts,
-            source_domains={graph.sources[0]: 'local'}, execution=ExecutionConfig(worker_mode='thread'))
+            source_domains={graph.sources[0]: 'local'}, execution=ExecutionConfig(worker_mode='thread'),
+            _operator_checkpoints=False)
     if control_bytes == 1 << 20:
         # Two 256 KiB completion peaks plus independent 64 KiB replies,
         # ingress, retained control and optional tail exceed this original C.
@@ -230,8 +233,10 @@ def test_original_d11_real_component_keeps_budget_and_is_not_executable(kind, me
     assert physical.bounds.max_resident_bytes == memory
     validate_candidate(graph, physical)
     if kind == 'prompt':
+        # Limit forwards the original Record without another business batch.
+        # Its corrected floor lets the universal candidate fit this budget.
         assert [(e.mode, e.transport_requirement) for e in physical.exchanges] == [
-            ('memory_incremental', 'same_host_shared'), ('memory_incremental', 'any'), ('memory_incremental', 'any')]
+            ('memory_incremental', 'any')] * 3
     else:
         expected = 'durable_incremental' if memory == 37000 else 'memory_incremental'
         assert [(e.mode, e.transport_requirement) for e in physical.exchanges] == [(expected, 'any')] * 2

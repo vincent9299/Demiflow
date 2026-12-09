@@ -19,7 +19,7 @@ _compilation_proofs = ContextVar('demiflow_operator_compilation_proofs', default
 
 @contextmanager
 def compilation_budget_proofs():
-    """Retain only the last row proof and one scalar image proof per node.
+    """Retain immutable layout facts and one scalar image proof per node.
 
     The table belongs to one compilation and one immutable physical layout.
     A changed layout discards it; no runtime state or business image is saved.
@@ -99,7 +99,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         basis = (graph, stages, exchanges, sources, splits, policy, bounds)
         if cache.get('basis') != basis:
             cache.clear()
-            cache.update(basis=basis, images={})
+            cache.update(basis=basis, images={}, sources={})
     from ..contracts.operator_routes import require_operator_incremental, operator_route_producers, operator_route_targets
     by_occurrence = {occ: stage for stage in stages for occ in stage.occurrences}
     if any(nodes[edge.consumer].kernel.kind == 'WriteOp'
@@ -161,25 +161,36 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         # Measure the complete retained parent and cold codec, just as for a
         # UDF output; a small row never discounts a larger native allocation.
         body, codec = min(body, format_capacity_bytes), min(codec, format_capacity_bytes)
-    wire_sizes = {}
-    for stage in stages:
-        sizes = []
-        from ..contracts.record_codec import SEAL_MEDIA_TYPE
-        finite_inputs = sum(exchange.mode == 'finite_sealed'
-            and edges_by_id[exchange.edge_id].consumer in stage.occurrences
-            and edges_by_id[exchange.edge_id].producer not in stage.occurrences for exchange in exchanges)
-        # A legal control character occupies six encoded JSON bytes, wider
-        # than a four-byte Unicode scalar. Keep older sealed proofs unchanged.
-        reference_key = ('\x00' if progress_revision >= 3 else '\U0010ffff') * 1024
-        references = tuple(ArtifactRef(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
-            key=reference_key, media_type=SEAL_MEDIA_TYPE) for _ in range(finite_inputs))
-        for index, partition in enumerate(stage.partitions):
-            work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, partition,
-                tuple(split.split_id for occ in stage.occurrences
-                      for offset, split in enumerate(split_map.get(occ, ()))
-                      if offset % len(stage.partitions) == index), references)
-            sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
-        wire_sizes[stage.stage_id] = max(sizes)
+    # Work membership and its encoded reference grammar do not depend on the
+    # optional row/byte buffer trial. Reuse this immutable proof only inside
+    # the existing compilation/layout scope; a changed basis or grammar
+    # revision recomputes it before any new owner limits are returned.
+    prior_wire = None if cache is None else cache.get('wire')
+    wire_revision = progress_revision >= 3
+    if prior_wire is not None and prior_wire[0] == wire_revision:
+        wire_sizes = prior_wire[1]
+    else:
+        wire_sizes = {}
+        for stage in stages:
+            sizes = []
+            from ..contracts.record_codec import SEAL_MEDIA_TYPE
+            finite_inputs = sum(exchange.mode == 'finite_sealed'
+                and edges_by_id[exchange.edge_id].consumer in stage.occurrences
+                and edges_by_id[exchange.edge_id].producer not in stage.occurrences for exchange in exchanges)
+            # A legal control character occupies six encoded JSON bytes, wider
+            # than a four-byte Unicode scalar. Keep older sealed proofs unchanged.
+            reference_key = ('\x00' if progress_revision >= 3 else '\U0010ffff') * 1024
+            references = tuple(ArtifactRef(digest='f' * 64, size_bytes=2**63 - 1, store_id='s' * 128,
+                key=reference_key, media_type=SEAL_MEDIA_TYPE) for _ in range(finite_inputs))
+            for index, partition in enumerate(stage.partitions):
+                work = PartitionWork('demiflow.partition_work.v1', 'f' * 64, stage.stage_id, partition,
+                    tuple(split.split_id for occ in stage.occurrences
+                          for offset, split in enumerate(split_map.get(occ, ()))
+                          if offset % len(stage.partitions) == index), references)
+                sizes.append(len(encode_wire(work, type_name='PartitionWork', bounds=bounds)))
+            wire_sizes[stage.stage_id] = max(sizes)
+        if cache is not None:
+            cache['wire'] = (wire_revision, wire_sizes)
     from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts, materialized_source_counts
@@ -398,16 +409,22 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
         finite_outputs = sum(exchange.mode == 'finite_sealed' for exchange in output_exchanges[occurrence])
         if node.kind == 'source':
-            snapshot = source_map[occurrence]
-            for split in split_map[occurrence]:
-                metadata = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
-                nodes_bound = source_control_node_bound(snapshot, split, bounds=bounds)
-                memory_bound = source_control_memory_bound(snapshot, split, bounds=bounds)
-                if metadata is None or nodes_bound is None or memory_bound is None:
-                    return None
-                cursor_bytes = max(cursor_bytes, metadata[0])
-                cursor_nodes = max(cursor_nodes, nodes_bound)
-                state_capture = max(state_capture, memory_bound)
+            source_proof = None if cache is None else cache['sources'].get(occurrence)
+            if source_proof is None:
+                snapshot = source_map[occurrence]
+                for split in split_map[occurrence]:
+                    metadata = source_chunk_metadata_bounds(snapshot, split, bounds=bounds)
+                    nodes_bound = source_control_node_bound(snapshot, split, bounds=bounds)
+                    memory_bound = source_control_memory_bound(snapshot, split, bounds=bounds)
+                    if metadata is None or nodes_bound is None or memory_bound is None:
+                        return None
+                    cursor_bytes = max(cursor_bytes, metadata[0])
+                    cursor_nodes = max(cursor_nodes, nodes_bound)
+                    state_capture = max(state_capture, memory_bound)
+                if cache is not None:
+                    cache['sources'][occurrence] = (cursor_bytes, cursor_nodes, state_capture)
+            else:
+                cursor_bytes, cursor_nodes, state_capture = source_proof
             state_capture += 4096  # Frozen source shell and fixed scalar cursor owners.
         elif node.kind == 'terminal':
             state_capture, state_save = terminal.capture_bytes, terminal.save_bytes

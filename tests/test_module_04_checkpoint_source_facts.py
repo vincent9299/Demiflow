@@ -1,7 +1,16 @@
 """Compiler capture queries keep the original sealed source format evidence."""
+import pytest
+
 from demiflow import data
 from demiflow.execution.compiler_support.capabilities import checkpoint_capture_memory
 from test_module_04_runtime_fixtures import prepared
+
+
+@pytest.fixture(autouse=True)
+def original_cut_protocol(monkeypatch):
+    # These queries prove the original common-cut capture/storage format.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
 
 
 def test_native_capture_uses_original_snapshots_after_source_is_gone(tmp_path):

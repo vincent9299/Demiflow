@@ -99,7 +99,7 @@ def original_whole():
         {'cpu': 64, 'memory_bytes': bounds.max_resident_bytes}, ('process',), source_domains=('local',)),)
     args = dict(hosts=hosts, source_domains={graph.sources[0]: 'local'}, bounds=bounds, policy=policy,
         constants_ref=constants(graph),
-        execution=ExecutionConfig(worker_mode='thread'))
+        execution=ExecutionConfig(worker_mode='thread'), _operator_checkpoints=False)
     return graph, (snapshot,), splits, args
 
 

@@ -3682,7 +3682,16 @@ class WorkerGraphRunner:
             stream = self._finite_buffer(spec)
             size, chunks = self._frame_call(frame_parts, record, self.bounds,
                                             target=target, raw=validated_raw)
+            units = getattr(self, '_operator_units', None)
+            unit = units.get(edge.producer) if units else None
+            if unit is not None:
+                from ..contracts.operator_checkpoint_spec import operator_finite_frame_capacity
+                capacity = operator_finite_frame_capacity(unit.outputs.limits or {})
+                if capacity is not None and size > capacity:
+                    chunks.close()
+                    raise DataflowError('BUDGET_EXCEEDED', 'Finite output frame exceeds its sealed reader capacity')
             if stream.bytes + size > spec.storage_bytes:
+                chunks.close()
                 raise DataflowError('BUDGET_EXCEEDED', 'finite producer exceeds reserved storage')
             stream.append_parts(record, chunks, size=size)
             return
@@ -3753,8 +3762,8 @@ class WorkerGraphRunner:
                         raise
                     if output_wait is None:
                         output_wait = self._hold_output_wait(edge)
-                    if (self._park_mode and not (spec is not None
-                            and spec.mode == 'memory_incremental'
+                    if (self._park_mode and spec is not None and not (
+                            spec.mode == 'memory_incremental'
                             and len(self._credits) < self._credit_limit)):
                         raise DataflowError('RESOURCE_INFEASIBLE',
                             'one operator invocation exceeds the parked durable credit window; co-resident execution required') from exc
@@ -3808,9 +3817,10 @@ class WorkerGraphRunner:
                                     raise
                                 if output_wait is None:
                                     output_wait = self._hold_output_wait(edge)
-                                if self._park_mode and not (spec is not None and spec.mode == 'memory_incremental'):
-                                    raise DataflowError('RESOURCE_INFEASIBLE',
-                                        'one operator invocation exceeds the parked physical output window; co-resident execution required') from exc
+                                # A terminal's consumer is the live Driver,
+                                # even when this Worker can park. Its ACK can
+                                # release the same physical window, just as
+                                # the already co-resident memory edge can.
                                 if time.monotonic() >= deadline:
                                     raise DataflowError('DEADLINE_EXCEEDED', 'physical output release deadline') from exc
                                 if self._advance_local_delivery():

@@ -57,7 +57,7 @@ def test_output_wait_survives_callback_reports_and_reopens_original_waiting_job(
 
 @pytest.mark.parametrize('physical', [False, True])
 @pytest.mark.parametrize('recover', [False, True])
-def test_original_publication_wait_reports_pressure_until_its_exit(physical, recover):
+def test_original_publication_wait_reports_pressure_until_its_exit(physical, recover, parked=False):
     owner, _ = slots(shared=True)
     owner.try_begin(OCCURRENCE)
     grant(owner, request(owner))
@@ -69,7 +69,7 @@ def test_original_publication_wait_reports_pressure_until_its_exit(physical, rec
     value._wake_generation = 0
     value._credits = {} if physical else {'held': object()}
     value._credit_limit = 1
-    value._park_mode = False
+    value._park_mode = parked
     value._terminal_delivery_sequence = 0
     value.bounds = owner._bounds
     value.services = NS(check_stop=lambda: None)
@@ -113,6 +113,12 @@ def test_original_publication_wait_reports_pressure_until_its_exit(physical, rec
         assert owner.callbacks_idle(OCCURRENCE)
     finally:
         queue.close(timeout=2)
+
+
+@pytest.mark.parametrize('physical', [False, True])
+@pytest.mark.parametrize('recover', [False, True])
+def test_parkable_terminal_wait_keeps_original_output_pressure_and_failure(physical, recover):
+    test_original_publication_wait_reports_pressure_until_its_exit(physical, recover, parked=True)
 
 
 @pytest.mark.parametrize('generator', [False, True])

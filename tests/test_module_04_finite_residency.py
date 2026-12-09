@@ -76,9 +76,20 @@ def test_complete_input_uses_actual_grant_and_keeps_original_partitions():
 
 @pytest.mark.parametrize('kwargs', [{}, {'count': 1000}, {'workers': 1}])
 def test_unknown_capacity_or_unfit_cohort_preserves_complete_finite_candidate(kwargs):
-    graph, _, original, hosts, domains = whole(**kwargs)
+    graph, occurrence, original, hosts, domains = whole(**kwargs)
     physical = selected(graph, original, hosts, domains, execution=ExecutionConfig())
-    assert physical == original
+    if kwargs:
+        assert physical == original
+    else:
+        # The complete range proof now includes every original split. The
+        # small four-partition input is known and fits without a finite edge.
+        incoming = {edge.edge_id for edge in graph.edges if edge.consumer == occurrence}
+        assert all(edge.mode == 'memory_incremental' for edge in physical.exchanges
+                   if edge.edge_id in incoming)
+        assert physical.sources == original.sources and physical.splits == original.splits
+        assert physical.bounds == original.bounds
+        assert [(s.occurrences, s.partitions) for s in physical.stages] == [
+            (s.occurrences, s.partitions) for s in original.stages]
 
 
 def test_sort_floor_contains_the_actual_algorithm_window_without_enlarging_bounds():

@@ -130,7 +130,7 @@ def test_real_keyed_join_and_reduce_cover_all_buckets_with_two_workers(tmp_path,
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from contextlib import nullcontext
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    expected = nullcontext() if roomy else pytest.raises(DataflowError, match='control reservation')
+    expected = nullcontext() if roomy else pytest.raises(DataflowError, match='resident budget')
     with expected:
         with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(
                 workers=2, partitions=8, worker_mode='thread'),

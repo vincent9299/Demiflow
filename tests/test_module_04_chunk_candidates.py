@@ -10,6 +10,13 @@ from test_module_04_runtime_fixtures import prepared
 from test_chunk_physical_candidate import LIMITS
 
 
+@pytest.fixture(autouse=True)
+def original_chunk_protocol(monkeypatch):
+    # Chunk/common-cut compatibility is separate from independent heads.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def test_copresent_whole_candidate_compares_full_chunk_proofs_before_running(tmp_path, monkeypatch):
     examined = []
     original = dataflow_chunks._compile_chunk_candidate

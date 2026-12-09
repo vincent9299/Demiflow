@@ -49,6 +49,19 @@ LEGACY_UNIT_LIMITS = (
 UNIT_LIMITS = (*LEGACY_UNIT_LIMITS, 'restore_metadata_bytes', 'restore_workspace_bytes', 'restore_carrier_workspace_bytes')
 
 
+def operator_finite_frame_capacity(limits):
+    """Bound a measured saved frame with its finite route wrapper.
+
+    The original frame writer admits the complete untargeted Record. Finite
+    transport adds one target identifier (at most 128 characters, including
+    worst-case six-byte JSON escapes) and its field delimiters. Revision 4
+    checks this same bound before appending; older sealed plans are unchanged.
+    This is one frame's capacity, not the full finite channel's row extent.
+    """
+    capacity = limits.get('format_capacity_bytes')
+    return capacity + 1024 if capacity is not None and limits.get('progress_revision', 0) >= 4 else None
+
+
 def operator_input_capacity(kernel, limits):
     """Bind a proved local producer's complete Record bound to input credit.
 
@@ -150,7 +163,7 @@ def freeze_operator_checkpoint_spec(value, *, stages, bounds):
             fields = (*fields, 'spool_index_roots')
         if 'progress_revision' in limits:
             fields = (*fields, 'progress_revision')
-            if type(limits['progress_revision']) is not int or limits['progress_revision'] not in (1, 2, 3):
+            if type(limits['progress_revision']) is not int or limits['progress_revision'] not in (1, 2, 3, 4):
                 raise DataflowError('INCOMPATIBLE_HISTORY', 'Unknown input progress memory proof revision')
         _fields(limits, fields)
         for name, count in limits.items():

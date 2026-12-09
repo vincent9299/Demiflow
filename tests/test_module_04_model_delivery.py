@@ -45,8 +45,10 @@ def test_independent_prediction_rows_can_stream_after_exact_model_dependency():
     holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
     graph, physical = placed(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
     prediction = next(n.occurrence_id for n in graph.nodes if 'predict_step' in n.kernel.configuration)
-    incident = {e.edge_id for e in graph.edges if prediction in (e.producer, e.consumer)}
-    assert all(e.mode == 'memory_incremental' for e in physical.exchanges if e.edge_id in incident)
+    incoming = {e.edge_id for e in graph.edges if e.consumer == prediction}
+    # Model readiness permits the independent input to stream. The output
+    # retains its own terminal/checkpoint budget and may need a finite edge.
+    assert all(e.mode == 'memory_incremental' for e in physical.exchanges if e.edge_id in incoming)
     phases = finite_phases(physical)
     phase_of = {stage: index for index, phase in enumerate(phases) for stage in phase}
     for consumer, producers in value_predecessors(physical).items():

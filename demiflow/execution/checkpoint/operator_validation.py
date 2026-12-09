@@ -52,8 +52,20 @@ def operator_verification_memory(unit_limits, *, bounds, unit_counts=None, resto
     # Final target publication retains every independently completed head.
     # Captures include each head's complete metadata codec proof; keep that
     # aggregate beside the largest serial save/publication format workspace.
-    peak = max(peak, sum(counts[key] * value['capture_bytes'] for key, value in unit_limits.items())
-        + max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values()))
+    if all(value.get('progress_revision', 0) >= 4 for value in unit_limits.values()):
+        # final_heads retains decoded manifests and references, not each
+        # unit's output bodies, kernel image and frozen business capture.
+        # The existing restore metadata bound covers the head plus runtime,
+        # carrier and projections. Keep its full aggregate beside the largest
+        # serial decoder/save workspace; no native-body sharing is assumed.
+        final_heads = sum(counts[key] * value['restore_metadata_bytes']
+            for key, value in unit_limits.items())
+        final_codec = max(max(value['restore_workspace_bytes'],
+            value['save_bytes'] + value['control_bytes']) for value in unit_limits.values())
+    else:
+        final_heads = sum(counts[key] * value['capture_bytes'] for key, value in unit_limits.items())
+        final_codec = max(value['save_bytes'] + value['control_bytes'] for value in unit_limits.values())
+    peak = max(peak, final_heads + final_codec)
     # Tracing a semantic kernel image also decodes its typed state tree. The
     # original image owner supplies that peak; small pure images remain below
     # the existing manifest/segment verification window.

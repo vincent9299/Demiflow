@@ -68,8 +68,9 @@ def test_document_receipt_uses_material_adapter_without_declaring_external_autho
         config = spec.configuration
         assert config['material_output'] is True
         assert config['binding_adapter'] == binding_adapter_for('MapOp', 'material_output')
-        assert spec.effect == 'replayable_external' and spec.state == 'adapter'
-        assert config['execution_contract']['state_ownership'] == 'semantic_owner'
+        assert spec.effect == 'replayable_external' and spec.state == 'none'
+        assert config['execution_contract']['state_ownership'] == 'none'
+        assert config['execution_contract']['snapshot_mode'] == 'none'
         assert not config['execution_contract']['row_local']
         assert 'external_content_stores' not in config and 'resource_budget' not in config
         assert config.get('local_read_roots', ()) == (() if run_ref is None else (run_ref.directory,))

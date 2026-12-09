@@ -11,6 +11,44 @@ from _operator_ledger_fixture import prepared
 import pytest
 
 
+def test_compile_proofs_reuse_only_unchanged_layout_facts(tmp_path, monkeypatch):
+    from demiflow.execution.worker import operator_plan
+    from demiflow.execution.sources import chunk_metadata
+    with prepared(tmp_path, data.range(3).select_columns(['id'])) as (execution, _):
+        physical, graph = execution._physical, execution._graph
+        def query(rows, revision, bounds=physical.bounds):
+            return operator_checkpoint_unit_limits(graph, stages=physical.stages,
+                exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,
+                policy=physical.policy, bounds=bounds, output_rows=rows, progress_revision=revision)
+        changed_bounds = replace(physical.bounds, max_control_bytes=physical.bounds.max_control_bytes + 128)
+        cases = [(1, 4, physical.bounds), (3, 4, physical.bounds),
+                 (3, 2, physical.bounds), (3, 2, changed_bounds)]
+        expected = [query(*case) for case in cases]
+        assert all(value is not None for value in expected)
+        counts = dict(wire=0, source=0)
+        def counted(key, callback):
+            def invoke(*args, **kwargs):
+                counts[key] += 1
+                return callback(*args, **kwargs)
+            return invoke
+        monkeypatch.setattr(operator_plan, 'encode_wire', counted('wire', operator_plan.encode_wire))
+        monkeypatch.setattr(chunk_metadata, 'source_chunk_metadata_bounds',
+            counted('source', chunk_metadata.source_chunk_metadata_bounds))
+        with operator_plan.compilation_budget_proofs():
+            assert query(*cases[0]) == expected[0]
+            first = dict(counts)
+            assert min(first.values()) > 0
+            assert query(*cases[1]) == expected[1] and counts == first
+            assert query(*cases[2]) == expected[2]
+            assert counts['wire'] > first['wire'] and counts['source'] == first['source']
+            third = dict(counts)
+            assert query(*cases[3]) == expected[3]
+            assert all(counts[key] > third[key] for key in counts)
+        before = dict(counts)
+        assert query(*cases[3]) == expected[3]
+        assert all(counts[key] > before[key] for key in counts)
+
+
 def test_concurrent_row_proof_reserves_pending_calls_without_admitting_shared_owners(tmp_path):
     from demiflow.execution.kernels.operator_image_budget import operator_image_memory
     with prepared(tmp_path, data.range(3).map(lambda row: row, concurrency=3, node_concurrency=3)) as (execution, _):

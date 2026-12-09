@@ -152,7 +152,9 @@ def test_partitioned_early_demand_closes_all_original_work(tmp_path, monkeypatch
 
 
 @pytest.mark.parametrize('kind', ['all', 'take', 'limit'])
-def test_stable_protocol_keeps_partitioned_forward_completion(tmp_path, operator_store_capability, kind):
+def test_stable_protocol_keeps_partitioned_forward_completion(tmp_path, monkeypatch, operator_store_capability, kind):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     early = kind != 'all'
     with RunContext.start(tmp_path / 'run', limits={

@@ -24,7 +24,11 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     from ..contracts.value_dependencies import reference_only_sources
     refs = reference_only_sources(graph)
     value_dependencies = bool(graph.jobs)
-    local_material = run_close_proof and all('format_capacity_bytes' in value for value in unit_limits.values())
+    current_lifetimes = all(value.get('progress_revision', 0) >= 4 for value in unit_limits.values())
+    local_material = (run_close_proof or current_lifetimes) and all(
+        'format_capacity_bytes' in value for value in unit_limits.values())
+    windowed = local_material and current_lifetimes and all(
+        'spool_index_roots' in value for value in unit_limits.values())
     nodes = tuple(node for node in graph.nodes if node.occurrence_id not in refs)
     if (not stages or set(unit_limits) != {node.occurrence_id for node in nodes}):
         return None
@@ -60,6 +64,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     document = min(bounds.max_control_bytes, bounds.max_state_bytes)
     extent = staging_growth_step(bounds.max_spill_bytes)
     total = 0
+    unit_storage = {}
     partitions = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
     has_demand = run_close_proof or any(node.kernel.kind in ('LimitOp', 'take') for node in graph.nodes)
     try:
@@ -138,8 +143,19 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                     total += ((1 if value_dependencies or local_material else 2) * tail(node)
                         + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
                         + bounds.max_control_bytes + extent)
-            # Each original partition may own a candidate concurrently.
+            unit_storage[node.occurrence_id] = total - before
+            # Historical plans reserve a candidate for every partition.
             total += (partitions[node.occurrence_id] - 1) * (total - before)
+        if windowed:
+            # A Worker owns one current work, and parking/reassignment requires
+            # quiet confirmed heads with no unfinished candidate. Keep every
+            # unit's next material inside that work, including shared groups,
+            # beside every other active Worker. Dormant logical partitions do
+            # not also write candidates. Previously saved bodies stay actually
+            # charged; the existing v2 append window refills only from free
+            # storage and never refunds those bodies or bypasses the ceiling.
+            work_peak = max(sum(unit_storage[occ] for occ in stage.occurrences) for stage in stages)
+            total = min(total, policy.max_active_workers * work_peak)
         terminal_tails = {stage.stage_id: max(tail(node) for node in graph.nodes
             if node.kind == 'terminal' and node.occurrence_id in stage.occurrences)
             for stage in stages if any(node.kind == 'terminal' and node.occurrence_id in stage.occurrences

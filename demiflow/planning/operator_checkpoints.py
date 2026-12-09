@@ -100,13 +100,16 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=3)
+            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=4)
         if limits is None:
             return None
+        # Revision 4 uses the existing per-work restore lifetime for every
+        # action. Older sealed budgets keep their original aggregate proof.
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
             unit_counts={occ: len(stage.partitions) for stage in stages for occ in stage.occurrences},
             restore_memberships=_restore_memberships(graph, stages, exchanges)
-                if graph.jobs or any(node.kernel.kind == 'run' for node in graph.nodes) else None)
+                if next(iter(limits.values())).get('progress_revision', 0) >= 4
+                    or graph.jobs or any(node.kernel.kind == 'run' for node in graph.nodes) else None)
         if operation is None:
             failure = DataflowError('RESOURCE_INFEASIBLE',
                 'Independent checkpoint verification cannot fit its original resident budget')
@@ -189,7 +192,16 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                     raise DataflowError('RESOURCE_INFEASIBLE', 'Durable work cannot retain original checkpoint material')
                 selected_exchanges = _share_exchange_storage(exchanges, replace(bounds, max_spill_bytes=ordinary))
                 minimum = minimum_record_storage(bounds=bounds)
-                if any(edge.mode != 'memory_incremental' and edge.storage_bytes < min(original.storage_bytes, minimum)
+                from demiflow.execution.contracts.operator_checkpoint_spec import operator_finite_frame_capacity
+                producers = {edge.edge_id: edge.producer for edge in graph.edges}
+                def minimum_extent(edge):
+                    measured = operator_finite_frame_capacity(limits[producers[edge.edge_id]])
+                    # Finite writers enforce the same sealed frame capacity
+                    # before append. A maximum nominal scratch tail is not
+                    # the minimum extent for one such original record. The
+                    # whole finite input still obeys its actual storage cap.
+                    return min(minimum, measured) if edge.mode == 'finite_sealed' and measured is not None else minimum
+                if any(edge.mode != 'memory_incremental' and edge.storage_bytes < min(original.storage_bytes, minimum_extent(edge))
                        for original, edge in zip(exchanges, selected_exchanges)):
                     raise DataflowError('RESOURCE_INFEASIBLE', 'Finite work lacks its original minimum material extent')
                 residency = solve_residency(tuple(charged), selected_exchanges, hosts=hosts, bounds=bounds,
@@ -425,7 +437,7 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
     operation = operator_checkpoint_verification_memory(expected, bounds=physical.bounds,
         unit_counts={occ: len(stage.partitions) for stage in physical.stages for occ in stage.occurrences},
         restore_memberships=(_restore_memberships(graph, physical.stages, physical.exchanges)
-            if spec['schema'] in RUN_CLOSE_SCHEMAS
+            if next(iter(progress_revisions)) >= 4 or spec['schema'] in RUN_CLOSE_SCHEMAS
                 or graph.jobs and spec['schema'] in VALUE_DEPENDENCY_SCHEMAS else None))
     storage = operator_checkpoint_storage_requirement(expected, graph=graph, stages=physical.stages,
         exchanges=physical.exchanges, sources=physical.sources, splits=physical.splits,

@@ -74,11 +74,11 @@ def compile_range_unparkable(memory, *, shared, monkeypatch, bound, pending=2, b
 
 
 def compile_limit_private_prompt(tmp_path, memory, *, shared, pending=2, row=1 << 20, batch=2 << 20, complete=False):
-    """Fully real shared-only case: file -> LimitOp -> private-journal prompt -> take_all.
+    """Real placement case: file -> LimitOp -> private-journal prompt -> take_all.
 
-    The legal SDK declaration map_prompt(options={'sqlite_journal': ...}) seals a
-    nonrecoverable prompt, so the original parking candidate is ineligible and the
-    universal memory plan is the only any plan. Every D11 fact is real.
+    The legal SDK declaration map_prompt(options={'sqlite_journal': ...}) keeps
+    its original prompt journal. The current LimitOp floor can fit a universal
+    memory plan within this budget. Every D11 fact is real.
     """
     from demiflow.operator_llm.parser import parse_prompt_pack
     # Identical passive prompt fixture, independent of the retired runtime harness.

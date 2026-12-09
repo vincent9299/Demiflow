@@ -113,7 +113,8 @@ def test_original_capacity_cannot_borrow_publication_or_checkpoint_memory(capaci
         validate_whole_completion_bounds(graph, changed, execution=ExecutionConfig())
 
 
-def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None):
+def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None,
+                   operator_checkpoints=True):
     from types import SimpleNamespace
     from demiflow import data
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
@@ -137,7 +138,8 @@ def small_original(*, fusion=False, memory_bytes=256 * 1024**2, host_memory=None
     host = HostDescriptor('host', 'local', 'test', (policy.store_id,),
         {'cpu': 64, 'memory_bytes': host_memory or memory_bytes}, ('process',), source_domains=('local',))
     physical = compile_physical_dataflow(graph, (snapshot,), splits, policy=policy, hosts=(host,),
-        bounds=bounds, constants_ref=constants(graph), execution=ExecutionConfig(worker_mode=(policy).worker_mode))
+        bounds=bounds, constants_ref=constants(graph), execution=ExecutionConfig(worker_mode=(policy).worker_mode),
+        _operator_checkpoints=operator_checkpoints)
     assert physical.bounds == bounds and physical.splits == splits and physical.sources == (snapshot,)
     return graph, physical
 
@@ -172,7 +174,7 @@ def test_unaffordable_optional_fused_checkpoint_keeps_original_whole_plan():
     from demiflow.execution.compiler_support.capabilities import (
         checkpoint_storage_requirement, checkpoint_business_minimum,
     )
-    graph, physical = small_original(fusion=True, memory_bytes=1024**3)
+    graph, physical = small_original(fusion=True, memory_bytes=1024**3, operator_checkpoints=False)
     assert len(physical.stages) == 1 and not physical.chunk_policies
     required = checkpoint_storage_requirement(graph, physical.stages, bounds=physical.bounds,
         sources=physical.sources, splits=physical.splits, exchanges=physical.exchanges,

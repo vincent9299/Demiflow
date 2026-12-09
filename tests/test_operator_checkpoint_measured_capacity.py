@@ -148,6 +148,47 @@ def test_impossible_output_frame_fails_before_writing_candidate_material(tmp_pat
             writer.close()
 
 
+@pytest.mark.parametrize('boundary', ['frame', 'channel', 'exact', 'historical'])
+def test_finite_frame_checks_original_capacity_before_any_append(boundary):
+    from types import SimpleNamespace as NS
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.contracts.record_codec import frame_parts
+    from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+    from test_runtime_v3_d import make_record
+    from test_runtime_v3_x import make_bounds
+    bounds = make_bounds(max_row_bytes=16384, max_batch_bytes=32768)
+    record = make_record(0, {'value': '\x00' * 1000}, bounds)
+    target = 't' * 128
+    size, parts = frame_parts(record, bounds, target=target)
+    expected = b''.join(parts)
+    assert len(expected) == size and size > 1024
+    limits = {'progress_revision': 3 if boundary == 'historical' else 4,
+              'format_capacity_bytes': size - 1024 - (boundary == 'frame')}
+    if boundary == 'historical':
+        limits['format_capacity_bytes'] = 1
+    appended, opened = [], []
+    def append(value, chunks, *, size):
+        appended.append((value, b''.join(chunks), size))
+    def frame(function, *args, **kwargs):
+        result = function(*args, **kwargs)
+        opened.append(result[1])
+        return result
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    runner.bounds, runner._checkpoint_window = bounds, None
+    runner._operator_units = {'producer': NS(outputs=NS(limits=limits))}
+    runner._frame_call = frame
+    runner._finite_buffer = lambda spec: NS(bytes=0, append_parts=append)
+    spec = NS(mode='finite_sealed', storage_bytes=size - (boundary == 'channel'))
+    if boundary in ('frame', 'channel'):
+        with pytest.raises(DataflowError, match='sealed reader capacity|reserved storage') as failed:
+            runner._publish(record, edge=NS(producer='producer'), spec=spec, target=target)
+        assert failed.value.code == 'BUDGET_EXCEEDED' and not appended
+        assert list(opened[0]) == []  # Rejected frame has released its encoder.
+    else:
+        runner._publish(record, edge=NS(producer='producer'), spec=spec, target=target)
+        assert appended == [(record, expected, size)]
+
+
 @pytest.mark.parametrize(('mode', 'batches'), [('thread', False), ('process', True)])
 def test_default_udf_iterator_close_preserves_confirmed_demand_on_reopen(
         tmp_path, monkeypatch, operator_store_capability, mode, batches):
