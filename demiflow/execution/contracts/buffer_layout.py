@@ -839,7 +839,7 @@ def borrow_records(records, *, owner):
 def native_row_shape(row, maximum, *, depth=0, count=None, need="all"):
     """Measure validated layout facts without materializing native payload leaves."""
     import sys
-    from .record_codec import _typed_shape, _json_shape, _string_size, _decode_value, mapped_row_bytes
+    from .record_codec import _typed_shape, _json_shape, _string_size, _decode_value, _mapped_value_size
     from .dataflow import thaw_json
     if type(row) is not BufferRowRef or need not in ('native', 'encoded', 'typed', 'all'):
         _fail('native measurement requires a validated row view and measurement need')
@@ -899,10 +899,8 @@ def native_row_shape(row, maximum, *, depth=0, count=None, need="all"):
                 size += child_size
                 if temporary: tree += child_tree
         elif kind == 'arrow_element':
-            import pyarrow as pa
             array = _value(row.block, node['array_index'])
-            batch = pa.record_batch([array], names=['value'])
-            size = mapped_row_bytes(batch, node['row_index'], maximum) - 21 - _string_size('value')
+            size = _mapped_value_size(array[node['row_index']], maximum)
             if temporary: tree = 256 + 2 * size
         else:
             _fail('an Arrow array must be addressed through its row element')

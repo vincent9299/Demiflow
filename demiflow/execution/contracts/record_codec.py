@@ -1872,45 +1872,47 @@ class ArrowPayload:
 
 _UTF8_STRING_ESCAPE = re.compile(rb'["\\\x00-\x1f]')
 
-def mapped_row_bytes(batch, index, maximum):
-    """Exact tagged-row size for Arrow outputs, without constructing a row or copying its binary values."""
+def _mapped_value_size(value, maximum, depth=1, count=None):
+    """Measure one original Arrow scalar with the same row structure budget."""
     import pyarrow as pa
+    count = [1] if count is None else count
+    count[0] += 1
+    if count[0] > _MAX_NODES or depth > _MAX_DEPTH:
+        raise DataflowError('BUDGET_EXCEEDED', 'record structure exceeds depth/node budget')
+    if not value.is_valid:
+        return 12
+    dtype = value.type
+    if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_fixed_size_binary(dtype):
+        return 20 + 4 * ((value.as_buffer().size + 2) // 3)
+    if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
+        # Count JSON escapes in UTF-8; regular expression scanning stays in C
+        # for unescaped long strings. json_string_size uses the same escapes.
+        buf = memoryview(value.as_buffer()).cast('B')
+        size = len(buf) + 2
+        for match in _UTF8_STRING_ESCAPE.finditer(buf):
+            char = buf[match.start()]
+            size += 1 if char in b'\"\\\b\f\n\r\t' else 5
+        return 16 + size
+    if pa.types.is_struct(dtype):
+        return _mapped_mapping_size(((field.name, value[field.name]) for field in dtype), maximum, depth, count)
+    if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
+        values = value.values
+        return 19 + max(0, len(values) - 1) + sum(_mapped_value_size(v, maximum, depth + 1, count) for v in values)
+    return _typed_shape(value.as_py(), maximum, need="encoded")[0]
 
 
-    count = 1
-    def value_size(value, depth):
-        nonlocal count
-        count += 1
-        if count > _MAX_NODES or depth > _MAX_DEPTH:
-            raise DataflowError('BUDGET_EXCEEDED', 'record structure exceeds depth/node budget')
-        if not value.is_valid:
-            return 12
-        dtype = value.type
-        if pa.types.is_binary(dtype) or pa.types.is_large_binary(dtype) or pa.types.is_fixed_size_binary(dtype):
-            return 20 + 4 * ((value.as_buffer().size + 2) // 3)
-        if pa.types.is_string(dtype) or pa.types.is_large_string(dtype):
-            # Count JSON escapes in UTF-8; regular expression scanning stays in C
-            # for unescaped long strings. json_string_size uses the same escapes.
-            buf = memoryview(value.as_buffer()).cast('B')
-            size = len(buf) + 2
-            for match in _UTF8_STRING_ESCAPE.finditer(buf):
-                char = buf[match.start()]
-                size += 1 if char in b'\"\\\b\f\n\r\t' else 5
-            return 16 + size
-        if pa.types.is_struct(dtype):
-            return mapping_size(((field.name, value[field.name]) for field in dtype), depth)
-        if pa.types.is_list(dtype) or pa.types.is_large_list(dtype) or pa.types.is_fixed_size_list(dtype):
-            values = value.values
-            return 19 + max(0, len(values) - 1) + sum(value_size(v, depth + 1) for v in values)
-        return _typed_shape(value.as_py(), maximum, need="encoded")[0]
+def _mapped_mapping_size(fields, maximum, depth=0, count=None):
+    count = [1] if count is None else count
+    size = 18
+    for ordinal, (name, value) in enumerate(fields):
+        size += int(ordinal > 0) + 3 + _string_size(name) + _mapped_value_size(value, maximum, depth + 1, count)
+    return size
 
-    def mapping_size(fields, depth=0):
-        size = 18
-        for ordinal, (name, value) in enumerate(fields):
-            size += int(ordinal > 0) + 3 + _string_size(name) + value_size(value, depth + 1)
-        return size
 
-    return mapping_size((field.name, column[index]) for field, column in zip(batch.schema, batch.columns))
+def mapped_row_bytes(batch, index, maximum):
+    """Exact tagged-row size without constructing a row or copying binary values."""
+    return _mapped_mapping_size(((field.name, column[index]) for field, column
+        in zip(batch.schema, batch.columns)), maximum)
 
 def mapped_member(record_id, position):
     from demiflow.execution.contracts.dataflow_codec import _thaw_json as thaw_control_json
