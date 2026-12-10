@@ -3,7 +3,6 @@
 The business probes record actual callback lifetime, including generator yields.
 They never grant capacity or replace the scheduler, journal, or worker transport.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 from contextlib import contextmanager
 import os
@@ -65,14 +64,11 @@ def wait_until(condition, *, timeout=8):
 def execution(directory, *, groups=None, mode='process', workers=4, partitions=1):
     config = ExecutionConfig(workers=workers, partitions=partitions, worker_mode=mode,
         memory_bytes=256 * 1024**2, batch_rows=4, block_size=2, node_groups=groups or {})
-    # Keep the existing local deployment entry; no resource_root/planning
-    # override asks RunContext to bind a second Dataset executor.
+    # The run owns its declared executor; a second local entry is retired.
     with RunContext.start(directory, execution=config,
             limits={'timeout_s': 20, 'cancel_grace_s': 3,
                     'max_row_bytes': 8192, 'max_batch_bytes': 65536}) as run:
-        with _local_execution(workers=workers, worker_mode=mode, partitions=partitions,
-                memory_bytes=config.memory_bytes, batch_rows=4, block_size=2):
-            yield run
+        yield run
 
 
 def test_two_real_fetch_workers_share_one_node_limit_and_real_peak(tmp_path, monkeypatch):
