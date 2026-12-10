@@ -2,235 +2,237 @@
 
 # DemiFlow
 
-**让 AI 编程助手写出可靠的 AI 数据管线。**
-
-从采集、标注、合成到训练评测，一套 Dataset API、一个项目。<br>
-助手来写，平台来管，人来核对。
+**AI 数据引擎 + 面向编程助手的管线开发 Harness**
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#安装)
-[![AI-native: Forge](https://img.shields.io/badge/AI--native-Forge-6C47FF)](#一面向-ai-编程助手的研发体系改到第三十轮也不走样)
+[![Harness: Forge](https://img.shields.io/badge/harness-Forge-6C47FF)](#forge-管线开发-harness)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
-[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#三有限资源下的流式调度与高效传输内存有上限数据照样流得快)
+[![Backends: Local | Ray](https://img.shields.io/badge/backends-Local%20%7C%20Ray-028CF0)](#有限资源下的流式调度与高效传输)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#许可证)
 
 [English](README.md) · **简体中文**
 
 </div>
 
-<p align="center">
-  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow 工作台实机演示：真实 Python 生成的算子 DAG、节点接口与源码、并排代码阅读、封存运行与输出表、项目 Notebook 与语义化数据工具" width="100%" />
-  <br />
-  <sub>工作台实机录制（<a href="examples/forge_workspace/README.md"><code>examples/forge_workspace</code></a>）：真实代码生成算子图 → 节点数据流与源码 → 封存运行与版本化输出 → 项目 Notebook 与 <code>data_tools</code>。</sub>
-</p>
+DemiFlow 是一个 AI 数据引擎，也是一套面向 AI 编程助手的管线开发 Harness。
 
-## 为什么是 DemiFlow
+**引擎**将数据采集、标注、合成、训练和评测作为同一条 Dataset 管线运行；在这条管线中，模型调用是原生算子，拥有独立的预算、额度和恢复语义。**Forge** 是 Harness，编程助手在其中开发管线：依据真实的接口，在沙箱内修改，每一次改动都须通过核验才被接受。可选的**工作台**供人查看代码、运行记录和数据。
 
-训练数据和评测数据的管线，越来越多由 AI 编程助手来写。难的不是第一版，而是之后：
+```mermaid
+flowchart TB
+    agents["编程助手"]
+    people["人"]
+    subgraph demiflow["DemiFlow"]
+        workbench["工作台（可选）<br/>算子图 · 开发会话 · 运行 · Notebook 与数据"]
+        forge["Forge · 管线开发 Harness<br/>接口登记 · 沙箱隔离 · 静态检查与执行计划校验 · 测试回执 · 独立评审 · 受管运行"]
+        engine["引擎 · AI 数据引擎<br/>Dataset API · AI 算子与请求额度 · 流式执行 · 容错恢复 · 版本化数据"]
+    end
+    services["模型与外部服务"]
+    storage["版本化数据表（Lance）"]
+    agents --> forge
+    people --> workbench
+    workbench --> forge
+    workbench --> engine
+    forge --> engine
+    engine --> services
+    engine --> storage
+```
 
-- **助手要长期维护管线。** 改到第三十轮、换过几个助手，还得查到真实的接口、复用已有的算子和提示词，而不是每一轮都从头再写一遍。
-- **模型调用又贵又不确定。** 按次计费、受配额限制；中断后重算要再付一次钱，模型重答还可能和已保存的结果对不上。
-- **资源很容易失控。** 图片和文档解码后体积膨胀，下游一慢内存就堆积，扩容又把外部请求成倍放大。
+了解[**引擎**](#引擎)：
 
-DemiFlow 把这些问题做进了平台本身：
+- [**一套 Dataset API**](#一套-api-覆盖整条管线) 覆盖整条管线：读取、变换、关系运算、模型调用、训练、评测和版本化写入。
+- [**AI 原生算子**](#模型调用是原生算子)：提示词、Agent、向量、检索和获取都是引擎可理解的算子，预算与失败处理在调用处声明，请求额度跨 worker、跨机器统一生效。
+- [**有限资源下的流式执行**](#有限资源下的流式调度与高效传输)：执行前准入，全链路背压，各调度量独立确定，数据交换方式随拓扑选择。
+- [**可恢复的长任务**](#大模型长任务的容错与断点续跑)：运行前封存，算子级异步检查点，恢复时仅补交缺口；中断的任务无需重算，已确认的模型调用也不会重复付费。
+- [**版本化的数据与实验**](#从一处数据改动到结论)：输出提交为新的表版本，并与产生它的代码和输入相对应；改动可逐样本对比，并通过训练和评测验证。
 
-- **助手查得到真实接口，改完能被核对。** `forge context --api` 返回当前版本的签名和语义；每一轮改动都要经过检查、独立评审，以及绑定代码版本的测试回执。
-- **模型调用是一等公民。** 预算、失败列和提示词版本由引擎负责：失败的行留下来并写明原因，超出预算明确报错，不会被悄悄吞掉。
-- **中断不重算，不重复付费。** 检查点在后台异步保存；恢复时只补缺口，已确认的结果直接复用。同一次运行连续中断五次，输出与不中断时完全一致。
-- **扩容不超额。** 外部请求按账号、出口 IP、目标服务全局计数，加 worker、加机器都不会复制额度。
-- **内存有上限，数据照样流得快。** 执行前准入，到上限就背压；同机跨进程用只读共享内存直接读取，跨机按块直传，不经过驱动进程。
-- **从样本到结论。** 同一条管线里比较数据配方、训练、在留出集上逐样本打分；每次运行都封存源码、配置和数据版本。
+了解 [**Forge**](#forge-管线开发-harness)，管线开发 Harness：
 
-**通用数据引擎负责把数据算出来；DemiFlow 还负责谁来写管线、调用花多少钱、中断之后怎么办，以及这次改动值不值得保留。**
+- **接口登记**：助手查询的是已安装 SDK 的真实签名和项目的实际内容，而非依赖记忆。
+- **沙箱隔离与执行计划校验**：修改在操作系统强制的边界内进行；每次改动的执行计划都会被解析校验，全程不读写数据。
+- **测试回执**：测试运行由平台记录，并与所运行的代码版本绑定。
+- **独立评审**：由另一个只读的模型会话评审每个候选改动，意见标明文件和行号。
+- **受管运行与工作流**：可封存、可恢复的运行，以及跨项目的工作流；助手与人使用同一组命令。
 
-## 它是怎么工作的
+了解[**工作台**](#工作台)：由真实代码生成的算子图、实时的开发会话、封存且可对比的运行、Notebook 与版本化数据。
+
+DemiFlow 可在单机上以多进程运行，也可通过 SSH 使用远端主机，或以 Ray Core 作为 worker 宿主。安装方式见[快速开始](#快速开始)。
+
+## 为什么是 DemiFlow？
+
+大模型同时改变了两件事：数据管线计算什么，以及管线由谁编写。
+
+*计算什么。* 管线的核心算子变成了模型调用：按次计费，受服务方限流，结果不确定；所处理的图片和文档，解码后体积成倍增长。
+
+*由谁编写。* 越来越多的管线由编程助手编写和维护。助手速度很快，但会使用训练数据中的过时接口，重复实现项目中已有的代码，并在未经验证时就报告完成。
+
+面向分析型负载设计的数据引擎建立在三个假设之上，而这两个变化使它们不再成立：模型调用只是普通的用户函数；丢失的工作重算即可；管线由熟悉框架的工程师编写。在这些假设下，引擎无从得知一次调用的成本和限流方；恢复时要为相同的答案重复付费，还可能得到不同的答案；助手编写的代码也无人核验。
+
+DemiFlow 为每个假设提供了对应的机制。模型调用是声明了预算和额度的算子。恢复时仅补交缺失的部分，不重算已完成的部分。开发过程本身也是系统的一部分：Harness 让助手依据真实接口工作，并核验每一次改动。在此之下，流式运行时使大规模的多模态数据始终处于单机内存上限之内。
+
+## 引擎
+
+### 一套 API 覆盖整条管线
+
+引擎是一个完整的数据引擎，对外提供一套惰性、声明式的 Dataset API。一条管线由一系列算子组成，直到 `run()` 等执行动作被调用时才真正运行。同一份代码可以在单进程、多进程或多台主机上运行。
+
+| 领域 | 接口 |
+|---|---|
+| 读取 | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_images` `read_binary_files` `read_sql` `read_records` `read_datasource` `from_items` `from_arrow` `from_pandas` `from_numpy` `from_iter` `range` |
+| 变换 | `map` `flat_map` `map_batches` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` |
+| 关系运算 | `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` `union` `sort` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` |
+| AI 与检索 | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
+| 训练与评测 | `fit` → `select` → `map_batches` |
+| 写入 | `write_lance` `write_parquet` `write_json` `write_csv` `write_datasink` |
+| 执行与消费 | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
+
+所有行为都是显式的。算子读取和写入哪些列、失败记录到哪里、最多发出多少次请求，都在调用处声明。引擎不会隐式重试、截断输入或更换模型；写入操作也不会自行删除列或更改类型。
+
+### 模型调用是原生算子
+
+在多数引擎中，模型调用被封装在用户函数内部。引擎不知道它会产生费用，不知道它受服务方限流，也不知道它可能在某一行失败、在下一行成功。在 DemiFlow 中，提示词、Agent、向量编码与检索、网页检索和内容获取都是引擎可理解的算子，每次调用的行为边界在调用处声明：
+
+```python
+from demiflow import data
+
+
+def answered(row) -> bool:
+    return "label" in row
+
+
+labeled = (
+    data.read_lance(questions_uri, version=3)
+    .map_prompt(
+        "classify", config="prompts.yaml",          # 带版本的提示词及其返回格式
+        inputs={"text": "question"}, output="label",
+        error_output="label_error",                 # 失败的行予以保留，并记录原因
+        concurrency=8, max_requests=10_000,         # 并发数与请求总数均为硬上限
+    )
+    .filter(answered)                               # 仅让模型已作答的行进入后续步骤
+    .join(data.read_lance(reviews_uri, version=7), on="case_id", how="left")
+    .write_lance(labeled_uri, mode="create")
+)
+labeled.run()
+```
+
+这些声明是由引擎强制执行的契约。提示词带有版本和返回格式，每个回复都按该格式校验。请求预算是所有 worker 和重试共享的上限：预算耗尽后不再发出任何请求。调用失败的行连同原因保留在数据集中，因此单次异常回复既不会中止已运行数小时的任务，也不会从结果中丢失。
+
+这些算子覆盖了 AI 管线使用模型的各种方式：快速的决策模型对是非问题给出概率，适用于大批量、低成本的筛选；思考模型返回结构化结果；Agent 在单行之内多轮调用模型和工具；此外还有向量编码与检索、网页检索和内容获取。它们与关联、过滤、写入一样，可以自由组合。模型可以是远程接口，也可以是由引擎启动和管理的本地模型服务；支持按行路由到不同的模型；同一个提示词算子还可以生成和编辑图片。
+
+额度与并发分开建模。并发描述一个算子同时处理多少工作；额度则归属于服务方实际施加限制的对象：账号、出口 IP、服务，或由它们组成的资源池。算子引用预先声明的请求策略，引擎在整个运行范围内，将每一次请求、重试和重定向计入其真实归属。增加 worker 或机器只影响处理速度，额度不会因此被放大。
+
+### 有限资源下的流式调度与高效传输
+
+AI 数据的行很宽，各阶段的处理速度差异悬殊。单行数据可能包含一张图片或一份文档，解码后体积成倍增长；GPU 或 API 阶段的处理速度，可能比上游的 CPU 阶段低几个数量级。如果引擎把来不及处理的数据全部缓存，内存终将耗尽；如果每两个阶段之间都进行序列化，大量时间将耗费在数据复制上。
+
+DemiFlow 将资源管理作为引擎自身的职责。并发、缓冲、批大小、内存和临时磁盘均有声明的上限，工作在开始之前先按这些上限准入；达到上限时，引擎等待或明确报错，而不会耗尽机器资源。算子之间通过有界通道连接，较慢的阶段会使其上游暂停；关联、分组、排序和聚合在数据超出内存时落盘执行。
+
+并行度并非单一的数值。下列各个量受不同的约束决定，因此由引擎分别确定：
+
+| 调度量 | 决定因素 |
+|---|---|
+| 数据源切片 | 输入数据的存储方式 |
+| 分区 | 数据的划分要求：按键、按顺序、按状态 |
+| 执行进程 | 可用的 CPU 和内存 |
+| 模型驻留副本数 | GPU 显存，或模型服务的容量 |
+| 在途调用数 | 预算和额度 |
+
+因此，单个大文件不会限制下游的并行度；加载到 GPU 上的模型可以连续服务多个分区，无需为每个分区重新加载。
+
+数据按其所在位置，选择开销最小的传输路径。同一进程内的算子直接传递引用。同一主机的进程之间，大数据块通过只读共享内存传递，下游原地读取，无需复制或反序列化。跨主机时，worker 将数据直接发送给目标 worker，不经驱动进程中转。交换协议由引擎自行实现，因此基础安装既不依赖 Ray，也不依赖外部对象存储：单机多进程即构成完整的部署，需要时可接入通过 SSH 管理的远端主机或 Ray 集群作为 worker 宿主。
+
+观测遵循同样的原则。运行日志仅记录恢复和计量所需的内容，例如进度、提交和已消耗的请求数；细粒度的耗时诊断默认关闭，开启后异步采样，缓冲不足时丢弃样本，不阻塞计算。
+
+### 大模型长任务的容错与断点续跑
+
+一个标注或合成任务可能连续调用模型数小时。数据引擎的经典恢复方式是按血缘重算丢失的工作，这在此处存在两个根本问题：已付费的调用需要再次付费；对同一问题再次请求模型，可能得到不同的答案，与下游算子已保存的结果不一致。
+
+DemiFlow 将恢复作为引擎自身的能力，管线代码中无需编写任何恢复逻辑。运行开始之前，程序、执行计划和输入版本先行封存，因此恢复后仍是同一次运行。运行期间，结果一经产生即交付下游；每个算子在后台、在各自的边界上保存自身的进度、输出和状态，既不暂停管线，也不要求其他算子对齐。调用乱序完成时，仅记录真正完成的部分。恢复时，引擎比对每个算子已确认的范围，仅将缺口部分从已保存的输出中补交给下游：已确认的答案直接复用，不会重新生成。
+
+各个范围的保证程度均有明确说明：
+
+| 范围 | 保证 |
+|---|---|
+| Dataset 内部的结果，包括 `join`、`union` 等多输入的图 | exactly-once：同一次逻辑处理只计入一次，业务上合法的重复行予以保留 |
+| 最后一个检查点之后仍在途的模型调用 | at-least-once：可能被重新发出；请求预算跨恢复累计，不因恢复而重置 |
+| 外部写入 | 取决于目标的能力：Lance 的新建、追加和覆盖可以核实，不会重复写入；无法确认是否写入成功时，如实报告"结果未知"，不作推测 |
+
+受管运行可通过命令行或工作台封存、启动和恢复：
+
+```bash
+demiflow forge run prepare ./project flows/label.py:run --params configs/label.json --json   # 封存，返回 RUN_ID 与 DIGEST
+demiflow forge run start   ./project RUN_ID --expected DIGEST --wait
+# 进程崩溃或机器重启后，从中断处继续
+demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
+```
+
+### 从一处数据改动到结论
+
+多数数据引擎在数据表写出后即告结束。数据团队仍需回答：这张表背后的改动是否值得。
+
+每次写入 [Lance](https://github.com/lancedb/lance) 表都会提交一个新版本，每次受管运行都会封存其使用的代码、配置和输入版本。同一个 Flow 可以登记多套配置，例如两个阈值或两版提示词，并在同一份固定版本的输入上分别运行；输出是互不覆盖的版本，可以读回并逐样本对比。训练和评测同样是算子：管线可以用各版本的数据分别训练模型、选择 checkpoint，并在留出集上逐行评分。多条管线组成一个实验时，修改某个节点后，只需重跑该节点及依赖它的部分，其余结果直接复用。
+
+由此，每一处改动都可以全程追溯：修改了哪条规则，哪些样本因此改变，模型效果是否提升。
+
+## Forge 管线开发 Harness
+
+编程助手能力很强，但并不可靠。它编写代码的速度很快，却也会调用已不存在的接口，重复实现项目中已有的算子，并在缺乏证据时宣布完成。仅靠改进提示词无法解决这一问题，需要的是 Harness：由它决定助手能看到什么、可以在哪里操作、每次改动如何核验，以及核验未通过时如何处理。
+
+Forge 就是面向数据管线的 Harness。它是一组由助手和人共用的命令 `demiflow forge`，可在终端或 CI 中使用；这些命令组合起来，构成一个受管的开发闭环：
 
 ```mermaid
 flowchart LR
-    A["编程助手"] -->|查接口 · 改代码| F["Forge<br/>检查 · 评审 · 测试回执"]
-    H["人"] -->|看图 · 看样本 · 对比运行| W["工作台"]
-    F --> P["项目<br/>Flow · 算子 · 提示词 · 配置"]
-    W --> P
-    P --> E["执行引擎<br/>准入 · 背压 · 数据交换 · 检查点"]
-    E --> M["模型与外部服务<br/>按真实归属计算额度"]
-    E --> T["版本化数据表<br/>Lance"]
+    context["上下文<br/>真实接口 · 项目事实"] --> agent["编程助手<br/>在沙箱内修改"]
+    agent --> checks["检查<br/>静态检查 · 执行计划校验"]
+    checks --> tests["测试回执<br/>绑定代码版本"]
+    tests --> review["独立评审<br/>只读"]
+    review --> delivery["交付<br/>附带回执"]
+    checks -. 意见 .-> agent
+    tests -. 意见 .-> agent
+    review -. 意见 .-> agent
 ```
 
-助手和人打开的是同一个项目目录。助手通过 Forge 查接口、写代码，接受检查和评审；人通过工作台看算子图、样本和运行记录。管线交给执行引擎运行，资源、额度、数据交换和恢复都由引擎负责。
+**以事实取代记忆。** SDK 的每个公开接口都登记了签名、文档和语义：读写哪些数据、是否访问网络、惰性还是流式。`forge context` 向助手说明项目中已有的内容，`forge context --api` 返回某个接口在已安装版本中的真实定义。Flow、算子、提示词、配置和依赖各有固定的位置和唯一的声明，算子带有类型化的字段和文档化的示例，因此后续的助手能够找到并复用已有的实现，而不是重复编写。
+
+**沙箱隔离与执行计划校验。** 助手的工作边界由操作系统强制，而非依靠指令约束：只能写入项目目录，宿主机的敏感路径被屏蔽，网络默认关闭，须经授权才能开放。越界操作在发生时即被拦截。随后，每次改动先经过静态检查，核对接线、参数、导入和目录结构；再在只读沙箱中解析执行计划，其构建方式与真实运行完全一致，但不读写任何数据。
+
+**测试回执。** 管线的行为是否正确，由项目自身的测试验证。无论助手以何种方式启动测试，平台都在测试框架层记录每一次运行，并将结果与所运行的代码版本绑定。修改了代码的一轮，须在代码的最终版本上完成一次完整的测试运行才算结束；被跳过的测试会连同原因一并报告，因为跳过的测试不构成任何验证。
+
+**独立评审。** 由另一个模型会话（可使用与作者不同的助手或模型）在只读沙箱中，对照需求和评审指南，评审已固定的候选改动。评审意见标明文件和行号。评审是静态的：不运行代码，只有真实运行才能确认的事项单独列出；评审期间执行的命令随评审一并保存，以备核查。
+
+任一环节给出的阻断意见，都会连同具体内容交回同一个助手会话，直至改动通过或返工预算耗尽；每次交付都附带回执，列明已核验的内容。各类编程助手通过统一的适配层接入，因此无论由哪个助手编写，闭环都保持一致。
+
+**受管运行与工作流。** Forge 同时负责运行它所参与构建的管线。受管运行会封存起始时的代码、配置和输入版本，执行资源限额，并支持取消和恢复。工作流将多个项目的 Flow 串联起来，下游引用的是上游节点实际发布的表和模型；从任意节点重跑时，上游仍然有效的结果全部复用。
+
+### 工作台
+
+工作台是同一个项目面向人的视图。它打开的就是 Forge 所操作的目录，不保存第二份状态。
+
+<p align="center">
+  <img src="docs/assets/workbench-demo.gif" alt="DemiFlow 工作台实机演示：真实 Python 生成的算子图、节点数据流与源码、封存运行与输出、版本化数据表、Notebook 与数据工具" width="100%" />
+</p>
+
+算子图由真实代码生成，每个节点都可查看其读写的字段、参数、源码以及检查发现的问题。开发会话实时呈现，人可以随时介入。每次运行都连同当时的算子图、源码、配置和数据版本一并封存，两次运行可以直接对比。数据通过原生 Jupyter Notebook 探索，内核运行在项目自身的环境中；同时提供有界的 SQL 查询，以及版本化数据表和媒体文件的目录。服务仅监听本机，访问需要令牌；默认只读，运行功能须显式开启。
+
+## 引擎与 Harness 的协同设计
+
+引擎与 Harness 是为彼此设计的。每个接口都有登记，因此助手的代码可以对照其实际运行所用的 SDK 进行检查。算子声明了输入、输出和预算，因此改动可以静态核验，出错的代价也不会超出预算。执行计划无需接触数据即可解析，因此每次修改在运行之前都能完成一次执行计划校验。运行被封存、输出有版本，因此一处改动的效果可以复现，并逐样本对比。
+
+正因如此，将数据管线的长期维护交给编程助手才是可行的，人只需在关键之处做出判断。
 
 ## 适合做什么
 
-- **机器标注：** 决策模型低成本粗筛 → 思考模型按 JSON Schema 细标 → Agent 对照文档查证。
-- **数据合成：** 检索、获取素材 → 按模板生成文本或图片 → 质检与去重。
-- **评测集与模型对比：** 固定版本的题目表 → 多个模型或配置作答 → 逐样本评分、对比。
-- **多模态数据清洗：** 图片和文档的解码、过滤、向量化，在内存上限内流式完成。
-- **数据配方消融：** 同一条管线登记多套配置，结果版本化保存，再用训练和评测验证效果。
+- **机器标注**：决策模型低成本初筛 → 思考模型按 JSON Schema 精细标注 → Agent 对照文档查证。
+- **数据合成**：检索并获取素材 → 按模板生成文本或图片 → 质检与去重。
+- **评测集与模型对比**：固定版本的题目表 → 多个模型或配置作答 → 逐样本评分与对比。
+- **多模态数据清洗**：图片和文档的解码、过滤、向量化，在内存上限内流式完成。
+- **数据配方消融**：同一条管线登记多套配置，结果版本化保存，并通过训练和评测验证。
 
-## 一、面向 AI 编程助手的研发体系：改到第三十轮也不走样
+## 快速开始
 
-### 1. 一套显式、可查询的 API
+### 安装
 
-所有步骤都用同一套 Dataset API 声明：关联、模型调用、Agent、向量检索、网页检索、内容获取、训练和写入。读哪一列、写到哪一列、失败写到哪里、最多发多少次请求，都写在调用处。
-
-```python
-from demiflow.lance import LanceWriteSpec
-
-labeled = (
-    questions
-    .map_prompt(
-        "classify", config="prompts.yaml",          # 带版本的提示词和返回格式
-        inputs={"text": "question"}, output="label",
-        error_output="label_error",                 # 失败的行保留下来，写明原因
-        concurrency=8, max_requests=1_000,          # 并发和请求预算都是硬上限
-    )
-    .join(reviews, on="case_id", how="left")
-    .write(LanceWriteSpec(out_uri, mode="create"), mode="create")   # 写入是声明，不立即执行
-)
-result = labeled.run()                              # 到这里才执行，返回运行身份和写入回执
-```
-
-- **学一个，会全部。** `inputs`、`output`、`error_output`、`concurrency`、`max_requests` 在模型、Agent、向量、检索和获取算子上含义相同。
-- **行为都写在明处。** 平台不会悄悄重试、截断输入或更换模型；变换、聚合和写入都是声明，`run()`、`take_all()`、`iter_rows()` 这些执行动作才运行管线；写入只自动新增兼容字段，不会隐式删列或改类型。
-- **接口可以查询。** 每个公开接口都登记了签名、说明和语义：读写哪些数据、是否访问网络、惰性还是流式。助手查的是当前安装的版本，不是训练数据里的旧印象。
-
-### 2. Forge：约束编程助手的工程工具
-
-Forge 是一组命令行工具，人和助手共用，可以单独在终端或 CI 中使用。
-
-| 助手需要知道 | Forge 提供 |
-|---|---|
-| 项目里已经有什么？ | `forge context`：已登记的入口、配置、目录和编码规则 |
-| SDK 实际提供什么？ | `forge context --api <符号>`：当前版本的真实签名、说明和语义 |
-| 平台最近有什么变化？ | `forge context --topic changes`：影响开发方式的平台变化说明，接手项目的助手都能看到 |
-| 新代码放在哪里？ | `forge add`：Flow、算子、提示词、配置各有固定位置 |
-| 改对了吗？ | `forge check`：先静态核对接线、参数和目录，不执行业务代码；再在只读沙箱里解析一次执行计划，不读写数据 |
-| 还有什么没想到？ | `forge review`：另起一个模型会话做只读评审，意见带文件和行号 |
-| 怎么收尾？ | `forge develop`：在受限沙箱里让助手修改项目，检查和评审意见交回原助手返工 |
-
-检查保证接线合规、执行计划能解析；业务行为由项目自己的测试验证。在工作台的开发会话里，平台在 pytest 层为每次测试运行记录回执，并绑定当时的代码版本：凡是改了代码的一轮，最后一次改动之后必须有一次完整的测试运行，这一轮才算完成。
-
-### 3. 算子自带说明
-
-算子用类型声明字段，在函数说明里写清业务含义、参数和一个最小的输入输出例子：
-
-```python
-class ScoredRow(TypedDict):
-    case_id: str
-    score: float
-
-
-def above_threshold(row: ScoredRow, *, minimum: float) -> bool:
-    """Keep a question only when its review score reaches the threshold.
-
-    Args:
-        minimum: lowest score that still passes, between 0 and 1
-
-    Example:
-        Input: {"case_id": "c02", "score": 0.84}
-        Output: True
-    """
-    return row["score"] >= minimum
-```
-
-这份说明有三个读者：下一位助手靠它找到并复用已有算子；`forge check` 核对它是否齐全；工作台把它显示在算子图的节点上。
-
-### 4. 工作台：给人核对用的界面
-
-工作台是浏览器界面（见开头的动图），打开的是和 Forge 同一个项目目录，没有第二份状态。
-
-- **算子图来自真实代码。** 点开节点，可以看到读写的字段、实际参数、对应的源码，以及检查发现的问题。
-- **运行与追踪。** 选配置、检查、提交、看日志，需要时取消或从中断处恢复。每次运行封存当时的图、源码、配置、输入版本和输出版本，两次运行可以直接对比。
-- **看数据。** 按版本浏览表、取样、看图；内置 Notebook，内核运行在项目的沙箱和权限范围内；常用的看图、质检、标注代码可以沉淀为项目的 `data_tools/`。
-- **开发助手。** 在界面里用对话让编程助手修改项目。每一轮改动之后，平台自动做 Forge 检查和独立评审，并核对测试回执。
-- **安全默认值。** 服务只监听本机，访问需要令牌；默认只读，运行需要在登记项目和启动服务时分别开启。
-
-## 二、AI 场景的一等公民能力：预算、失败、版本都由引擎负责
-
-在 DemiFlow 里，模型调用、Agent、检索和获取是引擎理解的算子，不是包在 `map` 里的黑盒。引擎因此能对它们限流、计数、记录失败，并在恢复时区分哪些调用已经确认。
-
-### 1. AI 算子
-
-| 类别 | 接口 | 用途 |
-|---|---|---|
-| **大模型 · 决策模型（System 1）** | `map_prompt`，模型声明 `transport: systemone` | 对文本或图片提出是非问题，得到 0–1 的概率；一次请求可以带多个问题。适合大批量筛选和打分 |
-| **大模型 · 思考模型（System 2）** | `map_prompt` | 带版本的提示词，返回按 JSON Schema 校验，不合格可重试；支持远程接口和受管本地模型，可按行路由到不同模型；也可以生成和编辑图片 |
-| **Agent** | `map_agent` | 在一行之内多轮调用模型和工具：读文档、查向量、调用项目自己的函数；轮数、调用次数和上下文都有预算 |
-| **向量** | `map_embeddings` · `map_search_vectors` | 文本、图片、文档片段编码；返回近邻候选、距离和来源 |
-| **按键补充** | `map_lookup` | 按键补充已有信息，保留原行并附加有界的匹配结果；未命中和失败分开记录 |
-| **检索** | `map_search_web` | 发现网页和图片链接、摘要和来源；内置二十多个来源，也可以接入自己的来源；只发现，不下载正文 |
-| **获取** | `map_fetch` | 按 URL 或内容引用获取内容；默认返回内容引用，需要时显式读取有界字节；校验大小和摘要 |
-| **共享名额** | `admit_rows`（高级） | 按去重条件和总名额决定是否接纳一行；名额全局共享，不随 worker 数量复制 |
-| **训练与评测** | `fit` → `select` → `map_batches` | 在固定版本的数据上声明训练，选择 checkpoint，用选中的模型对留出集预测并逐样本打分 |
-
-每个标注或生成步骤都带提示词版本、返回格式校验、请求预算和失败列。一批机标或合成数据由哪一版提示词、哪个模型产出，哪些行失败、为什么失败，事后都查得到。
-
-检索 → 获取 → 处理 → 写出直接写成一条普通管线；排队、背压和必要的持久交接由运行时负责，不需要业务自己编排任务队列。
-
-### 2. 数据配方消融与训练评测闭环
-
-一般的数据引擎把表写完就结束了。做数据的团队还要回答：这一处改动单独拿出来，到底起了什么作用？
-
-- **只变一处。** 同一条管线可以登记多套配置（例如阈值 0.80 和 0.90），其余部分是同一份代码、同一个固定版本的输入。
-- **两次结果都保留。** 每次运行写出自己的 [Lance](https://github.com/lancedb/lance) 表版本，互不覆盖；运行时的源码、配置和输入版本一起封存。`demiflow workbench run compare` 可以对比两次运行的记录。
-- **逐样本对比。** 按版本读回两次结果，直接看哪些样本被留下、哪些被丢掉、哪些的标注变了。
-- **接着验证效果。** 用两份数据各自训练，在同一份留出集上预测并逐样本打分。
-- **只重做变了的部分。** 多条管线接成的实验里，改了哪个节点就从哪个节点重跑，上游符合条件的结果直接复用。
-
-每一次改动，都能回答三个问题：
-
-- **改了哪条规则？** 管线是普通 Python，算子、提示词、参数各有固定位置，每次运行封存当时的源码和配置。
-- **哪些样本因此改变？** 两次运行各有表版本号，可以逐条对比。
-- **值不值得保留？** 在同一条管线里训练、选 checkpoint、在留出集上逐样本打分，拿到对照结果。
-
-## 三、有限资源下的流式调度与高效传输：内存有上限，数据照样流得快
-
-DemiFlow 把资源管理当作引擎的职责：先准入再执行，到了上限就等待或明确失败，而不是撑爆机器。
-
-- **执行前准入。** 并发、缓冲、批大小、内存和临时磁盘都有明确上限，开始执行之前就做检查。执行方式、实例上限和资源预算在作业启动前一次声明，作业总预算不随实例数复制。
-- **流式执行与背压。** 算子之间用有界通道衔接，下游变慢时上游暂停投递；关联、分组、排序和聚合在数据超过内存时落盘执行。
-- **调度概念分开计算。** 数据源切片、逻辑分区、可调度的工作、实际执行的进程、模型驻留份数和在途调用数各自计算：一个切片不会锁死下游的并行度；原生的提示词和向量模型实例可以连续处理多份工作，不随分区反复初始化。
-- **按实际位置选择数据交换方式。** 数据块的描述、传递、背压和释放由引擎自己的协议负责，不依赖 Ray 的对象存储：
-
-  | 上下游的位置 | 交换方式 |
-  |---|---|
-  | 同进程，可以直接衔接 | 直接传递引用，不序列化、不复制 |
-  | 同进程，需要各自推进 | 有界内存通道，同时限制条目数和数据大小 |
-  | 同机跨进程，大数据块 | 只读共享内存，下游直接读取数组和列数据；默认从 1 MiB 起尝试，可以配置 |
-  | 同机跨进程，小消息 | 复用 socket 连接，收发缓冲有上限 |
-  | 跨机器 | 复用连接，按接收方分块直接传输，数据不经过驱动进程转发 |
-
-- **算子并发与外部请求额度分开管理。** 算子并发在算子上用 `concurrency`、`node_concurrency` 配置，多个算子可以通过 `concurrency_group` 共享上限。外部请求的额度按真实归属声明，归属可以是账号、出口 IP、目标服务、服务副本或副本池，算子用 `request_policy` 引用；增加 worker 或机器不会复制额度，重试和重定向逐次计入。
-- **观测不拖慢运行。** 运行记录只保存恢复所必需的信息；细粒度的耗时诊断默认关闭，开启后按采样比例异步收集，缓冲满时丢弃样本，不阻塞计算。
-- **部署更轻。** 基础安装不包含 Ray 和 DataFusion，单机多进程直接运行。多机可以经 SSH 直接管理远端主机，也可以选用 Ray Core 作为 worker 宿主。
-
-## 四、大模型长任务的容错与断点续跑：中断不重算，不重复付费
-
-一条合成或标注管线可能连续调用模型几个小时。按血缘重算的恢复方式在这里有两个问题：已经付过费的调用要再付一次；模型重答可能给出不同的结果，和下游已经保存的状态对不上。DemiFlow 把恢复做成引擎自身的能力。
-
-管线代码里不需要写任何恢复逻辑。运行由平台封存和托管，中断之后在工作台点“恢复”，或用一条命令从断点继续：
-
-```bash
-demiflow workbench run prepare ./project flows/summarize.py:run --params configs/summarize.json --json   # 封存源码、配置和数据版本，返回 RUN_ID 与 DIGEST
-demiflow workbench run start   ./project RUN_ID --expected DIGEST --wait
-# 进程被杀或机器重启之后，从断点继续（--expected-attempt 是被中断的那次尝试）：
-demiflow workbench run resume  ./project RUN_ID --expected DIGEST --expected-attempt 1 --wait
-```
-
-- **执行前封存。** 固定源码、计划和数据源版本，之后任何时候都能说清这次运行用的是什么；恢复时核对它们没有变。
-- **检查点不阻塞计算。** 算子产出合法结果后立即交给下游；检查点在后台保存同一处理边界上的输入进度、输出和内部状态，不要求所有算子同时对齐。
-- **按真实完成范围记录。** 并发乱序完成时只记录真正完成的部分：第 82 条完成而第 81 条没有完成时，不会记成“连续完成到 82”。
-- **只补交缺口。** 上游保存到第 100 条、下游保存到第 80 条时，恢复后把第 81–100 条交给下游，不重算第 1–80 条，也不把模型重答的新结果拼进已保存的下游状态。
-
-恢复保证分三层：
-
-- **Dataset 内部结果，包括 `join`、`union` 等多输入的图：exactly-once。** 同一次逻辑处理只计入一次，业务本身合法的重复行保留。
-- **检查点之外、仍在途的模型调用：at-least-once。** 可能重新调用、重复付费；请求预算跨恢复累计，不因恢复重置。
-- **外部写入：按目标的实际能力。** 能核实原提交时（例如 Lance 的新建、追加、覆盖），恢复不会重复写入；无法确认是否写成时，报告“写入结果未知”，不当作成功或失败。
-
-中断恢复经过实测：同一次运行连续中断五次，恢复后的输出与不中断时完全一致，顺序和合法的重复行都保留；冷启动恢复和 Ray 宿主上的恢复也已验证。
-
-## 安装
-
-需要 Python 3.10 及以上。本版本支持 **Linux x86_64（glibc 2.35 及以上）**。
+需要 Python 3.10 及以上，目前支持 Linux x86_64（glibc 2.35 及以上）。
 
 ```bash
 # 1. DemiFlow 使用的 Lance 版本
@@ -238,50 +240,109 @@ pip install "https://github.com/vincent9299/demiflow/releases/download/v0.3.0/py
 # 2. DemiFlow
 git clone https://github.com/vincent9299/demiflow.git
 cd demiflow
-pip install -e ".[llm]"          # 核心 + 大模型客户端
-# 可选 extras：ray、embeddings、search、fetch、images、pdf、notebook、workbench-sql 等，见 pyproject.toml
+pip install -e ".[llm]"          # 核心与大模型客户端；其他 extras 见 pyproject.toml
 ```
 
-## 快速上手
+### 第一条管线
 
-### 改一条评分，两个版本都留着
-
-在一个空目录里运行。假设人工复核把 `c02` 的评分从 0.7 改成 0.9：只提交这一列，再按两次写入各自的版本号读回同一道题。
+这条管线不需要模型，在空目录中运行即可：
 
 ```python
 from pathlib import Path
+
 from demiflow import data
-from demiflow.lance import LanceWriteSpec
 
 
-def committed_version(result):
-    (receipt,) = result.write_receipts.values()       # 这次运行只有一个写入
-    return receipt["data"]["committed_version"]
+def normalize(text: str) -> str:
+    """合并题面中连续的空白字符。"""
+    return " ".join(text.split())
 
 
-uri = str(Path("scores.lance").resolve())
-first = data.from_items([
-    {"case_id": "c02", "question": "Which bird is pictured?", "score": 0.7}
-]).write(LanceWriteSpec(uri, mode="create"), mode="create").run()
+def is_selected(row) -> bool:
+    """仅保留复核评分不低于 0.8 的题目。"""
+    return row["score"] >= 0.8
 
-target = LanceWriteSpec(uri, mode="merge", on="case_id", update_columns=["score"],
-                        expected_version=committed_version(first))
-reviewed = data.from_items([{"case_id": "c02", "score": 0.9}]).write(
-    target, mode="merge", on="case_id").run()
 
-for version in (committed_version(first), committed_version(reviewed)):
-    (row,) = data.read_lance(uri, version=version).take_all(max_rows=10, max_bytes=1 << 20)
-    print(version, row["case_id"], row["score"])
+questions = data.from_items([
+    {"case_id": "c01", "question": "Which  bird is pictured?"},
+    {"case_id": "c02", "question": "How many birds are there?"},
+    {"case_id": "c03", "question": "What color is   the bird?"},
+])
+scores = data.from_items([
+    {"case_id": "c01", "score": 0.92},
+    {"case_id": "c02", "score": 0.71},
+    {"case_id": "c03", "score": 0.85},
+])
+selected_uri = str(Path("selected.lance").absolute())
 
-# 1 c02 0.7
-# 2 c02 0.9
+(
+    questions
+    .map(normalize, inputs={"text": "question"}, output="normalized")
+    .join(scores, on="case_id")
+    .filter(is_selected)
+    .write_lance(selected_uri, mode="create")
+    .run()
+)
+
+for row in data.read_lance(selected_uri).take_all(max_rows=10, max_bytes=1 << 20):
+    print(row["case_id"], row["normalized"], row["score"])
+
+# c01 Which bird is pictured? 0.92
+# c03 What color is the bird? 0.85
 ```
 
-`run()` 返回的写入回执里有这次提交的版本号；`expected_version` 防止这次更新盖掉别人刚提交的修改；`take_all` 必须给出行数和字节上限，超限时报错而不是截断。实验报告里写上版本号，以后重看仍能读到当时的数据。详见[写入 Lance 表](docs/lance-write.md)。
+### 加入模型调用
 
-### 在浏览器里看一条真实的管线
+提示词文件定义模型、提示词以及每个回复必须满足的格式。任何兼容 OpenAI 接口的服务均可使用；请先设置 `MODEL_BASE_URL` 和 `MODEL_API_KEY`。
 
-在仓库根目录运行。它会创建一个独立的题目筛选项目和样例表，然后启动工作台：
+```yaml
+# prompts.yaml
+schema_version: demiflow_prompt_pack_v2
+prompts:
+  classify:
+    version: classify-v1
+    model:
+      name: gpt-4o-mini
+      transport: openai_compatible
+      base_url_env: MODEL_BASE_URL
+      api_key_env: MODEL_API_KEY
+    response_schema:
+      type: object
+      additionalProperties: false
+      required: [topic]
+      properties:
+        topic: {type: string, enum: [species, count, color]}
+    template: |
+      What is this question about: species, count, or color?
+      {{ text }}
+```
+
+```python
+from pathlib import Path
+
+from demiflow import data
+
+selected_uri = str(Path("selected.lance").absolute())
+labeled_uri = str(Path("labeled.lance").absolute())
+
+(
+    data.read_lance(selected_uri)
+    .map_prompt(
+        "classify", config="prompts.yaml",
+        inputs={"text": "normalized"}, output="topic",
+        concurrency=4, max_requests=100,
+    )
+    .write_lance(labeled_uri, mode="create")
+    .run()
+)
+
+for row in data.read_lance(labeled_uri).take_all(max_rows=10, max_bytes=1 << 20):
+    print(row["case_id"], row["topic"])
+```
+
+### 在工作台中查看管线
+
+在仓库根目录运行以下命令，创建一个小型的题目筛选项目并打开：
 
 ```bash
 pip install -e ".[images]"
@@ -290,86 +351,17 @@ python examples/forge_workspace/make_demo.py "$demo_dir"
 demiflow workbench view "$demo_dir"
 ```
 
-打开终端打印的本机地址，进入管道列表，选 `flows/questions.py:select`。工作台从这段 Python 代码生成的算子图如下：
+打开终端输出的本机地址，选择 `flows/questions.py:select`。
 
-```mermaid
-flowchart LR
-    C["读取题目表<br/>candidates · 固定版本"] --> N["normalize_question<br/>规范化题面"]
-    S["读取评分表<br/>scores · 固定版本"] --> J
-    N --> J["join<br/>按 case_id 关联"]
-    J --> T["above_threshold<br/>minimum = 0.80 或 0.90"]
-    T --> K["keep_selected<br/>只保留达标的行"]
-    K --> W["写入结果表<br/>新版本"]
-```
-
-示例用同一份输入比较 0.80 和 0.90 两个阈值：前者保留 `c01`、`c02`，后者只保留 `c01`。被筛掉的是哪道题、评分是多少，打开两个输出版本就能看到。说明见[示例项目](examples/forge_workspace/README.md)。
-
-### 让编程助手接手同一个项目
+### 将项目交给编程助手
 
 ```bash
-demiflow forge context --root "$demo_dir"                                      # 项目概况：已登记的入口、配置、目录
-demiflow forge context --root "$demo_dir" --api demiflow.data:Dataset.filter   # 查某个接口的真实签名和语义
+demiflow forge context --root "$demo_dir"                                      # 项目中已有的内容
+demiflow forge context --root "$demo_dir" --api demiflow.data:Dataset.filter   # 已安装 SDK 的真实签名
+demiflow forge check --root "$demo_dir"                                        # 静态检查与执行计划校验
 ```
 
-助手接手项目时先看这两份输出：项目里已经有什么，SDK 实际提供什么。改完之后用 `demiflow forge check` 检查；配置评审模型后，`demiflow forge review` 会另起一个只读会话评审改动。从空目录新建项目的完整流程见 [Forge 与工作台](docs/forge-cli.md)。
-
-## 更多例子
-
-### 在一条管线里训练和评测
-
-```python
-fitted = train.fit(recipe=recipe, monitors={"validation": validation})   # 声明训练，返回 FitRef
-scores = (
-    holdout.map_batches(fitted.select(steps=[400, 800]))                   # 用两个 checkpoint 预测
-    .map(score_sample)
-    .write(LanceWriteSpec(scores_uri, mode="create"), mode="create")
-)
-scores.run()                                                               # 训练在这里随下游一起提交
-```
-
-训练配方（训练器、预测器、保存步数）和评分规则由项目提供。训练作为管线的一部分被封存，所选模型的身份和训练依赖一路保留到评分结果。详见[训练与评测](docs/dataset-training.md)。
-
-### 把多条管线接起来
-
-生成项目发布一张表，评测项目用两套配置跑同一条评分管线，再逐样本比较：
-
-```mermaid
-flowchart LR
-    G["生成项目 · 生成样本"] -->|固定版本的题目表| A["评测项目 · 基线评分"]
-    G -->|同一版本| B["评测项目 · 候选评分"]
-    A --> C["逐样本比较"]
-    B --> C
-```
-
-项目在 `workflows/*.json` 里声明这张图，用 `$from` 引用上游实际发布的表或模型产物。只想重做候选评分时：
-
-```bash
-demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candidate
-```
-
-它重跑这个节点及其下游，其余符合条件的成功结果直接复用。
-
-### 一个完整、可复核的对照实验
-
-仓库里的多模态对照实验研究的问题是：**同一道题，有参考图时模型表现会更好吗？** 它从三张固定版本的表读取概念、图片和关联，从同一题面生成有图、无图两组答案，两路评分读取同一张作答图；从原运行恢复后，数据相同，模型请求数和表版本号都没有增加。示例用本地服务返回预设回复，不需要密钥；它验证的是管线行为，评价模型质量需要换成真实模型。
-
-[管线源码](examples/refgen_reference_case/flows/reference.py) · [运行说明](examples/refgen_reference_case/README.md) · [恢复测试](tests/test_refgen_reference_case.py)
-
-## 能力一览
-
-| 领域 | 接口 |
-|---|---|
-| **读取** | `from_items` `from_arrow` `from_numpy` `from_pandas` `from_iter` `range` `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_records` `read_binary_files` `read_images` `read_sql` `read_datasource` |
-| **按行处理** | `map` `flat_map` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` |
-| **AI、检索与获取** | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
-| **按批与按键** | `map_batches` `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` |
-| **全局与分区** | `union` `sort` `limit` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` `randomize_block_order` |
-| **写入** | `write(target, mode=...)`：Lance（新建 / 追加 / 覆盖 / 按键合并）、文件目标、自定义 Datasink |
-| **执行与消费** | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
-| **训练** | `fit` → `select` → `map` / `map_batches` |
-| **运行与恢复** | `demiflow workbench run prepare` · `start` · `resume` · `cancel` · `compare` |
-| **Forge** | `demiflow forge init` · `context` · `add` · `check` · `review` · `develop` · `workflow` |
-| **工作台** | `demiflow workbench console` · `view` · `run` · `table` |
+从空目录到通过评审的完整开发流程，见 [Forge 与工作台](docs/forge-cli.md)。
 
 ## 文档
 
@@ -386,15 +378,16 @@ demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candi
 | 内容获取与文档 | [docs/fetch.md](docs/fetch.md) |
 | 训练与评测 | [docs/dataset-training.md](docs/dataset-training.md) |
 | Forge 与工作台 | [docs/forge-cli.md](docs/forge-cli.md) |
-| 平台与引擎架构 | [DemiFlow 架构规约](docs/demiflow-architecture.md) |
+
+## 适用范围与项目状态
+
+DemiFlow 面向这样一类管线：成本和风险主要来自模型调用和多模态数据，并且由编程助手参与编写。它不是分析引擎的替代品：对于纯关系型的结构化数据负载，向量化查询引擎的性能更好。
+
+项目处于积极开发阶段，接口仍可能调整。目前支持 Linux x86_64（glibc 2.35 及以上）和 Python 3.10 及以上。单机执行是验证最充分的形态；多机部署已可使用，但尚未进行规模化评测。目前不公布性能数据；基准测试将与复现脚本一并发布。
 
 ## 参与贡献
 
-欢迎提 Issue 和 Pull Request。提交代码前请先阅读：
-
-- [仓库规范](docs/repository-rules.md)：分支、评审门禁和发版流程；
-- [有限资源约束](AGENTS.md)：所有改动都要守住内存、批大小和落盘上限；
-- [DemiFlow 架构规约](docs/demiflow-architecture.md)：平台边界与引擎模块职责。
+欢迎提交 Issue 和 Pull Request。提交代码前，请先阅读[仓库规范](docs/repository-rules.md)。
 
 ## 许可证
 
