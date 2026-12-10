@@ -14,17 +14,17 @@ from demiflow.data.flow_contract import (
     transfer_fields,
     validate_semantics,
 )
-from demiflow.execution.pipeline.local_kernel import local_execution
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
 
 
 @contextmanager
 def native(tmp_path):
-    with local_execution(
+    with RunContext.start(tmp_path / 'native-run', execution=ExecutionConfig(
         workers=1,
         worker_mode="thread",
         partitions=1,
         memory_bytes=128 * 2**20,
-        temp_directory=str(tmp_path),
         native_resources={
             "memory_bytes": 128 * 2**20,
             "max_rss_bytes": 2 * 2**30,
@@ -33,7 +33,7 @@ def native(tmp_path):
             "timeout_s": 30,
             "admission_timeout_s": 30,
         },
-    ):
+    )):
         yield
 
 

@@ -9,6 +9,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.execution import ExecutionConfig
 from demiflow.errors import LanceWriteConflict
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.data.flow_contract import arrow_fields
@@ -19,14 +20,13 @@ from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
 from test_forge_native_semantics import native
 from contextlib import contextmanager, nullcontext
-from demiflow.execution.host.control import NativeExecution, RunContext, local_execution
+from demiflow.execution.host.control import NativeExecution, RunContext
 from test_managed_sequential_execution import prepare_flow
 
 
 @contextmanager
 def sequential_native(tmp_path):
-    with RunContext(tmp_path / 'sequence-run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with RunContext(tmp_path / 'sequence-run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         yield
 
 
@@ -146,8 +146,7 @@ def test_runtime_guard_argument_drift_is_rejected(tmp_path, catalog, monkeypatch
     def changed(self, **kwargs):
         return original(self, **{**kwargs, 'max_rows': 2})
     monkeypatch.setattr(data.Dataset, 'take_all', changed)
-    with pytest.raises(RuntimeContractError, match='arguments'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with pytest.raises(RuntimeContractError, match='arguments'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         with checked.bind_context():
             flow.run(**arguments)
     assert not Path(arguments['target']).exists()
@@ -162,8 +161,7 @@ def test_resume_reuses_only_a_verified_native_write(tmp_path, catalog, corrupt):
     context = native_context(module.run, arguments, report=report, source_root=tmp_path)
     class Interrupted(Exception): pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
-                worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), context.bind_context():
+        with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as run, context.bind_context():
             first = module.run(**arguments)
             reference = run.ref
             raise Interrupted()
@@ -174,8 +172,7 @@ def test_resume_reuses_only_a_verified_native_write(tmp_path, catalog, corrupt):
         manifest.write_bytes(b'broken original committed version')
     context.position = 0
     expected = pytest.raises((DataflowError, ValueError), match='version|target|changed|differ') if corrupt else nullcontext()
-    with expected, RunContext.resume(reference), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), context.bind_context():
+    with expected, RunContext.resume(reference, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])), context.bind_context():
         second = module.run(**arguments)
         assert second.write_receipts == first.write_receipts
     if not corrupt:
@@ -200,7 +197,7 @@ def test_explicit_schema_preserves_metadata_and_rejects_runtime_drift(tmp_path, 
     if drift:
         original = data.schema
         monkeypatch.setattr(data, 'schema', lambda declaration: original({**declaration, 'metadata': {'revision': 'changed'}}))
-    with (pytest.raises(RuntimeContractError, match='compiled submission') if drift else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with pytest.raises(RuntimeContractError, match='compiled submission') if drift else nullcontext(), RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         if drift:
             with checked.bind_context():
                 flow.run(**arguments)
@@ -243,7 +240,7 @@ def test_reducer_actual_state_is_checked_on_each_step(tmp_path, catalog, monkeyp
         exec(compile(replacement, str(op_path), 'exec'), namespace)
         modules[0].unique.__code__ = namespace['changed'].__code__
     checked = native_context(modules[-1].run, arguments, report=report, source_root=tmp_path, limits={**DEFAULT_LIMITS, 'max_row_bytes': 4096}, record=lambda *args: None, check_stop=lambda: None)
-    with (pytest.raises((RuntimeContractError, DataflowError)) if bool(failure) else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with pytest.raises((RuntimeContractError, DataflowError)) if bool(failure) else nullcontext(), RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         if failure:
             with checked.bind_context():
                 modules[-1].run(**arguments)
@@ -315,7 +312,7 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
     checked = native_context(module.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *event: events.append(event), check_stop=lambda: None)
     if race:
         lance.write_dataset(pa.Table.from_pylist([{'x': 3}]), arguments['source'], mode='append')
-    with (pytest.raises(LanceWriteConflict, match='CAS baseline') if race else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']) as session:
+    with pytest.raises(LanceWriteConflict, match='CAS baseline') if race else nullcontext(), RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         if race:
             with checked.bind_context():
                 module.run(**arguments)
@@ -351,11 +348,11 @@ def test_bounded_summary_never_truncates_and_can_be_written(tmp_path, catalog, b
     spec.loader.exec_module(flow)
     checked = native_context(flow.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *event: None, check_stop=lambda: None)
     if bound == 1:
-        with pytest.raises((ValueError, RuntimeContractError), match='take_all|row limit'), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), checked.bind_context():
+        with pytest.raises((ValueError, RuntimeContractError), match='take_all|row limit'), RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])), checked.bind_context():
             flow.run(**arguments)
         assert not Path(arguments['target']).exists()
     else:
-        with RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']), checked.bind_context():
+        with RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])), checked.bind_context():
             receipt = write_receipt(flow.run(**arguments))
         assert receipt.written_rows == 2
 
@@ -406,7 +403,7 @@ def test_reducer_fixed_parameters_are_checked_and_used(tmp_path, catalog, monkey
             result._source.reducer_kwargs['scale'] = 9
             return result
         monkeypatch.setattr(data.Dataset, 'reduce_by_key', changed)
-    with (pytest.raises(RuntimeContractError, match='compiled submission') if mode == 'runtime_drift' else nullcontext()), RunContext.start(tmp_path / 'run', limits=checked._limits), local_execution(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with pytest.raises(RuntimeContractError, match='compiled submission') if mode == 'runtime_drift' else nullcontext(), RunContext.start(tmp_path / 'run', limits=checked._limits, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         if mode == 'runtime_drift':
             with checked.bind_context():
                 module.run(**arguments)

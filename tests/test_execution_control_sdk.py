@@ -109,13 +109,14 @@ def test_two_real_fetch_workers_share_one_node_limit_and_real_peak(tmp_path, mon
     assert all(not any(owner._active.values()) for owner in owners.values())
 
 
-def test_fused_generator_and_two_scalars_progress_with_group_two(tmp_path):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_fused_generator_and_two_scalars_progress_with_group_two(tmp_path, mode):
     path = str(tmp_path / 'generator-chain.jsonl')
     def expand(row):
         with observed(path, 'A'):
             for offset in range(4):
                 yield {'id': row['id'] * 4 + offset}
-    with execution(tmp_path / 'run', groups={'chain': 2}):
+    with execution(tmp_path / 'run', groups={'chain': 2}, mode=mode):
         result = (data.range(2).flat_map(expand, concurrency_group='chain')
             .map(scalar(path, 'B'), concurrency_group='chain')
             .map(scalar(path, 'C'), concurrency_group='chain')
@@ -126,9 +127,10 @@ def test_fused_generator_and_two_scalars_progress_with_group_two(tmp_path):
     assert len({entry['pid'] for entry in log}) == 1  # The intended fused Worker.
 
 
-def test_scalar_group_one_progresses_while_public_consumer_is_slow(tmp_path):
+@pytest.mark.parametrize('mode', ['thread', 'process'])
+def test_scalar_group_one_progresses_while_public_consumer_is_slow(tmp_path, mode):
     path = str(tmp_path / 'scalar-chain.jsonl')
-    with execution(tmp_path / 'run', groups={'chain': 1}):
+    with execution(tmp_path / 'run', groups={'chain': 1}, mode=mode):
         dataset = data.range(8)
         for stage in ('A', 'B', 'C'):
             dataset = dataset.map(scalar(path, stage), concurrency_group='chain')

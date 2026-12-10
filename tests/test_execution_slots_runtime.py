@@ -31,8 +31,8 @@ def wait_until(condition):
         time.sleep(.005)
 
 
-def slots(*, shared=False, replica=1):
-    owner = _ExecutionSlots(limits={OCCURRENCE: ExecutionLimits(replica, replica if shared else None)},
+def slots(*, shared=False, replica=1, group=None):
+    owner = _ExecutionSlots(limits={OCCURRENCE: ExecutionLimits(replica, replica if shared else None, group)},
         declaration_ids={OCCURRENCE: 'declaration'} if shared else {}, bounds=bounds(),
         holder=HOLDER, quota_epoch=3, wake=lambda: None)
     work = SimpleNamespace(work_id='b' * 64)
@@ -150,6 +150,20 @@ def test_full_reusable_grant_keeps_local_callbacks_off_the_control_stream():
     returned = owner.next_control()
     assert returned[0] == 'execution_share_return' and returned[2].idle_slots == 1
     owner.accept_reply(returned, None)
+
+
+def test_group_input_idle_is_published_without_refunding_its_original_grant():
+    owner, _ = slots(shared=True, group='chain')
+    owner.try_begin(OCCURRENCE)
+    original = grant(owner, request(owner))
+    permit = owner.try_begin(OCCURRENCE)
+    owner.finish(permit)
+    owner.set_demand(OCCURRENCE, reason='input_wait', desired=0)
+    pending = owner.next_control()
+    assert pending[0] == 'execution_demand' and pending[2].reason == 'input_wait'
+    owner.accept_reply(pending, None)
+    assert owner.next_control() is None
+    assert owner._grants[original.grant_id].remaining == original.slots
 
 
 def test_local_demand_coalescing_preserves_an_already_sent_transition():

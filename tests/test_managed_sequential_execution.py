@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 
 from demiflow import data
-from demiflow.execution.host.control import NativeExecution, RunContext, local_execution, DEFAULT_LIMITS
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.host.control import NativeExecution, RunContext, DEFAULT_LIMITS
 from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view, prepare_write_target
 from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
 from demiflow.forge.flow_check import FlowChecker
@@ -51,8 +52,7 @@ def test_count_python_validation_then_write_shares_one_run(tmp_path, catalog, wo
     import lance
     module, args, contract, view, grants = prepare_flow(tmp_path, catalog, minimum)
     events = []
-    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
-            worker_mode=worker_mode, batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode=worker_mode, batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as run:
         context = NativeExecution(contract=contract,
             **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
@@ -173,8 +173,7 @@ def test_original_write_ack_supplies_fixed_version_read(tmp_path, catalog, monke
         monkeypatch.setattr(data, 'read_lance', changed)
     from contextlib import nullcontext
     expectation = pytest.raises(DataflowError, match='source differs') if drift else nullcontext()
-    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         context = NativeExecution(contract=contract,
             **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
@@ -192,8 +191,7 @@ def test_completed_query_values_can_form_a_bounded_summary_row(tmp_path, catalog
         '    summary = data.from_items([{"total": total, "remaining": total - minimum, "label": "summary"}])\n'
         '    return summary.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     module, args, contract, view, grants = prepare_flow(tmp_path, catalog, 1, body=body)
-    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         context = NativeExecution(contract=contract,
             **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
@@ -225,14 +223,12 @@ def test_cold_resume_reuses_completed_query_without_source_recompute(tmp_path, c
         if event[0:2] == ('action-2', 'intent'):
             raise RuntimeError('interrupt before second consumption')
     with pytest.raises(RuntimeError, match='interrupt before second'), RunContext(
-            tmp_path / 'run', limits=DEFAULT_LIMITS) as first, local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+            tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as first:
         with NativeExecution(**common, record=interrupt).bind_context():
             module.run(**args)
     assert calls == [0, 1, 2]
     deadline = first.deadline
-    with RunContext.resume(first.ref, limits=DEFAULT_LIMITS) as resumed, local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with RunContext.resume(first.ref, limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as resumed:
         context = NativeExecution(**common, record=lambda *event: None)
         with context.bind_context():
             result = module.run(**args)
@@ -258,8 +254,7 @@ def test_materialized_prefix_and_confirmed_stage_survive_business_validation(tmp
     module, args, contract, view, grants = prepare_flow(tmp_path, catalog, minimum,
         body=body, extra_targets=[target + '.stage'])
     expectation = pytest.raises(ValueError, match='not enough rows') if minimum == 4 else nullcontext()
-    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as run:
         context = NativeExecution(contract=contract,
             **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
@@ -327,8 +322,7 @@ def test_later_operations_and_callable_arguments_match_passive_facts(tmp_path, c
             return original(self, fn, **{**kwargs, 'fn_kwargs': {'delta': 999}})
         monkeypatch.setattr(Dataset, 'map', altered)
     expectation = nullcontext() if drift == 'none' else pytest.raises(RuntimeContractError, match='limit|fn_kwargs')
-    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with expectation, RunContext(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         context = NativeExecution(contract=contract,
             **{key: view[key] for key in ('nodes', 'edges', 'actions', 'operators')},
             source_root=tmp_path, resource_root=tmp_path, limits=DEFAULT_LIMITS,
@@ -371,8 +365,7 @@ def test_cold_resume_reuses_only_original_confirmed_write_version(tmp_path, cata
         if event[0:2] == ('action-2', 'intent'):
             raise RuntimeError('interrupt after original write ACK')
     with pytest.raises(RuntimeError, match='interrupt after original'), RunContext(
-            tmp_path / 'run', limits=DEFAULT_LIMITS) as first, local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+            tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as first:
         with NativeExecution(**common, record=interrupt).bind_context():
             module.run(**args)
     assert calls == [0, 1, 2] and lance.dataset(args['target']).version == 1
@@ -382,8 +375,7 @@ def test_cold_resume_reuses_only_original_confirmed_write_version(tmp_path, cata
         with sqlite3.connect(tmp_path / 'run/run.sqlite') as db:
             db.execute("UPDATE runtime_commits SET status='pending' WHERE action_id IN (SELECT scope_id FROM runtime_commit_scopes)")
     expectation = pytest.raises((DataflowError, RecoveryContractError, ValueError)) if unknown else nullcontext()
-    with expectation, RunContext.resume(first.ref, limits=DEFAULT_LIMITS) as resumed, local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with expectation, RunContext.resume(first.ref, limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])) as resumed:
         context = NativeExecution(**common, record=lambda *event: None)
         with context.bind_context():
             assert module.run(**args) == [{'count': 3}]

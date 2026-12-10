@@ -5,12 +5,12 @@ import pytest
 import pyarrow as pa
 
 from demiflow import data
+from demiflow.execution import ExecutionConfig
 from demiflow.data.plan import CallableSpec, BoundMapOp, BoundCallable, StandardCallable
 from demiflow.data.runtime_contract import check_size, check_value, RuntimeContractError
 from _native_execution_fixtures import native_context
 from demiflow.execution.host.control import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.pipeline.local_kernel import local_execution
 from demiflow.forge.runs.manager import DEFAULT_LIMITS
 from demiflow.lance.model import LanceWriteSpec
 from demiflow.lance.write import write_lance
@@ -28,8 +28,7 @@ def test_actual_native_plan_must_match_before_consuming_data(tmp_path, change):
     context = native_context(original, {}, source_root=tmp_path, record=lambda *event: events.append(event))
     if change == 'extra_action':
         context.position = 1  # Already exhausted the exact single-action grant.
-    with pytest.raises((RuntimeContractError, DataflowError), match='differs|outside'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS), local_execution(
-            worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows']):
+    with pytest.raises((RuntimeContractError, DataflowError), match='differs|outside'), RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS, execution=ExecutionConfig(worker_mode='thread', batch_rows=DEFAULT_LIMITS['batch_rows'], block_size=DEFAULT_LIMITS['batch_rows'])):
         with context.bind_context():
             ds = data.read_lance(source, version=2 if change == 'version' else 1)
             output = target + '-other' if change == 'output' else target

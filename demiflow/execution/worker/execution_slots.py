@@ -188,6 +188,7 @@ class _ExecutionSlots:
                     continue  # Intermediate local revisions never left this owner.
                 if (published is not None and published[0] in ('ready', 'share_wait')
                         and demand.reason in ('ready', 'share_wait', 'input_wait')
+                        and not (demand.reason == 'input_wait' and self._limits[occurrence].group is not None)
                         and sum(grant.remaining for grant in self._grants.values()
                             if grant.original.declaration_id == demand.declaration_id and not grant.disabled)
                         >= self._limits[occurrence].replica):
@@ -195,7 +196,10 @@ class _ExecutionSlots:
                     # Local callback/idle changes cannot change allocation.
                     # Competing requests reclaim these original grants without
                     # needing an idle report; returns above keep real active
-                    # calls charged. Output backpressure is still published
+                    # calls charged. A group consumer becoming input-idle must
+                    # be published: its old demand can otherwise keep priority
+                    # over the upstream callbacks it now needs. Backpressure is
+                    # still published
                     # because it can prioritize the necessary consumer.
                     continue
                 self._pending = ('execution_demand', occurrence, demand, self._binding)
