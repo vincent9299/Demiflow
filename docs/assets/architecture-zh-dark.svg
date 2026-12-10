@@ -48,8 +48,8 @@
     <rect x="240" y="74" width="296" height="140" rx="12" fill="#0D1117" stroke="#5B21B6" stroke-width="1.5"/>
     <rect x="240" y="74" width="296" height="4" rx="2" fill="#8B5CF6"/>
     <text x="256" y="104" class="font-sans title-lg">Forge</text>
-    <rect x="308" y="88" width="108" height="22" rx="11" fill="#2E1065"/>
-    <text x="362" y="103" text-anchor="middle" class="font-sans badge-text" fill="#C4B5FD">管线开发 Harness</text>
+    <rect x="308" y="88" width="126" height="22" rx="11" fill="#2E1065"/>
+    <text x="371" y="103" text-anchor="middle" class="font-sans badge-text" fill="#C4B5FD">AI-Native 研发平台</text>
 
     <rect x="256" y="124" width="74" height="28" rx="6" fill="#161B22" stroke="#30363D" stroke-width="1"/>
     <text x="293" y="142" text-anchor="middle" class="font-sans pill-text">接口登记</text>

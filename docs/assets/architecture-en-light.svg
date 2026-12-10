@@ -52,8 +52,8 @@
     <rect x="240" y="74" width="296" height="140" rx="12" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.5"/>
     <rect x="240" y="74" width="296" height="4" rx="2" fill="#6C47FF"/>
     <text x="256" y="104" class="font-sans title-lg">Forge</text>
-    <rect x="308" y="88" width="112" height="22" rx="11" fill="#F5F3FF"/>
-    <text x="364" y="103" text-anchor="middle" class="font-sans badge-text" fill="#6C47FF">Pipeline Harness</text>
+    <rect x="308" y="88" width="118" height="22" rx="11" fill="#F5F3FF"/>
+    <text x="367" y="103" text-anchor="middle" class="font-sans badge-text" fill="#6C47FF">Agentic Platform</text>
 
     <rect x="256" y="124" width="84" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
     <text x="298" y="142" text-anchor="middle" class="font-sans pill-text">API Registry</text>

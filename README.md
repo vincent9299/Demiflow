@@ -2,12 +2,12 @@
 
 # DemiFlow
 
-**The AI Data Engine and Pipeline Development Harness for the LLM Era**
+**AI Data Engine & Agentic Pipeline Platform**
 
 *First-class model operators under bounded memory — with an engineering harness built for AI-authored pipelines.*
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![Harness: Forge](https://img.shields.io/badge/harness-Forge-6C47FF)](#forge-the-pipeline-harness-for-ai)
+[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge-the-agentic-pipeline-platform)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
 [![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#streaming-execution-and-high-efficiency-data-exchange)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
@@ -18,7 +18,7 @@
 
 ---
 
-DemiFlow brings an **AI data engine** and an **AI pipeline development harness (Forge)** into one cohesive system.
+DemiFlow brings an **AI data engine** and an **agentic pipeline platform (Forge)** into one cohesive system.
 
 The **engine** runs data collection, labeling, synthesis, multimodal cleaning, training, and evaluation through a single Dataset API—where model calls, multi-turn agents, and retrieval are first-class operators with built-in budgets, global request quotas, and durable recovery. With **zero Ray or external object-store requirement**, a single machine is a complete deployment, scaling out seamlessly to SSH hosts or Ray Core when needed. **Forge** gives AI coding agents real interface ground truth, OS-enforced sandboxes, plan validation, test receipts, and independent review so every pipeline change ships with proof. An optional **Workbench** gives people one place to inspect operator graphs, sealed runs, and versioned data.
 
@@ -35,7 +35,7 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 - **First-class AI operators with global quota governance**: Prompts, multi-turn agents, embeddings, vector search, web search, and content fetching declare budgets, response schemas, and error columns right at the call site. Request quotas track real accounts, egress IPs, and target services globally—scaling workers speeds up throughput without blowing past rate limits.
 - **Durable recovery that never pays twice**: Runs seal code, execution plans, and input versions up front; asynchronous, unaligned operator checkpoints persist progress in the background without pausing the pipeline. Resume replays only the gap—strictly exactly-once inside a Dataset, reusing every confirmed model response.
 - **No Ray lock-in, bounded-memory streaming at scale**: Built-in shared-memory zero-copy and direct worker-to-worker network exchange mean zero cluster ops to start, with optional SSH or Ray Core scale-out. End-to-end backpressure and out-of-core spilling keep massive multimodal workloads inside a strict memory ceiling.
-- **Forge: an engineering harness for AI-authored pipelines**: Ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review turn AI pipeline editing from guesswork into an auditable delivery loop.
+- **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
 - **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → predict` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
 
 ---
@@ -51,7 +51,7 @@ Traditional analytical engines were built on assumptions that break down in AI d
 - **Unbounded buffering means multimodal OOM**: Decoded images and documents explode in memory while downstream GPU or API stages run orders of magnitude slower than upstream CPU stages.
 - **Unchecked AI edits mean silent regressions**: AI writes pipeline code fast, but hallucinates outdated APIs, duplicates existing operators, swallows row errors, and declares victory without verification.
 
-**DemiFlow solves all four across the engine and the development harness together**: the engine natively governs budgets, quotas, async checkpoints, and bounded streaming; Forge enforces real interfaces and verification gates so teams focus on data quality and model outcomes.
+**DemiFlow solves all four across the engine and the platform together**: the engine natively governs budgets, quotas, async checkpoints, and bounded streaming; Forge enforces real interfaces and harness verification gates so teams focus on data quality and model outcomes.
 
 ---
 
@@ -145,11 +145,11 @@ Every data change is traced end to end: **which rule changed → which samples c
 
 ---
 
-## Forge: The Pipeline Harness for AI
+## Forge: The Agentic Pipeline Platform
 
-AI writes pipeline code quickly, but left unchecked it calls nonexistent APIs, duplicates existing operators, swallows errors, and claims completion without proof. Prompt engineering alone cannot fix this—you need a **harness** that controls what ground truth AI sees, enforces where it may act, and gates every change with real verification.
+AI writes pipeline code quickly, but left unchecked it calls nonexistent APIs, duplicates existing operators, swallows errors, and claims completion without proof. Prompt engineering alone cannot fix this—you need an engineering platform built around a **harness** that controls what ground truth AI sees, enforces where it may act, and gates every change with real verification.
 
-Forge is that harness for data pipelines. Built around a unified `demiflow forge` CLI (usable from terminals, CI, and coding-agent adapters), it turns AI-authored pipeline development into a managed, auditable loop:
+Forge is that agentic pipeline platform. Built around a unified `demiflow forge` CLI (usable from terminals, CI, and coding-agent adapters), it turns AI-authored pipeline development into a managed, auditable loop:
 
 ```mermaid
 flowchart LR
@@ -181,7 +181,7 @@ Operator graphs are generated directly from live Python code with per-node schem
 
 ---
 
-## How the Engine and Forge Work Together
+## How the Engine and Platform Work Together
 
 The engine and Forge are co-designed as one system:
 

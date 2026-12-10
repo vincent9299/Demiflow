@@ -2,12 +2,12 @@
 
 # DemiFlow
 
-**为大模型时代打造的 AI 数据引擎与 AI 管线研发 Harness**
+**AI 数据引擎与 AI-Native 管线研发平台**
 
 *把模型调用做成原生算子，把 AI 写管线管进工程护栏*
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#安装)
-[![Harness: Forge](https://img.shields.io/badge/harness-Forge-6C47FF)](#forge-面向-ai-的管线研发-harness)
+[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge-ai-native-管线研发平台)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
 [![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#流式调度与高效数据交换)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#许可证)
@@ -18,7 +18,7 @@
 
 ---
 
-DemiFlow 将 **AI 数据引擎** 与 **面向 AI 的管线开发 Harness（Forge）** 融为一体。
+DemiFlow 将 **AI 数据引擎** 与 **AI-Native 管线研发平台（Forge）** 融为一体。
 
 **引擎**用一套统一的 Dataset API 跑通数据采集、标注、合成、多模态清洗、训练与评测——模型调用、Agent 与检索不再是黑盒 UDF，而是原生拥有预算、全局配额与断点续跑语义的算子；**无需 Ray 或外部对象存储**，单机即完整部署，按需平滑扩展至 SSH 多机或 Ray 集群。**Forge** 让 AI 在沙箱和真实接口契约下持续开发、修改与验证数据管线，每一次改动都必须凭静态检查、执行计划校验、测试回执与独立评审交付。可选的**工作台**则为人提供查看算子图、封存运行与数据对照的统一视图。
 
@@ -35,7 +35,7 @@ DemiFlow 将 **AI 数据引擎** 与 **面向 AI 的管线开发 Harness（Forge
 - **模型调用是原生算子，扩容绝不击穿限流**：提示词、多轮 Agent、向量检索、网页搜索与内容获取全部内置预算、Schema 校验与失败列保留；请求额度按账号、出口 IP 与目标服务全局统一计数，扩容 Worker 只提速、不超限。
 - **长任务断点续跑，已付费调用绝不重复烧钱**：运行前封存代码、执行计划与输入版本，运行中算子级异步检查点不阻塞吞吐；中断恢复时精准补交缺口，Dataset 内部严格 exactly-once，已确认的模型答案直接复用。
 - **不强绑 Ray，有界内存跑通百 GB 多模态**：自带跨进程只读共享内存与点对点网络交换，零外部集群运维单机起步，按需接 SSH 多机或 Ray Core；全链路背压与核外落盘（Out-of-Core）守住内存红线，告别 OOM。
-- **Forge 管线开发 Harness，让 AI 写管线也能放心交付**：真实 SDK 接口登记、OS 级沙箱隔离、零数据接触的执行计划校验、绑定代码版本的测试回执与独立只读评审，把 AI 编程从“盲写碰运气”变成可审计的工程闭环。
+- **Forge：AI-Native 管线研发平台，让 AI 写管线也能放心交付**：内置面向 AI 的研发 Harness——真实 SDK 接口登记、OS 级沙箱隔离、零数据接触的执行计划校验、绑定代码版本的测试回执与独立只读评审，把 AI 编程从“盲写碰运气”变成可审计的工程闭环。
 - **从数据改动到模型结论的端到端闭环**：每次写入提交为新的 [Lance](https://github.com/lancedb/lance) 版本，同管线直连 `fit → select → predict` 评测，清晰回答“改了哪条规则 → 变了哪些样本 → 模型有没有变好”。
 
 ---
@@ -51,7 +51,7 @@ DemiFlow 将 **AI 数据引擎** 与 **面向 AI 的管线开发 Harness（Forge
 - **缓存 = 多模态 OOM**：图片与文档解码后体积暴涨，下游模型推理又比上游 CPU 慢几个数量级，缺乏端到端背压和核外落盘的引擎极易撑爆内存。
 - **让 AI 裸写 = 埋雷**：AI 写管线极快，却频繁编造过时 API、重复造轮子、静默吞错并在没有验证证据时宣布完成。
 
-**DemiFlow 从引擎底座到研发 Harness 一次性填平这四个坑**：引擎原生理解预算、配额、异步检查点与有界流式执行；Forge 为 AI 提供真实接口事实与强制核验闭环，让人把精力留在数据策略与效果判断上。
+**DemiFlow 从引擎底座到研发平台一次性填平这四个坑**：引擎原生理解预算、配额、异步检查点与有界流式执行；Forge 通过研发 Harness 为 AI 提供真实接口事实与强制核验闭环，让人把精力留在数据策略与效果判断上。
 
 ---
 
@@ -145,11 +145,11 @@ DemiFlow 将版本化与训评闭环直接做进同一套引擎：每次写入 [
 
 ---
 
-## Forge：面向 AI 的管线研发 Harness
+## Forge：AI-Native 管线研发平台
 
-AI 写数据管线速度极快，但裸用极不可靠——它会凭训练记忆编造接口、重复实现已有算子、静默吞掉异常，甚至在没有跑过测试时宣布完成。靠堆砌 Prompt 无法根治，真正需要的是 **Harness**：决定 AI 看见什么事实、能在什么边界内动手、每次改动如何被强制核验。
+AI 写数据管线速度极快，但裸用极不可靠——它会凭训练记忆编造接口、重复实现已有算子、静默吞掉异常，甚至在没有跑过测试时宣布完成。靠堆砌 Prompt 无法根治，真正需要的是以 **Harness** 为核心的研发平台：决定 AI 看见什么事实、能在什么边界内动手、每次改动如何被强制核验。
 
-Forge 就是专为数据管线打造的研发 Harness。通过统一命令 `demiflow forge`（支持终端、CI 与主流 AI 编程助手接入），把 AI 写管线收拢成一个受管、可审计的工程闭环：
+Forge 就是面向数据管线的 AI-Native 研发平台。通过统一命令 `demiflow forge`（支持终端、CI 与主流 AI 编程助手接入），把 AI 写管线收拢成一个受管、可审计的工程闭环：
 
 ```mermaid
 flowchart LR
@@ -181,7 +181,7 @@ flowchart LR
 
 ---
 
-## 引擎与 Harness 的协同设计
+## 引擎与平台的协同设计
 
 引擎与 Forge 不是拼凑在一起的两个工具，而是彼此成就的一体化架构：
 
