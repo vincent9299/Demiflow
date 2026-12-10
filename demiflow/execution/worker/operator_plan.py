@@ -225,6 +225,28 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 if windows > MAX_ROOTS + PAGE_ITEMS and (
                         run_close_proof or 11 * windows > bounds.max_pending_events):
                     indexed.add(occ)
+    draining_consumers = set()
+    if spool_index_proof and progress_revision >= 5:
+        # A local consumer must keep draining while its producer finishes an
+        # opaque expansion. Fund the existing append index along that fused
+        # path, so its only candidate need not wait behind an upstream head.
+        # Revisions 0-4 retain their byte-for-byte historical owner arithmetic.
+        draining = {occ for occ, node in nodes.items() if node.kind not in ('source', 'terminal')
+            and (expanding_invocation_output(node.kernel, bounds=bounds) is not None
+                 or node.kernel.kind == 'reduce' or streaming_group_state(node.kernel))}
+        pending = list(draining)
+        while pending:
+            producer = pending.pop()
+            for edge in outgoing_edges[producer]:
+                consumer = edge.consumer
+                if (by_occurrence[producer].stage_id == by_occurrence[consumer].stage_id
+                        and nodes[consumer].kind not in ('source', 'terminal')
+                        and consumer not in draining_consumers):
+                    draining_consumers.add(consumer)
+                    if consumer not in draining:
+                        draining.add(consumer)
+                        pending.append(consumer)
+        indexed.update(draining_consumers)
     single_forest = all(node.kind in ('source', 'terminal') or
         operator_scalar_layout(node.kernel) for node in graph.nodes)
     if not single_forest:
@@ -389,7 +411,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 windows = node.kernel.configuration.get('concurrency', 1) * (
                     (count + output_rows - 1) // output_rows + 1) + 1
         if occurrence in indexed:
-            windows = min(windows, MAX_ROOTS + PAGE_ITEMS)
+            windows = (MAX_ROOTS + PAGE_ITEMS if occurrence in draining_consumers
+                       else min(windows, MAX_ROOTS + PAGE_ITEMS))
         if progress_revision >= 3 and finite_outputs_count[occurrence] is not None:
             # Nonempty segments cannot outnumber the complete authenticated
             # output extent. Keep a slot for an empty/finishing boundary.

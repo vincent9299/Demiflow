@@ -50,13 +50,13 @@ def test_original_proof_arithmetic_is_unchanged_and_unknown_revisions_reject():
     original=control_value_format_bound(encoded_bytes=4096*(streams+1)+64*pairs+128*pending,
         nodes=32*(streams+1)+3*pairs+3*pending)
     assert operator_input_progress_bound(streams=streams,ranges=ranges,pending=pending,bounds=bounds)==original
-    for revision in (True, -1, 5, '1'):
+    for revision in (True, -1, 6, '1'):
         with pytest.raises(DataflowError,match='unknown input progress'):
             operator_input_progress_bound(streams=streams,ranges=ranges,pending=pending,
                                           bounds=bounds,revision=revision)
 
 
-@pytest.mark.parametrize('revision', [0, 1, 2, 3])
+@pytest.mark.parametrize('revision', [0, 1, 2, 3, 4])
 def test_old_sealed_progress_resumes_with_new_compiler_default(tmp_path,monkeypatch,operator_store_capability,revision):
     from demiflow.execution.compiler_support import capabilities
     from demiflow.execution.pipeline.run_context import RunContext
@@ -99,14 +99,14 @@ def test_new_sealed_proof_is_bound_to_its_exact_budget_revision(tmp_path,operato
         assert data.range(4).select_columns(['id']).take_all(max_rows=4,max_bytes=1<<20)==[{'id':i} for i in range(4)]
     sealed=load_execution_plan(run.directory,'action-1')
     physical,graph=sealed['physical'],sealed['graph']
-    assert all(unit['limits']['progress_revision']==4
+    assert all(unit['limits']['progress_revision']==5
                for unit in physical.operator_checkpoint['units'].values())
     assert all(unit['limits']['input_ranges']==unit['limits']['input_streams']
                for unit in physical.operator_checkpoint['units'].values())
     validate_operator_checkpoint_resources(graph,physical)
     def freeze(spec):
         return freeze_operator_checkpoint_spec(spec,stages=physical.stages,bounds=physical.bounds)
-    for revision in (0,5,True,'1'):
+    for revision in (0,6,True,'1'):
         value=thaw_json(physical.operator_checkpoint)
         for unit in value['units'].values():unit['limits']['progress_revision']=revision
         with pytest.raises(DataflowError,match='proof revision'):

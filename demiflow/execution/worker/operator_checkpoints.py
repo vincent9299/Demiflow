@@ -66,6 +66,7 @@ class OperatorCheckpointSlot:
         self.capture, self.persist, self.close_capture, self.safe = capture, persist, close_capture, safe
         self.accept_capture = accept_capture
         self.output_saver = output_saver
+        self.capture_ready = None
         self.on_confirm = on_confirm
         if (type(flush_delay_seconds) not in (int, float) or not math.isfinite(flush_delay_seconds)
                 or not 0 <= flush_delay_seconds <= 1):
@@ -234,7 +235,8 @@ class OperatorCheckpoints:
                 return False
             if slot.current is None and not self._flush_ready(slot):
                 return False
-            output_only = not slot.safe() if output_only is None else output_only
+            output_only = (not slot.safe() or slot.capture_ready is not None
+                and not slot.capture_ready()) if output_only is None else output_only
             if output_only and (slot.output_saver is None or not slot.output_saver.ready()):
                 return False
             task = slot.current

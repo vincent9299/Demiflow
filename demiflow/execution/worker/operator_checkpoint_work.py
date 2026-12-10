@@ -240,7 +240,35 @@ class OperatorCheckpointWork:
                     raise DataflowError('FENCED', 'Atomic state boundary crossed original work ownership')
                 self.controller.add_group(tuple(self.units[occ].slot.unit_id for occ in members))
         self.ready = True
+        for occurrence, unit in self.units.items():
+            limits = self.templates[occurrence]['limits']
+            if limits.get('progress_revision', 0) >= 5 and limits.get('spool_index_roots', 0):
+                unit.slot.capture_ready = partial(self._capture_ready, occurrence)
         self.executor._wake_checkpoint()
+
+    def _capture_ready(self, occurrence):
+        """Keep a local expansion's consumers draining through their funded spool.
+
+        A saved manifest occupies the unit's only candidate until its inputs
+        are confirmed. Parking it behind a still-expanding local producer can
+        fill the consumer's next buffer and block that producer from finishing.
+        Read only immutable local receipts; 13/15 still verify every range.
+        No neighboring mutation lock, RPC or coordinated capture is involved.
+        """
+        from ..contracts.operator_checkpoint import operator_ranges_contain
+        unit = self.units[occurrence]
+        group = unit.slot.group
+        for stream, represented in unit.inputs.represented_streams():
+            producer = next(edge.producer for edge in self.runner._incoming[occurrence]
+                            if edge.edge_id == stream['edge_id'])
+            snapshot = self.snapshots.get(producer)
+            if snapshot is None or group is not None and snapshot.unit.slot.group is group:
+                continue
+            coverage = next((item['coverage'] for item in snapshot.previous
+                             if item['stream'] == stream), ())
+            if not operator_ranges_contain(coverage, represented, bounds=self.bounds):
+                return False
+        return True
 
     def check_idle_capacity(self):
         """Check the complete quiet report before enabling original phase work."""

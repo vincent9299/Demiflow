@@ -157,6 +157,15 @@ class OperatorInputProgress:
         self._streams[key] = admission.stream, admission.input_port, admission.represented
         self.active = None
 
+    def represented_streams(self):
+        """Borrow immutable absorbed ranges while the caller holds this unit lock.
+
+        This is a local scheduling hint, not a capture or durable receipt.
+        Pending invocation membership remains part of the real capture path.
+        """
+        for stream, port, represented in self._streams.values():
+            yield stream, represented
+
     def capture(self, pending_tokens):
         """Partition absorbed positions using actual pending batch/call facts."""
         if self._closed:

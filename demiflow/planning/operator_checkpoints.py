@@ -100,7 +100,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=4)
+            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=5)
         if limits is None:
             return None
         # Revision 4 uses the existing per-work restore lifetime for every

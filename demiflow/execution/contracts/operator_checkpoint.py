@@ -336,7 +336,7 @@ def operator_input_progress_bound(*, streams, ranges, pending, bounds, revision=
     Business Records and kernel images have separate original owners.
     """
     from .completion_bounds import control_value_format_bound, CompletionFormatBound
-    if type(revision) is not int or revision not in (0, 1, 2, 3, 4):
+    if type(revision) is not int or revision not in (0, 1, 2, 3, 4, 5):
         _fail('unknown input progress memory proof')
     if (any(type(v) is not int or v < 0 for v in (streams, ranges, pending))
             or streams > bounds.max_pending_events or ranges > bounds.max_pending_events

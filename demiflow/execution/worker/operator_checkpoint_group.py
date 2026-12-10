@@ -68,8 +68,10 @@ class OperatorCheckpointGroup:
         try:
             if any(slot.current is None or slot.current.state != 'admitted' for slot in self.slots):
                 return False
-            self.waiting = True
-            if any(not slot.safe() for slot in self.slots):
+            dependencies_ready = all(slot.capture_ready is None or slot.capture_ready()
+                                     for slot in self.slots)
+            self.waiting = dependencies_ready
+            if not dependencies_ready or any(not slot.safe() for slot in self.slots):
                 # A live continuation can hand off its bounded output without
                 # pretending that this is a recoverable shared state image.
                 for slot in self.slots:

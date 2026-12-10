@@ -156,6 +156,7 @@ class OperatorUnitBinding:
         self.slot.current = self.slot.last_confirmed = None
         self.slot.capture = self.slot.persist = self.slot.close_capture = None
         self.slot.accept_capture = self.slot.on_confirm = self.slot.output_saver = None
+        self.slot.capture_ready = None
         self.slot.safe = self.slot._wake = None
         self.slot.flush_pressure = None
         self.slot.group = None
