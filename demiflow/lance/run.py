@@ -54,20 +54,6 @@ class LanceRun:
         self.stages[name]['dataset_ref'] = ref.to_dict()
         return ref
 
-    def lance_checkpoint(self, dataset, name, extra=None, row_transform=None):
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_lance')
-        args = self.checkpoint_lance_args(name, extra)
-        upstream = self.stages[name]['upstream_identity']
-        transform = row_transform or (lambda row: row)
-        prepared = dataset.map(lambda row: self.encode_row(transform(row), name, upstream, 0))
-        result = prepared.checkpoint_lance(args['uri'], schema=self.row_schema,
-                                          fingerprint=args['fingerprint'])
-        record = read_checkpoint_record(args['uri'])
-        self.commit_stage_ref(name, args, record['committed_version'], record['row_count'])
-        self.journal.stage(name, args['version'], self.stages[name]['dataset_ref'])
-        return result.map(self.decode_row)
-
     def replay_stage(self, name, data=None):
         ref = DatasetRef.from_dict(self.stages[name]['dataset_ref'])
         return (data or DataAPI()).read_lance(ref.resolve(self.storage_root),

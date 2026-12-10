@@ -1,0 +1,84 @@
+{
+  "map_fetch:0": {
+    "native": {
+      "arguments": {
+        "concurrency": 1,
+        "layout": "reference",
+        "max_bytes": 65536,
+        "output": "result",
+        "policy": {
+          "attempt_timeout_s": 300,
+          "backoff_cap_s": 30,
+          "backoff_initial_s": 1,
+          "chunk_bytes": 65536,
+          "connect_timeout_s": 10,
+          "cos": [],
+          "ephemeral_redirect_refreshes": 1,
+          "http": {
+            "allow_private": false,
+            "ca_file": null,
+            "credential_origin": null,
+            "headers": {},
+            "proxy": null,
+            "redirect_origins": []
+          },
+          "max_attempts": 3,
+          "max_hosts": 64,
+          "max_object_bytes": 1073741824,
+          "max_receipt_bytes": 16384,
+          "max_request_bytes": 16384,
+          "max_retry_after_s": 60,
+          "per_host_concurrency": 2,
+          "read_idle_timeout_s": 30,
+          "redirects": 5,
+          "total_timeout_s": 600
+        },
+        "request": "request",
+        "request_policy": null
+      },
+      "contract": "demiflow.collect.ordinary_fetch.v2"
+    },
+    "reserved_bytes": 720896
+  },
+  "map_fetch_bytes:0": {
+    "native": {
+      "arguments": {
+        "concurrency": 1,
+        "layout": "bytes",
+        "max_bytes": 65536,
+        "output": "result",
+        "policy": {
+          "attempt_timeout_s": 300,
+          "backoff_cap_s": 30,
+          "backoff_initial_s": 1,
+          "chunk_bytes": 65536,
+          "connect_timeout_s": 10,
+          "cos": [],
+          "ephemeral_redirect_refreshes": 1,
+          "http": {
+            "allow_private": false,
+            "ca_file": null,
+            "credential_origin": null,
+            "headers": {},
+            "proxy": null,
+            "redirect_origins": []
+          },
+          "max_attempts": 3,
+          "max_hosts": 64,
+          "max_object_bytes": 1073741824,
+          "max_receipt_bytes": 16384,
+          "max_request_bytes": 16384,
+          "max_retry_after_s": 60,
+          "per_host_concurrency": 2,
+          "read_idle_timeout_s": 30,
+          "redirects": 5,
+          "total_timeout_s": 600
+        },
+        "request": "request",
+        "request_policy": null
+      },
+      "contract": "demiflow.collect.ordinary_fetch.v2"
+    },
+    "reserved_bytes": 856064
+  }
+}

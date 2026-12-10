@@ -369,7 +369,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     proj = tmp_path / 'proj'
     project.initialize_project(proj, name='Demo')
     (proj / 'flows').mkdir()
-    (proj / 'flows/demo.py').write_text('from demiflow import data\ndef run():\n    return data.range(2).count()\n')
+    (proj / 'flows/demo.py').write_text('from demiflow import data\ndef run():\n    return data.range(2).count().take(1)\n')
     reg = register_flow(proj, 'flows/demo.py:run')
     assert reg['params'] == 'configs/demo.json'
     assert (proj / 'configs/demo.json').is_file()
@@ -384,7 +384,7 @@ def test_forge_unifies_configs_role_and_keeps_legacy_parameters_compatible(tmp_p
     run_dir = run_manager.directory(proj, 'r' + 'a' * 24)
     assert run_manager.attempt_directory(run_dir, 'logs', 1) == proj / 'logs' / ('r' + 'a' * 24) / 'attempt-1'
     # Legacy parameters/ binding remains accepted
-    (proj / 'flows/legacy.py').write_text('from demiflow import data\ndef run():\n    return data.range(1).count()\n')
+    (proj / 'flows/legacy.py').write_text('from demiflow import data\ndef run():\n    return data.range(1).count().take(1)\n')
     (proj / 'parameters').mkdir()
     (proj / 'parameters/legacy.json').write_text('{"format":"demiflow_forge_flow_parameters_v2","arguments":{}}\n')
     reg_legacy = register_flow(proj, 'flows/legacy.py:run', params='parameters/legacy.json')
@@ -439,7 +439,7 @@ def test_manage_project_layout_bridge_tool(tmp_path):
     finally:
         bridge.close()
 
-    (root / 'flows' / 'alpha.py').write_text('from demiflow import data\ndef run():\n    return data.range(10).count()\n')
+    (root / 'flows' / 'alpha.py').write_text('from demiflow import data\ndef run():\n    return data.range(10).count().take(1)\n')
     (root / 'configs' / 'alpha.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
     (root / 'parameters').mkdir()
     (root / 'parameters' / 'legacy.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
@@ -535,8 +535,8 @@ def test_flow_check_allows_config_expr_and_ancestor_prefixed_imports(tmp_path):
         '        raise ValueError("bad policy")\n'
         '    p = prompt_path("x.md")\n'
         '    if policy == "codex":\n'
-        '        return data.range(expected).count()\n'
-        '    return data.range(1).count()\n'
+        '        return data.range(expected).count().take(1)\n'
+        '    return data.range(1).count().take(1)\n'
     )
     (outer / 'configs' / 'sample.json').write_text(
         '{"format": "demiflow_forge_flow_parameters_v2", "arguments": {"count": 3, "scale": 2, "policy": "codex"}}\n'
@@ -591,8 +591,8 @@ def test_flow_check_supports_static_dict_str_methods_and_comprehensions(tmp_path
         '    if type(ver) is not int or ver <= 0 or not names:\n'
         '        raise ValueError("bad config")\n'
         '    if any(n.startswith("x") for n in names):\n'
-        '        return data.range(len(names)).count()\n'
-        '    return data.range(1).count()\n'
+        '        return data.range(len(names)).count().take(1)\n'
+        '    return data.range(1).count().take(1)\n'
     )
     (proj / 'configs' / 'demo.json').write_text(
         '{"format": "demiflow_forge_flow_parameters_v2", "arguments": {'
@@ -635,7 +635,7 @@ def test_source_opaque_constant_no_recursive_alias_and_static_ifexp(tmp_path):
         'from demiflow import data\n'
         'def run(mode="small"):\n'
         '    n = 3 if mode == "small" else 10\n'
-        '    return data.range(n).count()\n'
+        '    return data.range(n).count().take(1)\n'
     )
     (proj / 'configs' / 'ifexp.json').write_text(
         '{"format": "demiflow_forge_flow_parameters_v2", "arguments": {"mode": "small"}}\n'
@@ -675,7 +675,7 @@ def test_flow_check_project_confined_static_config_read_and_security_boundary(tm
         '    raw = p.read_bytes()\n'
         '    _ = hashlib.sha256(raw).hexdigest()\n'
         '    meta = yaml.safe_load(raw)\n'
-        '    return data.range(merged["count"] + merged["bias"] + meta["version"]).count()\n'
+        '    return data.range(merged["count"] + merged["bias"] + meta["version"]).count().take(1)\n'
     )
     (proj / 'configs' / 'good.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
     good = check_project(proj, entry='flows/good.py:run', params='configs/good.json')
@@ -692,7 +692,7 @@ def test_flow_check_project_confined_static_config_read_and_security_boundary(tm
         'ROOT = Path(__file__).resolve().parents[1]\n'
         'def run():\n'
         '    cfg = json.loads((ROOT / "data" / "secret.json").read_bytes())\n'
-        '    return data.range(cfg["count"]).count()\n'
+        '    return data.range(cfg["count"]).count().take(1)\n'
     )
     (proj / 'configs' / 'bad_data.json').write_text('{"format": "demiflow_forge_flow_parameters_v2", "arguments": {}}\n')
     bad_data = check_project(proj, entry='flows/bad_data.py:run', params='configs/bad_data.json')
@@ -705,7 +705,7 @@ def test_flow_check_project_confined_static_config_read_and_security_boundary(tm
         'from demiflow import data\n'
         'def run(target=""):\n'
         '    cfg = json.loads(Path(target).read_bytes())\n'
-        '    return data.range(cfg["count"]).count()\n'
+        '    return data.range(cfg["count"]).count().take(1)\n'
     )
     (proj / 'configs' / 'bad_out.json').write_text(
         f'{{"format": "demiflow_forge_flow_parameters_v2", "arguments": {{"target": "{outside.as_posix()}"}}}}\n'
@@ -771,7 +771,7 @@ def test_manage_project_layout_bind_table_and_pow_encode(tmp_path):
         '    tag = hashlib.sha256("ok".encode()).hexdigest()\n'
         '    if limit != 8 or len(tag) != 64:\n'
         '        raise ValueError("bad")\n'
-        '    return data.read_lance(uri=source["uri"], version=source["version"]).count()\n'
+        '    return data.read_lance(uri=source["uri"], version=source["version"]).count().take(1)\n'
     )
     # Simplified flat URI input works without tables/ or locations.
     (proj / 'configs' / 'read_demo.json').write_text(
@@ -860,7 +860,7 @@ def test_resolve_local_uri_tolerates_unreadable_parent_and_loop_continue_break(t
         '        if v == 99:\n'
         '            break\n'
         '        picked = picked + v\n'
-        '    return data.range(picked).count()\n'
+        '    return data.range(picked).count().take(1)\n'
     )
     (proj / 'configs' / 'loop_demo.json').write_text(
         '{"format": "demiflow_forge_flow_parameters_v2", "arguments": {"items": [-1, 2, 3, 99, 100]}}\n'
@@ -1371,10 +1371,10 @@ def test_check_project_memoizes_table_describer_and_allows_high_budget(tmp_path)
 
     for name in ('flow_a', 'flow_b'):
         (proj / 'flows' / f'{name}.py').write_text(
-            'from demiflow import data\n\n'
+            'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\n\n'
             'def run(source: dict, out: dict):\n'
             '    ds = data.read_lance(source["uri"], version=source.get("version"))\n'
-            '    return ds.write_lance(out["uri"], mode=out.get("mode", "create"), return_receipt=True)\n',
+            '    return ds.write(LanceWriteSpec(out["uri"], mode=out.get("mode", "create")), mode=out.get("mode", "create")).run()\n',
             encoding='utf-8',
         )
         (proj / 'configs' / f'{name}.json').write_text(

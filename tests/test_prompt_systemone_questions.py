@@ -63,11 +63,11 @@ def server(monkeypatch):
 
 
 def execute(tmp_path, items=ITEMS, *, definition=DEFINITION, image='data:image/png;base64,aW1hZ2U=', revision='v1'):
-    return DataAPI().from_items([{'candidates': items, 'image': image}]).map_prompt_async(
+    return DataAPI().from_items([{'candidates': items, 'image': image}]).map_prompt(
         'match', config=parse_prompt_pack(yaml.safe_dump(definition, sort_keys=False)),
         inputs={'candidates': 'candidates', 'image': 'image'}, output='answer',
-        options={'trust_env': False, 'journal_dir': str(tmp_path / 'calls'), 'model_revision': revision},
-    ).checkpoint(tmp_path / f'{uuid.uuid4().hex}.jsonl', version='fixture').take_all()[0]['answer']
+        options={'trust_env': False, 'sqlite_journal': {'path': str(tmp_path / 'calls.sqlite')}, 'model_revision': revision},
+    ).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer']
 
 
 def test_questions_share_one_image_request_and_replay_requires_order_and_content(server, tmp_path):

@@ -1,4 +1,5 @@
 """Program identity records actual current definitions, without historical projection."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from copy import deepcopy
 from hashlib import sha256
 import inspect
@@ -36,10 +37,10 @@ def test_class_pin_ignores_unrelated_file_content(monkeypatch, tmp_path):
 
 
 def test_changed_result_cache_policy_always_uses_actual_source_and_code():
-    from demiflow.data.result_cache import _state_policy
-    captured = describe(_state_policy)
-    assert captured['source_hash'] == sha256(_source(_state_policy)).hexdigest()
-    assert captured['code'] == identity(code_record(_state_policy.__code__))
+    from demiflow.execution.compiler_support.operator_policy import callback_state_policy
+    captured = describe(callback_state_policy)
+    assert captured['source_hash'] == sha256(_source(callback_state_policy)).hexdigest()
+    assert captured['code'] == identity(code_record(callback_state_policy.__code__))
 
 
 def test_sdk_identity_uses_actual_module_source_and_code():
@@ -77,9 +78,30 @@ def test_current_sdk_nested_closure_roundtrips_with_its_real_identity(tmp_path):
     def predicate(output):
         return data.from_items([{'id': 1, 'k': 'z'}]).deduplicate(
             'k', path=tmp_path / 'seen', key='id', output=output)._plan.operations[-1].callable.target
-    with data.local_execution():
+    with _local_execution():
         original = predicate('dedup')
         different = predicate('second')
     assert describe(original)['source_hash'] == sha256(_source(original)).hexdigest()
     assert describe(cloudpickle.loads(cloudpickle.dumps(original))) == describe(original)
     assert describe(different) != describe(original)
+
+
+def test_original_native_declaration_keeps_its_factory_alias_in_seal_admission():
+    from types import SimpleNamespace
+    from demiflow.data.dataflow_operation import NativeOperation
+    from demiflow.data.plan import CallableSpec, LogicalPlan
+    from demiflow.data.sources import ItemsSource
+    from demiflow.planning.dataflow_policy import resolve_runtime_policy
+    from demiflow.execution.seal.program_identity import _recipe_actor_relation
+    class OriginalOwner:
+        def __call__(self):
+            raise AssertionError('passive identity must not invoke its factory')
+    factory = CallableSpec.create(OriginalOwner())
+    operations = tuple(NativeOperation(kind='prompt', configuration={}, bindings={}, factory=factory)
+                       for _ in range(2))
+    request = SimpleNamespace(kind='run', source=ItemsSource(items=()), plan=LogicalPlan(operations=operations),
+                              action=SimpleNamespace(action_id='original-native-declaration'))
+    _, bounds = resolve_runtime_policy({}, {}, provider="local")
+    relation = _recipe_actor_relation(request, bounds=bounds)
+    assert len(relation) == 2
+    assert all(members == frozenset(relation) for members in relation.values())

@@ -14,13 +14,12 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / 'tests/fixtures/p1-native-uses.json'
 NATIVE_METHODS = {
-    'map_cached': ('CachedMap', 'CachedSyncMap'),
-    'enqueue': ('QueueProducer',),
-    'ack_queue': ('QueueAcknowledge',),
-    'fetch': ('RawFetch',),
-    'lookup_lance': ('LanceLookup',),
+    'map': ('normalize_cache_configuration', 'CacheFactory', 'CachedMap', 'CachedSyncMap'),
+    'map_fetch': ('FetchFactory', 'declare_fetch'),
+    'map_search_web': ('SearchWeb',),
+    'map_lookup': ('LanceLookup', 'Lookup'),
+    'map_search_vectors': ('VectorSearch',),
     'admit_rows': ('StreamAdmission',),
-    'save_lance': ('StreamLanceSink',),
 }
 
 
@@ -138,9 +137,14 @@ def assert_native_boundary(source, expected):
 def test_retained_native_classes_only_have_original_construction_and_uses():
     fixture = json.loads(FIXTURE.read_text())
     assert fixture['native_baseline'] == '568d55c90b696ad6b76fc34bb080b9f5aa2a408a'
-    # The only approved expression change is the already-reviewed pure
-    # preflight rename in save_lance; constructor/instance arguments are exact.
-    assert fixture['approved_native_delta'] == 'save_lance: make_native_operation -> validate_native_operation'
+    # Pure preflight rename plus D12's common call limits. Native constructor
+    # arguments and instance uses remain exact, including lookup forwarding.
+    assert fixture['approved_native_delta'] == (
+        'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
+        'D09 map_lookup: passive Lance/KV adapters and common map execution controls; '
+        'D09 map_search_vectors: passive connector and common map execution controls; '
+        'D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker; '
+        'M01/M02: ModelSelection forwards declared request_policy/cache through managed_transform; original executor scope checks')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 
@@ -155,7 +159,7 @@ def test_guard_rejects_added_native_runtime_calls_and_method_references(added):
     source = (ROOT / 'demiflow/data/dataset.py').read_text()
     expected = json.loads(FIXTURE.read_text())['native_uses']
     tree = ast.parse(source)
-    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'enqueue')
+    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'map_search_web')
     method.body.insert(-1, ast.parse(added).body[0])
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)
@@ -166,8 +170,22 @@ def test_guard_rejects_changed_native_constructor_options():
     expected = json.loads(FIXTURE.read_text())['native_uses']
     tree = ast.parse(source)
     constructor = next(node for node in ast.walk(tree) if isinstance(node, ast.Call)
-                       and isinstance(node.func, ast.Name) and node.func.id == 'QueueProducer')
-    next(keyword for keyword in constructor.keywords if keyword.arg == 'queue_depth').value = ast.Constant(999)
+                       and isinstance(node.func, ast.Name) and node.func.id == 'SearchWeb')
+    constructor.args[5] = ast.Constant(999)
+    with pytest.raises(AssertionError, match='constructor/instance use changed'):
+        assert_native_boundary(ast.unparse(tree), expected)
+
+
+@pytest.mark.parametrize('keyword', ['node_concurrency', 'concurrency_group'])
+def test_guard_rejects_lost_lookup_execution_control_forwarding(keyword):
+    source = (ROOT / 'demiflow/data/dataset.py').read_text()
+    expected = json.loads(FIXTURE.read_text())['native_uses']
+    tree = ast.parse(source)
+    method = next(node for node in ast.walk(tree)
+                  if isinstance(node, ast.FunctionDef) and node.name == 'map_lookup')
+    call = next(node for node in ast.walk(method) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == 'map')
+    call.keywords = [entry for entry in call.keywords if entry.arg != keyword]
     with pytest.raises(AssertionError, match='constructor/instance use changed'):
         assert_native_boundary(ast.unparse(tree), expected)
 
@@ -179,3 +197,13 @@ def test_guard_rejects_an_action_import_in_a_reader():
     method.body.insert(1, ast.ImportFrom(module='execution.checked', names=[ast.alias(name='action')], level=2))
     expected = json.loads(FIXTURE.read_text())['assembly_entries'][filename]
     assert execution_entries(Path(filename), ast.unparse(tree)) != expected
+
+
+def test_guard_rejects_driver_cache_construction_after_unification():
+    source = (ROOT / 'demiflow/data/dataset.py').read_text()
+    expected = json.loads(FIXTURE.read_text())['native_uses']
+    tree = ast.parse(source)
+    method = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'map')
+    method.body.insert(-1, ast.parse("actor = CachedMap(fn, '/tmp/forbidden', 'v1')").body[0])
+    with pytest.raises(AssertionError, match='constructor/instance use changed'):
+        assert_native_boundary(ast.unparse(tree), expected)

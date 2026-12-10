@@ -4,6 +4,7 @@ Real processes and private capacity domains throughout. The ledger releases a
 record only on the physical facts of the cleanup contract; everything it cannot
 establish keeps its charge, and the original run still settles its own scope.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing
@@ -73,7 +74,7 @@ def test_killed_driver_capacity_admits_the_next_run_and_the_original_run_still_s
     history = {record['allocation_id']: json.dumps(pool.record(record['allocation_id']), sort_keys=True)
                for record in leaked}
     # The original run resumes: it settles its old scope from the ledger's release.
-    assert write_graph(tmp_path, 'process').status == 'committed'
+    assert write_graph(tmp_path, 'process').completion == 'source_exhausted'
     assert lance.dataset(str(tmp_path / 'out.lance')).to_table()['value'].to_pylist() == [2, None, 2]
     after = RunJournal(tmp_path / 'run').execution_commits('action-1')
     assert after[0]['commit_id'] == before[0]['commit_id'] and after[0]['status'] == 'acked'
@@ -113,9 +114,13 @@ def test_stopped_maintenance_accepts_the_ledger_release_without_the_unit_lock(tm
     assert maintain(RunJournal(tmp_path / 'run'))['native_work']
     with sqlite3.connect(tmp_path / 'run/run.sqlite') as db:
         assert set(db.execute('SELECT state FROM resource_scopes')) == {('CLOSED',)}
-        evidence = {row[0] for row in db.execute(
-            "SELECT json_extract(document,'$.evidence_ref') FROM resource_allocations")}
-    assert evidence == {pool.record(record['allocation_id'])['release_evidence'] for record in leaked}
+        evidence = dict(db.execute(
+            "SELECT allocation_id,json_extract(document,'$.evidence_ref') FROM resource_allocations"))
+    # Graph WriteOp may have already retired an earlier physical stage before
+    # the child-publication crash. Compare each genuinely leaked original unit.
+    assert {record['allocation_id']: evidence[record['allocation_id']] for record in leaked} == {
+        record['allocation_id']: pool.record(record['allocation_id'])['release_evidence'] for record in leaked}
+    assert all(evidence.values())
 
 
 def test_a_release_naming_another_physical_unit_is_refused_by_the_original_run(tmp_path, monkeypatch):
@@ -152,10 +157,10 @@ def test_the_original_run_resumes_while_two_other_runs_observe_its_units(tmp_pat
                     for i in range(2)]
         resumed = subprocess.run([sys.executable, '-B', '-c',
             'from test_sdk_capacity_recovery import write_graph; import sys; '
-            'print(write_graph(sys.argv[1], "process").status)', str(tmp_path)],
+            'print(write_graph(sys.argv[1], "process").completion)', str(tmp_path)],
             env=env, capture_output=True, text=True, timeout=60)
         [future.result() for future in watching]
-    assert resumed.returncode == 0 and resumed.stdout.strip().endswith('committed'), resumed.stdout + resumed.stderr
+    assert resumed.returncode == 0 and resumed.stdout.strip().endswith('source_exhausted'), resumed.stdout + resumed.stderr
     assert lance.dataset(str(tmp_path / 'out.lance')).to_table()['value'].to_pylist() == [2, None, 2]
     with sqlite3.connect(tmp_path / 'run/run.sqlite') as db:
         assert set(db.execute('SELECT state FROM resource_scopes')) == {('CLOSED',)}
@@ -182,8 +187,8 @@ def test_a_wait_longer_than_a_second_admits_as_soon_as_capacity_returns(tmp_path
         pool.cancel_reservation('other-run')
         freed.append(time.monotonic())
     threading.Timer(1.6, free).start()
-    with RunContext.start(tmp_path / 'run'), data.local_execution():
-        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all() == [{'x': 2}]
+    with RunContext.start(tmp_path / 'run'), _local_execution():
+        assert data.from_items([{'x': 1}]).map(lambda row: {'x': row['x'] + 1}).take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 2}]
     assert freed and time.monotonic() - freed[0] < 5
     assert pool.snapshot()['charged'] == {'cpu_millis': 0, 'memory_bytes': 0}
 
@@ -419,11 +424,14 @@ def test_an_admission_timeout_says_who_holds_the_domain(tmp_path, monkeypatch):
         'owner': process_identity(os.getpid()), **visibility(), 'directory': str(tmp_path / 'other'),
         'accelerators': False})
     original = driver.make_driver_services
-    monkeypatch.setattr(driver, 'make_driver_services', lambda action, *, policy, bounds: original(
-        action, policy=replace(policy, control_timeout_ms=300), bounds=bounds))
+    def services(action, *, policy, bounds, exchange_shared_min_bytes):
+        assert type(exchange_shared_min_bytes) is int and exchange_shared_min_bytes > 0
+        return original(action, policy=replace(policy, control_timeout_ms=300), bounds=bounds,
+                        exchange_shared_min_bytes=exchange_shared_min_bytes)
+    monkeypatch.setattr(driver, 'make_driver_services', services)
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run'), data.local_execution():
-            data.from_items([{'x': 1}]).map(lambda row: row).take_all()
+        with RunContext.start(tmp_path / 'run'), _local_execution():
+            data.from_items([{'x': 1}]).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert error.value.code == 'CAPACITY_PENDING'
     assert str(error.value).startswith('CAPACITY_PENDING: Worker admission deadline exceeded before business activation: ')
     assert 'capacity_holders running=1/3000m orphaned=0/0m unknown=0/0m' in str(error.value)

@@ -1,4 +1,5 @@
 """Physical Local cleanup closes control sockets even with retained tracebacks."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from types import SimpleNamespace
 import pytest
 from demiflow import data
@@ -19,13 +20,15 @@ def _capture(monkeypatch):
 
 def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp_path,monkeypatch):
     executions=_capture(monkeypatch);errors=[]
+    def fail(row):
+        raise RuntimeError('original callback failure')
     for number in range(3):
         try:
-            with RunContext.start(tmp_path/str(number)),data.local_execution():
-                data.from_items([{'id':3}]).prepend(data.from_items([{'id':1},{'id':2}]),max_rows=1).take_all()
+            with RunContext.start(tmp_path/str(number)),_local_execution():
+                (data.from_items([{'id':1},{'id':2}]).map(fail)).union(data.from_items([{'id':3}]), ordered=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as exc:
-            assert 'max_rows' in str(exc);errors.append(exc)
-        else:pytest.fail('oversized prefix was accepted')
+            assert 'original callback failure' in str(exc);errors.append(exc)
+        else:pytest.fail('callback failure was swallowed')
         connector=executions[-1].services.resources.provider._control
         assert connector.driver_socks=={}
         assert connector._pending=={} and connector._staged=={}
@@ -34,7 +37,10 @@ def test_repeated_real_failure_releases_driver_sockets_with_tracebacks_alive(tmp
 
 
 def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_path,monkeypatch):
-    from test_runtime_v3_residency import LIMITS,dataset
+    from test_runtime_v3_residency import RUN_LIMITS,dataset
+    from _phase_residency_fixtures import phase_contract
+    from _publication_consumer_fixtures import consume_lance
+    from demiflow.lance.model import LanceWriteSpec
     import pyarrow as pa
     executions=_capture(monkeypatch);launches=[]
     launch=DataflowExecution._launch_phase
@@ -45,15 +51,16 @@ def test_real_phase_retirement_and_stream_terminal_close_owned_transports(tmp_pa
         result=launch(execution);launches.append(execution._phase_index)
         return result
     monkeypatch.setattr(DataflowExecution,'_launch_phase',launched)
-    with RunContext.start(tmp_path/'phases',limits=LIMITS),data.local_execution():
-        assert dataset().take_all()==[{'n':n} for n in range(1,5)]
+    with monkeypatch.context() as phase_patch, phase_contract(phase_patch, proof_path=tmp_path/'phase-observations.json'):
+        with RunContext.start(tmp_path/'phases',limits=RUN_LIMITS),_local_execution(workers=1):
+            assert dataset().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'n':n} for n in range(1,5)]
     assert len(launches)>=3
     assert executions[-1].services.resources.provider._control.driver_socks=={}
     launches.clear()
-    with RunContext.start(tmp_path/'native'),data.local_execution():
-        result=data.from_items([{'id':1}]).save_lance(tmp_path/'saved.lance',schema=pa.schema([('id',pa.int64())]),
-            key='id',stage='saved').run_stream()
-        assert result.outputs['saved']['version']==1
+    with RunContext.start(tmp_path/'native'),_local_execution():
+        result=consume_lance(data.from_items([{'id':1}]), LanceWriteSpec(str(tmp_path/'saved.lance'),
+            schema=pa.schema([('id',pa.int64())]), mode='overwrite'))
+        assert result.committed_version==1 and result.written_rows==1
     assert executions[-1].services.resources.provider._control.driver_socks=={}
 
 

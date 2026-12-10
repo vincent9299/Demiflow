@@ -9,7 +9,7 @@ import tempfile
 
 
 def run_stream_rows(stream):
-    """Run ``stream`` with ``run_stream()``; return its rows and statistics."""
+    """Consume with the common run action; return rows and the original RunResult."""
     descriptor, name = tempfile.mkstemp(suffix='.rows')
     os.close(descriptor)
 
@@ -18,7 +18,7 @@ def run_stream_rows(stream):
             pickle.dump(row, out)
         return row
     try:
-        stats = stream.map(record).run_stream()
+        stats = stream.map(record).run()
         rows = []
         with open(name, 'rb') as source:
             while True:

@@ -42,14 +42,14 @@ def actual_ray_binding(stream_owned_ray, monkeypatch, tmp_path):
     activations = []
     original = DataflowExecution._prepare_launch
 
-    def prepare(execution, lease, stage):
+    def prepare(execution, lease, stage, *, deadline_ms):
         assert execution._policy.provider == 'ray_core'
         assert execution._physical.policy.provider == 'ray_core'
         activations.append({'provider': execution._policy.provider,
                             'plan_id': execution._physical.plan_id,
                             'stage_id': stage.stage_id,
                             'allocation_id': lease.allocation_id})
-        return original(execution, lease, stage)
+        return original(execution, lease, stage, deadline_ms=deadline_ms)
 
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', prepare)
     monkeypatch.setattr(original_cases, 'DataAPI', lambda: stream_owned_ray)

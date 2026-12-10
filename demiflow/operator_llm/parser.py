@@ -207,7 +207,7 @@ def resolve_prompt(pack: PromptPack, name: str) -> PromptDefinition:
 def load_referenced_prompt_packs(bundle_root: str | Path) -> dict[str, PromptPack]:
     """Load prompt configs referenced by the entrypoint source closure."""
     import ast
-    from demiflow.pipeline import discover_pipeline_definition
+    from demiflow.pipeline.discovery import discover_pipeline_definition
     from demiflow.execution.seal.pipeline_sources import reachable_pipeline_sources
     root=Path(bundle_root).resolve(); pipeline=root/"pipeline"
     entrypoint=discover_pipeline_definition(root).entrypoint
@@ -215,12 +215,12 @@ def load_referenced_prompt_packs(bundle_root: str | Path) -> dict[str, PromptPac
     for source_path in reachable_pipeline_sources(root,entrypoint):
         tree=ast.parse(source_path.read_text(encoding="utf-8"),filename=str(source_path))
         for node in ast.walk(tree):
-            if not isinstance(node,ast.Call) or not isinstance(node.func,ast.Attribute) or node.func.attr not in {"map_prompt", "map_prompt_async", "agentmap_async"}: continue
+            if not isinstance(node,ast.Call) or not isinstance(node.func,ast.Attribute) or node.func.attr not in {"map_prompt", "map_agent"}: continue
             keywords={item.arg:item.value for item in node.keywords if item.arg}; value=keywords.get("config")
             if not isinstance(value,ast.Constant) or not isinstance(value.value,str): raise PromptPackError("map_prompt config must be a string literal")
             name=value.value; path=Path(name)
             if path.is_absolute() or len(path.parts)!=1 or path.suffix not in {".yaml",".yml"}: raise PromptPackError("map_prompt config must be a top-level pipeline YAML file")
-            family = 'agent' if node.func.attr == 'agentmap_async' else 'prompt'
+            family = 'agent' if node.func.attr == 'map_agent' else 'prompt'
             if name in values and values[name] != family:
                 raise PromptPackError('agentmap and map_prompt require distinct configuration entries')
             values[name] = family

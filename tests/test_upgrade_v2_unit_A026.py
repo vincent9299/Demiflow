@@ -1,4 +1,4 @@
-"""A026 · Dataset.take_batch opens one checked.action and shapes a bounded batch."""
+"""A026 · formatted Dataset.take opens one checked.action and shapes a bounded batch."""
 import pytest
 
 from demiflow import data
@@ -28,20 +28,20 @@ def _stream():
 
 def test_take_batch_plain_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    batch = _plain().take_batch(3, batch_format="pyarrow")
+    batch = _plain().take(3, format="pyarrow")
     assert [r["id"] for r in batch.to_pylist()] == [0, 1, 2]
-    assert calls == ["take_batch"]
+    assert calls == ["take"]
 
 
 def test_take_batch_streaming_single_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    batch = _stream().take_batch(2, batch_format="pyarrow")
+    batch = _stream().take(2, format="pyarrow")
     assert sorted(r["id"] for r in batch.to_pylist()) == [0, 1]
-    assert calls == ["take_batch"]
+    assert calls == ["take"]
 
 
-def test_take_batch_non_positive_rejected_before_action(monkeypatch):
+def test_take_batch_negative_rejected_before_action(monkeypatch):
     calls = _action_spy(monkeypatch)
-    with pytest.raises(ValueError, match="positive"):
-        _plain().take_batch(0)
+    with pytest.raises(ValueError, match="non-negative"):
+        _plain().take(-1, format="default")
     assert calls == []

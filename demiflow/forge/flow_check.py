@@ -75,6 +75,8 @@ class DatasetPort:
     node: str
     fields: dict
     stream: bool = False
+    # The row schema was not proven: an operator upstream has undeclared types.
+    unknown: bool = False
 
 
 @dataclass
@@ -132,11 +134,25 @@ class FlowChecker:
         self.resource_bindings = {}
         self.resource_count = 0
         self.value_edges = []
-        self.checkpoint_targets = set()
-        self.used_checkpoints = set()
+        # Operators whose types or behaviour cannot be decided statically. Wiring continues
+        # past them; the nodes whose operator or row schema stays unproven are listed apart.
+        self.unknowns, self.unproven, self.deferrals = [], [], 0
 
     def fail(self, rule, detail, node, module, *, incomplete=False, cause=None):
         self.tree.fail(rule, detail, node, module, incomplete=incomplete,cause=cause)
+
+    def _defer(self, exc):
+        """Keep an undecidable operator as a recorded unknown instead of ending the traversal.
+
+        Only an operator-level incomplete diagnostic qualifies. The topology is still wired and
+        checked in full; what depends on the undecided operator is marked, never reported as proven.
+        """
+        diagnostic = exc.diagnostic
+        if diagnostic['status'] != 'incomplete' or not diagnostic['rule'].startswith('OP-'):
+            raise exc
+        self.deferrals += 1
+        if diagnostic not in self.unknowns and len(self.unknowns) < 64:
+            self.unknowns.append(diagnostic)
 
     def inspect(self, entry, arguments):
         try:
@@ -220,6 +236,10 @@ class FlowChecker:
                     "column": None,
                 }
             ]
+        # A traversal that ended early proves nothing about the remaining wiring. One that
+        # completed may still carry operator unknowns: those never become a checked proof.
+        traversed = not diagnostics
+        diagnostics = diagnostics + [item for item in self.unknowns if item not in diagnostics]
         status = diagnostics[0]["status"] if diagnostics else "checked"
         binding = {
             "entry": entry,
@@ -243,7 +263,7 @@ class FlowChecker:
             "operators": self.operators.records,
             "actions": self.actions,
             "coverage": {
-                "wiring": status,
+                "wiring": "checked" if traversed else status,
                 "operator_shape": status,
                 "operator_policy": status,
                 "data_schema": status,
@@ -254,12 +274,18 @@ class FlowChecker:
             },
             "execution_context": "native local default; not executed",
         }
+        if self.unproven:
+            # These nodes are part of the wired topology and passed every check that does not
+            # depend on the undecided operator; their operator or row schema is not proven.
+            report["unproven"] = self.unproven[:256]
         report["digest"] = content_digest(report)
         bounded_json(report, 8 * 1024**2)
         return report
 
     def _resolve(self, value):
         value = self.tree.resolve(value)
+        if isinstance(value, Symbol) and value.name in self.catalog.get('modules', ()):
+            return value  # A public module is a namespace, never a native call.
         if isinstance(value, Symbol) and value.name in self.symbols:
             return API(self.symbols[value.name])
         return value
@@ -354,6 +380,13 @@ class FlowChecker:
                 return True, self._expr(node.value, env, module) if node.value else None
             if isinstance(node, ast.Expr):
                 self._expr(node.value, env, module)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                # This uses the same passive resolver as module imports; the
+                # later helper joins the sealed source closure without import.
+                namespace = dict(self.tree.load(module))
+                namespace.update(env)
+                self.tree._imports(module, node, namespace, False)
+                env.update(namespace)
             elif isinstance(node, (ast.Assign, ast.AnnAssign)):
                 value = self._expr(node.value, env, module)
                 targets = (
@@ -384,6 +417,11 @@ class FlowChecker:
                     self.parameter_scopes[-1][target.id] = self._parameter_origin(node.value)
             elif isinstance(node, ast.If):
                 test = self._expr(node.test, env, module)
+                if (isinstance(test, RuntimeValue) and test.type in (scalar('bool'), scalar('unknown'))
+                        and self._terminal_validation(node, env, module)):
+                    # Python executes the check. It may terminate, never choose
+                    # another graph or introduce a second action authority.
+                    continue
                 if isinstance(test, (RuntimeValue, DatasetPort, Action)):
                     self.fail(
                         "FL-07",
@@ -466,9 +504,8 @@ class FlowChecker:
                     exc_label = node.exc.id
                 self.fail(
                     "FL-06",
-                    f"Flow wiring raised {exc_label}{detail} for the bound configuration "
-                    "(for runtime execution gates that must still pass static DAG checks when false, "
-                    "use demiflow.data.require(condition, message) instead of raising during wiring)",
+                    f"Flow wiring raised {exc_label}{detail} for the bound configuration; "
+                    "ordinary Python validation rejected it before execution",
                     node,
                     module,
                 )
@@ -482,6 +519,102 @@ class FlowChecker:
                 )
         return False, None
 
+    def _terminal_validation(self, node, env, module):
+        """Recognize a pure runtime check whose only branch effect is raising."""
+        def empty(body):
+            return not body or all(isinstance(item, ast.Pass) for item in body)
+
+        if len(node.body) == 1 and isinstance(node.body[0], ast.Raise) and empty(node.orelse):
+            statement = node.body[0]
+        elif empty(node.body) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.Raise):
+            statement = node.orelse[0]
+        else:
+            return False
+        error = statement.exc
+        if (statement.cause is not None
+                and not (isinstance(statement.cause, ast.Constant) and statement.cause.value is None)):
+            return False
+        if not isinstance(error, ast.Call) or error.keywords or len(error.args) > 1:
+            return False
+        # Resolve only a name; never inspect a call/attribute chain that could
+        # introduce an action as part of exception construction.
+        if not isinstance(error.func, ast.Name):
+            return False
+        target = self._expr(error.func, env, module)
+        if not isinstance(target, Symbol) or target.name not in {
+                'builtins.ValueError', 'builtins.TypeError', 'builtins.RuntimeError', 'builtins.Exception'}:
+            return False
+        if error.args:
+            argument = error.args[0]
+            if not isinstance(argument, (ast.Constant, ast.Name)):
+                return False
+            message = self._expr(argument, env, module)
+            if type(message) is not str or len(message.encode('utf-8')) > 2048:
+                return False
+        return True
+
+    def _resolves_from_declared_target(self, uri):
+        """Whether a declared output, once resolved, is this other physical table."""
+        from ..lance.storage import normalize_lance_uri
+        for declared in self.targets:
+            if type(declared) is not str or declared == uri:
+                continue
+            try:
+                if normalize_lance_uri(declared) == uri:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _graph_write_contract(self, declaration, values, node, module):
+        """Apply the output module's passive target contract to this write's mode and scope."""
+        from ..lance.model import LanceWriteSpec
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        from demiflow.execution.outputs.sinks import describe_target
+        try:
+            spec = LanceWriteSpec(**{name: value for name, value in declaration.items() if name != 'schema'})
+            describe_target(spec, mode=values['mode'])
+        except DataflowError as exc:
+            self.fail('FL-09', str(exc).partition(': ')[2] or str(exc), node, module)
+        except (ValueError, TypeError) as exc:
+            self.fail('FL-09', str(exc), node, module)
+
+    def _single_write_receipt(self, node, env, module):
+        """Recognize one actual RunResult ACK selection, not general iteration."""
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == 'next' and len(node.args) == 1 and not node.keywords):
+            return None
+        iterator = node.args[0]
+        if not (isinstance(iterator, ast.Call) and isinstance(iterator.func, ast.Name)
+                and iterator.func.id == 'iter' and len(iterator.args) == 1 and not iterator.keywords):
+            return None
+        members = iterator.args[0]
+        if not (isinstance(members, ast.Call) and not members.args and not members.keywords
+                and isinstance(members.func, ast.Attribute) and members.func.attr == 'values'
+                and isinstance(members.func.value, ast.Attribute)
+                and members.func.value.attr == 'write_receipts'):
+            return None
+        if any(name in env or name in self.tree.load(module) for name in ('next', 'iter')):
+            self.fail('FL-07', 'Receipt selection requires the original Python builtins', node, module)
+        result = self._expr(members.func.value.value, env, module)
+        if not isinstance(result, Action) or self.node_index[result.node]['kind'] != 'run':
+            self.fail('FL-07', 'Receipt selection requires a native run result', node, module)
+        pending, visited, writes = [result.node], set(), []
+        while pending:
+            identity = pending.pop()
+            if identity in visited:
+                continue
+            visited.add(identity)
+            source = self.node_index[identity]
+            if source['kind'] == 'write':
+                writes.append(identity)
+            if source['kind'] != 'materialize':
+                pending.extend(self.parent_index[identity])
+        if (len(writes) != 1 or self.node_index[writes[0]]['normalized_parameters']
+                ['target']['value']['commit_scope'] != 'whole'):
+            self.fail('FL-07', 'Receipt value selection requires one original whole WriteOp', node, module)
+        return RuntimeValue({'runtime_value': {'node': result.node, 'write_ref': writes[0]}}, scalar('write_receipt'))
+
     def _expr(self, node, env, module):
         self.tree.guard()
 
@@ -490,9 +623,12 @@ class FlowChecker:
 
         if isinstance(node, ast.Constant):
             return self.tree.literal(node, module)
+        receipt = self._single_write_receipt(node, env, module)
+        if receipt is not None:
+            return receipt
         if isinstance(node, ast.Name):
             if node.id in env:
-                return env[node.id]
+                return self._resolve(env[node.id])
             namespace = self.tree.load(module)
             if node.id in namespace:
                 return self._resolve(namespace[node.id])
@@ -517,9 +653,7 @@ class FlowChecker:
                 return self._resolve(Symbol(parent.name + "." + node.attr))
             if isinstance(parent, DeclaredValue):
                 owner = {"fit": "FitRef", "model_selection": "ModelSelection"}.get(parent.type["kind"])
-                if owner == "FitRef" and node.attr == "checkpoints":
-                    return parent
-                if (owner, node.attr) in {("FitRef", "select"), ("ModelSelection", "predict")}:
+                if (owner, node.attr) == ("FitRef", "select"):
                     member = self.symbols.get("demiflow.data.training." + owner + "." + node.attr)
                     if member:
                         return API(member, parent)
@@ -560,6 +694,29 @@ class FlowChecker:
             )
         if isinstance(node, ast.Subscript):
             parent, key = visit(node.value), visit(node.slice)
+            if isinstance(parent, RuntimeValue) and type(key) is str:
+                reference = parent.expression.get('runtime_value', {})
+                if parent.type == scalar('write_receipt') and key == 'data':
+                    return RuntimeValue(parent.expression, scalar('write_receipt_data'))
+                if parent.type == scalar('write_receipt_data') and key in {'uri', 'committed_version', 'written_rows', 'input_rows'}:
+                    writer = self.node_index[reference['write_ref']]
+                    if key == 'uri':
+                        return writer['parameters']['target']['value']['uri']
+                    return RuntimeValue({'runtime_value': {**reference, 'field': key}}, scalar('int'))
+            if isinstance(parent, RuntimeValue) and parent.type == scalar('unknown') and type(key) in (str, int):
+                return RuntimeValue(parent.expression, scalar('unknown'))
+            if isinstance(parent, RuntimeValue) and isinstance(node.slice, ast.Constant):
+                ref = parent.expression.get('runtime_value')
+                if ref is not None and set(ref) == {'node'} and type(key) is int and key == 0:
+                    producer = self.node_index[ref['node']]
+                    parents = self.parent_index[ref['node']]
+                    if (producer['kind'] == 'take_all' and producer['normalized_parameters']['max_rows'] == 1
+                            and self.node_index[parents[0]]['analysis'].get('exact_rows') == 1):
+                        return RuntimeValue({'runtime_value': {**ref, 'index': 0}}, parent.type['item'])
+                if ref is not None and set(ref) == {'node', 'index'} and type(key) is str:
+                    value = parent.type['fields'].get(key)
+                    if value is not None and value['required']:
+                        return RuntimeValue({'runtime_value': {**ref, 'field': key}}, value['type'])
             if type(parent) not in (dict, list, tuple) or type(key) not in (str, int):
                 self.fail(
                     "FL-07",
@@ -678,6 +835,9 @@ class FlowChecker:
                 if len(node.ops) != 1 or type(node.ops[0]) not in operators:
                     self.fail('FL-07', 'Native value comparisons require one supported comparison', node, module)
                 types = [v.type if isinstance(v, RuntimeValue) else literal_type(v) for v in values]
+                if scalar('unknown') in types:
+                    return RuntimeValue({'value_expression': operators[type(node.ops[0])],
+                                         'arguments': self._json_value(values)}, scalar('unknown'))
                 if any(t['kind'] not in {'bool', 'int', 'float', 'str'} or t.get('nullable') for t in types) or types[0]['kind'] != types[1]['kind']:
                     self.fail('FL-06', 'Native comparison requires matching non-null scalar types (got '
                               + ' and '.join(_type_text(t) for t in types) + '): compare values of the same kind, '
@@ -816,8 +976,12 @@ class FlowChecker:
                         bounded_json([args, kwargs], 1024 * 1024)
                     except (ForgeError, TypeError, ValueError):
                         self.fail("OP-06", "Actor construction requires literal configuration", node, module)
-                    description = self.operators.describe(target)
-                    state = self.operators.check(description, constructor_args=args, constructor_kwargs=kwargs)
+                    try:
+                        description = self.operators.describe(target)
+                        state = self.operators.check(description, constructor_args=args, constructor_kwargs=kwargs)
+                    except InspectionError as exc:
+                        self._defer(exc)
+                        state = {}
                     if state is None:
                         self.fail("OP-07", "Constructed actor state is not statically recoverable; use the native callable-class constructor arguments", node, module, incomplete=True)
                     self.constructions += 1
@@ -1013,29 +1177,34 @@ class FlowChecker:
             fitted = values["self"]
             if not isinstance(fitted, DeclaredValue) or fitted.type != scalar("fit"):
                 self.fail("FL-04", "select requires the declared fit result", node, module)
-            return DeclaredValue({**fitted.value, "steps": list(training_steps(values["steps"]))}, scalar("model_selection"))
+            selected = training_steps(values['steps'])
+            if not set(selected) <= set(fitted.value['recipe']['save_steps']):
+                self.fail('FL-04', 'selected steps must be declared in recipe.save_steps', node, module)
+            return DeclaredValue({**fitted.value, "steps": list(selected)}, scalar("model_selection"))
         from demiflow.execution.compiler_support.capabilities import check_action
         capability = check_action(kind, values)
         if not capability['supported']:
             self.fail('FL-07', capability['reason'], node, module,cause='unsupported')
-        callable_ports = {p['name']: p for p in sem['callable_ports']}
+        callable_ports = {tuple(p.get('path', (p['name'],))): p for p in sem['callable_ports']}
+        direct_callables = {path[0] for path in callable_ports if len(path) == 1}
         primary = next((p['name'] for p in callable_ports.values() if p['role'] == 'transform'), None)
+        managed_selection = values.get('fn') if kind in ('map', 'map_batches') else None
+        if not (isinstance(managed_selection, DeclaredValue) and managed_selection.type == scalar('model_selection')):
+            managed_selection = None
+        if managed_selection is not None:
+            primary = None  # A model value is never an ordinary callable/actor.
         for name, value in values.items():
-            if name not in callable_ports and name != 'catch' and self._has_callback(value):
-                self.fail('OP-02', self._callback_detail(record['id'], name, value, callable_ports), node, module)
+            if name != 'catch' and self._has_undeclared_callback(value, (name,), callable_ports):
+                self.fail('OP-02', self._callback_detail(record['id'], name, value, {'.'.join(path): port for path, port in callable_ports.items()}), node, module)
         inputs = []
         if kind == 'embeddings' and not (isinstance(values.get('model'), DeclaredValue)
                 and values['model'].type == scalar('embedding_model')):
             self.fail('FL-06', 'Embedding model must come from the native EmbeddingModel value', node, module)
         # Value provenance is established by this interpreter, never by accepting
         # a user-written JSON marker or a caller-supplied action identity.
-        if kind == 'require' and not (type(values.get('condition')) is bool or
-                isinstance(values.get('condition'), RuntimeValue) and values['condition'].type == scalar('bool')):
-            self.fail('FL-06', 'Guard requires a boolean expression from checked native values', node, module)
         runtime_values = self._runtime_values(values)
-        consumers = {'require': {'condition'}, 'read_table': {'version'}, 'from_items': {'items'},
-                     'read_checkpoint': {'checkpoint'}, 'run_stream': {'checkpoint'},
-                     'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}}
+        consumers = {'read_table': {'version'}, 'from_items': {'items'},
+                     'map': {'fn_kwargs'}, 'filter': {'fn_kwargs'}, 'flat_map': {'fn_kwargs'}, 'batch_map': {'fn_kwargs'}, 'map_batches': {'fn_kwargs'}}
         if runtime_values and self._runtime_values({k: v for k, v in values.items() if k not in consumers.get(kind, set())}):
             self.fail('FL-07', 'This native parameter has no runtime value consumer contract', node, module)
         if set(sem["effects"]) - {"read_table", "write_table", "materialize", "network", "ledger", "checkpoint", "objects"}:
@@ -1047,7 +1216,7 @@ class FlowChecker:
                 incomplete=True,
             )
         if (
-            values.get("checkpoint") is not None and kind not in {'run_stream', 'read_checkpoint'}
+            values.get("checkpoint") is not None
             or values.get("checkpoint_operator") is not None
         ):
             self.fail(
@@ -1112,110 +1281,44 @@ class FlowChecker:
                 if parent.type != scalar("model_selection") or len(parent.value["steps"]) != 1:
                     self.fail("FL-04", "resume_from requires a single model selection", node, module)
                 model_dependencies.add(parent.value["fit_node"])
+        elif managed_selection is not None:
+            model_dependencies.add(managed_selection.value['fit_node'])
         elif kind == "predict":
             selection = values["self"]
             if not isinstance(selection, DeclaredValue) or selection.type != scalar("model_selection"):
                 self.fail("FL-04", "predict requires a model selection", node, module)
             model_dependencies.add(selection.value["fit_node"])
         runtime_values.update(model_dependencies)
-        if kind == 'prepend' and (len(inputs)!=2 or inputs[1].stream):
-            self.fail('FL-08','Prepend prefix must be a finite synchronous Dataset without actors',node,module)
         stream = sem["execution"] == "stream" or any(ds.stream for ds in inputs)
         resource_declaration = None
-        native_options = (values["self"].value["recipe"]["predictor"]["native_options"]
-                          if kind == 'predict' else values.get("backend_options"))
+        native_options = values.get('backend_options')
+        if managed_selection is not None and native_options is None:
+            native_options = managed_selection.value['recipe']['predictor']['native_options']
         if native_options is not None:
             if sem['role'] != 'transform':
                 self.fail('FL-08', 'Managed native resources currently require an operator', node, module, incomplete=True)
             try:
                 from ..data.native_options import resource_only_options
                 resource_declaration = resource_only_options(native_options,
-                    family='batch_transform' if kind in {'map_batches', 'batch_map', 'predict'} else 'row_transform')
+                    family='batch_transform' if managed_selection is not None or kind in {'map_batches', 'batch_map', 'predict'} else 'row_transform')
             except (ValueError, TypeError) as exc:
                 self.fail('FL-08', str(exc), node, module, incomplete=True)
         schema = {}
+        # Without a proven input schema, field-dependent checks cannot be decided either way.
+        unknown_input = any(ds.unknown for ds in inputs)
+        opaque = unknown_input
+        deferrals = self.deferrals
         effects = list(sem["effects"])
         operator = None
         description = None
         callbacks, callable_facts = {}, []
         resources = {}
-        if kind in {'read_checkpoint', 'run_stream'} and values.get('checkpoint') is not None:
-            checkpoint = values['checkpoint']
-            if not isinstance(checkpoint, RuntimeValue) or checkpoint.type['kind'] != 'checkpoint':
-                self.fail('FL-07', 'Checkpoint must come from the native run-owned checkpoint action', node, module)
-            resources['checkpoint'] = checkpoint.type
-        if kind == 'read_checkpoint' and 'checkpoint' not in resources:
-            self.fail('FL-07', 'Checkpoint read requires a declared checkpoint', node, module)
-        if kind == 'open_checkpoint':
-            from pathlib import PurePosixPath
-            path = values['path']
-            if type(path) is not str or PurePosixPath(path).is_absolute() or '..' in PurePosixPath(path).parts or PurePosixPath(path).parts[:1] != ('checkpoints',):
-                self.fail('FL-07', 'Checkpoint path must be relative to checkpoints/ in the run', node, module)
-            outputs = values['outputs']
-            if type(outputs) is not dict or not outputs:
-                self.fail('FL-09', 'Checkpoint requires declared outputs', node, module)
-            for output in outputs.values():
-                if type(output) is not dict or set(output) != {'uri', 'schema'}:
-                    self.fail('FL-09', 'Checkpoint output requires uri and schema', node, module)
-                if output['uri'] not in self.targets or isinstance(self.targets, dict) and self.targets[output['uri']] != {'mode': 'checkpoint', 'expected_version': None}:
-                    self.fail('FL-09', 'Checkpoint target requires explicit checkpoint ownership permission', node, module)
-                if output['uri'] in self.checkpoint_targets:
-                    self.fail('FL-09', 'One target cannot be owned by two checkpoints', node, module)
-                declared = output['schema']
-                if not isinstance(declared, DeclaredValue) or declared.type != scalar('schema'):
-                    self.fail('FL-06', 'Checkpoint schema must use the native schema declaration', node, module)
-                self.checkpoint_targets.add(output['uri'])
-        if kind == 'save_lance':
-            from ..lance.schema import build_schema
-            from ..data.flow_contract import arrow_fields
-            declared = values['schema']
-            if not isinstance(declared, DeclaredValue) or declared.type != scalar('schema'):
-                self.fail('FL-06', 'Stream sink requires a native schema declaration', node, module)
-            uri = values['uri']
-            grant = self.targets.get(uri) if isinstance(self.targets, dict) else None
-            legacy = uri in self.checkpoint_targets and values['mode'] == 'append'
-            native = (grant is not None and values['mode'] == 'overwrite'
-                      and (grant == {'mode': 'create', 'expected_version': None}
-                           or grant.get('mode') == 'overwrite'
-                           and type(grant.get('expected_version')) is int and grant['expected_version'] > 0))
-            overlap = any(t['uri'] == uri for t in self.tables.values())
-            if (uri in self.writes or not (legacy or native)
-                    or overlap and (grant is None or grant.get('mode') != 'overwrite')):
-                self.fail('FL-09', 'Stream sink requires one declared create or fixed-baseline overwrite target', node, module)
-            resources['schema_fields'] = arrow_fields(build_schema(declared.value['schema_declaration']))
-            self.writes.add(values['uri'])
-        if kind == 'run_stream':
-            if 'checkpoint' in resources:
-                origin = values['checkpoint'].expression['runtime_value']['node']
-                if origin in self.used_checkpoints:
-                    self.fail('FL-07', 'One checkpoint belongs to one stream action per attempt', node, module)
-                self.used_checkpoints.add(origin)
-            pending, seen, sinks = [ds.node for ds in inputs], set(), {}
-            while pending:
-                child = pending.pop()
-                if child in seen:
-                    continue
-                seen.add(child)
-                current_node = self.node_index[child]
-                if current_node['kind'] == 'save_lance':
-                    p = current_node['normalized_parameters']
-                    if p['stage'] in sinks:
-                        self.fail('FL-09', 'Duplicate checkpoint stage in stream', node, module)
-                    sinks[p['stage']] = {'uri': p['uri'], 'schema_identity': p['schema']['identity']}
-                if current_node['role'] != 'bridge':
-                    pending.extend(self.parent_index[child])
-            expected = {k: {name: v[name] for name in ('uri', 'schema_identity')}
-                        for k, v in resources.get('checkpoint', {}).get('outputs', {}).items()}
-            if 'checkpoint' in resources and sinks != expected:
-                self.fail('FL-09', 'Stream sinks must match the exact declared checkpoint stages and schemas', node, module)
-            if 'checkpoint' not in resources and any(v['uri'] in self.checkpoint_targets for v in sinks.values()):
-                self.fail('FL-09', 'Legacy checkpoint targets require their original checkpoint owner', node, module)
         if kind == 'from_items':
             items = values['items']
             if not isinstance(items, RuntimeValue) and (type(items) is not list or not 1 <= len(items) <= 128):
-                self.fail('FL-06', 'Managed from_items requires 1..128 bounded summary rows', node, module)
-            if isinstance(items, RuntimeValue) and any(self.node_index[origin]['kind'] != 'collect_summary' for origin in runtime_values):
-                self.fail('FL-06', 'Runtime row lists require the bounded summary query', node, module)
+                self.fail('FL-06', 'Managed from_items requires 1..128 bounded rows', node, module)
+            if isinstance(items, RuntimeValue) and any(self.node_index[origin]['kind'] != 'take_all' for origin in runtime_values):
+                self.fail('FL-06', 'Runtime row lists require a completed take_all action', node, module)
             resources['value_types'] = {'items': self._value_type(items)}
         if kind == "read_table":
             uri, version = values.get("uri"), values.get("version")
@@ -1223,7 +1326,16 @@ class FlowChecker:
             if isinstance(version, RuntimeValue):
                 reference = version.expression.get('runtime_value', {})
                 receipt_origin = self.node_index.get(reference.get('node'))
-                if (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
+                if set(reference) == {'node', 'write_ref', 'field'}:
+                    producer = receipt_origin
+                    receipt_origin = self.node_index.get(reference['write_ref'])
+                    if (producer is None or producer['kind'] != 'run' or receipt_origin is None
+                            or receipt_origin['kind'] != 'write' or reference['field'] != 'committed_version'
+                            or receipt_origin['parameters']['target']['value']['uri'] != uri
+                            or runtime_values != {producer['id']}
+                            or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):
+                        self.fail('FL-05', 'Derived table version requires its matching original run write receipt', node, module)
+                elif (set(version.expression) != {'runtime_value'} or reference.get('field') != 'committed_version'
                         or receipt_origin is None or receipt_origin['kind'] != 'write_table'
                         or receipt_origin['parameters']['uri'] != uri or runtime_values != {receipt_origin['id']}
                         or self._runtime_values({k: v for k, v in values.items() if k != 'version'})):
@@ -1304,122 +1416,11 @@ class FlowChecker:
                     definition = construction.definition
                     if values.get("fn_constructor_args") or values.get("fn_constructor_kwargs"):
                         self.fail("OP-02", "Actor instance already has constructor arguments", node, module)
-                description = self.operators.describe(definition)
-                if kind == 'reduce' and (description['class'] or description['async']):
-                    self.fail('OP-02', 'Reducer must be a synchronous function', node, module)
-                if not description["class"] and (
-                    values.get("fn_constructor_args")
-                    or values.get("fn_constructor_kwargs")
-                ):
-                    self.fail(
-                        "OP-02",
-                        "Constructor arguments require a callable class",
-                        node,
-                        module,
-                    )
-                lifecycle = description["class"] and any(
-                    isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                    and n.name in {"astart", "astop", "aclose"}
-                    for n in description["class"].body
-                )
-                streaming_options = any(
-                    values.get(k) is not None
-                    for k in (
-                        "concurrency",
-                        "queue_depth",
-                        "execution",
-                        "catch",
-                        "label",
-                        "callable_scope",
-                    )
-                )
-                if lifecycle and not streaming_options:
-                    self.fail(
-                        "OP-07",
-                        "Lifecycle hooks require the native streaming actor protocol",
-                        node,
-                        module,
-                    )
-                if description["async"] and sem["execution"] != "stream":
-                    self.fail(
-                        "OP-02",
-                        "Synchronous node cannot accept an async callable",
-                        node,
-                        module,
-                    )
-                binding = values.get("inputs")
-                fixed = values.get("fn_kwargs") or {}
-                if binding is not None:
-                    if values.get("fn_args"):
-                        self.fail(
-                            "OP-02",
-                            "Field-bound positional static arguments are unsupported",
-                            node,
-                            module,
-                        )
-                    from ..data.plan import normalize_bound_inputs
-
-                    try:
-                        binding = normalize_bound_inputs(binding)
-                        validate_field_binding(
-                            description["parameters"],
-                            binding,
-                            fixed,
-                            label=definition.node.name,
-                        )
-                    except (ValueError, TypeError) as exc:
-                        self.fail("OP-02", str(exc), node, module)
-                    actual = {}
-                    for param, name in binding.items():
-                        if name not in schema or not schema[name]["required"]:
-                            self.fail(
-                                "FL-06",
-                                f"Input field {name!r} must exist for {param}",
-                                node,
-                                module,
-                            )
-                        actual[param] = schema[name]["type"]
-                    actual.update({k: self._value_type(v) for k, v in fixed.items()})
-                else:
-                    row = {**scalar("record"), "fields": schema}
-                    if kind == "batch_map":
-                        row = {**scalar("list"), "item": row}
-                    try:
-                        actual = bind_parameters(
-                            description["parameters"],
-                            ([union_type(literal_type(values['initial']), description['returns'])] if kind == 'reduce' else []) + [
-                                row,
-                                *[
-                                    literal_type(v)
-                                    for v in (values.get("fn_args") or [])
-                                ],
-                            ],
-                            {k: self._value_type(v) for k, v in fixed.items()},
-                            defaults={
-                                k: literal_type(v)
-                                for k, v in description["defaults"].items()
-                            },
-                        )
-                    except TypeError as exc:
-                        self.fail("OP-02", str(exc), node, module)
-                for p in description["parameters"]:
-                    if p["name"] in actual and not compatible(
-                        actual[p["name"]], p["type"]
-                    ):
-                        self.fail(
-                            "FL-06",
-                            f"Input type conflicts with {definition.node.name}.{p['name']}",
-                            node,
-                            module,
-                        )
-                self.operators.check(
-                    description,
-                    constructor_args=construction.args if construction else values.get("fn_constructor_args") or (),
-                    constructor_kwargs=construction.kwargs if construction else values.get("fn_constructor_kwargs"),
-                    native_resources=resource_declaration,
-                    concurrency=values.get('concurrency') or 1,
-                )
-                returns = description["returns"]
+                try:
+                    description = self.operators.describe(definition)
+                except InspectionError as exc:
+                    self._defer(exc)
+                    opaque = True
                 operator = {
                     "module": definition.module,
                     "name": definition.node.name,
@@ -1427,73 +1428,203 @@ class FlowChecker:
                     "end_line": definition.node.end_lineno,
                     "column": definition.node.col_offset,
                 }
-                if construction:
-                    operator["construction"] = self._json_value(construction)
-                if any(
-                    values.get(k) is not None
-                    for k in (
-                        "concurrency",
-                        "queue_depth",
-                        "execution",
-                        "catch",
-                        "label",
-                        "callable_scope",
+                if description is not None:
+                    if kind == 'reduce' and (description['class'] or description['async']):
+                        self.fail('OP-02', 'Reducer must be a synchronous function', node, module)
+                    if not description["class"] and (
+                        values.get("fn_constructor_args")
+                        or values.get("fn_constructor_kwargs")
+                    ):
+                        self.fail(
+                            "OP-02",
+                            "Constructor arguments require a callable class",
+                            node,
+                            module,
+                        )
+                    lifecycle = description["class"] and any(
+                        isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and n.name in {"astart", "astop", "aclose"}
+                        for n in description["class"].body
                     )
-                ):
-                    stream = True
-                    for key in ("concurrency", "queue_depth"):
-                        if values.get(key) is not None and (
-                            type(values[key]) is not int or values[key] < 1
-                        ):
+                    streaming_options = any(
+                        values.get(k) is not None
+                        for k in (
+                            "concurrency",
+                            "queue_depth",
+                            "execution",
+                            "catch",
+                            "label",
+                            "callable_scope",
+                        )
+                    )
+                    if lifecycle and not (streaming_options or kind == 'map'):
+                        self.fail(
+                            "OP-07",
+                            "Lifecycle hooks require the native streaming actor protocol",
+                            node,
+                            module,
+                        )
+                    if description["async"] and kind not in ('map', 'flat_map', 'map_batches') and sem["execution"] != "stream":
+                        self.fail(
+                            "OP-02",
+                            "Synchronous node cannot accept an async callable",
+                            node,
+                            module,
+                        )
+                    binding = values.get("inputs")
+                    fixed = values.get("fn_kwargs") or {}
+                    if binding is not None:
+                        if values.get("fn_args"):
                             self.fail(
-                                "OP-07",
-                                f"{key} must be a positive integer",
+                                "OP-02",
+                                "Field-bound positional static arguments are unsupported",
                                 node,
                                 module,
                             )
-                    if values.get("label") is not None and (
-                        type(values["label"]) is not str or not values["label"].strip()
-                    ):
-                        self.fail(
-                            "OP-07", "label must be a nonempty string", node, module
+                        from ..data.plan import normalize_bound_inputs
+
+                        try:
+                            binding = normalize_bound_inputs(binding)
+                            validate_field_binding(
+                                description["parameters"],
+                                binding,
+                                fixed,
+                                label=definition.node.name,
+                            )
+                        except (ValueError, TypeError) as exc:
+                            self.fail("OP-02", str(exc), node, module)
+                        actual = {}
+                        for param, name in binding.items():
+                            if unknown_input:
+                                continue
+                            if name not in schema or not schema[name]["required"]:
+                                self.fail(
+                                    "FL-06",
+                                    f"Input field {name!r} must exist for {param}",
+                                    node,
+                                    module,
+                                )
+                            actual[param] = schema[name]["type"]
+                        actual.update({k: self._value_type(v) for k, v in fixed.items()})
+                    else:
+                        row = {**scalar("record"), "fields": schema}
+                        if kind == 'batch_map' or kind == 'map_batches' and values.get('batch_format') == 'rows':
+                            row = {**scalar('list'), 'item': row}
+                        elif kind == 'map_batches':
+                            self.fail('FL-06', 'Typed source inspection requires row batches; array/table callback types are unknown',
+                                      node, module, incomplete=True)
+                        try:
+                            actual = bind_parameters(
+                                description["parameters"],
+                                ([union_type(literal_type(values['initial']), description['returns'])] if kind == 'reduce' else []) + [
+                                    row,
+                                    *[
+                                        literal_type(v)
+                                        for v in (values.get("fn_args") or [])
+                                    ],
+                                ],
+                                {k: self._value_type(v) for k, v in fixed.items()},
+                                defaults={
+                                    k: literal_type(v)
+                                    for k, v in description["defaults"].items()
+                                },
+                            )
+                        except TypeError as exc:
+                            self.fail("OP-02", str(exc), node, module)
+                        if unknown_input:
+                            actual = {name: value for name, value in actual.items() if value is not row}
+                    for p in description["parameters"]:
+                        if p["name"] in actual and not compatible(
+                            actual[p["name"]], p["type"]
+                        ):
+                            self.fail(
+                                "FL-06",
+                                f"Input type conflicts with {definition.node.name}.{p['name']}",
+                                node,
+                                module,
+                            )
+                    try:
+                        self.operators.check(
+                            description,
+                            constructor_args=construction.args if construction else values.get("fn_constructor_args") or (),
+                            constructor_kwargs=construction.kwargs if construction else values.get("fn_constructor_kwargs"),
+                            native_resources=resource_declaration,
+                            concurrency=values.get('concurrency') or 1,
                         )
-                    if (
-                        values.get("callable_scope") == "worker"
-                        and not description["class"]
+                    except InspectionError as exc:
+                        self._defer(exc)  # Declared ports stay known; only the body is undecided.
+                    returns = description["returns"]
+                    if construction:
+                        operator["construction"] = self._json_value(construction)
+                    if any(
+                        values.get(k) is not None
+                        for k in (
+                            "concurrency",
+                            "queue_depth",
+                            "execution",
+                            "catch",
+                            "label",
+                            "callable_scope",
+                        )
                     ):
+                        stream = True
+                        for key in ("concurrency", "queue_depth"):
+                            if values.get(key) is not None and (
+                                type(values[key]) is not int or values[key] < 1
+                            ):
+                                self.fail(
+                                    "OP-07",
+                                    f"{key} must be a positive integer",
+                                    node,
+                                    module,
+                                )
+                        if values.get("execution") not in (None, "inline", "thread"):
+                            self.fail("FL-08", "Unsupported execution mode", node, module)
+                        if values.get("label") is not None and (
+                            type(values["label"]) is not str or not values["label"].strip()
+                        ):
+                            self.fail(
+                                "OP-07", "label must be a nonempty string", node, module
+                            )
+                        if values.get("callable_scope") not in (None, "stage", "worker"):
+                            self.fail("OP-07", "Invalid callable scope", node, module)
+                        if (
+                            values.get("callable_scope") == "worker"
+                            and not description["class"]
+                        ):
+                            self.fail(
+                                "OP-07",
+                                "Worker scope requires a callable class",
+                                node,
+                                module,
+                            )
+                        catch = values.get("catch") or ()
+                        if not isinstance(catch, tuple) or any(
+                            not isinstance(v, Symbol)
+                            or v.name
+                            not in {
+                                "builtins.ValueError",
+                                "builtins.TypeError",
+                                "builtins.RuntimeError",
+                                "builtins.Exception",
+                            }
+                            for v in catch
+                        ):
+                            self.fail(
+                                "OP-08",
+                                "catch requires explicit supported Exception types",
+                                node,
+                                module,
+                            )
+                        if catch:
+                            effects.append("drop_and_count_declared_errors")
+                    if description["async"] and values.get("execution") == "thread":
                         self.fail(
-                            "OP-07",
-                            "Worker scope requires a callable class",
+                            "FL-08",
+                            "Thread execution cannot invoke an async callable",
                             node,
                             module,
                         )
-                    catch = values.get("catch") or ()
-                    if not isinstance(catch, tuple) or any(
-                        not isinstance(v, Symbol)
-                        or v.name
-                        not in {
-                            "builtins.ValueError",
-                            "builtins.TypeError",
-                            "builtins.RuntimeError",
-                            "builtins.Exception",
-                        }
-                        for v in catch
-                    ):
-                        self.fail(
-                            "OP-08",
-                            "catch requires explicit supported Exception types",
-                            node,
-                            module,
-                        )
-                    if catch:
-                        effects.append("drop_and_count_declared_errors")
-                if description["async"] and values.get("execution") == "thread":
-                    self.fail(
-                        "FL-08",
-                        "Thread execution cannot invoke an async callable",
-                        node,
-                        module,
-                    )
             if kind == "limit" and (
                 type(values["limit"]) is not int or values["limit"] < 0
             ):
@@ -1585,28 +1716,96 @@ class FlowChecker:
                         module,
                     )
                 self.writes.add(uri)
+            if kind == 'write':
+                if 'target' not in values and 'uri' in values:
+                    # Lower professional Lance arguments through their existing
+                    # passive owner before applying the same output authority.
+                    try:
+                        ordinary = {key: value for key, value in values.items()
+                            if key not in sem['datasets'] and key not in direct_callables}
+                        lowered = handlers['normalize'](self._json_value(ordinary))
+                        values = {**{key: value for key, value in values.items()
+                            if key in sem['datasets'] or key in direct_callables}, **lowered}
+                        values['target'] = DeclaredValue(lowered['target'], scalar('lance_write_spec'))
+                    except (ValueError, TypeError) as exc:
+                        self.fail('FL-09', str(exc), node, module)
+                target = values.get('target')
+                if not isinstance(target, DeclaredValue) or target.type != scalar('lance_write_spec'):
+                    self.fail('FL-09', 'Graph write requires a passive native target', node, module)
+                declaration = target.value['value']
+                uri = declaration['uri']
+                expected = declaration['expected_version']
+                if uri not in self.targets:
+                    if self._resolves_from_declared_target(uri):
+                        self.fail('FL-09', 'Output resolves away from its declared location (a _demiflow/lance_locations.json '
+                                  'mapping or a non-canonical path); declare and write the physical target explicitly',
+                                  node, module)
+                    self.fail('FL-09', 'Output must be a declared workspace-owned target', node, module)
+                if isinstance(self.targets, dict) and self.targets[uri] != {
+                        'mode': values['mode'], 'expected_version': expected}:
+                    self.fail('FL-09', 'Graph write differs from its declared mode/baseline', node, module)
+                if declaration['storage_options']:
+                    self.fail('FL-09', 'Managed output requires a local target', node, module)
+                self._graph_write_contract(declaration, values, node, module)
+                overlap = any(t['uri'] == uri for t in self.tables.values())
+                if uri in self.writes or overlap and not (values['mode'] == 'overwrite' and type(expected) is int):
+                    self.fail('FL-09', 'Graph write requires one declared target occurrence and baseline', node, module)
+                if values['mode'] != 'create' and expected is None:
+                    self.fail('FL-09', 'Existing-output writes require a fixed expected_version', node, module)
+                self.writes.add(uri)
             if kind == "materialize":
                 stream = False
         try:
-            for name, port in callable_ports.items():
+            for path, port in callable_ports.items():
                 if port['role'] != 'predicate':
                     continue
-                definition = values[name]
+                name = '.'.join(path)
+                definition = self._callable_value(values, path, node, module)
                 if definition is None and port['optional']:
                     continue
-                predicate = self.operators.describe(definition)
+                if not isinstance(definition, Definition):
+                    self.fail('OP-02', 'Predicate must resolve to a project function: ' + name, node, module)
+                callbacks[name] = {'module': definition.module, 'name': definition.node.name, 'line': definition.node.lineno}
+                # A nested native predicate can consume a raw result or fixed
+                # batch, not necessarily the public Dataset's input row. Its
+                # owner retains that value contract; the host proves the exact
+                # source function, synchronous bool return and call arity.
+                argument = ({**scalar('record'), 'fields': inputs[0].fields}
+                            if len(path) == 1 else scalar('unknown'))
+                if path == ('cache', 'when') and managed_selection is None:
+                    argument = {**scalar('record'), 'fields': inputs[0].fields}
+                elif path == ('cache', 'cache_when') and description is not None:
+                    argument = description['returns']
+                try:
+                    predicate = (self.operators.describe(definition) if len(path) == 1
+                                 else self._nested_predicate(definition, argument))
+                except InspectionError as exc:
+                    self._defer(exc)
+                    opaque = True
+                    continue
                 if predicate['class'] or predicate['async'] or not compatible(predicate['returns'], scalar('bool')):
                     self.fail('OP-02', 'Predicate must be a synchronous function returning bool', node, module)
-                actual = bind_parameters(predicate['parameters'], [{**scalar('record'), 'fields': inputs[0].fields}], {},
+                actual = bind_parameters(predicate['parameters'], [argument], {},
                                          defaults={k: literal_type(v) for k, v in predicate['defaults'].items()})
-                if any(not compatible(actual[p['name']], p['type']) for p in predicate['parameters'] if p['name'] in actual):
+                if not unknown_input and argument['kind'] != 'unknown' and any(
+                        not compatible(actual[p['name']], p['type']) for p in predicate['parameters'] if p['name'] in actual):
                     self.fail('FL-06', 'Predicate input conflicts with declared row', node, module)
-                self.operators.check(predicate)
-                callbacks[name] = {'module': definition.module, 'name': definition.node.name, 'line': definition.node.lineno}
-                callable_facts.append({'name': name, 'role': port['role'], 'returns': predicate['returns'], 'async': False})
+                try:
+                    self.operators.check(predicate)
+                except InspectionError as exc:
+                    self._defer(exc)
+                fact = {'name': port['name'], 'role': port['role'], 'returns': predicate['returns'], 'async': False}
+                if 'path' in port:
+                    fact['path'] = list(path)
+                callable_facts.append(fact)
             ordinary = {key: value for key, value in values.items()
-                        if key not in sem["datasets"] and key not in callable_ports}
+                        if key not in sem["datasets"] and key not in direct_callables}
+            if managed_selection is not None:
+                from ..data.training import validate_model_call_options
+                validate_model_call_options(self._json_value(ordinary), scalar=kind == 'map', described_catch=True)
             normalized = handlers["normalize"](self._json_value(ordinary))
+            if managed_selection is not None:
+                normalized['model_selection'] = self._json_value(managed_selection)
             references = handlers["resource_references"](normalized)
             if references:
                 if type(references) is not list:
@@ -1629,21 +1828,49 @@ class FlowChecker:
                     if self.resource_resolver is None:
                         self.fail("FL-07", "Declared resources require workspace binding", node, module, incomplete=True)
                     resources.update(self.resource_resolver(self.tree, files, self.resource_bindings))
-            analysis = handlers["analyze"](
-                normalized, inputs=[ds.fields for ds in inputs],
-                callables=([{'name': primary, 'role': 'transform', "returns": description["returns"], "async": description["async"]}] if description else []) + callable_facts,
-                resources=resources,
-            )
+            undecided = False
+            if opaque:
+                # The native analysis needs facts this node does not have. Whether it would accept
+                # them is unknown; a declaration that does not depend on them still gets its result.
+                try:
+                    if managed_selection is not None:
+                        from ..data.training import analyze_managed_transform
+                        analysis = analyze_managed_transform(normalized, scalar=kind == 'map', inputs=[ds.fields for ds in inputs])
+                    else:
+                        analysis = handlers["analyze"](
+                            normalized, inputs=[ds.fields for ds in inputs],
+                            callables=([{'name': primary, 'role': 'transform', "returns": description["returns"], "async": description["async"]}] if description else []) + callable_facts,
+                            resources=resources,
+                        )
+                    bounded_json(analysis, 1024 * 1024)
+                except (InspectionError, ForgeError, ValueError, TypeError, KeyError):
+                    if kind == 'fit' or managed_selection is not None or sem['role'] in {'source', 'value'}:
+                        # Their analysis carries topology that later wiring depends on.
+                        self.fail('FL-06', 'This declaration needs a proven input schema; declare the types of the '
+                                  'operators before it', node, module, incomplete=True)
+                    undecided = True
+                    analysis = {"fields": {}, "driver": "stream" if stream else "pull", "value_type": scalar("unknown")}
+            elif managed_selection is not None:
+                from ..data.training import analyze_managed_transform
+                analysis = analyze_managed_transform(normalized, scalar=kind == 'map', inputs=[ds.fields for ds in inputs])
+            else:
+                analysis = handlers["analyze"](
+                    normalized, inputs=[ds.fields for ds in inputs],
+                    callables=([{'name': primary, 'role': 'transform', "returns": description["returns"], "async": description["async"]}] if description else []) + callable_facts,
+                    resources=resources,
+                )
             bounded_json(analysis, 1024 * 1024)
             if analysis.get('input_driver') == 'pull' and any(ds.stream for ds in inputs):
                 self.fail('FL-08', 'Native input requires materialized synchronous input', node, module)
             if analysis.get('input_driver') == 'stream' and not any(ds.stream for ds in inputs):
                 self.fail('FL-08', 'Native streaming action requires a streaming input', node, module)
             required = set(sem['effects']) & {'network', 'ledger', 'objects'}
-            if required - {r['kind'] for r in analysis.get('resources', [])}:
+            if not undecided and required - {r['kind'] for r in analysis.get('resources', [])}:
                 self.fail('FL-07', 'Native effects require explicit resource facts', node, module)
             schema = analysis["fields"]
             analysis = {key: value for key, value in analysis.items() if key != "fields"}
+            # count/aggregate declare their own row; every other result of an opaque node is unproven.
+            opaque = opaque and (undecided or kind not in {'count', 'aggregate'})
         except InspectionError:
             raise
         except (ValueError, TypeError, KeyError) as exc:
@@ -1658,7 +1885,7 @@ class FlowChecker:
         from demiflow.planning.traits import check_composition, check_call
 
         capability_fact = {
-            "kind": analysis.get('kind', "async_map" if kind == "map" and sem["execution"] == "stream" else kind),
+            "kind": analysis.get('kind', kind),
             "driver": analysis["driver"],
             "bound": values.get("inputs") is not None,
             "native_options": native_options is not None,
@@ -1702,6 +1929,9 @@ class FlowChecker:
                 "line": node.lineno,
                 "column": node.col_offset,
                 "end_line": node.end_lineno,
+                **({"call_line": node.func.end_lineno,
+                    "call_column": node.func.end_col_offset - len(node.func.attr)}
+                   if isinstance(node.func, ast.Attribute) and node.lineno != node.func.end_lineno else {}),
                 "parameter_origins": self._origin_ports(parameter_origins),
                 "parameters": self._json_value(values),
                 "fields": schema,
@@ -1715,11 +1945,15 @@ class FlowChecker:
                 "result": result,
                 "runtime": "not_run",
                 "schema_evidence": (
-                    "declared/derived" if operator else "metadata/derived"
+                    "unknown" if opaque else "declared/derived" if operator else "metadata/derived"
                 ),
             }
         )
         self.node_index[identifier] = self.nodes[-1]
+        if opaque or self.deferrals != deferrals:
+            self.unproven.append({"id": identifier, "kind": kind, "source": module.replace(".", "/") + ".py",
+                                  "line": node.lineno, "column": node.col_offset,
+                                  "unknown": "operator" if self.deferrals != deferrals else "schema"})
         self.parent_index[identifier] = [ds.node for ds in inputs]
         for origin in sorted(runtime_values):
             self.value_edges.append({'from': origin, 'to': identifier})
@@ -1728,18 +1962,19 @@ class FlowChecker:
         for index, ds in enumerate(inputs):
             self.edges.append({"from": ds.node, "to": identifier, "port": index})
             self.consumed.add(ds.node)
-        if sem["role"] in {"action", "bridge", "query"}:
+        if kind in {'take', 'take_all', 'iter_rows', 'iter_batches', 'materialize', 'run'}:
             self.actions.append(identifier)
         if result == 'value':
             if kind == "fit":
                 return DeclaredValue({"fit_node": identifier, "recipe": values["recipe"].value}, scalar("fit"))
             if sem['role'] == 'value':
                 return DeclaredValue(analysis['value'], analysis['value_type'])
-            return RuntimeValue({'runtime_value': {'node': identifier}}, analysis['value_type'])
+            return RuntimeValue({'runtime_value': {'node': identifier}},
+                                scalar('unknown') if opaque else analysis['value_type'])
         return (
             Action(identifier)
             if result == "action"
-            else DatasetPort(identifier, schema, stream)
+            else DatasetPort(identifier, schema, stream, opaque)
         )
 
     def _training_declaration(self, kind, values, node, module):
@@ -1835,6 +2070,55 @@ class FlowChecker:
         if isinstance(value, dict):
             return any(self._has_callback(v) for v in value.values())
         return False
+
+    def _has_undeclared_callback(self, value, path, ports):
+        """Accept only an exact native-declared leaf, never its whole mapping."""
+        if path in ports:
+            return False
+        if type(value) is dict:
+            return any(self._has_undeclared_callback(child, path + (key,), ports)
+                       for key, child in value.items())
+        if type(value) in (list, tuple):
+            return any(self._has_undeclared_callback(child, path + (index,), ports)
+                       for index, child in enumerate(value))
+        return self._has_callback(value)
+
+    def _callable_value(self, values, path, node, module):
+        """Extract a validated native path without importing a project value."""
+        value = values
+        for key in path:
+            if value is None:
+                return None
+            if type(value) is not dict:
+                self.fail('OP-02', 'Native callable path requires a mapping: ' + '.'.join(path), node, module)
+            value = value.get(key)
+        return value
+
+    def _nested_predicate(self, definition, argument):
+        """Check source against its native predicate contract, without invoking it.
+
+        Missing annotations use the declared argument and required bool result
+        as checking context. The original operator checker still has to prove
+        the actual body; unknown expressions remain unproven. No source AST,
+        function identity or runtime signature is rewritten.
+        """
+        node, module = definition.node, definition.module
+        if not isinstance(node, ast.FunctionDef):
+            self.fail('OP-02', 'Predicate must be a synchronous project function', node, module)
+        params = parameters(node)
+        default_values = defaults(node, self.tree, module)
+        actual = bind_parameters(params, [argument], {},
+                                 defaults={name: literal_type(value) for name, value in default_values.items()})
+        for parameter in params:
+            if parameter['kind'] in {'VAR_POSITIONAL', 'VAR_KEYWORD', 'POSITIONAL_ONLY'}:
+                self.fail('OP-02', 'Variadic/positional-only predicate parameters are unsupported', node, module)
+            annotation = parameter.pop('annotation')
+            parameter['type'] = (self.operators.annotation(annotation, module) if annotation is not None
+                                 else actual[parameter['name']])
+        return {'definition': definition, 'node': node, 'parameters': params, 'defaults': default_values,
+                'returns': self.operators.annotation(node.returns, module) if node.returns is not None else scalar('bool'),
+                'async': False, 'generator': any(isinstance(child, (ast.Yield, ast.YieldFrom)) for child in ast.walk(node)),
+                'class': None}
 
     def _value_type(self, value):
         if isinstance(value, RuntimeValue):

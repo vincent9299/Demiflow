@@ -5,9 +5,8 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.data import execution_contract as contracts
-from demiflow.data.aggregate import Sum
 from demiflow.data.dataset import Dataset, MaterializedDataset
-from demiflow.data.datasink import WriteResult
+from demiflow.data.datasink import Datasink, FileWriteTarget
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
 from demiflow.execution.pipeline import checked
@@ -22,11 +21,11 @@ def boundary(monkeypatch):
     state = SimpleNamespace(events=[], checks=[], requests=[], observers=[], result=None,
                             original_source=original_source, bound_source=bound_source,
                             original_plan=original_plan, bound_plan=bound_plan,
-                            receipt_error=None)
+                            receipt_error=None, schema=None, stream_error=None)
 
     def completion(kind, value):
         state.events.append((kind, value))
-        if kind == 'receipt' and state.receipt_error:
+        if kind == 'ran' and state.receipt_error:
             raise state.receipt_error
 
     @contextmanager
@@ -38,7 +37,9 @@ def boundary(monkeypatch):
                                   value=lambda v: completion('value', v),
                                   materialized=lambda v: completion('materialized', v),
                                   streamed=lambda v: completion('streamed', v),
-                                  receipt=lambda v: completion('receipt', v))
+                                  receipt=lambda v: completion('receipt', v),
+                                  consumed=lambda **v: completion('consumed', v),
+                                  ran=lambda v: completion('ran', v))
         finally:
             state.events.append(('exit', kind))
 
@@ -51,7 +52,10 @@ def boundary(monkeypatch):
         yield item
 
     def request(executor, source, plan, **values):
-        item = SimpleNamespace(source=source, plan=plan, **values)
+        from demiflow.execution.contracts.recovery_contract import RunRef
+        original = SimpleNamespace(context=SimpleNamespace(ref=RunRef('/tmp/p1-unopened','run')),
+                                   action_id='action-1')
+        item = SimpleNamespace(source=source, plan=plan, action=original, **values)
         state.requests.append(item)
         state.events.append(('request', item.kind))
         return item
@@ -64,13 +68,15 @@ def boundary(monkeypatch):
         def execute(self, request):
             return dataset_runtime.execute_action(self, request)
 
-        def schema(self, source, plan, *, fetch_if_missing=True):
-            assert fetch_if_missing is False
-            return None
+        def schema(self, source, plan):
+            assert source is original_source and plan is original_plan
+            return state.schema
 
-        def columns(self, source, plan, *, fetch_if_missing):
-            assert fetch_if_missing is False
-            return None
+    def stream(request, **controls):
+        state.events.append(('execute',request.kind))
+        if state.stream_error is not None:
+            raise state.stream_error
+        return state.result
 
     state.host = Host()
     state.dataset = Dataset(original_source, original_plan, state.host)
@@ -78,40 +84,42 @@ def boundary(monkeypatch):
     monkeypatch.setattr(dataflow_api, 'make_action_request', request)
     monkeypatch.setattr(dataflow_api, 'run_dataset_action', run)
     monkeypatch.setattr(dataset_runtime, 'observe_action', observe)
+    # This fixture owns the checked-action seam only. Dataset.run's real
+    # start/resume admission is covered by test_dataset_run_entry; do not
+    # manufacture a real run around this deliberately in-memory Host.
+    from demiflow.execution.executors import run_entry
+    @contextmanager
+    def run_scope(executor, spec, **kwargs):
+        yield executor
+    monkeypatch.setattr(run_entry, 'dataset_run_scope', run_scope)
+    from demiflow.execution.action_driver import stream as dataflow_stream
+    monkeypatch.setattr(dataflow_stream,'run_stream_action',stream)
     return state
 
 
 @pytest.mark.parametrize('method,args,result,arguments,completion', [
-    ('count', (), 3, {}, 'value'),
-    ('take', (1,), [{'x': 1}], {'limit': 1}, None),
-    ('take_all', ('3',), [{'x': 1}], {'limit': '3'}, None),
-    ('take_batch', (2,), [{'x': 1}], {'batch_size': 2, 'batch_format': 'default'}, None),
-    ('size_bytes', (), 16, {}, None),
-    ('columns', (), ['x'], {'fetch_if_missing': True}, None),
-    ('schema', (), object(), {'fetch_if_missing': True}, None),
-    ('aggregate', (Sum('x'),), {'sum(x)': 1}, {'aggregates': ['sum(x)']}, None),
+    ('take', (1,), [{'x': 1}], {'limit': 1}, 'consumed'),
+    ('take_all', (), [{'x': 1}], {'max_rows': 3, 'max_bytes': 65536}, 'value'),
 ])
 def test_action_identity_binding_and_no_added_completion(boundary, method, args, result, arguments, completion):
     state = boundary
     state.result = result
-    assert getattr(state.dataset, method)(*args) is result
+    options = arguments if method == 'take_all' else {}
+    assert getattr(state.dataset, method)(*args, **options) is result
     kind, source, plan, _, actual_arguments = state.checks[0]
     assert kind == method
     assert source is state.original_source and plan is state.original_plan
     assert actual_arguments == arguments
     request = state.requests[0]
     assert request.source is state.bound_source and request.plan is state.bound_plan
-    completed = [(kind, value) for kind, value in state.events if kind in {'value', 'materialized', 'receipt', 'streamed'}]
-    assert completed == ([(completion, result)] if completion else [])
+    completed = [(kind, value) for kind, value in state.events if kind in {'value', 'materialized', 'receipt', 'streamed','consumed','ran'}]
+    assert completed == [(completion, {'rows':1} if completion=='consumed' else result)]
     if state.observers:
         observer = state.observers[0]
         assert observer.source is state.original_source and observer.plan is state.original_plan
     if method == 'take_all':
-        assert request.arguments == {'limit': 3}
-        assert state.observers[0].completed == [{'limit': '3'}]
-    if method == 'aggregate':
-        assert request.arguments == {'names': ['sum(x)']}
-        assert request.programs[0].value is args[0]
+        assert request.arguments == arguments
+        assert state.observers[0].completed == [arguments]
 
 
 def test_materialize_keeps_none_declaration_and_wraps_original_handle(boundary):
@@ -129,33 +137,18 @@ def test_materialize_keeps_none_declaration_and_wraps_original_handle(boundary):
 
 
 def test_nonfetch_metadata_does_not_open_an_action(boundary):
-    assert boundary.dataset.schema(False) is None
-    assert boundary.dataset.columns(False) is None
+    assert boundary.dataset.schema() is None
+    known = object()
+    boundary.schema = known
+    assert boundary.dataset.schema() is known
     assert boundary.events == []
 
 
-def test_require_columns_one_checked_action_and_bounded_summary_closes_on_error(boundary):
-    state = boundary
-    state.result = ['x']
-    assert state.dataset.require_columns(['x']) is None
-    assert [item[0] for item in state.checks] == ['require_columns']
-    assert [request.kind for request in state.requests] == ['columns']
-    assert state.events[-2] == ('value', None)
-    closed = []
-
-    def rows():
-        try:
-            yield {'x': 1}
-            yield {'x': 2}
-        finally:
-            closed.append(True)
-
-    state.result = rows()
-    with pytest.raises(ValueError, match='Summary row budget exceeded'):
-        state.dataset.collect_summary(max_rows=1)
-    assert closed == [True]
-    assert state.observers == []
-    assert not any(kind == 'value' and isinstance(value, list) for kind, value in state.events)
+@pytest.mark.parametrize('name',['size_bytes','columns','require_columns','run_stream'])
+def test_retired_actions_cannot_reopen_an_execution(boundary,name):
+    with pytest.raises(AttributeError):
+        getattr(boundary.dataset,name)
+    assert not boundary.checks and not boundary.requests
 
 
 @pytest.mark.parametrize('method', ['iter_rows', 'iter_batches'])
@@ -166,8 +159,8 @@ def test_delivery_scope_starts_on_first_pull_and_closes_with_iterator(boundary, 
 
     def rows():
         try:
-            yield {'x': 1}
-            yield {'x': 2}
+            yield {'x': 1 if method=='iter_rows' else [1]}
+            yield {'x': 2 if method=='iter_rows' else [2]}
         finally:
             closed.append(True)
 
@@ -180,46 +173,60 @@ def test_delivery_scope_starts_on_first_pull_and_closes_with_iterator(boundary, 
     kwargs = {} if method == 'iter_rows' else dict(batch_size=2, batch_format=None, prefetch_batches=7)
     iterator = getattr(state.dataset, method)(**kwargs)
     assert state.events == []
-    assert next(iterator) == {'x': 1}
+    assert next(iterator) == {'x': 1 if method=='iter_rows' else [1]}
     assert observed == [(method, state.bound_source, state.bound_plan)]
     assert ('exit', method) not in state.events
     iterator.close()
     assert closed == [True]
     assert state.events[-1] == ('exit', method)
     assert not any(kind == 'value' for kind, _ in state.events)
+    assert ('consumed',{'rows':1}) in state.events
     if method == 'iter_batches':
         assert state.checks[0][4] == dict(batch_size=2, batch_format=None, drop_last=False)
         assert state.requests[0].arguments == dict(batch_size=2, batch_format='default', drop_last=False, prefetch_batches=7)
 
 
-def test_take_batch_format_error_still_occurs_inside_checked_scope(boundary):
-    with pytest.raises(ValueError, match='batch_format must be'):
-        boundary.dataset.take_batch(batch_format='invalid')
-    assert boundary.events == [('enter', 'take_batch'), ('exit', 'take_batch')]
-    assert boundary.requests == []
+def test_formatted_take_validates_and_routes_through_one_checked_scope(boundary):
+    with pytest.raises(ValueError, match='format must be'):
+        boundary.dataset.take(format='invalid')
+    assert boundary.events == [] and boundary.requests == []
+    boundary.result = {'x': [1]}
+    assert boundary.dataset.take(2, format='numpy') is boundary.result
+    assert boundary.requests[0].arguments == {'limit': 2, 'format': 'numpy'}
+    assert boundary.events == [('enter', 'take'), ('request', 'take'), ('execute', 'take'),
+                               ('consumed',{'rows':1}), ('exit', 'take')]
 
 
-def test_datasink_preserves_original_source_and_file_uses_checked_source(boundary):
+def test_datasink_and_file_declarations_use_the_same_checked_source(boundary):
     state = boundary
-    sink = SimpleNamespace(recovery_identity=lambda: {'destination': 'example'})
-    state.result = WriteResult(written_rows=2, blocks_written=1, target='committed', metadata={'worker': 'actual'})
-    assert state.dataset.write_datasink(sink) is None
-    assert state.requests[0].source is state.original_source
-    assert state.requests[0].plan is state.original_plan
-    assert state.checks[0][4] == {'sink': {'destination': 'example'}}
-    assert state.observers[0].completed == [{'failed_rows': 0, 'result_target': 'committed'}]
-    assert state.dataset.write_json('/tmp/p1-port-unused', compression=None) is None
-    assert state.requests[1].source is state.bound_source
-    assert state.observers[1].completed == [{'failed_rows': 0, 'result_target': 'committed', 'metadata': {'worker': 'actual'}}]
-    assert not any(kind == 'value' for kind, _ in state.events)
+    from demiflow.data.plan import WriteOp
+    state.result = _terminal()
+    with pytest.raises(ValueError,match='unsupported Dataset.write mode'):
+        state.dataset.write(Datasink(),mode='write')
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError,match='immutable target identity'):
+        state.dataset.write(Datasink(),mode='append')
+    class DeclaredSink(Datasink):
+        def recovery_identity(self):return {'target':'p1-unopened'}
+        def write(self,blocks,context):raise AssertionError('Declaration must not execute the sink')
+    for target, mode in ((DeclaredSink(),'append'),(FileWriteTarget('json','/tmp/p1-port-unused'),'create')):
+        declaration = state.dataset.write(target,mode=mode)
+        assert declaration._source is state.original_source
+        operation = declaration._plan.operations[-1]
+        assert type(operation) is WriteOp and operation.target is target
+        prior = len(state.requests)
+        assert declaration.run().committed_output_rows == 1
+        assert state.checks[prior][2] is declaration._plan
+        assert state.requests[prior].source is state.bound_source
+        assert state.requests[prior].plan is state.bound_plan
+    assert all(item[0]=='run' for item in state.checks)
 
 
 def test_stream_controls_keep_objects_outside_checked_arguments(boundary, monkeypatch):
     from demiflow.execution.action_driver import stream as dataflow_stream
     state = boundary
-    controls = [object() for _ in range(4)]
-    progress, drain, cancel, stop_file = controls
-    state.result = object()
+    progress, drain, cancel, stop_file = lambda *_:None, lambda *_:None, object(), object()
+    state.result = _terminal()
     seen = []
 
     def run(request, **kwargs):
@@ -227,13 +234,14 @@ def test_stream_controls_keep_objects_outside_checked_arguments(boundary, monkey
         return state.result
 
     monkeypatch.setattr(dataflow_stream, 'run_stream_action', run)
-    result = state.host.execute(contracts.RunStream(state.original_source, state.original_plan,
-                               progress, drain, 5, cancel, 6.0, stop_file, 8))
-    assert result is state.result
-    assert state.checks[0][4] == dict(log_every=5, stall_timeout=6.0, stop_file=str(stop_file), source_batch_size=8)
+    result = state.host.execute(contracts.Run(state.original_source, state.original_plan,
+                               progress, drain, 5, cancel, 6.0, stop_file))
+    assert result.committed_output_rows == state.result.rows
+    assert state.checks[0][4] == dict(log_every=5, stall_timeout=6.0, stop_file=str(stop_file))
     assert seen == [dict(on_progress=progress, on_drain=drain, cancellation=cancel,
-                         stop_file=stop_file, log_every=5, stall_timeout=6.0)]
-    assert ('streamed', result) in state.events
+                         stop_file=stop_file, log_every=5, stall_timeout=6.0,_check_declaration=None)]
+    assert ('ran', result) in state.events
+    assert not hasattr(contracts,'RunStream')
 
 
 def _receipt(status='committed'):
@@ -247,76 +255,96 @@ def _receipt(status='committed'):
     )
 
 
-def test_lance_binding_consumed_before_nested_callback_and_limits_retained(boundary):
+def _terminal(receipt=None):
+    from demiflow.execution.contracts.dataflow import TerminalResult
+    entries = {} if receipt is None else {'write-node':{
+        'commit_id':'confirmed-scope','sink_id':'original-target','status':receipt.status,
+        'data':receipt.to_dict()}}
+    return TerminalResult('run',1,None,None,None,True,'source_exhausted',entries)
+
+
+def test_binding_consumed_before_nested_callback_and_original_limits_retained(boundary):
     from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS
     state = boundary
-    state.result = _receipt()
+    state.result = _terminal(_receipt())
     callbacks = []
 
-    def before(action, spec):
-        callbacks.append(spec)
-        assert state.requests == []
-        assert dataset_runtime._lance_action_binding() is None
-        state.dataset.write_lance('/tmp/p1-nested-unused.lance')
+    def before(request):
+        callbacks.append(request)
+        assert not any(event[0]=='execute' for event in state.events)
+        assert dataset_runtime._BINDING.get() is None
+        state.dataset.run()
 
-    with dataset_runtime.bind_lance_action(before, max_rows_per_batch=7):
-        result = state.dataset.write_lance('/tmp/p1-outer-unused.lance', return_receipt=True)
-    assert result is state.result
+    with dataset_runtime.bind_action_declaration(before, max_rows_per_batch=7):
+        result = state.dataset.run()
+    assert result.write_receipts == state.result.write_receipts
     assert len(callbacks) == 1
     assert len(state.requests) == 2
-    assert EXECUTION_LIMITS not in state.requests[0].arguments
-    assert state.requests[1].arguments[EXECUTION_LIMITS] == {'inflight_rows': 7}
-    assert all(item[0] == 'write_table' and item[4] is None for item in state.checks)
-    assert dataset_runtime._lance_action_binding() is None
+    assert state.requests[0].arguments[EXECUTION_LIMITS] == {'inflight_rows': 7}
+    assert EXECUTION_LIMITS not in state.requests[1].arguments
+    assert all(item[0] == 'run' for item in state.checks)
+    assert dataset_runtime._BINDING.get() is None
 
 
-def test_lance_callback_error_never_constructs_request_and_binding_resets(boundary):
-    def before(action, spec):
+def test_registration_callback_error_precedes_execution_and_binding_resets(boundary):
+    def before(request):
         raise RuntimeError('registration rejected')
 
     with pytest.raises(RuntimeError, match='registration rejected'):
-        with dataset_runtime.bind_lance_action(before, max_rows_per_batch=7):
-            boundary.dataset.write_lance('/tmp/p1-error-unused.lance')
-    assert boundary.requests == []
-    assert dataset_runtime._lance_action_binding() is None
+        with dataset_runtime.bind_action_declaration(before, max_rows_per_batch=7):
+            boundary.dataset.run()
+    assert len(boundary.requests) == 1
+    assert not any(event[0] in ('execute','ran') for event in boundary.events)
+    assert dataset_runtime._BINDING.get() is None
 
 
-@pytest.mark.parametrize('managed', [False, True])
-def test_lance_indeterminate_registers_receipt_before_original_error(boundary, managed):
+def test_confirmed_receipt_is_projected_before_checked_error_without_republication(boundary):
     from demiflow.data.runtime_contract import RuntimeContractError
-    from demiflow.errors import LanceWriteError
     state = boundary
-    state.result = _receipt('indeterminate')
-    if managed:
-        state.receipt_error = RuntimeContractError('not committed')
-    with pytest.raises(RuntimeContractError if managed else LanceWriteError):
-        state.dataset.write_lance('/tmp/p1-indeterminate-unused.lance')
-    assert ('receipt', state.result) in state.events
-    assert state.observers[0].completed == []
+    state.result = _terminal(_receipt())
+    state.receipt_error = RuntimeContractError('checked result rejected')
+    with pytest.raises(RuntimeContractError,match='checked result rejected'):
+        state.dataset.run()
+    projected = next(value for kind,value in state.events if kind=='ran')
+    assert projected.write_receipts == state.result.write_receipts
+    assert [event for event in state.events if event[0]=='execute'] == [('execute','run')]
 
 
-def test_lance_capture_skips_callback_and_propagates_baseexception(boundary, monkeypatch):
+def test_unknown_publication_error_never_becomes_a_run_receipt(boundary):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    failure = DataflowError('UNKNOWN_EFFECT','original publication has no conclusive receipt')
+    boundary.stream_error = failure
+    with pytest.raises(DataflowError) as raised:
+        boundary.dataset.run()
+    assert raised.value is failure
+    assert not any(kind in ('ran','receipt','value') for kind,_ in boundary.events)
+
+
+def test_capture_skips_registration_callback_and_propagates_baseexception(boundary, monkeypatch):
     from demiflow.execution.executors import plan_capture
     state = boundary
     callbacks = []
     monkeypatch.setattr(plan_capture, 'current_capture', lambda: object())
 
-    def capture(request):
+    def capture(request, **controls):
         raise plan_capture._Captured()
 
-    monkeypatch.setattr(dataflow_api, 'run_dataset_action', capture)
+    from demiflow.execution.action_driver import stream as dataflow_stream
+    monkeypatch.setattr(dataflow_stream, 'run_stream_action', capture)
     with pytest.raises(plan_capture._Captured):
-        with dataset_runtime.bind_lance_action(lambda *args: callbacks.append(args), max_rows_per_batch=3):
-            state.dataset.write_lance('/tmp/p1-capture-unused.lance')
+        with dataset_runtime.bind_action_declaration(lambda *args: callbacks.append(args), max_rows_per_batch=3):
+            state.dataset.run()
     assert callbacks == []
-    assert not any(kind == 'receipt' for kind, _ in state.events)
-    assert dataset_runtime._lance_action_binding() is None
+    assert not any(kind in ('receipt','ran') for kind, _ in state.events)
+    assert dataset_runtime._BINDING.get() is None
 
 
-def test_guard_has_no_host_and_only_registers_success(boundary):
-    dataset_runtime.execute_guard(True, 'ok')
-    assert boundary.checks[0] == ('require', None, None, None, {'condition': True, 'message': 'ok'})
-    assert boundary.requests == []
-    with pytest.raises(ValueError, match='failed'):
-        dataset_runtime.execute_guard(False, 'failed')
-    assert [event for event in boundary.events if event[0] == 'value'] == [('value', None)]
+def test_retired_guard_has_no_public_or_hidden_action_entry(boundary):
+    from demiflow import data
+    from demiflow.execution.compiler_support.capabilities import require_action
+    from demiflow.execution.contracts.recovery_contract import RecoveryContractError
+    assert not hasattr(data, 'require')
+    assert not hasattr(dataset_runtime, 'execute_guard')
+    with pytest.raises(RecoveryContractError, match='require is retired'):
+        require_action('require', {'condition': True, 'message': 'not an action'})
+    assert boundary.requests == [] and boundary.events == [] and boundary.checks == []

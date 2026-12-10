@@ -1,4 +1,7 @@
+from _native_execution_fixtures import native_context, write_receipt
+from demiflow.lance import LanceWriteSpec
 """Registered objects → native embedding HTTP → original Lance/ACK/plan bridge."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.forge.project import initialize_project
 from _forge_project_fixtures import declare_existing_flow
 import base64
@@ -17,7 +20,6 @@ from demiflow import data
 from demiflow.data.flow_contract import arrow_fields
 from demiflow.embeddings.config import embedding_options
 from demiflow.embeddings.object_input import object_read_binding, read_bound_object
-from demiflow.execution.pipeline.checked import CheckedExecution
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
@@ -33,7 +35,7 @@ from test_embeddings import server
 
 @pytest.fixture(scope='module')
 def catalog():
-    return inspect_modules(['demiflow.data', 'demiflow.embeddings'],
+    return inspect_modules(['demiflow.data', 'demiflow.embeddings', 'demiflow.lance'],
                            Path(data.__file__).resolve().parents[1], LIMITS)
 
 
@@ -115,12 +117,12 @@ def _fixture(root, catalog, endpoint, modality, *, registration=True, binding=Tr
         options['object_read'] = {'root': str(objects)}
     path = root / 'flows' / 'object_embedding.py'
     path.parent.mkdir(exist_ok=True)
-    path.write_text('from demiflow import data\nfrom demiflow.embeddings import EmbeddingModel\n'
+    path.write_text('from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom demiflow.embeddings import EmbeddingModel\n'
         'def run(*, source, target, endpoint):\n'
         f'    model = EmbeddingModel("fixture", "fixed-revision", 3, endpoint, input_format={"chat" if modality == "image" else "text"!r})\n'
         f'    rows = data.read_lance(source, version=1).map_embeddings(model=model, inputs={ {modality: "input"}!r}, '
         f'max_requests=1, batch_size=1, options={options!r})\n'
-        '    return rows.write_lance(target, mode="create", return_receipt=True)\n')
+        '    return rows.write(LanceWriteSpec(target, mode="create"), mode="create").run()\n')
     args = dict(source=str(source), target=str(target), endpoint=endpoint)
     report = FlowChecker(root, catalog,
         {'input': {'uri': str(source), 'version': 1, 'fields': arrow_fields(table.schema)}},
@@ -140,16 +142,13 @@ def test_registered_objects_reach_checked_native_model_and_original_ack(tmp_path
     spec = importlib.util.spec_from_file_location('flows.object_embedding', path)
     module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
     observations = []
-    checked = CheckedExecution(**{k: report[k] for k in ('nodes', 'edges', 'actions', 'operators')},
-        source_root=tmp_path, limits=DEFAULT_LIMITS, report_digest=report['digest'],
-        record=lambda *a: None, observe=lambda *a, **kw: observations.append((a, kw)), check_stop=lambda: None)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=4), checked.bind_context():
-        receipt = module.run(**args)
-        commits = run.journal.execution_commits(report['actions'][0])
+    checked = native_context(module.run, args, report=report, source_root=tmp_path, observe=observations.extend, report_digest=report['digest'])
+    with RunContext.start(tmp_path / 'run', limits=DEFAULT_LIMITS) as run, _local_execution(workers=4,batch_rows=DEFAULT_LIMITS['batch_rows'],block_size=DEFAULT_LIMITS['batch_rows']), checked.bind_context():
+        receipt = write_receipt(module.run(**args))
+        commits = run.journal.execution_commits('action-1')
         assert commits and commits[-1]['status'] == 'acked'
-        calls = _native_calls(run.journal)
-        assert calls['confirmed'] == calls['requests_consumed'] == 1 and not calls['errors']
-        bridge_ref = run.journal.source_binding(report['actions'][0] + '-identity-bridge')
+        assert run.journal.budget_consumed('requests') == 1
+        bridge_ref = run.journal.source_binding('action-1-identity-bridge')
         assert bridge_ref
         bridge_path = run.directory / bridge_ref['path']
     rows = lance.dataset(receipt.uri).to_table().to_pylist()
@@ -168,7 +167,7 @@ def test_registered_objects_reach_checked_native_model_and_original_ack(tmp_path
     assert hashlib.sha256(raw).hexdigest() == bridge_ref['sha256']
     bridge = json.loads(raw)
     assert bridge['report_digest'] == report['digest'] and bridge['entries']
-    report_ids = {node['id'] for node in report['nodes']}
+    report_ids = set(checked.nodes)
     assert all(entry['report_node_id'] in report_ids for entry in bridge['entries'])
 
 
@@ -199,7 +198,7 @@ def test_workbench_prepare_start_uses_registered_objects_and_sealed_native_plan(
         location_id='local', dataset_id='embedding-inputs', schema_name='embedding-inputs', schema_version='1')
     path.write_text(path.read_text().replace('data.read_lance(source, version=1)',
         "data.read_lance(source['uri'], version=source['version'])").replace(
-        'write_lance(target,', "write_lance(target['uri'],"))
+        'LanceWriteSpec(target,', "LanceWriteSpec(target['uri'],"))
     parameters = {'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {
         'source': {'kind': 'table', 'alias': 'inputs'},
         'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'output.lance'},

@@ -1,4 +1,5 @@
 """A finite result exceeds a parked delivery window without exceeding memory."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import pytest
 
 from demiflow import data
@@ -44,13 +45,13 @@ def test_finite_result_keeps_original_small_budget_and_resumes_original_seal(tmp
         return retire(execution, image)
     with pytest.raises(Interrupted), RunContext.start(tmp_path/'run', limits=limits) as run:
         ref = run.ref
-        with data.local_execution(workers=2, memory_bytes=128 * 1024), monkeypatch.context() as patch:
+        with _local_execution(workers=2, memory_bytes=128 * 1024), monkeypatch.context() as patch:
             patch.setattr(DataflowExecution, '_retire_phase', interrupt)
-            joined().take_all()
+            joined().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(sealed) == 1
-    with RunContext.resume(ref) as run, data.local_execution(workers=2, memory_bytes=128 * 1024):
+    with RunContext.resume(ref) as run, _local_execution(workers=2, memory_bytes=128 * 1024):
         before = run.journal.execution_commits('action-1')
-        rows = joined().take_all()
+        rows = joined().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((row['k'], row['left'], row['right']) for row in rows) == [
             (i, i, j) for i in range(30) for j in range(2)]
         after = run.journal.execution_commits('action-1')

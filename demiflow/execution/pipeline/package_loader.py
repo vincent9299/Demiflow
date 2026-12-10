@@ -3,7 +3,7 @@ from __future__ import annotations
 
 
 from demiflow.execution.contracts.pipeline import PIPELINE_RUNTIME_ABI
-from demiflow.pipeline import discover_pipeline_definition
+from demiflow.pipeline.discovery import discover_pipeline_definition
 
 import hashlib
 import sys
@@ -11,7 +11,7 @@ import types
 from dataclasses import dataclass
 from pathlib import Path
 
-from demiflow.pipeline import PIPELINE_PACKAGE_PATH
+from demiflow.pipeline.core import PIPELINE_PACKAGE_PATH
 
 RUNTIME_PACKAGE_PATH = "runtime"
 

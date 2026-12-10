@@ -1,4 +1,4 @@
-"""Single-program Pipeline loading and execution."""
+"""Internal single-program loading and Driver callback dispatch."""
 from __future__ import annotations
 
 import logging
@@ -83,27 +83,36 @@ class Pipeline:
                 raise ValueError("Imported PipelineProgram execution differs from static definition")
         return cls(root.name, definition.entrypoint, program, definition.execution, root / "pipeline")
 
-    def run(
+    def _execute_program(
         self, *, dataset_executor: "DatasetExecutor",
     ) -> None:
+        """Dispatch the business callback inside the owning Driver run scope."""
         log_event(
             logger, "demiflow.pipeline.started", pipeline=self.name,
             executor=getattr(dataset_executor, "NAME", type(dataset_executor).__name__),
             entrypoint=self.entrypoint,
         )
-        from ..data.execution_contract import _use_executor
-
         started = time.monotonic()
         from .context import ProgramContext
-        from demiflow.execution.pipeline.run_context import execution_scope
+        from demiflow.execution.pipeline.run_context import current_run
+        from demiflow.execution.pipeline.local_kernel import current_dataset_executor
+        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
         try:
-            with execution_scope() as run, _use_executor(dataset_executor):
-                dataset_executor._run_ref = run.ref
-                value = self.program.run(ProgramContext(
-                    dataset_executor=dataset_executor, resource_root=self.resource_root,
-                ))
-                if value is not None:
-                    raise TypeError("PipelineProgram.run must return None")
+            run = current_run()
+            if (run is None or not run.active or run._closing
+                    or dataset_executor is not run.default_executor
+                    or dataset_executor is not current_dataset_executor()
+                    or dataset_executor.execution_binding != run.execution_binding):
+                raise RecoveryContractError('Program dispatch requires its owning active Driver and Dataset executor')
+            run.check_stop()
+            dataset_executor._run_ref = run.ref
+            configured_root = getattr(run.execution, 'resource_root', None)
+            value = self.program.run(ProgramContext(
+                dataset_executor=dataset_executor,
+                resource_root=configured_root if configured_root is not None else self.resource_root,
+            ))
+            if value is not None:
+                raise TypeError("PipelineProgram.run must return None")
         except Exception as exc:
             log_event(
                 logger, "demiflow.pipeline.failed", level=logging.ERROR,

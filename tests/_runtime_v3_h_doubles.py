@@ -231,8 +231,6 @@ def install():
 
 def build_fake_ray():
     """Spec-bound fake of the external Ray carrier; caller scopes the binding."""
-    if 'ray' in sys.modules:
-        return sys.modules['ray']
     ray = types.ModuleType('ray')
     ray.__spec__ = importlib.machinery.ModuleSpec('ray', None)
 
@@ -277,42 +275,3 @@ def build_fake_ray():
     ray.__version__ = '0.0-test-double'
     ray._ActorClass = _ActorClass
     return ray
-
-
-SEAL_STATE = {'sealed': None, 'plan_id': None, 'plan_revision': None, 'program_ref': None}
-
-
-def install_fake_seal():
-    """Spec-bound fake of the absent D-lane seal loader (test_doubles)."""
-    if _real_module_available('demiflow.execution.seal.plan'):
-        return importlib.import_module('demiflow.execution.seal.plan')
-    import hashlib
-    import json
-    df = sys.modules['demiflow.execution.contracts.dataflow']
-    seal = types.ModuleType('demiflow.execution.seal.plan')
-
-    def verify_dataflow_program(ref, *, expected_pin, store, bounds):
-        return df.LoadedProgram(kind='callable', value={'digest': ref.digest}, digest=ref.digest)
-
-    def load_dataflow(directory, action_id, *, store, bounds):
-        manifest = json.loads((Path(directory) / 'manifest.json').read_bytes())
-        assert manifest['schema'] == 'demiflow.runtime_bundle.v1'
-        s = SEAL_STATE['sealed']
-        graph = df.DataflowGraph(
-            schema='demiflow.dataflow_graph.v3', action_id=action_id,
-            dag_id=hashlib.sha256(b'dag').hexdigest(),
-            nodes=(df.GraphNode(occurrence_id=hashlib.sha256(b'occ').hexdigest(),
-                                program_ref=SEAL_STATE['program_ref']),),
-            edges=(), terminals=(), sources=())
-        physical = df.PhysicalDataflow(
-            schema='demiflow.physical_dataflow.v3', dag_id=graph.dag_id,
-            plan_id=SEAL_STATE['plan_id'], plan_revision=SEAL_STATE['plan_revision'],
-            policy=None, bounds=None)
-        return graph, physical, s
-
-    seal.verify_dataflow_program = verify_dataflow_program
-    seal.load_dataflow = load_dataflow
-    sys.modules['demiflow.execution.seal.plan'] = seal
-    import demiflow.execution.contracts as pkg
-    pkg.dataflow_seal = seal
-    return seal

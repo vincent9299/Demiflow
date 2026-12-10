@@ -1,3 +1,6 @@
+from _callback_outcome_fixtures import callback_events
+from relational_consumer_fixtures import run_stats, run_lance_write
+from demiflow.lance import LanceWriteSpec
 """Callback timeouts, declared misses and runtime deadlines have distinct origins.
 
 Fixtures use at most 515 small rows, two workers and local bounded waits. No
@@ -12,7 +15,7 @@ import pytest
 
 from demiflow import data
 from _worker_event_fixtures import emit, events
-from demiflow.execution import RunContext
+from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 
 
@@ -20,14 +23,14 @@ def mapped(rows, kind, callback, **options):
     source = data.from_items(rows)
     options = dict(concurrency=1, queue_depth=1, label='probe', **options)
     if kind == 'batch':
-        return source.batch_map(callback, max_batch=2, **options)
-    return source.map_async(callback, **options)
+        return source.map_batches(callback, batch_size=2, **options, batch_format='rows')
+    return source.map(callback, **options)
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
 @pytest.mark.parametrize('hard_timeout', [None, 30])
 @pytest.mark.parametrize('form', ['function', 'instance', 'class'])
-def test_callback_timeout_propagates_original_error(tmp_path, kind, hard_timeout, form):
+def test_callback_timeout_propagates_original_error(tmp_path, kind, hard_timeout, form, callback_events):
     message = 'callback in asyncio.to_thread'
     closed = str(tmp_path / 'closed.jsonl')
 
@@ -47,13 +50,12 @@ def test_callback_timeout_propagates_original_error(tmp_path, kind, hard_timeout
     drained = []
     threads = {t.ident for t in threading.enumerate()}
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': 0}], kind, fn, hard_timeout=hard_timeout).run_stream(
-            on_drain=drained.append)
+        run_stats(mapped([{'id': 0}], kind, fn, hard_timeout=hard_timeout), on_drain=drained.append)
     assert str(failure.value) == message
     assert len(drained) == 1
     assert drained[0].miss == {} and drained[0].dead_batches == []
     assert drained[0].emitted == 0
-    assert drained[0].timing_summary()['probe']['count'] == 1
+    assert len(callback_events('call')) == 1
     assert [e['event'] for e in events(closed)] == ([] if form == 'function' else ['closed'])
     assert not [t.name for t in threading.enumerate() if t.ident not in threads]
 
@@ -66,25 +68,25 @@ def test_synchronous_callback_timeout_is_fatal_with_unexpired_deadline(kind):
         raise TimeoutError(message)
 
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': 0}], kind, callback, hard_timeout=30,
-               catch=(ValueError,)).run_stream()
+        run_stats(mapped([{'id': 0}], kind, callback,
+               catch=(ValueError,)))
     assert str(failure.value) == message
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
 @pytest.mark.parametrize('hard_timeout', [None, 30])
 @pytest.mark.parametrize('catch', [(TimeoutError,), (Exception,)])
-def test_explicit_catch_keeps_callback_timeout_policy(kind, hard_timeout, catch):
+def test_explicit_catch_keeps_callback_timeout_policy(kind, hard_timeout, catch, callback_events):
     async def callback(value):
         raise TimeoutError('declared miss')
 
-    stats = mapped([{'id': i} for i in range(3)], kind, callback,
-                   catch=catch, hard_timeout=hard_timeout).run_stream()
+    stats = run_stats(mapped([{'id': i} for i in range(3)], kind, callback,
+                   catch=catch, hard_timeout=hard_timeout))
     assert stats.emitted == 0
-    assert stats.miss == {'probe:TimeoutError': 2 if kind == 'batch' else 3}
+    assert [e['reason'] for e in callback_events('miss')] == ['TimeoutError'] * (2 if kind == 'batch' else 3)
     if kind == 'batch':
-        assert [b['reason'] for b in stats.dead_batches] == ['TimeoutError'] * 2
-        assert [len(b['rows']) for b in stats.dead_batches] == [2, 1]
+        assert [b['reason'] for b in callback_events('miss')] == ['TimeoutError'] * 2
+        assert [len(b['rows']) for b in callback_events('miss')] == [2, 1]
     else:
         assert stats.dead_batches == []
 
@@ -92,7 +94,7 @@ def test_explicit_catch_keeps_callback_timeout_policy(kind, hard_timeout, catch)
 @pytest.mark.parametrize('kind', ['row', 'batch'])
 @pytest.mark.parametrize('form', ['function', 'class'])
 @pytest.mark.parametrize('catch', [(), (TimeoutError,)])
-def test_real_deadline_keeps_miss_and_declared_catch_precedence(tmp_path, kind, form, catch):
+def test_real_deadline_keeps_miss_and_declared_catch_precedence(tmp_path, kind, form, catch, callback_events):
     cancelled = str(tmp_path / "cancelled.jsonl")
 
     async def callback(value):
@@ -106,19 +108,19 @@ def test_real_deadline_keeps_miss_and_declared_catch_precedence(tmp_path, kind, 
             return await callback(value)
 
     fn = callback if form == 'function' else Actor
-    stats = mapped([{'id': i} for i in range(3)], kind, fn,
-                   catch=catch, hard_timeout=.01).run_stream()
+    stats = run_stats(mapped([{'id': i} for i in range(3)], kind, fn,
+                   catch=catch, hard_timeout=.01))
     calls = 2 if kind == 'batch' else 3
     reason = 'TimeoutError' if catch else 'hard_timeout'
     assert stats.emitted == 0 and [e['event'] for e in events(cancelled)] == ['cancelled'] * calls
-    assert stats.miss == {'probe:' + reason: calls}
+    assert [e['reason'] for e in callback_events('miss')] == [reason] * calls
     if kind == 'batch':
-        assert [b['reason'] for b in stats.dead_batches] == [reason] * calls
-        assert [len(b['rows']) for b in stats.dead_batches] == [2, 1]
+        assert [b['reason'] for b in callback_events('miss')] == [reason] * calls
+        assert [len(b['rows']) for b in callback_events('miss')] == [2, 1]
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
-def test_prior_deadline_does_not_reclassify_later_callback_error(tmp_path, kind):
+def test_prior_deadline_does_not_reclassify_later_callback_error(tmp_path, kind, callback_events):
     calls = []
     observed = str(tmp_path / "calls.jsonl")
     message = 'second callback failed'
@@ -132,11 +134,11 @@ def test_prior_deadline_does_not_reclassify_later_callback_error(tmp_path, kind)
 
     drained = []
     with pytest.raises(TimeoutError) as failure:
-        mapped([{'id': i} for i in range(3)], kind, callback,
-               hard_timeout=.01).run_stream(on_drain=drained.append)
+        run_stats(mapped([{'id': i} for i in range(3)], kind, callback,
+               hard_timeout=.01), on_drain=drained.append)
     assert str(failure.value) == message and len(events(observed)) == 2
-    assert drained[0].miss == {'probe:hard_timeout': 1}
-    assert len(drained[0].dead_batches) == (1 if kind == 'batch' else 0)
+    assert [e['reason'] for e in callback_events('miss')] == ['hard_timeout']
+    assert len(callback_events('miss')[0]['rows']) == (2 if kind == 'batch' else 1)
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
@@ -154,26 +156,32 @@ def test_wait_for_preserves_callback_outcome_during_deadline_cancellation(kind, 
 
     ds = mapped([{'id': 0}], kind, callback, hard_timeout=.01)
     if return_on_cancel:
-        stats = ds.run_stream()
+        stats = run_stats(ds)
         assert stats.emitted == 1 and stats.miss == {}
     else:
         with pytest.raises(TimeoutError) as failure:
-            ds.run_stream()
+            run_stats(ds)
         assert str(failure.value) == message
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
-def test_unexpired_deadline_keeps_normal_none_and_empty_list(kind):
+def test_unexpired_deadline_keeps_normal_none_and_empty_list(kind, callback_events):
     async def callback(value):
         rows = value if kind == 'batch' else [value]
         first = rows[0]['id']
-        return None if first == 0 else [] if first == 2 else value
+        if kind == 'batch':
+            return None if first == 0 else [] if first == 2 else value
+        return [] if first in (0, 2) else [value]
 
-    stats = mapped([{'id': i} for i in range(6)], kind, callback,
-                   hard_timeout=30).run_stream()
+    source = data.from_items([{'id': i} for i in range(6)])
+    ds = (source.map_batches(callback, batch_size=2, batch_format='rows',
+                            hard_timeout=30, concurrency=1) if kind == 'batch' else
+          source.flat_map(callback, concurrency=1))
+    stats = run_stats(ds)
     assert stats.emitted == (2 if kind == 'batch' else 4)
-    assert stats.miss == {'probe:drop': 1}
-    assert [b['reason'] for b in stats.dead_batches] == (['drop'] if kind == 'batch' else [])
+    assert callback_events('miss') == []
+    # None is a permitted empty batch result; unary map remains exactly 1:1.
+    assert sum(e.get('none', False) for e in callback_events('call')) == (1 if kind == 'batch' else 0)
 
 
 @pytest.mark.parametrize('kind', ['row', 'batch'])
@@ -215,8 +223,7 @@ def test_native_failure_after_output_never_completes_action_or_publishes(tmp_pat
             if action == 'materialize':
                 ds.materialize()
             else:
-                ds.write_lance(target, mode=action, expected_version=1 if action == 'overwrite' else None,
-                               schema=schema, return_receipt=True)
+                run_lance_write(ds, LanceWriteSpec(target, mode=action, expected_version=1 if action == 'overwrite' else None, schema=schema))
     assert str(failure.value) == message
     actual = events(observed)
     calls = [e['value'] for e in actual if e['event'] == 'call']
@@ -260,8 +267,12 @@ def test_failed_row_materialization_keeps_confirmed_prefix(tmp_path):
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     from _native_receipt_fixtures import committed_rows
     image = StateArtifacts(run).read(facts[0]['prepared']['state']['dataflow-cut-v3'])
-    assert image['cut']['final'] is False
-    assert [cursor['next_sequence'] for cursor in image['dataflow.sources.v3']] == [512]
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(run.directory, 'action-1')['physical'].bounds
+    recovered = decode_wire_document(image['image'], type_name='RecoveryImage', bounds=bounds)
+    assert recovered.cut.final is False
+    assert [cursor.next_sequence for cursor in recovered.source_vector] == [512]
     receipt = facts[0]['receipts']['materialize']['data']
     assert receipt['rows'] == 512
     assert committed_rows(run, 'action-1', facts[0]) == [{'id': i} for i in range(512)]
@@ -273,7 +284,7 @@ def test_failed_row_materialization_keeps_confirmed_prefix(tmp_path):
 def test_native_intentional_results_remain_successful(tmp_path, kind, action, outcome):
     async def callback(value):
         if outcome == 'empty':
-            return []
+            return [] if kind == 'batch' else {**value, 'keep': False}
         if outcome == 'caught':
             raise TimeoutError('explicit native miss')
         if outcome == 'deadline':
@@ -284,15 +295,27 @@ def test_native_intentional_results_remain_successful(tmp_path, kind, action, ou
         ds = mapped([{'id': i} for i in range(3)], kind, callback,
             hard_timeout=.01 if outcome == 'deadline' else 30,
             catch=(TimeoutError,) if outcome == 'caught' else ())
+        if kind == 'row' and outcome == 'empty':
+            ds = ds.filter(lambda row: row['keep'])
         if action == 'materialize':
-            count = ds.materialize().count()
+            count = ds.materialize().count().take(1)[0]['count']
         else:
             target = str(tmp_path / 'out.lance')
-            receipt = ds.write_lance(target, mode='create', return_receipt=True,
-                                    schema=pa.schema([('id', pa.int64())]))
+            receipt = run_lance_write(ds, LanceWriteSpec(target, mode='create', schema=pa.schema([('id', pa.int64())])))
             assert receipt.status == 'committed'
             count = lance.dataset(target).count_rows()
     assert count == (3 if outcome == 'normal' else 0)
     journal = RunJournal(tmp_path / 'run')
     assert journal.execution_status()['status'] == 'succeeded'
     assert journal.execution_action('action-1')['result'] is not None
+
+
+@pytest.mark.parametrize('kind', ['row', 'batch'])
+def test_synchronous_deadline_is_rejected_without_starting_callback(kind):
+    calls = []
+    def callback(value):
+        calls.append(value)
+        return value
+    with pytest.raises(ValueError, match='hard_timeout requires an asynchronous'):
+        mapped([{'id': 0}], kind, callback, hard_timeout=30)
+    assert not calls

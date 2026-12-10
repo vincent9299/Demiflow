@@ -82,7 +82,7 @@ def test_invalid_retry_policy(value):
 def test_retry_requires_explicit_durable_budget_before_any_http(retry_server,tmp_path):
     cfg=options(tmp_path/'calls.sqlite');cfg['sqlite_journal'].pop('max_requests')
     with pytest.raises(ValueError,match='finite nonnegative'):
-        prompt(DataAPI().from_items([{'item':'a'}]),options=cfg).run_stream()
+        prompt(DataAPI().from_items([{'item':'a'}]),options=cfg).run()
     assert not retry_server['requests']
 
 
@@ -108,7 +108,7 @@ def test_declared_content_error_stays_in_its_row_without_retry_or_stopping_other
     cfg.pop('http_error_retry');cfg['nonfatal_http_errors']=[{'status':400,'code':'content_blocked'}]
     def run():
         return prompt(DataAPI().from_items([{'item':'blocked'},{'item':'allowed'}]),options=cfg,
-                      concurrency=1,error_output='error',call_output='call').take_all()
+                      concurrency=1,error_output='error',call_output='call').take_all(max_rows=1_000_000, max_bytes=1024**3)
     rows=run()
     assert rows[0]['error']['call']['http_status']==400
     assert rows[0]['error']['call']['provider_error_code']=='content_blocked'
@@ -125,7 +125,7 @@ def test_pressure_status_is_not_retried_and_replay_neither_resends_nor_recounts(
     path=tmp_path/'pressure.sqlite'
     def run():
         return prompt(DataAPI().from_items([{'item':'a'}]),options=options(path,limit=1),
-                      error_output='error',max_requests=1).take_all()
+                      error_output='error',max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     rows=run()
     assert rows[0]['error']['call']['http_status']==status and 'answer' not in rows[0]
     assert len(retry_server['requests'])==1 and journal_totals(path)['requests']==1
@@ -138,8 +138,11 @@ def test_declared_retries_succeed_keep_every_attempt_and_replay_without_requests
     path=tmp_path/'calls.sqlite';ctx=DataAPI()
     def run(api):
         return prompt(api.from_items([{'item':'a'},{'item':'b'}]),options=options(path),
-                      concurrency=1,call_output='call',max_requests=4).take_all()
-    rows=run(ctx)
+                      concurrency=1,call_output='call',max_requests=4).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path/'first-run') as original:
+        rows=run(ctx)
+        assert original.journal.budget_consumed('requests')==4
     assert [r['answer'] for r in rows]==['ok','ok']
     attempts=rows[0]['call']['attempts']
     assert [a['http_status'] for a in attempts]==[401,401,200]
@@ -149,18 +152,17 @@ def test_declared_retries_succeed_keep_every_attempt_and_replay_without_requests
     assert all(r['num_retries']==0 and r['fallbacks']==[] for r in retry_server['requests'])
     totals=journal_totals(path)
     assert (totals['requests'],totals['responses'],totals['http_errors'],totals['http_successes'])==(4,4,2,2)
-    usage=ctx.prompt_usage()
-    assert usage['provider_requests_started']==4 and usage['provider_requests_failed']==2
-    assert usage['provider_requests_completed']==2
-    again=run(DataAPI())
+    with RunContext.start(tmp_path/'second-run') as replay:
+        again=run(DataAPI())
+        assert replay.journal.budget_consumed('requests')==0
     assert len(retry_server['requests'])==4 and all(r['call']['reused'] for r in again)
 
 
 def test_incomplete_stream_and_unlisted_http_status_are_never_retried(retry_server,tmp_path):
     retry_server['statuses']=[200];retry_server['done']=False
-    rows=prompt(DataAPI().from_items([{'item':'a'}]),options=options(tmp_path/'stream.sqlite'),error_output='error').take_all()
+    rows=prompt(DataAPI().from_items([{'item':'a'}]),options=options(tmp_path/'stream.sqlite'),error_output='error').take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows[0]['error']['category']=='incomplete_response' and len(retry_server['requests'])==1
     retry_server['statuses']=[403]
     with pytest.raises(PromptResponseContractError,match='HTTP 403'):
-        prompt(DataAPI().from_items([{'item':'b'}]),options=options(tmp_path/'403.sqlite')).run_stream()
+        prompt(DataAPI().from_items([{'item':'b'}]),options=options(tmp_path/'403.sqlite')).run()
     assert len(retry_server['requests'])==2

@@ -10,13 +10,15 @@ worker, never here.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import TYPE_CHECKING
 
-from demiflow.execution.contracts.dataflow import ActionProgram, ActionRequest, ArtifactRef, Bounds, CapabilityReport, NativeOperation, RuntimePolicy
+from demiflow.data.dataflow_operation import NativeOperation
+from demiflow.execution.contracts.dataflow import ActionExecutionInputs, ActionProgram, ActionRequest, CapabilityReport
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import execute_action
 from demiflow.execution.seal.program_identity import describe, operation_identity, plan_identity, source_identity
-from demiflow.execution.pipeline.run_context import RunAction, current_action, current_run
+from demiflow.execution.pipeline.run_context import current_action, current_run
 from demiflow.data.plan import CallableSpec, LogicalOp, LogicalPlan
 from demiflow.data.sources import SourcePlan
 from demiflow.planning.dataflow_declaration import normalize_json_mapping as _json_mapping, normalize_native_fields, validate_native_kind
@@ -25,11 +27,7 @@ if TYPE_CHECKING:
     from demiflow.data.datasink import Datasink
     from demiflow.execution.executors.base import DatasetExecutor
 
-_ACTION_KINDS = frozenset({
-    "take", "take_all", "take_batch", "iter_rows", "iter_batches", "count",
-    "aggregate", "schema", "columns", "size_bytes", "materialize",
-    "write_datasink", "write_lance", "write_file", "run_stream", "collect_summary",
-})
+_ACTION_KINDS = frozenset({"take", "take_all", "iter_rows", "iter_batches", "materialize", "run"})
 _PROVIDER = {"local": "local", "ray": "ray_core"}
 
 
@@ -81,6 +79,43 @@ def declare_action_v3(source: SourcePlan, plan: LogicalPlan, *, kind: str,
                 arguments=describe(args))
 
 
+def action_execution_inputs(executor, run=None) -> ActionExecutionInputs:
+    """Project the SDK adapter and current run scope into driver-local values."""
+    from .base import _execution_configuration
+    config = _execution_configuration(executor, run)
+    limits = run.limits if run is not None else None
+    explicit = frozenset(run.explicit_limits) if run is not None else frozenset()
+    if config.batch_rows is not None and limits is not None:
+        limits = {**limits, 'batch_rows': min(limits['batch_rows'], config.batch_rows)}
+        explicit = explicit | {'batch_rows'}
+    # Only an original context with its own config can carry authenticated
+    # native provenance. Equal ordinary port values never imply inheritance.
+    inherited = (getattr(run, 'execution', None) is not None
+                 and run.native_resources_inherited)
+    return ActionExecutionInputs(
+        workers=config.workers,
+        memory_bytes=config.memory_bytes,
+        batch_rows=config.batch_rows,
+        block_size=config.block_size,
+        partitions=config.partitions,
+        default_partitions=config.partitions,
+        worker_mode=config.worker_mode,
+        worker_mode_explicit=config.worker_mode is not None,
+        native_resources=dict(config.native_resources) if config.native_resources is not None else None,
+        native_resources_inherited=inherited if config.native_resources is not None else False,
+        limits=limits,
+        explicit_limits=explicit,
+    )
+
+
+def _retain_observation(executor, metadata):
+    # Executor-held diagnostics are SDK projections, never a runtime authority.
+    executor._run_ref = metadata.run_ref
+    executor._last_metadata = metadata
+    if hasattr(executor, "_local_kernel_stats"):
+        executor._local_kernel_stats = {**metadata.diagnostics, "rows_output": metadata.rows_output}
+
+
 # -- E015 make_action_request ---------------------------------------------
 def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: LogicalPlan, *,
                         kind: str, arguments: Mapping[str, object],
@@ -89,13 +124,13 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
     provider = _PROVIDER.get(getattr(executor, "NAME", ""))
     if provider is None:
         raise DataflowError("INVALID_CONTRACT", "unsupported executor provider")
+    from .base import _validate_declaration_scope
+    independent_result = _validate_declaration_scope(executor, source)
     if getattr(executor, '_local_kernel_closed', False) or getattr(executor, '_closed', False):
-        from demiflow.data.sources import MaterializedSource
-        from demiflow.execution.outputs.dataflow_handles import StoredMaterializedHandle
         # Published immutable materializations own their original pins and may
         # outlive the context which computed them. Lazy source declarations do
         # not acquire that independent lifetime by retaining an old executor.
-        if type(source) is not MaterializedSource or type(source.handle) is not StoredMaterializedHandle:
+        if not independent_result:
             raise RuntimeError('Dataset execution context is closed')
         source.handle._check_open()
     if type(kind) is not str or kind not in _ACTION_KINDS:
@@ -104,13 +139,22 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
     for op in (tuple(plan.operations) if plan is not None else ()):
         if isinstance(op, NativeOperation):
             make_native_operation(op.kind, op.configuration, bindings=op.bindings)
-    declaration = declare_action_v3(source, plan, kind=kind, arguments=args,
-                                    sink_declaration=None)
-    action = current_action()
     from demiflow.execution.executors.plan_capture import current_capture
     capture = current_capture()
     if capture is not None:
-        action = RunAction(capture.context, capture.action_id, declaration)
+        from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction
+        if sink is not None or programs:
+            raise DataflowError('INVALID_CONTRACT',
+                                'Consumer actions cannot carry terminal sink or aggregate programs; declare operators')
+        from .base import _execution_configuration
+        config = _execution_configuration(executor, capture.context)
+        capture.intercept(CompileAction(kind=kind, source=source, plan=plan,
+            arguments=args, action_id=capture.action_id),
+            execution=action_execution_inputs(executor, capture.context), provider=provider,
+            node_groups=config.node_groups)
+    declaration = declare_action_v3(source, plan, kind=kind, arguments=args,
+                                    sink_declaration=None)
+    action = current_action()
     if action is None:
         run = current_run()
         if run is None:
@@ -119,9 +163,15 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
         # Reuse the caller's run; bind admission exactly once, never nest a run.
         with run.action(declaration) as created:
             action = created
+    execution = action_execution_inputs(executor, action.context)
+    host = action.context.worker_host
+    expected = 'ray_core' if host.provider == 'ray_core' else 'local'
+    if provider != expected:
+        raise DataflowError('INVALID_CONTRACT', 'executor conflicts with the run Worker deployment')
     return ActionRequest(kind=kind, source=source, plan=plan, arguments=args, sink=sink,
-                         programs=tuple(programs), provider=provider, action=action,
-                         executor=executor)
+                         programs=tuple(programs), worker_host_ref=host, action=action,
+                         execution=execution,
+                         observe=partial(_retain_observation, executor))
 
 
 
@@ -132,98 +182,111 @@ def make_action_request(executor: "DatasetExecutor", source: SourcePlan, plan: L
 
 # -- E016 run_dataset_action ----------------------------------------------
 def run_dataset_action(request: ActionRequest) -> object:
-    from demiflow.execution.action_driver.services import resolve_action_runtime
     from demiflow.execution.executors.plan_capture import current_capture
-    capture = current_capture()
-    if capture is not None:
-        # Sink lifecycle hooks are execution, even before driver services exist.
-        policy, bounds = resolve_action_runtime(request)
-        capture.intercept(request, policy=policy, bounds=bounds)
-    if request.kind != 'write_datasink':
-        return _run_dataset_action(request)
-    sink = request.sink
-    started = False
-
-    def start_sink():
-        nonlocal started
-        started = True
-        sink.on_write_start()
-
-    try:
-        if request.action.replaying:
-            # Authenticating the original sealed program may reject a resume.
-            # Until it succeeds even the failure hook is a business side effect.
-            result = _run_dataset_action(request, after_prepare=start_sink)
-        else:
-            start_sink()
-            result = _run_dataset_action(request)
-    except BaseException as failure:
-        if not started:
-            raise
-        try:
-            sink.on_write_failed(failure)
-        except BaseException as callback:
-            failure.add_note('Datasink failure callback also failed: ' + str(callback))
-        raise
-    # Publication and the original ACK have completed. A callback failure must
-    # not invoke on_write_failed or suggest that the sink was not committed.
-    try:
-        sink.on_write_complete(result)
-    except BaseException as callback:
-        callback.add_note('Datasink completion callback failed after confirmed publication; the original commit remains valid')
-        raise
-    return result
+    if current_capture() is not None:
+        raise DataflowError('INVALID_CONTRACT', 'A runtime request cannot execute inside passive capture')
+    return _run_dataset_action(request)
 
 
 def _run_dataset_action(request: ActionRequest, *, after_prepare=None) -> object:
     from demiflow.execution.action_driver.services import resolve_action_runtime
-    from demiflow.execution.journal.run_telemetry import record_execution_metadata
     policy, bounds = resolve_action_runtime(request)
-    if after_prepare is None:
-        handle = execute_action(request, policy=policy, bounds=bounds)
-    else:
-        handle = execute_action(request, policy=policy, bounds=bounds, after_prepare=after_prepare)
+    try:
+        if after_prepare is None:
+            handle = execute_action(request, policy=policy, bounds=bounds)
+        else:
+            handle = execute_action(request, policy=policy, bounds=bounds, after_prepare=after_prepare)
+    except BaseException as error:
+        from demiflow.execution.operator_bindings.failures import restore_operator_failure
+        restored = restore_operator_failure(error)
+        if restored is error:
+            raise
+        raise restored from None
     from demiflow.execution.outputs.terminals import deliver_action_result
     from demiflow.execution.contracts.dataflow import DELIVERY_LIMIT
-    def observed(iterator):
-        try:
-            yield from iterator
-        finally:
-            record_execution_metadata(request, handle._execution)
-    # P1 retains the existing action until its lazy public result is exhausted or closed.
     native_delivery = request.kind == "take" and DELIVERY_LIMIT in request.arguments
-    if request.kind in ("iter_rows", "iter_batches") or native_delivery:
-        return observed(deliver_action_result(request, handle, bounds=bounds))
-    primary_failure = None
+    delivery = None
     try:
-        return deliver_action_result(request, handle, bounds=bounds)
+        delivery = deliver_action_result(request, handle, bounds=bounds)
+        if request.kind in ("iter_rows", "iter_batches") or native_delivery:
+            # Own the already-open action even before the first next(). A
+            # generator's finally would not run when closed before starting.
+            return _ActionDeliveryIterator(iter(delivery), request, handle)
     except BaseException as exc:
-        primary_failure = exc
+        _close_action_delivery(request, handle, iterator=delivery, primary_failure=exc)
         raise
-    finally:
-        # Drain carries final failed/cancelled counters. Always publish after
-        # close, retaining the original action/cleanup error if publication
-        # itself fails (as in the streaming terminal's cleanup sequence).
-        failure = primary_failure
-        for label, cleanup in (
-                ('Action cleanup also failed: ', handle.close),
-                ('Execution metadata also failed: ', lambda: record_execution_metadata(request, handle._execution))):
-            try:
+    try:
+        _close_action_delivery(request, handle)
+    except BaseException as failure:
+        if request.kind == 'materialize':
+            from .base import _release_unreturned_materialized
+            _release_unreturned_materialized(delivery, failure)
+        raise
+    return delivery
+
+
+def _close_action_delivery(request, handle, *, iterator=None, primary_failure=None,
+                           completed=None):
+    """Drain the original delivery and action before publishing final counters."""
+    from demiflow.data.stats import observe_execution_metadata
+    from demiflow.execution.journal.run_telemetry import record_execution_metadata
+    completed = set() if completed is None else completed
+    failure = primary_failure
+    for step, label, cleanup in (
+            ('delivery', 'Delivery cleanup also failed: ', getattr(iterator, 'close', None)),
+            ('action', 'Action cleanup also failed: ', handle.close),
+            ('metadata', 'Execution metadata also failed: ', lambda: observe_execution_metadata(
+                request.observe, record_execution_metadata(request, handle.execution)))):
+        if step in completed:
+            continue
+        try:
+            if cleanup is not None:
                 cleanup()
-            except BaseException as exc:
-                if failure is None:
-                    failure = exc
-                elif exc is not failure:
-                    failure.add_note(label + str(exc))
-        if failure is not None and primary_failure is None:
-            raise failure
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+            elif exc is not failure:
+                failure.add_note(label + str(exc))
+        else:
+            completed.add(step)
+    if failure is not None and primary_failure is None:
+        raise failure
 
 
-class _CompileContext:
-    """Pure compile-only context for explain: no journal, admission or worker."""
-    fence = None
-    attempt = 0
-    limits: dict = {}
+class _ActionDeliveryIterator:
+    """One public iterator owns the same action until exhaustion or close."""
+
+    def __init__(self, iterator, request, handle):
+        self._iterator, self._request, self._handle = iterator, request, handle
+        self._closed = False
+        self._cleanup_completed = set()
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self._closed:
+            raise StopIteration
+        try:
+            return next(self._iterator)
+        except StopIteration:
+            self.close()
+            raise
+        except BaseException as exc:
+            self._close(primary_failure=exc)
+            raise
+
+    def close(self):
+        self._close()
+
+    def _close(self, *, primary_failure=None):
+        # Stop business reads at the first close, but retain failed cleanup
+        # duties on the original objects. A later close retries only those
+        # duties; it cannot re-open delivery or invoke another action.
+        self._closed = True
+        _close_action_delivery(self._request, self._handle, iterator=self._iterator,
+                               primary_failure=primary_failure,
+                               completed=self._cleanup_completed)
 
 
 # -- E018 explain_dataset -------------------------------------------------
@@ -233,15 +296,11 @@ def explain_dataset(source: SourcePlan, plan: LogicalPlan, *, provider: str,
     policy, bounds = explain_policy(provider, options, action_kinds=_ACTION_KINDS)
     # A capability report does not place source tasks/sink writers. Their caps
     # are validated declarations; actual feasibility remains a run-time check.
-    declaration = declare_action_v3(source, plan, kind="collect_summary",
-                                    arguments={}, sink_declaration=None)
-    action = RunAction(_CompileContext(), "explain", declaration)
-    request = ActionRequest(kind="collect_summary", source=source, plan=plan,
-                            arguments={}, sink=None, programs=(), provider=provider,
-                            action=action)
-    from demiflow.execution.compiler_support.dataflow_compile_inputs import compile_inputs
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    request = CompileAction(kind='run', source=source, plan=plan, arguments={}, action_id='explain')
     from demiflow.planning.dataflow_compile import explain_action
-    inputs = compile_inputs(request)
+    inputs = CompileInputs(aggregate_batch_rows=DEFAULT_LIMITS['batch_rows'])
     # No snapshots are taken here: read domains remain pending run-time
     # resolution rather than being claimed verified.
     return explain_action(request, inputs=inputs, bounds=bounds, policy=policy)

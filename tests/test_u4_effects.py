@@ -7,7 +7,7 @@ from demiflow.execution.contracts.checkpoint import replayable_effects
 from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.operator_llm.journal import UncertainPromptCall, request_key
-from demiflow.operator_llm.sqlite_journal import _SQLiteJournalShard
+from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
 pytestmark = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Local managed units require Linux")
 
 @pytest.fixture(autouse=True)
@@ -21,18 +21,10 @@ def pidfds_available():
 
 def _journal(tmp_path):
     # No throughput batching: reserve/response commit synchronously so the cut-time
-    # description is deterministic (the production RunPromptJournal batches async).
-    return _SQLiteJournalShard(tmp_path / "effects.sqlite", max_requests=1024)
+    # description follows the actual explicitly owned private history.
+    return SQLitePromptJournal(tmp_path / "effects.sqlite", max_requests=1024)
 
 
-def _recovery_check(path):
-    # check_recovery is the RunPromptJournal startup gate; build one over the same
-    # DB a synchronous shard populated (the check is a read-only indexed query).
-    from types import SimpleNamespace
-    from demiflow.execution.journal.prompt import RunPromptJournal
-    run = SimpleNamespace(journal=SimpleNamespace(path=path),
-                          limits={"max_requests": 1024, "max_control_bytes": 16 * 1024 ** 2})
-    return RunPromptJournal(run)
 
 
 class _UnsentError(Exception):
@@ -43,21 +35,32 @@ def test_journal_check_recovery_fail_closes_uncertain(tmp_path):
     journal = _journal(tmp_path)
     journal.reserve({"kind": "effect", "id": "uncertain"})
     journal.close()
-    recovery = _recovery_check(tmp_path / "effects.sqlite")
-    with pytest.raises(UncertainPromptCall, match="automatic regeneration is forbidden"):
-        recovery.check_recovery()
-    recovery.close()
+    recovery = _journal(tmp_path)
+    try:
+        with pytest.raises(UncertainPromptCall, match="reserved without complete response"):
+            recovery.lookup({"kind": "effect", "id": "uncertain"})
+    finally:
+        recovery.close()
 
 
-def test_journal_confirmed_unsent_is_the_only_recovery_exception(tmp_path):
+def test_private_unsent_requires_explicit_recovery_with_original_evidence(tmp_path):
     journal = _journal(tmp_path)
     request = {"kind": "effect", "id": "unsent"}
     journal.reserve(request)
     journal.failed(request, _UnsentError("cancelled before dispatch"), 0.0)
     journal.close()
-    recovery = _recovery_check(tmp_path / "effects.sqlite")
-    recovery.check_recovery()                             # no raise: wrote no effect
-    recovery.close()
+    recovery = _journal(tmp_path)
+    try:
+        with pytest.raises(UncertainPromptCall) as failure:
+            recovery.lookup(request)
+        assert failure.value.call['request_sent'] is False
+        assert failure.value.call['batch_cancelled_before_dispatch'] is True
+        recovery.requeue_uncertain([request_key(request)], actor='fixture',
+            reason='The original transport confirms this attempt was never sent', operation_id='confirmed-unsent')
+        assert recovery.lookup(request) is None
+        assert recovery.reserve(request) is True
+    finally:
+        recovery.close()
 
 
 def test_journal_completed_response_reuses_without_new_reservation(tmp_path):
@@ -71,9 +74,12 @@ def test_journal_completed_response_reuses_without_new_reservation(tmp_path):
     # Bounded inflight: a completed-only journal yields an empty description
     # (contract-valid) — completed effects are durable journal facts, not re-listed.
     journal.close()
-    recovery = _recovery_check(tmp_path / "effects.sqlite")
-    recovery.check_recovery()                             # complete response is provable
-    recovery.close()
+    recovery = _journal(tmp_path)
+    try:
+        assert recovery.lookup(request) == {"ok": True}
+        assert recovery.reserve(request) is False
+    finally:
+        recovery.close()
 
 
 def _stream_map(fn):
@@ -88,10 +94,10 @@ def _make_effect_actor(mode, directory):
     class EffectActor:
         def astart(self):
             from pathlib import Path
-            from demiflow.operator_llm.sqlite_journal import _SQLiteJournalShard
+            from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
             # This controlled business actor owns its own external-call journal.
             # It does not reach through the worker's source-only run view.
-            self._journal = _SQLiteJournalShard(Path(directory) / 'effects.sqlite',
+            self._journal = SQLitePromptJournal(Path(directory) / 'effects.sqlite',
                                                 max_requests=1024)
 
         def aclose(self):
@@ -160,18 +166,20 @@ def test_real_graph_results_do_not_invent_external_effect_receipts(tmp_path, mod
     assert journals
     entries = []
     for path in journals:
-        journal = _SQLiteJournalShard(path, max_requests=1024)
+        journal = SQLitePromptJournal(path, max_requests=1024)
         try:
             entries.extend(journal.calls())
         finally:
             journal.close()
-        recovery = _recovery_check(path)
+        recovery = SQLitePromptJournal(path, max_requests=1024)
         try:
-            if mode == 'unknown':
-                with pytest.raises(UncertainPromptCall):
-                    recovery.check_recovery()
-            else:
-                recovery.check_recovery()
+            for row in entries:
+                request = row['request']
+                if mode == 'unknown':
+                    with pytest.raises(UncertainPromptCall):
+                        recovery.lookup(request)
+                else:
+                    assert recovery.lookup(request) == row['response']
         finally:
             recovery.close()
     by_key = {row['request_id']:row for row in entries}

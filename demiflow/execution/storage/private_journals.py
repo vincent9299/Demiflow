@@ -27,6 +27,8 @@ def inspect_private_lease_history(path, ceiling):
     """
     directory = Path(str(path)+'.leases')
     try:
+        if not stat.S_ISDIR(directory.lstat().st_mode):
+            raise RecoveryContractError('Private SQLite lease history must be its original directory')
         entries = os.scandir(directory)
     except FileNotFoundError:
         return {'existing_files': 0, 'existing_file_bytes': 0}
@@ -54,7 +56,7 @@ def inspect_private_journal(path, ceiling):
     for suffix in ('', '-journal', '-wal', '-shm'):
         file = Path(str(path) + suffix)
         try:
-            info = file.stat()
+            info = file.lstat()
         except FileNotFoundError:
             continue
         if not stat.S_ISREG(info.st_mode):
@@ -66,7 +68,10 @@ def inspect_private_journal(path, ceiling):
         return
     # A single DELETE-mode database is the existing bounded SQLite contract.
     # Never convert historical WAL mode or shrink a historical database here.
-    with path.open('rb') as file:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(descriptor, 'rb') as file:
+        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+            raise RecoveryContractError('Private SQLite history must be regular files')
         header = file.read(20)
     if not header:
         return

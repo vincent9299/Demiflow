@@ -263,18 +263,20 @@ def test_local_provider_never_revives_exited_allocation(local_env):
     process = provider._spawned.get("alloc-a")
     if process is not None:
         process.wait(timeout=5)
-    assert wait_until(lambda: provider.inspect("scope-1", None)["allocations"][0]["phase"] == "TERMINATED")
+    deadline = time.monotonic() + 5
+    assert wait_until(lambda: provider.inspect("scope-1", None, deadline=deadline)["allocations"][0]["phase"] == "TERMINATED")
     # Re-ensure on a terminated allocation reports TERMINATED; it never respawns.
     with run.journal._connection() as db:
         immutable = state._allocation_row(db, "alloc-a")["spec"]
-    obs = provider.ensure_present("alloc-a", immutable)
+    obs = provider.ensure_present("alloc-a", immutable, deadline=time.monotonic() + 5)
     assert obs["phase"] == "TERMINATED"
     assert "exited_before_present" in obs["conditions"]
 
 
 def test_envelope_roundtrip_and_fail_closed(tmp_path, monkeypatch):
     path = tmp_path / "envelope.json"
-    envelope = {"allocation_id": "alloc-a", "spec_hash": "a" * 64, "cpu_millis": 2000,
+    envelope = {"schema": "demiflow.allocation_envelope.v2", "scratch_bytes": 0, "control_reserved": None,
+                "allocation_id": "alloc-a", "spec_hash": "a" * 64, "cpu_millis": 2000,
                 "memory_bytes": 2 * 1024 ** 3, "resource_directory": str(tmp_path / "native")}
     write_envelope(path, envelope)
     monkeypatch.setenv(ENVELOPE_ENV, str(path))
@@ -283,5 +285,5 @@ def test_envelope_roundtrip_and_fail_closed(tmp_path, monkeypatch):
     assert inherited_envelope() is None  # independent consumer keeps the root path
     path.write_text('{"allocation_id": "alloc-a"}')  # malformed: missing closed keys
     monkeypatch.setenv(ENVELOPE_ENV, str(path))
-    with pytest.raises(ValueError):
+    with pytest.raises(ResourceError):
         inherited_envelope()  # managed worker must not fall back to whole-machine defaults

@@ -13,7 +13,9 @@ from demiflow.execution.storage.objects import readonly_run_store
 
 def images_at(run, fact, kind):
     image = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
-    assert image['schema'] == 'demiflow.dataflow_cut.v3'
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    decode_wire_document(image['image'], type_name='RecoveryImage', bounds=sealed_read_bounds())
+    image = image['image']['payload']
     result = []
     assert len(image['contributions']) <= 128
     for contribution in image['contributions']:

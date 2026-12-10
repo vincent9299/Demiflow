@@ -42,7 +42,11 @@ def _endpoint(sock):
     endpoint._sock = sock
     endpoint._business_batch = None
     endpoint._business_bytes = 0
-    endpoint._services = NS(bounds=NS(max_pending_events=4096), policy=NS(control_timeout_ms=1000))
+    endpoint._control_residency = None
+    endpoint._frame_admission = None
+    from dataclasses import replace
+    from test_runtime_v3_c import bounds
+    endpoint._services = NS(bounds=replace(bounds(), max_pending_events=4096), policy=NS(control_timeout_ms=1000))
     return endpoint
 
 
@@ -159,7 +163,12 @@ def test_large_frame_uses_one_bounded_pending_buffer_and_delivers_without_waitin
 
 def test_business_scope_flushes_on_end_exception_and_before_control():
     capture = Capture(); endpoint = _endpoint(capture)
-    commands = [{'kind': 'ack', 'delivery_id': str(i)} for i in range(12)]
+    endpoint._work_binding = ('b' * 64, 2)
+    endpoint._work_started = True
+    commands = [{'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': format(i, '064x'), 'work_id': 'a' * 64, 'assignment_epoch': 1}
+                for i in range(12)]
+    with pytest.raises(DataflowError, match='original logical owner'):
+        endpoint.send_business({'kind': 'ack', 'delivery_id': 'missing-owner'})
     with endpoint.batch_business():
         for command in commands:
             endpoint.send_business(command)
@@ -190,7 +199,8 @@ def test_unknown_send_is_propagated_and_never_automatically_retried():
     socket = Lost(); endpoint = _endpoint(socket)
     with pytest.raises(OSError, match='unknown'):
         with endpoint.batch_business():
-            endpoint.send_business({'kind': 'ack', 'delivery_id': 'one'})
+            endpoint.send_business({'kind': 'ack', 'phase': 'input_admitted', 'delivery_id': '1' * 64,
+                                    'work_id': 'a' * 64, 'assignment_epoch': 1})
     assert socket.calls == 1 and endpoint._business_batch is None
 
 
@@ -225,11 +235,12 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
     driver, worker = socket.socketpair()
     endpoint = _endpoint(driver)
     endpoint._services.bounds = budget
-    endpoint._services.journal_service = NS(poll_worker_replies=lambda **kwargs: ())
+    endpoint._services.journal_service = NS(control_account_bound=lambda: False, poll_worker_replies=lambda **kwargs: ())
     endpoint._events = deque()
     endpoint._assignment = event
     endpoint._allocation_id = event.allocation_id
     endpoint._boot_id = event.boot_id
+    endpoint._work_binding = None
     endpoint._control_reader = ControlFrameReader(driver, timeout_s=1)
     endpoint._k3_envelope = lambda kind, payload: {'operation_id': 'command-op', 'kind': kind, 'payload': payload}
     endpoint._model = NS(handle=lambda *a, **k: None)
@@ -259,38 +270,58 @@ def test_lifecycle_response_and_events_share_one_reader_and_keep_fencing():
         driver.close(); worker.close(); thread.join(timeout=1)
 
 
-def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider):
-    import sys
+@pytest.mark.parametrize('queue_depth', [None, 64], ids=['implicit-single-credit', 'declared-batch-credit'])
+def test_real_ray_terminal_acks_use_bounded_batch_rpcs(tmp_path, monkeypatch, private_ray_provider, queue_depth):
+    from collections import defaultdict
     from demiflow import data
-    from demiflow.execution.hosts.endpoints import RayHostEndpoint
+    from demiflow.execution.hosts.ray_endpoints import RayHostEndpoint
     from demiflow.execution.pipeline.run_context import RunContext
-    original = _EndpointBase.flush_business
-    terminal = []
-    def flush(endpoint):
-        pending = tuple(endpoint._business_batch or ())
-        frame, at_terminal = sys._getframe(1), False
-        while frame is not None:
-            if frame.f_code.co_name == 'read_admitted':
-                at_terminal = True
-                break
-            frame = frame.f_back
-        result = original(endpoint)  # Count only successful actual actor replies.
-        if isinstance(endpoint, RayHostEndpoint) and pending and at_terminal:
-            assert all(command['kind'] == 'ack' for command, _ in pending)
-            terminal.append(tuple(command['delivery_id'] for command, _ in pending))
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    original_send = RayHostEndpoint._send_business_frames
+    original_terminal = DeliveryExchange.terminal
+    terminal_keys, rpc_batches = set(), []
+    def registered(exchange, key, producer, **options):
+        result = original_terminal(exchange, key, producer, **options)
+        terminal_keys.add(key)
         return result
-    monkeypatch.setattr(_EndpointBase, 'flush_business', flush)
+    def send(endpoint, frames, *, batch):
+        result = original_send(endpoint, frames, batch=batch)
+        selected = tuple((command['delivery_id'], command['phase'])
+            for command, _ in frames if command.get('kind') == 'ack'
+            and command.get('delivery_id') in terminal_keys)
+        if selected:
+            rpc_batches.append((batch, selected, len(frames)))
+        return result
+    monkeypatch.setattr(DeliveryExchange, 'terminal', registered)
+    monkeypatch.setattr(RayHostEndpoint, '_send_business_frames', send)
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path/'capacity'))
     with RunContext.start(tmp_path/'run', limits={'timeout_s':120,
             'memory_bytes':256*1024**2, 'checkpoint_rows':512}) as run:
-        assert list(data.range(512).map(lambda row: {'id': row['id'] * 2}).iter_rows()) == [
-            {'id':i*2} for i in range(512)]
+        # Keep the public implicit single-credit path and separately declare a
+        # real multi-delivery opportunity. Business concurrency, input, run
+        # bytes and timeout stay unchanged; no transport delay creates a batch.
+        options = {} if queue_depth is None else {'concurrency': 1, 'queue_depth': queue_depth}
+        assert list(data.range(512).map(lambda row: {'id': row['id'] * 2},
+                **options).iter_rows()) == [{'id':i*2} for i in range(512)]
         facts = run.journal.execution_commits('action-1')
         assert facts and facts[-1]['status'] == 'acked'
-    deliveries = [item for batch in terminal for item in batch]
-    assert len(deliveries) == 512 and len(set(deliveries)) == 512
-    assert all(1 <= len(batch) <= 64 for batch in terminal)
-    assert len(terminal) < len(deliveries), 'actual terminal ACKs still make one RPC per row'
+        sealed = load_execution_plan(run.directory, 'action-1')
+        maps = {node.occurrence_id for node in sealed['graph'].nodes if node.kernel.kind == 'MapOp'}
+        incoming = {edge.edge_id for edge in sealed['graph'].edges if edge.consumer in maps}
+        channels = [edge for edge in sealed['physical'].exchanges if edge.edge_id in incoming]
+        assert channels and all(edge.credit_rows == (queue_depth or 1) for edge in channels)
+    assert len(terminal_keys) == 512
+    phases = defaultdict(list)
+    for batched, commands, count in rpc_batches:
+        assert batched and 1 <= count <= 64
+        for delivery, phase in commands:
+            phases[delivery].append(phase)
+    assert set(phases) == terminal_keys
+    assert all(value == ['input_admitted', 'release_body'] for value in phases.values())
+    if queue_depth is not None:
+        assert len(rpc_batches) < len(terminal_keys), 'actual terminal ACKs still make one RPC per row'
+
 
 
 @pytest.mark.parametrize('fault', ['early_close', 'read_error'])
@@ -345,3 +376,42 @@ def test_actual_process_terminal_partial_read_and_error_release_workers(tmp_path
     else:
         execute()
     assert executions and all(not e._endpoints and not e._active_worker_allocations for e in executions)
+
+
+def test_received_control_frame_stays_owned_until_decode_room_returns(tmp_path):
+    from demiflow.execution.action_driver.control_residency import DriverControlResidency, _RETAINED_FIELDS
+    from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    from demiflow.execution.scheduler.driver_control import bind_run_control
+    from test_runtime_v3_journal_wakeup import service_env, event
+    with service_env(tmp_path) as env:
+        budget = bind_run_control(env.run, capacity_bytes=8 * MAX_DOCUMENT_BYTES,
+                                  raw_window_bytes=MAX_DOCUMENT_BYTES)
+        execution = NS(_action=env.action, _polled_events=deque(),
+                       **{field: {} for field in _RETAINED_FIELDS})
+        owner = DriverControlResidency(execution, budget)
+        admission = owner.frame_admission(object())
+        original = event(env, 1)
+        raw = encode_wire(original, type_name='WorkerEvent', bounds=env.bounds)
+        blocker = None
+        try:
+            assert admission.reserve_pull(MAX_DOCUMENT_BYTES)
+            admission.drained(len(raw))
+            raw_hold = next(iter(owner._raw.values()))
+            blocker = owner.acquire(budget.available('ingress'))
+            assert blocker is not None
+            decode = lambda value: decode_wire(value, type_name='WorkerEvent', bounds=env.bounds)
+            assert admission.decode_event(raw, decode, defer=True) is None
+            assert not raw_hold.released and not owner._events and not owner._auxiliary
+            blocker.release()
+            received = admission.decode_event(raw, decode, defer=True)
+            assert received == original and id(received) in owner._events
+            del raw
+            admission.drained(0)
+            assert raw_hold.released
+            owner.discard_event(received)
+        finally:
+            if blocker is not None and not blocker.released:
+                blocker.release()
+            owner.close()
+        assert not any(budget.usage().values())

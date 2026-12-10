@@ -29,18 +29,20 @@ def emit_observation(observer: PipelineRunObserver | None, value: PipelineRunObs
 
 
 def parse_pipeline_log_observation(line: bytes | str, *, elapsed_ms: int) -> PipelineRunObservation | None:
+    if len(line) > _MAX_LINE_BYTES:
+        return None
     raw = line if isinstance(line, bytes) else line.encode("utf-8", errors="replace")
     if len(raw) > _MAX_LINE_BYTES:
         return None
     try:
         value = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (UnicodeDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(value, dict):
         return None
     event = value.get("event")
     logger = value.get("logger")
-    if event not in _ALLOWED_EVENTS or not isinstance(logger, str) or not logger.startswith("demiflow"):
+    if type(event) is not str or event not in _ALLOWED_EVENTS or not isinstance(logger, str) or not logger.startswith("demiflow"):
         return None
     kind = "heartbeat" if event.endswith("action_progress") else "event"
     phase = "running_driver"
@@ -57,7 +59,11 @@ def parse_pipeline_log_observation(line: bytes | str, *, elapsed_ms: int) -> Pip
 def _number(value: Any, *, integer: bool) -> int | None:
     if value is None or isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    if not math.isfinite(float(value)) or value < 0:
+    try:
+        finite = math.isfinite(float(value))
+    except OverflowError:
+        return None
+    if not finite or value < 0:
         return None
     return int(value) if integer else value
 

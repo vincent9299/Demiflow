@@ -78,6 +78,13 @@ class _State:
     source = None
     deadline = None
     response_class = None
+    http_sequence = 0
+    child_requests = None
+
+
+def bind_child_requests(control):
+    """Bind the actual child sender once, on its original authenticated pipe."""
+    _State.child_requests = control
 
 
 def output_limit():
@@ -92,6 +99,7 @@ def install(config, send, receive, networks):
     _State.config, _State.send, _State.receive = config, send, receive
     _State.networks = networks
     _State.default = None
+    _State.http_sequence = 0
 
 
 def begin(source, timeout_s):
@@ -278,7 +286,10 @@ class Network:
             arguments['http_version'] = CurlHttpVersion.V2_0
         if low_level:
             arguments['curl_options'] = low_level
-        return requests.Session(**arguments)
+        client = requests.Session(**arguments)
+        client._demiflow_route = {'interface': address,
+                                 **_proxy_arguments(step, self.options['enable_http'])}
+        return client
 
 
 def _network():
@@ -303,7 +314,7 @@ def _remaining(requested):
 
 
 def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_redirects=None, timeout=None,
-            **arguments):
+            response_bytes=None, **arguments):
     """Admitted HTTP exchange; returns the response with ``history``.
 
     ``verify``, ``impersonate``, ``curl_options`` and ``enable_http3`` choose the HTTP client; the other
@@ -318,8 +329,16 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
         raise RuntimeError('Network disabled during source audit')
     if arguments.pop('stream', False):
         raise ValueError('Raw object streaming belongs to Dataset.fetch')
+    if response_bytes is None:
+        response_bytes = config['max_bytes']
+    if type(response_bytes) is not int or not 0 < response_bytes <= config['max_bytes']:
+        raise ValueError('HTTP response window exceeds original declaration')
     from curl_cffi.requests.exceptions import InvalidSchema
     network = _network()
+    controlled = config.get('execution_policy') is not None
+    if controlled and (arguments.get('curl_options') or any(name in arguments for name in
+            ('proxy', 'proxies', 'interface', 'proxy_auth'))):
+        raise ValueError('Controlled search requires its declared HTTP route')
     client = network.client(**{name: arguments.pop(name) for name in CLIENT_OPTIONS if name in arguments})
     limit = min(network.options['max_redirects'] if max_redirects is None else max_redirects,
                 config['max_redirects'])
@@ -342,21 +361,58 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
             nonlocal total, hop_bytes, too_large
             total += len(chunk)
             hop_bytes += len(chunk)
-            if total > config['max_bytes']:
+            if total > response_bytes:
                 too_large = True
                 return 0
             chunks.append(chunk)
             return len(chunk)
 
         hop_timeout = _remaining(timeout)
-        _State.send({'event': 'http_open', 'host': parts.hostname, 'method': method})
-        if _State.receive().get('event') != 'http_grant':
+        admission = {'event': 'http_open', 'host': parts.hostname, 'method': method}
+        expected = {}
+        if config.get('execution_session') is not None:
+            _State.http_sequence += 1
+            expected = {'session': config['execution_session'], 'attempt': _State.http_sequence}
+            admission.update(expected)
+        if controlled:
+            names = set(config['execution_policy']['credential_headers']) | {
+                'authorization', 'proxy-authorization', 'cookie'}
+            headers = arguments.get('headers') or {}
+            credentials = {k.lower(): v for k, v in headers.items() if k.lower() in names}
+            if len(credentials) != sum(k.lower() in names for k in headers):
+                raise ValueError('Controlled search has duplicate credential headers')
+            route = client._demiflow_route
+            proxy = route.get('proxy', route.get('proxies', {}).get(parts.scheme))
+            admission.update(origin=parts._replace(path='', query='', fragment='').geturl(),
+                path=parts.path or '/', credentials=credentials,
+                other_auth=bool(arguments.get('auth') or arguments.get('cookies')),
+                proxy=proxy, interface=route['interface'])
+        _State.send(admission)
+        grant = _State.receive()
+        if grant.get('event') != 'http_grant' or any(grant.get(k) != v for k, v in expected.items()):
             raise RuntimeError('Invalid admission protocol')
+        actual_arguments = arguments
+        if controlled:
+            approved = grant.get('route')
+            if type(approved) is not dict or set(approved) != {'credentials', 'proxy'}:
+                raise RuntimeError('Missing controlled HTTP route')
+            actual_arguments = {**arguments, 'headers': {
+                **{k: v for k, v in headers.items() if k.lower() not in names}, **approved['credentials']}}
+            if approved['proxy'] is not None:
+                actual_arguments['proxy'] = approved['proxy']
+        child = _State.child_requests
+        route = (None if child is None else child.submit(
+            child.prepare(grant.get('identity'), _State.deadline)).result())
+        permit = response = None
         started = time.monotonic()
         code = None
         try:
-            response = client.request(method, url, **{**arguments, 'allow_redirects': False,
-                                                      'content_callback': body, 'timeout': hop_timeout})
+            if route is not None:
+                while (permit := child.try_start(route)) is None:
+                    child.submit(child.ready(route)).result()
+            # No parent/control await between this child-local start and curl.
+            response = client.request(method, url, **{**actual_arguments, 'allow_redirects': False,
+                                                      'content_callback': body, 'timeout': _remaining(timeout)})
             code = response.status_code
             if too_large:
                 raise ResponseTooLarge()
@@ -372,7 +428,14 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
                 raise ResponseTooLarge() from None
             raise
         finally:
-            _State.send({'event': 'http_close', 'receipt': http_receipts[-1]})
+            # curl's non-stream request has drained its transport on return or
+            # raise. Explicit response close must also succeed before retirement.
+            if response is not None:
+                response.close()
+            if child is not None:
+                child.local_closed(permit)
+                child.submit(child.drained()).result()
+            _State.send({'event': 'http_close', 'receipt': http_receipts[-1], **expected})
         location = response.headers.get('location')
         if not allow_redirects or code not in REDIRECT_CODES or not location:
             if raise_for_httperror:
@@ -387,7 +450,8 @@ def request(method, url, *, raise_for_httperror=True, allow_redirects=True, max_
             arguments.pop('cookies', None)
             arguments.pop('params', None)
             arguments['headers'] = {k: v for k, v in (arguments.get('headers') or {}).items()
-                                    if k.lower() not in ('authorization', 'proxy-authorization', 'cookie', 'host')}
+                                    if k.lower() not in ({'authorization', 'proxy-authorization', 'cookie', 'host'} |
+                                        set((config.get('execution_policy') or {}).get('credential_headers', ())))}
         if code == 303 or (code in (301, 302) and method == 'POST'):
             method = 'GET'
             for name in ('data', 'json', 'content'):

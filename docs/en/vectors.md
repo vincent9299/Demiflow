@@ -14,6 +14,7 @@ Embedding calls a model server through an OpenAI-compatible `/v1/embeddings` end
 import pyarrow as pa
 from demiflow import data
 from demiflow.embeddings import EmbeddingModel
+from demiflow.lance import LanceVectorSource, LanceWriteSpec
 
 model = EmbeddingModel(
     name="my-embedding-model", revision="2026-01", dimensions=1024,
@@ -24,16 +25,17 @@ model = EmbeddingModel(
 schema = pa.schema([("id", pa.int64()), ("text", pa.string()),
                     ("embedding", pa.list_(pa.float32(), 1024))])
 docs = data.read_lance("/data/docs_raw.lance").select_columns(["id", "text"])
-receipt = (
+written = (
     docs.map_embeddings(model=model, inputs={"text": "text"}, output="embedding",
                         batch_size=32, concurrency=4)
-    .materialize()
-    .write_lance("/data/docs.lance", mode="create", schema=schema, return_receipt=True)
+    .write(LanceWriteSpec("/data/docs.lance", mode="create", schema=schema), mode="create")
+    .run()
 )
+receipt, = written.write_receipts.values()
 
 # 2. Build the index. The returned uri/version is the pinned version that has the index.
 index = data.ensure_lance_vector_index(
-    "/data/docs.lance", expected_version=receipt.committed_version,
+    "/data/docs.lance", expected_version=receipt["data"]["committed_version"],
     vector_column="embedding",
 )
 
@@ -41,12 +43,11 @@ index = data.ensure_lance_vector_index(
 hits = (
     data.from_items([{"q": "a wooden table near a window"}])
     .map_embeddings(model=model, inputs={"text": "q"}, output="query_embedding")
-    .search_vectors(query="query_embedding", output="candidates",
-                    uri=index["uri"], version=index["version"],
-                    vector_column="embedding", columns=["id", "text"],
-                    metric="cosine", top_k=3)
+    .map_search_vectors(
+        LanceVectorSource(index["uri"], "embedding", ["id", "text"], version=index["version"]),
+        query="query_embedding", output="candidates", metric="cosine", top_k=3)
     .materialize()
-    .take_all()
+    .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
 # hits[0]["candidates"] == [{'id': ..., 'text': ..., '_distance': 0.08}, ...]
 ```
@@ -84,7 +85,7 @@ Queries and stored vectors must use the same model declaration. Equal dimensions
 - `call_output="column"`: information about the call (latency, cache hit, usage). Usage describes the whole batch; do not sum it across rows.
 - `error_output="column"`: an unreadable or invalid input stays as a row with a null vector and the reason in this column. Without it such an input fails the whole action.
 - Configuration errors, an unavailable service and responses that break the protocol always end the action; no empty vectors are produced.
-- `materialize()` before relational operations or ordinary writers; `run_stream()` executes directly. Only local execution is supported at present.
+- Results feed relational operators and lazy writes directly. Execute with run() or another consumption action; materialize() is useful when reusing results. Execution still requires the original model and host capabilities.
 
 ### Concurrency and batching
 
@@ -95,7 +96,7 @@ Queries and stored vectors must use the same model declaration. Equal dimensions
 | `queue_depth` | — | Most upstream rows waiting |
 | `prefetch_batches` | 0 | Extra batches prepared ahead while requests are in flight |
 | `max_requests` | unlimited | Upper bound on the number of request batches |
-| `request_policy` | — | Adapts concurrency to latency and errors, e.g. `{"min_concurrency": 1, "initial_concurrency": 2, "max_concurrency": 4}` |
+| `request_policy` | — | Name in ExecutionConfig.request_policies; see [request policies](request-policies.md) |
 
 Commonly used `options`:
 
@@ -150,7 +151,7 @@ Key entries of the returned dictionary:
 - `num_partitions` (default 256) cannot exceed the row count of the table; choose a smaller value explicitly for small tables.
 - Resource options: `threads` (default 8), `memory_bytes` (8 GiB), `max_rss_bytes` (20 GiB), `timeout_s` (3600 seconds).
 
-## Search: `search_vectors`
+## Search: `map_search_vectors`
 
 Every input row supplies one query vector, is searched once, keeps the original row and gets the candidate list written to it.
 
@@ -158,14 +159,13 @@ Every input row supplies one query vector, is searched once, keeps the original 
 |---|---|
 | `query` | Column of the input row holding the query vector |
 | `output` | Column the candidate list is written to |
-| `uri`, `version` | The table searched and its pinned version; without `version` the latest version at the first open is pinned |
-| `vector_column` | Vector column of the table |
-| `columns` | Columns returned with each candidate; must be given explicitly |
+| `source` | Passive `LanceVectorSource(uri, vector_column, columns=None, version=None)`; omitted version pins the head on first query and restores that pin from the original checkpoint |
+| `source.columns` | Candidate fields; `None` projects all fields, with the actual column count admitted before querying |
 | `metric` | Distance metric, e.g. `cosine` |
 | `top_k` | Most candidates per query, default 20 |
 | `concurrency` | Queries running at once, default 4 |
 
-- Candidates are sorted by `_distance` ascending. It is a distance, not a similarity score.
+- Candidates retain their selected fields plus `_distance`, sorted ascending with unspecified tie order. This is distance, not similarity. Provenance stays in the sealed node's `search_spec.uri/version/vector_column`, without replacing candidate fields.
 - Every input keeps one row; no hit gives `[]`. Repeated queries are not deduplicated.
 - Input, storage and search errors end the action; an error is never hidden behind empty candidates.
 - Under concurrency the output order may differ from the input order.
@@ -189,15 +189,20 @@ Passed through `options`:
 | `refine_factor` | Lance default | Factor by which candidates are enlarged and re-ranked with the original vectors |
 | `max_search_candidates` | 10000 | Upper bound on the candidate pool; exceeding it is an error at declaration time |
 | `max_result_bytes` | 4 MiB | Size limit of one query result; exceeding it is an error, not a truncation |
+| `max_python_result_bytes` | 32 MiB | Python candidates and conversion workspace |
+| `index_cache_size_bytes` / `metadata_cache_size_bytes` | 8 / 2 MiB | Instance caches within the original worker grant; codec slack cannot reclaim them |
+| `io_buffer_size` | 1 MiB | Scan buffer for each actual concurrent query |
 
-Larger `nprobes`, `ef` and `refine_factor` raise recall and cost time.
+Larger `nprobes`, `ef` and `refine_factor` raise recall and cost time. Cache, scan, Arrow/Python result and query conversion capacities share the original resource budget. Infeasible explicit values fail before business execution instead of being silently reduced. Smaller default caches may reduce hit rate and throughput; ANN settings and result limits are unchanged.
 
 ### A single query
 
-Outside a stream, for one search with one vector, use `data.vector_search_lance(uri, vector, vector_column=..., top_k=...)`; it returns a Dataset.
+Use `data.from_items([{"q": vector}]).map_search_vectors(source, query="q", output="hits")`. Append `.flat_map(lambda row: row["hits"])` when candidates should become separate rows. There is no separate vector-query source entry.
 
 ## Limits to be aware of
 
-- Embedding, indexing and streaming search currently support local execution only.
+- Vector queries use the common Kernel; nonfinal checkpoint recovery is covered on thread and process workers. Index building remains a separate Lance tool.
 - The budgets bound the size of requests, candidates and single objects; they are not a hard limit on process memory. For hard isolation, put the whole job into a separate process limited in memory and time.
 - Search builds no index and changes no data; vectors written after the index was built take part in the search through an exact scan until the index is rebuilt.
+
+request_policy accepts a name in ExecutionConfig.request_policies, not an inline dictionary; see [request policies](request-policies.md). Results connect directly to downstream operators. Lazy writes require .run() or another consumption action.

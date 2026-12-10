@@ -1,11 +1,12 @@
 """Actual callback threads and lifecycle keep only the authenticated run view."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, current_run
+from demiflow.execution.pipeline.run_context import RunContext, current_run
 from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
 from demiflow.execution.journal.run_journal import RunJournal
 
@@ -45,12 +46,12 @@ def test_operator_context_is_scoped_across_real_invocation_threads(tmp_path, mod
         return row
     with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 64*1024**2,
             'max_row_bytes': 8192, 'max_batch_bytes': 16384, 'max_requests': 7}) as run:
-        with data.local_execution(worker_mode=mode):
+        with _local_execution(worker_mode=mode):
             source = data.range(4)
             dataset = (source.map(sync) if kind == 'sync' else
-                       source.map_async(sync, execution='thread', concurrency=2) if kind == 'async_thread' else
-                       source.map_async(asynchronous, concurrency=2))
-            assert sorted(dataset.take_all(), key=lambda row: row['id']) == [{'id': i} for i in range(4)]
+                       source.map(sync, execution='thread', concurrency=2) if kind == 'async_thread' else
+                       source.map(asynchronous, concurrency=2))
+            assert sorted(dataset.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda row: row['id']) == [{'id': i} for i in range(4)]
         assert current_run() is run
         facts = [json.loads(line) for line in open(audit)]
         assert len(facts) == (8 if kind == 'async' else 4)
@@ -100,10 +101,10 @@ def test_operator_constructor_hooks_snapshot_restore_and_close_have_same_view(tm
         with pytest.raises(AfterAck, match='nonfinal ACK'):
             with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2}) as run:
                 reference = run.ref
-                data.range(12).map_async(Counter, concurrency=1).take_all()
+                data.range(12).map(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert acknowledged and current_run() is None
     with RunContext.resume(reference) as run:
-        rows = data.range(12).map_async(Counter, concurrency=1).take_all()
+        rows = data.range(12).map(Counter, concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert rows == [dict(id=i, n=i+1) for i in range(12)]
         assert current_run() is run
     assert current_run() is None

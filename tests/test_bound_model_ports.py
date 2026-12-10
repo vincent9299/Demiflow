@@ -2,9 +2,10 @@
 import pytest
 
 from demiflow.execution.contracts.dataflow import (
-    BoundImageWriter, PrivatePromptJournalPort, PromptJournalPort,
+    PrivatePromptJournalPort, PromptJournalPort,
 )
 from demiflow.operator_llm.model import PromptModel
+from demiflow.operator_llm.image_port import BoundImageWriter
 
 
 def masquerading_type(cls, port, kind):

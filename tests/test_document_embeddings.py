@@ -1,4 +1,5 @@
 """Document spans actually reach native HTTP; replay and invalid inputs stay safe."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 from copy import deepcopy
@@ -32,17 +33,17 @@ def test_native_document_payload_and_replay(server, tmp_path):
     value, text = fixture_input(tmp_path)
     bad = deepcopy(value); bad['spans'][0]['end'] = 99999
     ds = data.from_items([{'id': 'ok', 'document_input': value},
-                          {'id': 'bad', 'document_input': bad}]).document_embeddings(
+                          {'id': 'bad', 'document_input': bad}]).map_embeddings(inputs={'document': 'document_input'},
         model=server['model'], batch_size=2, error_output='error', call_output='call',
         options={'sqlite_journal': {'path': str(tmp_path / 'journal.sqlite')}})
     # M004 and the pre-v3 native recovery guard already forbid materialize +
     # private SQLite. Delivery retains the original explicit request-cache mode.
-    rows = ds.take_all()
+    rows = ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert server['bodies'][0]['input'] == [text]
     assert len(server['bodies']) == 1
     assert next(r for r in rows if r['id'] == 'bad')['embedding'] is None
     assert next(r for r in rows if r['id'] == 'ok')['call']['input_text_sha256'] == value['text_sha256']
-    ds.take_all()
+    ds.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(server['bodies']) == 1
 
 
@@ -82,8 +83,16 @@ def test_text_import_preserves_unknown_time_and_raw_bytes(tmp_path):
     assert 'not original HTTP response' in doc['parser']['raw_format']
     with pytest.raises(ValueError): normalize_material(request,max_bytes=1)
     library = DocumentLibrary(index_path=tmp_path/'index.sqlite',object_directory=tmp_path/'objects')
-    result = data.from_items([{'request':request}]).register_documents(
-        request='request', output='registration', library=library).materialize().take(1)[0]['registration']
+    from _document_write_fixtures import LIMITS, document_rows
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path/'run', limits=LIMITS), _local_execution():
+        result = (document_rows(data.from_items([{'request':request}]), library, output='registration')
+                  .materialize().take(1)[0]['registration'])
     assert result['status'] == 'ok'
     replay = library.lookup('https://example.org/a',max_bytes=1024,max_document_bytes=4096)
     assert replay['document_ref'] == result['document_ref']
+
+
+def test_document_embedding_uses_only_the_common_public_entry():
+    from demiflow.data.dataset import Dataset
+    assert not hasattr(Dataset, 'document_embeddings')

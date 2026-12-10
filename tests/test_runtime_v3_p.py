@@ -401,7 +401,7 @@ def _constants():
 def _cpu_gpu_io_graph():
     cpu = _node("src", "source", _kernel("items_source", "cpu", inputs=()), node_kind="source")
     gpu = _node("model", "model_map", _kernel("model_map", "gpu", _profile(gpu=1), state="adapter", effect="journaled"))
-    io = _node("sink", "write", _kernel("write_file", "io", inputs=(InputPort("in", "incremental", "none", None),)), node_kind="terminal")
+    io = _node("sink", "run", _kernel("run", "io", inputs=(InputPort("in", "incremental", "none", None),)), node_kind="terminal")
     edges = [_edge("src", "model"), _edge("model", "sink")]
     return _graph([cpu, gpu, io], edges, ("sink",), ("src",))
 
@@ -458,16 +458,29 @@ def test_p002():
 # --- P003 ---
 
 def test_p003():
+    from dataclasses import replace
+    from demiflow.data.plan import SelectColumnsOp
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+
     profile = _profile(memory=8 * MiB)
-    a = _node("a", "map", _kernel("map", "cpu", profile))
-    b = _node("b", "map", _kernel("map", "cpu", profile))
+    kernel = compile_kernel_spec(SelectColumnsOp(('x',)), program_ref=None, bounds=_bounds())
+    kernel = replace(kernel, profile=profile, configuration=thaw_json(kernel.configuration))
+    a = _node("a", "projection", kernel)
+    b = _node("b", "projection", kernel)
     src = _node("s", "source", _kernel("items_source", "cpu", profile, inputs=()), node_kind="source")
-    graph = _graph([src, a, b], [_edge("s", "a"), _edge("a", "b")], ("b",), ("s",))
+    graph = _graph([src, a, b], [_edge("s", "a", input_port='main'),
+                               _edge("a", "b", input_port='main')], ("b",), ("s",))
     stages = place.partition_stages(graph, policy=_policy(), bounds=_bounds())
     fused = place.select_fusion_groups(graph, stages, policy=_policy())
     ab = next(s for s in fused if _id("a") in s.occurrences)
     assert _id("b") in ab.occurrences  # pure same-resource linear chain fused, occurrences kept
     assert ab.resident_bytes == sum(s.resident_bytes for s in stages if s.occurrences[0] in {_id("a"), _id("b")})
+
+    # Historical pure/state-none labels alone do not prove work lifetime or
+    # row independence. Keep the original opaque map as a negative witness.
+    opaque = _node('b', 'map', _kernel('map', 'cpu', profile))
+    assert not place._fusible(stages[1], stages[2], a, opaque)
 
     # Two stages each filling the per-replica budget must not fuse into a double allowance.
     full = _bounds(max_batch_bytes=8 * MiB)
@@ -495,18 +508,18 @@ def test_p004():
     mapping = _node("m", "map", _kernel("map", "cpu"))
     graph = _graph([src, mapping], [_edge("s", "m")], ("m",), ("s",))
     stages = place.partition_stages(graph, policy=_policy(), bounds=_bounds())
-    exchanges = place.plan_exchanges(graph, stages, policy=_policy(), bounds=_bounds())
+    stages, exchanges = place.plan_exchanges(graph, stages, policy=_policy(), bounds=_bounds())
     assert len(exchanges) == 1
     assert exchanges[0].mode == "memory_incremental"  # incremental map gets no finite seal
     assert exchanges[0].read_domain == "local"
 
     sort = _node("sort", "sort", _kernel("sort", "cpu", inputs=(InputPort("in", "finite_complete", "global", None),)))
     g2 = _graph([src, sort], [_edge("s", "sort")], ("sort",), ("s",))
-    ex2 = place.plan_exchanges(g2, place.partition_stages(g2, policy=_policy(), bounds=_bounds()), policy=_policy(), bounds=_bounds())
+    stages2, ex2 = place.plan_exchanges(g2, place.partition_stages(g2, policy=_policy(), bounds=_bounds()), policy=_policy(), bounds=_bounds())
     assert ex2[0].mode == "finite_sealed"  # global sort cannot fake completion with memory incremental
     assert ex2[0].scope_id is not None
 
-    ex3 = place.plan_exchanges(graph, stages, policy=_policy(durability="durable"), bounds=_bounds())
+    stages, ex3 = place.plan_exchanges(graph, stages, policy=_policy(durability="durable"), bounds=_bounds())
     assert ex3[0].mode == "durable_incremental"
 
 
@@ -516,7 +529,7 @@ def test_p005():
     profile = _profile(memory=8 * MiB)
     src = _node("s", "source", _kernel("items_source", "cpu", profile, inputs=()), node_kind="source")
     prod = _node("p", "map", _kernel("map", "cpu", profile))
-    cons = _node("c", "write", _kernel("write_file", "io", profile), node_kind="terminal")
+    cons = _node("c", "run", _kernel("run", "io", profile), node_kind="terminal")
     graph = _graph([src, prod, cons], [_edge("s", "p"), _edge("p", "c")], ("c",), ("s",))
     bounds = _bounds(max_resident_bytes=10 * MiB, max_control_bytes=MiB)
     stages = place.partition_stages(graph, policy=_policy(), bounds=bounds)
@@ -525,7 +538,7 @@ def test_p005():
         StageSpec(s.stage_id, s.occurrences, s.partitions, s.profile, 1, 1, 1, 9 * MiB, s.output_bytes, s.state_bytes, s.kernel_refs)
         for s in stages
     )
-    memory_ex = place.plan_exchanges(graph, stages, policy=_policy(), bounds=bounds)
+    stages, memory_ex = place.plan_exchanges(graph, stages, policy=_policy(), bounds=bounds)
     with pytest.raises(DataflowError) as exc:
         place.solve_residency(stages, memory_ex, hosts=(_host(),), bounds=bounds)
     assert exc.value.code == "RESOURCE_INFEASIBLE"
@@ -591,9 +604,17 @@ def test_p007():
 
     pure = _node("m", "map", _kernel("map", "cpu"))
     g3 = _graph([src, pure], [_edge("s", "m")], ("m",), ("s",))
-    report3 = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"))
+    # Physical compilation supplies every source's split facts; explain without them stays unresolved.
+    from types import SimpleNamespace
+    splits = (SimpleNamespace(source_id=_id("s"), required_domain="nfs-a"),)
+    report3 = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"),
+                                   splits=splits)
     assert report3.supported is True
     assert report3.recovery == "checkpoint"
+    assert "nfs-a" in report3.required_domains
+    unresolved = place.infer_recovery(g3, (_snapshot("s", replay="seek"),), policy=_policy(required_recovery="checkpoint"))
+    assert unresolved.supported is False and unresolved.recovery == "checkpoint"
+    assert unresolved.reasons == ("unresolved: source access domains unavailable",)
 
 
 # --- P008 ---

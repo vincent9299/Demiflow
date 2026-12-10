@@ -35,7 +35,7 @@ def test_native_csv_ray_core_join_and_completed_recovery(tmp_path, monkeypatch):
             with RunContext.start(tmp_path / 'run', limits={'timeout_s': 60}) as run:
                 ref = run.ref
                 ds = pipeline()
-                assert sorted(ds.take_all(), key=key) == sorted(expected, key=key)
+                assert sorted(ds.take_all(max_rows=1_000_000, max_bytes=1024**3), key=key) == sorted(expected, key=key)
                 metadata = ds.execution_metadata().diagnostics
                 assert metadata['observed_worker_count'] > 0
                 sealed = load_sealed_plan(run.directory, 'action-1')
@@ -48,7 +48,7 @@ def test_native_csv_ray_core_join_and_completed_recovery(tmp_path, monkeypatch):
             raise AssertionError('completed CSV replay must not launch workers')
         monkeypatch.setattr(DataflowExecution, '_launch_phase', no_launch)
         with RunContext.resume(ref) as run:
-            assert sorted(pipeline().take_all(), key=key) == sorted(expected, key=key)
+            assert sorted(pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3), key=key) == sorted(expected, key=key)
             assert run.journal.execution_commits('action-1') == commits
         assert not blocker.attempts
     assert not ray.is_initialized()

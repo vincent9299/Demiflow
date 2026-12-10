@@ -16,7 +16,7 @@ def response_record_bytes(options):
 
 
 HTTP_OPTIONS = set(CALL_OPTION_DEFAULTS) | {
-    'sqlite_journal', 'journal_dir', 'timeout_s', 'request_options', 'verify_model',
+    'sqlite_journal', 'journal_dir', 'response_records', 'timeout_s', 'request_options', 'verify_model',
     'require_finish_reason_stop', 'trust_env', 'max_keepalive_connections', 'model_revision',
     'stream', 'gateway', 'connect_timeout_s', 'read_timeout_s', 'write_timeout_s',
     'pool_timeout_s', 'max_connections', 'stream_include_usage', 'stream_log_dir',
@@ -29,6 +29,8 @@ HTTP_OPTIONS = set(CALL_OPTION_DEFAULTS) | {
 
 def validate_http_options(options):
     options = dict(options or {})
+    from .response_records import response_record_policy
+    response_record_policy(options)
     unknown = set(options) - HTTP_OPTIONS
     if unknown:
         raise ValueError(f'Unknown prompt execution options: {sorted(unknown)}')
@@ -160,11 +162,13 @@ def gateway_credentials(options):
 def validate_prompt_options(options):
     if options is None:
         return
+    from .response_records import response_record_policy
+    response_record_policy(options)
     alternate = set(options) & set(_ALTERNATE_TRANSPORTS)
     if len(alternate) > 1:
         raise ValueError(f'Conflicting prompt transports: {sorted(alternate)}')
     if alternate:
-        transport_keys = HTTP_OPTIONS - {'model_revision', 'timeout_s', 'journal_dir', 'sqlite_journal'}
+        transport_keys = HTTP_OPTIONS - {'model_revision', 'timeout_s', 'journal_dir', 'sqlite_journal', 'response_records'}
         if set(options) & transport_keys:
             raise ValueError('HTTP transport options cannot be used with offline/CLI execution')
         if 'cli' in options:
@@ -174,13 +178,13 @@ def validate_prompt_options(options):
         validate_http_options(options)
 
 
-def request_options(options):
+def request_options(options, *, retain_call_output=True):
     result = dict(options.get('request_options', {}))
     if 'temperature' in result and result['temperature'] is None:
         result.pop('temperature')
     if options.get('stream', False):
         result['stream'] = True
-        if options.get('stream_include_usage', True):
+        if options.get('stream_include_usage', retain_call_output):
             result['stream_options'] = {'include_usage': True}
     if options.get('gateway') == 'litellm':
         # Explicit adapter: never send gateway-specific fields to arbitrary providers.

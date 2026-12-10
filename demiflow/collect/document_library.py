@@ -1,7 +1,8 @@
 """Configurable successful-document index, separate from execution journals.
 
-Dataset.fetch 后的独立文档处理 and Dataset.register_documents own the public entry
-points. This resource contains no source credibility or consumer field policy.
+Ordinary map callbacks prepare document values; DocumentLibraryTarget publishes
+through the common WriteOp. This resource owns only document validation and its
+business index, with no worker, checkpoint or execution journal.
 """
 from __future__ import annotations
 
@@ -47,8 +48,10 @@ def timestamp(value):
         raise DocumentError('retrieved_at_requires_timezone_aware_iso_timestamp') from exc
 
 
-def verified_bytes(ref, limit):
+def verified_bytes(ref, limit, *, memory_admission=None):
     reference = ObjectRef(**ref)
+    if memory_admission is not None:
+        memory_admission(limit + 1)
     with open_object(reference.uri) as stream:
         body = stream.read(limit + 1)
     if len(body) > limit:
@@ -204,25 +207,42 @@ class DocumentLibrary:
         return self.publish([self.prepare(request,max_bytes=max_bytes,
                             max_document_bytes=max_document_bytes,origin=origin)])[0]
 
-    def prepare(self, request, *, max_bytes, max_document_bytes, origin='import'):
+    def prepare(self, request, *, max_bytes, max_document_bytes, origin='import', memory_admission=None):
         """Verify and copy a normalized document and its raw snapshot, then publish.
 
         request: document_ref, optional exact aliases, source_id and revision.
+        memory_admission, when supplied by the publication adapter, checks
+        additional allocation against its existing grant; it cannot grant
+        capacity. Refusal remains fatal and does not become an invalid row.
         The original source timestamp is retained; import time never means source
         freshness. Old imports do not supersede snapshots with a later timestamp.
         """
         if origin not in {'download', 'import'}:
             raise ValueError('Invalid document origin')
+        request_workspace = 0
+        if memory_admission is not None:
+            from demiflow.execution.contracts.record_codec import json_encoding_shape
+            # URL normalization, aliases and sorted indexes retain bounded
+            # copies of the original input. The caller still owns that input.
+            request_workspace = 8 * json_encoding_shape(request)[0] + 4096
+            memory_admission(request_workspace)
         if isinstance(request,dict) and request.get('format')=='redirect':
             return self._prepare_redirect(request)
         try:
             if not isinstance(request, dict):
                 raise TypeError('request must be a mapping')
             if 'document_ref' in request:
-                doc = read_document(request['document_ref'], max_bytes=max_document_bytes)
-                body = verified_bytes(doc['raw_ref'], max_bytes)
+                doc = read_document(request['document_ref'], max_bytes=max_document_bytes,
+                                    memory_admission=memory_admission)
+                if memory_admission is not None:
+                    from demiflow.execution.contracts.record_codec import json_encoding_shape
+                    held = json_encoding_shape(doc)[0]
+                    read_admission = lambda amount: memory_admission(held + amount)
+                else:
+                    read_admission = None
+                body = verified_bytes(doc['raw_ref'], max_bytes, memory_admission=read_admission)
             else:
-                doc,body=normalize_material(request,max_bytes=max_bytes)
+                doc,body=normalize_material(request,max_bytes=max_bytes, memory_admission=memory_admission)
         except (KeyError, TypeError, ValueError) as exc:
             # Invalid input is a row receipt. Storage/IO errors remain fatal;
             # in particular, never treat a disk failure during publication as
@@ -231,6 +251,8 @@ class DocumentLibrary:
         if doc['parser']['version'] not in self.parser_versions:
             raise DocumentError('unaccepted_document_parser')
         source = doc['source']
+        if memory_admission is not None:
+            memory_admission(request_workspace + json_encoding_shape(doc)[0] + len(body))
         # Unknown historical acquisition time remains blank in the receipt.
         # Such entries are eligible only when no max_age_s was requested, and
         # never outrank a dated snapshot merely because they were imported now.
@@ -244,6 +266,10 @@ class DocumentLibrary:
             raise DocumentError('source_id_and_revision_must_be_strings')
         store = LocalObjectStore(self.object_directory)
         doc['raw_ref'] = store.put(body).to_dict()
+        if memory_admission is not None:
+            from demiflow.execution.contracts.record_codec import json_encoding_shape
+            native, encoded, width = json_encoding_shape(doc)
+            memory_admission(request_workspace + native + len(body) + (width + 1) * encoded)
         payload = canonical(doc).encode('utf-8')
         if len(payload) > max_document_bytes:
             raise DocumentError('normalized_document_too_large')
@@ -312,106 +338,3 @@ class DocumentLibrary:
                 ((url,item['target'],encoded) for url in item['urls']))
             saved=db.execute('SELECT receipt FROM redirects WHERE url=?',(receipt['url'],)).fetchone()
         return json.loads(saved[0])
-
-
-class RegisterDocuments:
-    """Native Dataset actor; one existing document per input row."""
-    def __init__(self, request, output, library, when, max_bytes, max_document_bytes):
-        self.request, self.output, self.library, self.when = request, output, library, when
-        self.max_bytes, self.max_document_bytes = max_bytes, max_document_bytes
-
-    async def __call__(self, row):
-        if self.when is not None and not self.when(row):
-            return row
-        # Publication is one bounded synchronous operation. Drain it on cancel,
-        # so no detached worker can publish after the Dataset action has closed.
-        task = asyncio.create_task(asyncio.to_thread(self.library.register, row[self.request],
-            max_bytes=self.max_bytes, max_document_bytes=self.max_document_bytes))
-        try:
-            result = await asyncio.shield(task)
-        except asyncio.CancelledError:
-            await task
-            raise
-        except DocumentError as exc:
-            result = {'status':'invalid_document', 'reason':str(exc), 'attempts':[]}
-        return {**row, self.output:result}
-
-
-def _prepare_import(library,request,max_bytes,max_document_bytes):
-    try:return library.prepare(request,max_bytes=max_bytes,max_document_bytes=max_document_bytes)
-    except DocumentError as exc:
-        return {'kind':'failure','receipt':{'status':'invalid_document','reason':str(exc),'attempts':[]}}
-
-
-class BatchRegisterDocuments(RegisterDocuments):
-    """Bounded source preparation in workers, then a short atomic index commit."""
-    def __init__(self,*args,prepare_workers=4,index_cache_mb=64,publish_pause_s=0.,**kwargs):
-        super().__init__(*args,**kwargs)
-        self.prepare_workers=prepare_workers;self.pool=None;self.publish_lock=None
-        self.publisher_pool=None;self.index_connection=None
-        self.index_cache_mb=index_cache_mb
-        self.publish_pause_s=publish_pause_s
-
-    def _publish(self,prepared):
-        # Only the dedicated publisher thread touches this connection. Reusing
-        # its bounded page cache avoids rereading index pages for every batch;
-        # every publish still commits its own FULL-synchronous transaction.
-        if self.index_connection is None:
-            self.index_connection=self.library._db()
-            self.index_connection.execute(f'PRAGMA cache_size=-{self.index_cache_mb*1024}')
-        return self.library.publish(prepared,_connection=self.index_connection)
-
-    def _close_index(self):
-        if self.index_connection is not None:
-            self.index_connection.close();self.index_connection=None
-
-    async def aclose(self):
-        if self.pool is not None:
-            await asyncio.to_thread(self.pool.shutdown,wait=True,cancel_futures=True)
-            self.pool=None
-        if self.publisher_pool is not None:
-            await asyncio.get_running_loop().run_in_executor(self.publisher_pool,self._close_index)
-            await asyncio.to_thread(self.publisher_pool.shutdown,wait=True,cancel_futures=True)
-            self.publisher_pool=None
-        self.publish_lock=None
-
-    async def __call__(self,rows):
-        selected=[(i,row) for i,row in enumerate(rows) if self.when is None or self.when(row)]
-        if not selected:return rows
-        if self.pool is None and any(not isinstance(row[self.request],dict) or row[self.request].get('format')!='redirect' for _,row in selected):
-            from concurrent.futures import ProcessPoolExecutor
-            import multiprocessing
-            self.pool=ProcessPoolExecutor(max_workers=self.prepare_workers,
-                                          mp_context=multiprocessing.get_context('spawn'))
-        loop=asyncio.get_running_loop()
-        async def prepare(row):
-            request=row[self.request]
-            if isinstance(request,dict) and request.get('format')=='redirect':
-                return _prepare_import(self.library,request,self.max_bytes,self.max_document_bytes)
-            return await loop.run_in_executor(self.pool,_prepare_import,self.library,request,
-                                             self.max_bytes,self.max_document_bytes)
-        futures=[prepare(row) for _,row in selected]
-        pending=asyncio.gather(*futures)
-        try:prepared=await asyncio.shield(pending)
-        except asyncio.CancelledError:
-            await pending
-            raise
-        # Preparation stays concurrent; one actor admits one SQLite publisher
-        # at a time. Competing worker threads only lengthen lock holds/waits on
-        # the single-writer index and can starve unrelated shared consumers.
-        if self.publish_lock is None:self.publish_lock=asyncio.Lock()
-        async with self.publish_lock:
-            if self.publisher_pool is None:
-                from concurrent.futures import ThreadPoolExecutor
-                self.publisher_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='document-index')
-            task=loop.run_in_executor(self.publisher_pool,self._publish,prepared)
-            try:receipts=await asyncio.shield(task)
-            except asyncio.CancelledError:
-                await task
-                raise
-            # The transaction has committed. Keep our actor's next publisher
-            # queued while other processes can acquire SQLite's writer lock.
-            if self.publish_pause_s:await asyncio.sleep(self.publish_pause_s)
-        output=list(rows)
-        for (i,row),receipt in zip(selected,receipts):output[i]={**row,self.output:receipt}
-        return output

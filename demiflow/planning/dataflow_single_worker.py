@@ -7,12 +7,27 @@ from dataclasses import replace
 from ..resources.contracts import ResourceProfile
 
 
-def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
+def _incremental_external(kernel):
+    # Co-location changes neither request/effect ownership nor recovery. Every
+    # original incremental call, semantic state and real close still belongs to
+    # its Kernel. Fixed-batch/whole-target effects require their own proof.
+    facts = kernel.configuration.get('execution_contract', {})
+    return (kernel.effect == 'replayable_external'
+            and facts.get('batch_membership') == 'row' and kernel.inputs
+            and all(port.requirement == 'incremental' for port in kernel.inputs))
+
+
+def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts, source_domains=None):
+    from .dataflow_place import _source_hosts
     if not policy.fusion or policy.max_active_workers != 1 or len(stages) < 2:
+        return stages
+    if any(node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')
+           for node in graph.nodes):
         return stages
     if any('graph_route' in node.kernel.configuration for node in graph.nodes):
         return stages  # Declared reader partitions have independent identities.
-    concurrent = any(node.kernel.kind in {'AsyncMapOp','BatchMapOp','StreamGroupBatchesOp'}
+    concurrent = any(node.kernel.kind == 'StreamGroupBatchesOp'
+        or _incremental_external(node.kernel)
         or node.kernel.configuration.get('streaming_map')
         or node.kernel.configuration.get('concurrency',1) != 1
         or node.kernel.configuration.get('flush_interval') for node in graph.nodes)
@@ -24,7 +39,8 @@ def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
         return stages
     for node in graph.nodes:
         kernel = node.kernel
-        if (kernel.effect != 'pure' or kernel.resource_role not in {'cpu','io'}
+        if (kernel.effect != 'pure' and not _incremental_external(kernel)
+                or kernel.resource_role not in {'cpu','io'}
                 or node.kind not in {'source','terminal','transform','relational'}):
             return stages
     # Original per-occurrence state is retained, including nonrecoverable class
@@ -43,7 +59,7 @@ def fuse_single_worker_dag(graph, stages, *, policy, bounds, hosts):
     cpu = cpu_fn(s.profile.requests['cpu_millis'] for s in stages)
     if hosts is None or not any(cpu <= host.logical_resources.get('cpu_millis',
             host.logical_resources.get('cpu',0)*1000)
-            and resident <= host.logical_resources.get('memory_bytes',0) for host in hosts):
+            and resident <= host.logical_resources.get('memory_bytes',0) for host in _source_hosts(hosts, (o for stage in stages for o in stage.occurrences), source_domains)):
         return stages
     return (replace(stages[0],occurrences=tuple(o for s in stages for o in s.occurrences),
         profile=ResourceProfile(requests={'cpu_millis':cpu,'memory_bytes':resident}),

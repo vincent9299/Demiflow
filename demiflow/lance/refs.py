@@ -90,6 +90,7 @@ class DatasetRef:
         return (self.dataset_id, self.relative_uri, self.lance_version)
 
     def to_dict(self) -> dict[str, Any]:
+        """返回固定表引用的全部登记字段，包括 store_id、相对 URI、具体版本、schema 与可选内容摘要。"""
         return {
             "dataset_id": self.dataset_id,
             "store_id": self.store_id,
@@ -104,6 +105,7 @@ class DatasetRef:
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "DatasetRef":
+        """从字段集合精确匹配的登记字典构造固定引用；沿原构造校验，不访问表或追随最新版本。"""
         fields = {
             "dataset_id", "store_id", "relative_uri", "lance_version",
             "schema_name", "schema_version", "schema_hash", "row_count",

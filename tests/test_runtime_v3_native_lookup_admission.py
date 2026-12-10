@@ -1,4 +1,5 @@
 """Public native operations use real worker lifecycle and sealed declarations."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import sqlite3
 
 import lance
@@ -6,6 +7,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.lance import LanceVectorSource
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.data.runtime_contract import RuntimeContractError
 
@@ -30,16 +32,16 @@ def test_public_admission_starts_worker_and_preserves_original_reservations(tmp_
             return ds.admit_rows(path=path, key='id', unique_on=['group'],
                 quotas=[{'on': [], 'limit': 1}])
         return ds.deduplicate('group', path=path, key='id', keep_duplicates=True)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        actual = build().take_all()
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
+        actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
     output = 'admission' if kind == 'admit' else 'deduplication'
     expected = ['admitted', 'duplicate', 'limited' if kind == 'admit' else 'admitted']
     assert [r[output]['status'] for r in actual] == expected
     with sqlite3.connect(path) as db:
         before = db.execute('SELECT count(*) FROM accepted').fetchone()[0]
-    with data.local_execution():
-        replay = build().take_all()
+    with _local_execution():
+        replay = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r[output]['status'] for r in replay] == expected
     assert [r['id'] for r in replay] == [r['id'] for r in actual]
     assert all(r[output]['reason'] == 'reused' for r in replay if r[output]['status'] == 'admitted')
@@ -52,17 +54,17 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     uri = table(tmp_path)
     def build():
         if kind == 'lookup':
-            return data.from_items([{'id': 'a'}, {'id': 'missing'}]).lookup_lance(
+            return data.from_items([{'id': 'a'}, {'id': 'missing'}]).map_lookup(
                 {'uri': uri, 'version': 1}, on='id', columns=['value'], output='hits')
-        return data.from_items([{'query': [1.0, 0.0]}]).search_vectors(query='query', output='hits',
-            uri=uri, vector_column='vector', columns=['id', 'value'], version=1, top_k=1,
+        return data.from_items([{'query': [1.0, 0.0]}]).map_search_vectors(LanceVectorSource(uri, 'vector', ['id', 'value'], version=1),
+            query='query', output='hits', top_k=1,
             concurrency=1, options={'use_index': False})
     class Interrupted(Exception):
         pass
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ref = run.ref
-            actual = build().take_all()
+            actual = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             commits = run.journal.execution_commits('action-1')
             assert commits[-1]['status'] == 'acked'
             raise Interrupted()
@@ -73,8 +75,8 @@ def test_public_pinned_lance_operation_runs_and_replays_original_commit(tmp_path
     # Moving the table head cannot alter the fixed-version read or the original receipt.
     lance.write_dataset(pa.table({'id': ['a'], 'value': [99], 'vector': pa.array([[0., 1.]],
         type=pa.list_(pa.float32(), 2))}), uri, mode='overwrite')
-    with RunContext.resume(ref) as run, data.local_execution():
-        assert build().take_all() == actual
+    with RunContext.resume(ref) as run, _local_execution():
+        assert build().take_all(max_rows=1_000_000, max_bytes=1024**3) == actual
         assert run.journal.execution_commits('action-1') == commits
 
 
@@ -89,14 +91,14 @@ def test_native_query_factory_is_passive_binds_policy_and_rejects_live_handles(t
     from demiflow.operators.lookup import LanceLookup
     from demiflow.lance.search import VectorSearch
     if kind == 'lookup':
-        ds = data.from_items([{'id': 'a'}]).lookup_lance({'uri': str(tmp_path / 'absent'), 'version': 1},
+        ds = data.from_items([{'id': 'a'}]).map_lookup({'uri': str(tmp_path / 'absent'), 'version': 1},
             on='id', columns=['value'])
     else:
-        ds = data.from_items([{'query': [1., 0.]}]).search_vectors(query='query', output='hits',
-            uri=str(tmp_path / 'absent'), vector_column='vector', columns=['id'], version=1,
+        ds = data.from_items([{'query': [1., 0.]}]).map_search_vectors(LanceVectorSource(str(tmp_path / 'absent'), 'vector', ['id'], version=1),
+            query='query', output='hits',
             top_k=1, concurrency=1, options={'use_index': False})
     op = ds._plan.operations[-1]
-    actor = op.callable.target.__self__
+    actor = getattr(op.callable.target, '__self__', op.callable.target)
     def must_not_construct(*args, **kwargs):
         raise AssertionError('compiler constructed a native actor')
     monkeypatch.setattr(type(actor), '__init__', must_not_construct)

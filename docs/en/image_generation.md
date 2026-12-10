@@ -1,6 +1,6 @@
 # Image generation
 
-Image generation uses `Dataset.map_prompt_async`; there is no separate API. Set `response_format` to `image` in the prompt pack: each call produces one image, writes it to an object directory, and the row receives a reference `{uri, sha256}` to it.
+Image generation uses `Dataset.map_prompt`; there is no separate API. Set `response_format` to `image` in the prompt pack: each call produces one image, writes it to an object directory, and the row receives a reference `{uri, sha256}` to it.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ Image generation uses `Dataset.map_prompt_async`; there is no separate API. Set 
 ```
 
 ```python
-images = rows.map_prompt_async(
+images = rows.map_prompt(
     "generate", config="flows/images.json",
     inputs={"instruction": "instruction", "references": "references"},
     output="image", call_output="call", error_output="error",
@@ -44,10 +44,11 @@ images = rows.map_prompt_async(
         },
     },
 )
-images.write_lance("/data/generated.lance", mode="create")
 ```
 
 The `references` column is a list of reference image bytes (`list[bytes]`); order and duplicates are kept. Without reference images, simply leave the placeholder out of the template.
+
+The block above declares a lazy generation node; with_bytes.take_all(...) below executes generation and reading in one action. To persist a table, declare the complete schema and use write_lance(...).run(); see [LLM failure columns](llm.md#write-every-row-including-failures).
 
 ## Required parameters
 
@@ -90,8 +91,17 @@ This is compatibility of protocol form; whether a particular vendor endpoint wor
 - The returned `uri` is readable immediately within the same pipeline and can feed later nodes directly, for example to read pixels, score, or edit again:
 
 ```python
-images.read_object(reference="image", output="pixels", root="assets/images",
-                   layout="sha256_prefix2", max_bytes=1024 * 1024)
+from pathlib import Path
+from demiflow.collect import FetchPolicy, LocalSource
+
+image_root = str(Path("assets/images").resolve())
+with_bytes = images.map_fetch(
+    request="image", output="image_bytes", layout="bytes", max_bytes=1024 * 1024,
+    policy=FetchPolicy(max_object_bytes=1024 * 1024,
+                       local=LocalSource(root=image_root, path_layout="path")),
+)
+rows_with_bytes = with_bytes.take_all(max_rows=8, max_bytes=16 * 1024**2)
+# A successful fetch has rows_with_bytes[0]["image_bytes"]["body"].
 ```
 
 ## Where the files go
@@ -124,4 +134,6 @@ Before running, the platform reserves output space as `max_requests × max_image
 
 - Only synchronous endpoints that return one image per call are supported; job-style asynchronous endpoints and multi-image replies are not.
 - There is no automatic switch to another model or service on failure.
-- Only local execution is supported at present.
+- This example uses a locally accessible object directory. Remote deployment requires the original image store, path access and model service; local directories are not copied to remote hosts automatically.
+
+Fetch uses the original uri/sha256 and an absolute allowed LocalSource root. Use the actual path rather than guessing a filename from the hash. body contains encoded image bytes; decoding pixels needs a separate bounded operator. Consuming an unmaterialized images Dataset again after executing generation starts another run and may call the model again. Chain generation and reading in one action, or reuse materialized results/a pinned output table. Remote hosts need the original path-access proof.

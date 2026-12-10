@@ -13,7 +13,7 @@ def ray_api_scope(tmp_path_factory):
     from runtime_v3_api_scenarios import _fixtures, _cases
     from runtime_v3_recovery_scenarios import _provider
     import ray
-    import demiflow.execution.hosts.endpoints as hosts
+    import demiflow.execution.hosts.ray_endpoints as hosts
     import demiflow.resources.ray as provider
     assert hosts.ray is ray and provider.ray is ray, 'real Ray must not share a process with carrier doubles'
     assert Path(ray.__file__).is_file() and ray.ObjectRef is ray._raylet.ObjectRef
@@ -62,7 +62,7 @@ def test_unrelated_driver_environment_not_copied(ray_api_scope, monkeypatch):
     from _ray_native_boundary_fixtures import read_worker_environment
     monkeypatch.setenv('DEMIFLOW_RAY_BOUNDARY_UNDECLARED', 'must-not-cross')
     with RunContext.start(root / 'undeclared-run'):
-        out = data.from_items([{}]).map(read_worker_environment).take_all()
+        out = data.from_items([{}]).map(read_worker_environment).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(out) == 1 and out[0]['unrelated'] is None
         import sys
         assert out[0]['prefix'] == sys.prefix
@@ -80,7 +80,7 @@ def test_missing_declared_environment_is_not_cluster_fallback(ray_api_scope, mon
     with pytest.raises(Exception, match='DF_V3_NATIVE_TEST_URL'):
         with RunContext.start(root / 'missing-run'):
             data.from_items([{'item': 'one'}]).map_prompt('enrich', config=parse_prompt_pack(PACK),
-                inputs={'payload': 'item'}, output='answer', max_requests=1).take_all()
+                inputs={'payload': 'item'}, output='answer', max_requests=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_declaration_environment_does_not_run_user_hooks():
@@ -153,10 +153,10 @@ def test_real_ray_finite_join_restores_original_cut(ray_api_scope, tmp_path, mon
             with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':64,
                     'checkpoint_interval_ms':60000, 'timeout_s':120}) as run:
                 run_ref = run.ref
-                pipeline(100,10).take_all()
+                pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert 0 < boundary['emitted'] < 1000
     with RunContext.resume(run_ref) as run:
-        rows = pipeline(100,10).take_all()
+        rows = pipeline(100,10).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows) == 1000
         assert sorted((row['i'],row['j']) for row in rows) == [(i,j) for i in range(100) for j in range(10)]
         assert any(fact['commit_id'] == boundary['commit_id'] and fact['status'] == 'acked'

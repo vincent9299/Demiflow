@@ -34,13 +34,14 @@ SDK_ROOT = Path(__file__).resolve().parents[3]
 DATASET = 'demiflow.data:Dataset.'
 ESSENTIAL = ('demiflow.data:read_lance', 'demiflow.data:from_items', 'demiflow.data:range', *(
     DATASET + method for method in (
-        'map', 'map_async', 'filter', 'select_columns', 'join', 'union',
-        'map_prompt', 'map_prompt_async', 'agentmap_async',
-        'materialize', 'take', 'count', 'write_lance',
+        'map', 'map_batches', 'filter', 'select_columns', 'join', 'union',
+        'map_prompt', 'map_agent',
+        'materialize', 'take', 'take_all', 'iter_rows', 'iter_batches', 'count',
+        'write', 'write_lance', 'run', 'schema',
     )
 ))
 
-_CORE_MEMBER_OWNERS = frozenset({'Dataset', 'RunContext', 'LocalObjectStore', 'ObjectRef'})
+_CORE_MEMBER_OWNERS = frozenset({'Dataset', 'LocalObjectStore', 'ObjectRef'})
 _PROJECT_SCAN_DIRS = ('flows', 'operators')
 _PROJECT_SCAN_MAX_FILES = 64
 _PROJECT_SCAN_MAX_BYTES = 512 * 1024
@@ -62,29 +63,25 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
         'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
         'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
     ),
-    'ModelSelection.predict': (
+    **{name: (
         'PredictorSpec', 'PredictorContext', 'ModelSnapshot',
         'TrainingSnapshotRef', 'ProjectObject', 'ModelSelection', 'FitRef',
-    ),
+    ) for name in ('Dataset.map', 'Dataset.map_batches', 'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
     'Dataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
     'MaterializedDataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
-    'Dataset.map_prompt_async': (
-        'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
-        'VLLMService', 'ManagedHTTPService',
-    ),
-    'MaterializedDataset.map_prompt_async': (
-        'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
-        'VLLMService', 'ManagedHTTPService',
-    ),
     'Dataset.map_prompt': (
         'PromptPack', 'PromptDefinition', 'PromptModel',
-        'OperatorLLMRequest', 'OperatorLLMResponse',
+        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
+        'VLLMService', 'ManagedHTTPService',
+    ),
+    'MaterializedDataset.map_prompt': (
+        'PromptPack', 'PromptDefinition', 'PromptModel',
+        'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
+        'VLLMService', 'ManagedHTTPService',
     ),
     'Dataset.aggregate': (
         'AggregateFnV2', 'Count', 'Sum', 'Mean', 'Min', 'Max', 'Std', 'AbsMax',
@@ -95,7 +92,8 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
 _RELATED_PUBLIC_DOMAIN_MODULES: dict[str, tuple[str, ...]] = {
     'Dataset.fit': ('demiflow.training',),
     'MaterializedDataset.fit': ('demiflow.training',),
-    'ModelSelection.predict': ('demiflow.training',),
+    **{name: ('demiflow.training',) for name in ('Dataset.map', 'Dataset.map_batches',
+        'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
 }
 
 _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {
@@ -107,10 +105,10 @@ _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {
         'reducer(accumulator, row, **fn_kwargs) -> accumulator：按分组键保序折叠行；'
         '返回非 None 最终累加器作为输出记录。'
     ),
-    ('Dataset.map_prompt_async', 'when'): (
+    ('Dataset.map_prompt', 'when'): (
         'when(row) -> bool：可选逐行谓词；返回 False 的行跳过模型请求并透传原字段。'
     ),
-    ('MaterializedDataset.map_prompt_async', 'when'): (
+    ('MaterializedDataset.map_prompt', 'when'): (
         'when(row) -> bool：可选逐行谓词；返回 False 的行跳过模型请求并透传原字段。'
     ),
 }
@@ -781,7 +779,7 @@ def _related_public_contracts(symbol_id: str, item: dict, catalog: dict, by_id: 
     contracts: list[dict] = []
     remaining = budget_bytes
 
-    # 4. Native callable port specifications (e.g. `reducer` on reduce_by_key, `when` on map_prompt_async).
+    # 4. Native callable port specifications (e.g. `reducer` on reduce_by_key, `when` on map_prompt).
     for port in ports:
         if not isinstance(port, dict) or not port.get('name'):
             continue

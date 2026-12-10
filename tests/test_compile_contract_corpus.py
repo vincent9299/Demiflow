@@ -40,11 +40,42 @@ def test_real_terminal_methods_reach_the_compiler_without_running(result):
     refused = {name: item['error'] for name, item in result['captured'].items() if not item['ok']}
     assert not refused, refused
     kinds = {name: item['kind'] for name, item in result['captured'].items()}
-    assert {kinds[name] for name in ('take', 'take_zero')} == {'take'}
-    assert {kinds[name] for name in ('write_parquet', 'write_json', 'write_csv')} == {'write_file'}
-    assert {kinds[name] for name in ('sum', 'aggregate')} == {'aggregate'}
-    assert kinds['write_lance'] == 'write_lance' and kinds['write_datasink'] == 'write_datasink'
+    assert {kinds[name] for name in ('take', 'take_zero', 'take_formatted', 'take_formatted_zero')} == {'take'}
+    assert kinds['take_all'] == kinds['take_all_zero'] == 'take_all'
+    assert result['cases']['terminal_take_all_missing_bytes']['error'].startswith('DataflowError:INVALID_CONTRACT')
+    assert {kinds[name] for name in ('write_parquet', 'write_json', 'write_csv',
+                                     'write_lance', 'write_datasink')} == {'run'}
+    for name in ('write_parquet', 'write_json', 'write_csv', 'write_lance', 'write_datasink'):
+        assert sum(node['kernel_kind'] == 'WriteOp' for node in result['captured'][name]['nodes']) == 1
+    assert {kinds[name] for name in ('count', 'sum', 'aggregate')} == {'take_all'}
+    assert all(any(n['kernel_kind'] == 'AggregateOp' for n in result['captured'][name]['nodes'])
+               for name in ('count', 'sum', 'aggregate'))
     assert all(item['action_id'] == 'preview' and item['provider'] == 'local' for item in result['captured'].values())
+
+
+def test_whole_write_captures_one_effect_and_preserves_zero_limit_barrier(result):
+    captured = result['captured']
+    for key in ('whole_file_write', 'whole_file_write_take_zero'):
+        nodes = captured[key]['nodes']
+        write, = (node for node in nodes if node['kernel_kind'] == 'WriteOp')
+        assert write['effect'] == 'committing'
+        assert write['inputs'] == [['main', 'finite_complete', 'global']]
+    assert [node['kernel_kind'] for node in captured['whole_file_write_take_zero']['nodes']][1:] == ['WriteOp', 'take']
+
+
+def test_sdk_commit_scope_is_refused_at_declaration(result):
+    refused = result['cases']['retired_write_commit_scope']
+    assert not refused['ok']
+    assert refused['error'].startswith('TypeError:') and 'commit_scope' in refused['error']
+
+
+def test_batch_write_captures_one_incremental_ordered_effect(result):
+    captured = result['captured']
+    write, = (node for node in captured['batch_lance_write']['nodes'] if node['kernel_kind'] == 'WriteOp')
+    assert write['effect'] == 'committing'
+    assert write['inputs'] == [['main', 'incremental', 'global']]
+    assert 'batch_size' in write['configuration']
+    assert all(node['kernel_kind'] != 'WriteOp' for node in captured['batch_lance_write_take_zero']['nodes'])
 
 
 def test_coverage_is_stated_not_assumed(result):
@@ -55,27 +86,40 @@ def test_coverage_is_stated_not_assumed(result):
     typed = {kind for kind in tables['registry.operators'] if kind[:1].isupper()}
     assert exercised == typed                      # every typed operation is lowered by some case
     kinds = lambda role: {node['kernel_kind'] for node in nodes if node['node_kind'] == role}
-    # 'producer' is registered as a source but source classification never yields it.
-    assert set(tables['registry.sources']) - kinds('source') - kinds('relational') == {'producer'}
+    assert set(tables['registry.sources']) == kinds('source') | kinds('relational')
     assert kinds('terminal') == set(tables['registry.terminals'])
     # Transform kernels carry either a typed operation name or one of three model kinds; the other
-    # eighteen registered native names are never a kernel kind (see the inventory's differences).
+    # registered native aliases are never a kernel kind (see the inventory's differences).
     assert kinds('transform') - typed == {'prompt', 'embedding', 'agent'}
-    assert {node.get('native_operation') for node in nodes} - {None} == {'acquire', 'finalize', 'producer', 'search'}
+    assert all('native_operation' not in node and 'native_key' not in node['configuration'] for node in nodes)
+    retired = {name: item for name, item in result['cases'].items() if name.startswith('retired_native/')}
+    assert len(retired) == 10 and all(not item['ok'] and item['error'].startswith(
+        'DataflowError:UNSUPPORTED_CAPABILITY') for item in retired.values())
     keys = {key for node in nodes for key in node['configuration']}
     for branch in ('default_batch_size', 'task_group', 'task_origin', 'task_batch_rows', 'streaming_map',
-                   'shuffle_order_version', 'native_key', 'lance_key_source', 'reducer_program', 'reducer_memory_v1',
-                   'publication_workspace', 'input_carrier', 'output_carrier', 'terminal_memory',
+                   'shuffle_order_version', 'resource_budget', 'material_output', 'lance_key_source', 'reducer_program', 'reducer_memory_v1',
+                   'publication_workspace', 'execution_contract', 'binding_adapter', 'terminal_memory',
                    'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_result',
                    'graph_literal_prefix', 'managed_http_service_digest'):
         assert branch in keys, branch
+    # Existing record carriers survive through the ordinary WriteOp; this does
+    # not restore an old terminal-write execution route.
+    assert {'input_carrier', 'output_carrier'} <= keys
+    assert not kinds('terminal') & {'write_lance', 'write_file', 'write_datasink'}
+    for item in compiled:
+        carried = [node for node in item['nodes'] if 'output_carrier' in node['configuration']]
+        if carried:
+            assert any(node['kernel_kind'] == 'WriteOp' for node in carried)
+            assert {node['kernel_kind'] for node in carried} <= {'join', 'WriteOp'}
+            assert any(node['kernel_kind'] == 'run' and 'input_carrier' in node['configuration']
+                       for node in item['nodes'])
     states = {node['state'] for node in nodes}
     assert states == {'none', 'auto_json', 'adapter', 'nonrecoverable'}, states
     assert any(node['resource_role'] == 'gpu' for node in nodes)
     reported = [name for name, item in result['cases'].items() if item['ok'] and item['report_bindings']]
     assert reported and all(name.startswith('report/') for name in reported)
     assert {binding['mode'] for name in reported for binding in result['cases'][name]['report_bindings']} == {
-        'execute', 'reuse'}
+        'execute'}
     refused = {item['error'].split(': ', 1)[0] for item in result['cases'].values() if not item['ok']}
     assert {'DataflowError:BUDGET_EXCEEDED', 'DataflowError:INVALID_CONTRACT', 'DataflowError:RESOURCE_INFEASIBLE',
             'DataflowError:UNSUPPORTED_CAPABILITY'} <= refused

@@ -31,9 +31,9 @@ def test_generic_service_native_prompt_cache_and_cleanup(managed):
         + script.read_text())
     options={'sqlite_journal':{'path':str(spec.root/'calls.sqlite')}}
     for _ in range(2):
-        result=data.from_items([{'x':i} for i in range(8)]).map_prompt_async(
+        result=data.from_items([{'x':i} for i in range(8)]).map_prompt(
             'test',config=pack,inputs={'value':'x'},output='result',concurrency=4,
-            service=spec,options=options).materialize().take_all()
+            service=spec,options=options).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [row['result'] for row in result]==['ok']*8
     starts = [json.loads(line) for line in started.read_text().splitlines()]
     assert len(starts)==1
@@ -76,7 +76,7 @@ def test_generic_service_refuses_occupied_port_without_killing_owner(managed):
 
 def test_generic_service_cancelled_startup_cleans_process(managed):
     spec=declaration(managed)
-    spec.command=(sys.executable,'-c','import time;time.sleep(30)')
+    spec.command=(sys.executable,'-c','# '+str(spec.root/'server.py')+'\nimport time;time.sleep(30)')
     async def use():
         owner=spec.bind()
         pending=asyncio.create_task(owner.ensure_ready())
@@ -90,7 +90,7 @@ def test_generic_service_cancelled_startup_cleans_process(managed):
 
 def test_cancelled_context_entry_cleans_without_explicit_close(managed):
     spec = declaration(managed)
-    spec.command = (sys.executable, '-c', 'import time;time.sleep(30)')
+    spec.command = (sys.executable, '-c', '# '+str(spec.root/'server.py')+'\nimport time;time.sleep(30)')
     async def use():
         owner = spec.bind()
         async def enter():

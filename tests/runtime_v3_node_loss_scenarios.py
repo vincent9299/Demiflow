@@ -166,7 +166,7 @@ def producer_loss(fx):
             with RunContext.start(root/'run',limits=limits) as run:
                 reference, first_fence = run.ref, run.fence
                 with patch.object(DataflowExecution, '_advance_cut', advance):
-                    pipeline().take_all()
+                    pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
         except DataflowError as error:
             failure = {'type':type(error).__name__,'code':error.code,'message':str(error)}
         assert lost and failure and failure['code'] == 'UNKNOWN_EFFECT', (lost,failure)
@@ -183,7 +183,7 @@ def producer_loss(fx):
         assert cached_files, 'must remove an actual dead-worker code cache'
         with RunContext.resume(reference) as resumed:
             assert resumed.fence != first_fence and resumed.attempt == lost['first_attempt']+1
-            output = pipeline().take_all()
+            output = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
             after = resumed.journal.execution_commits('action-1')
             assert after[:len(before)] == before and after[-1]['status'] == 'acked'
             assert sorted(row['id'] for row in output) == list(range(12))
@@ -262,11 +262,12 @@ def unknown_model_owner_loss(fx, kind):
         state = ray._private.state.actors(actor._actor_id.hex())
         assert state['State']=='ALIVE'
         before = _native_calls(execution._action.context.journal)
-        assert before['requests_consumed']==1 and before['unresolved']==1 and before['confirmed']==0
+        assert before['requests_consumed']==1 and before['unresolved']==0 and before['confirmed']==0
         death = {'actor_id':actor._actor_id.hex(),'allocation_id':allocation,'native_at_accept':before,
                  'original_actor':actor, 'state_before':state['State']}
         deaths.append(death)
-        # Keep the accepted native request unknown; do not cancel it with close.
+        # The accepted paid attempt remains charged. No default response log
+        # can substitute for the missing original input/output/state cut.
         # The real original identity RPC is separately kept pending by stopping
         # the owned process, then must fail when that same process is killed.
         death['pending_rpc'] = _kill_with_pending_identity(ray, actor, state)
@@ -280,28 +281,30 @@ def unknown_model_owner_loss(fx, kind):
                 'checkpoint_rows':1,'checkpoint_interval_ms':60000}) as run:
                 reference, original_fence, original_attempt = run.ref,run.fence,run.attempt
                 with patch.object(DataflowExecution,'_launch_phase',launched):
-                    _model_pipeline(kind).take_all()
+                    _model_pipeline(kind).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as error:
             first_errors.append({'type':type(error).__name__,'code':getattr(error,'code',None),'message':str(error)})
         assert not errors, errors
         assert len(http)==1 and len(deaths)==1 and first_errors
         assert first_errors[0]['type']=='DataflowError' and first_errors[0]['code']=='UNKNOWN_EFFECT', first_errors
         before = _native_calls(run.journal)
-        assert before['unresolved']==1 and before['confirmed']==0 and before['requests_consumed']==1
+        assert before['unresolved']==0 and before['confirmed']==0 and before['requests_consumed']==1
         assert not run.journal.execution_commits('action-1')
         resumed_error = None
         try:
             with RunContext.resume(reference) as resumed:
                 assert resumed.attempt==original_attempt+1 and resumed.fence!=original_fence
-                _model_pipeline(kind).take_all()
+                _model_pipeline(kind).take_all(max_rows=1_000_000, max_bytes=1024**3)
         except Exception as error:
-            resumed_error = {'type':type(error).__name__,'message':str(error)}
-        assert resumed_error and resumed_error['type']=='UncertainPromptCall', resumed_error
-        assert 'automatic regeneration is forbidden' in resumed_error['message']
+            resumed_error = {'type':type(error).__name__,'code':getattr(error,'code',None),'message':str(error)}
+        assert resumed_error and resumed_error['type']=='DataflowError', resumed_error
+        assert resumed_error['code']=='INCOMPATIBLE_HISTORY'
+        assert 'No committed cut with journal proof' in resumed_error['message']
         assert len(http)==1 and not errors
         after = _native_calls(resumed.journal)
         assert after['keys']==before['keys'] and after['requests_consumed']==1
-        assert after['unresolved']==1 and after['confirmed']==0
+        assert after['unresolved']==0 and after['confirmed']==0
+        assert after['keys']==[]
         assert not resumed.journal.execution_commits('action-1')
         death = deaths[0]
         death['after_resume_dead'] = _dead_actor(ray,death.pop('original_actor'))
@@ -333,14 +336,15 @@ def validate_evidence(value):
     assert resumed['plan_id']==loss['plan_id']
     assert {case['kind'] for case in value['models']}=={'prompt','embedding','agent'} and len(value['models'])==3
     for case in value['models']:
-        assert case['initial_error']['code']=='UNKNOWN_EFFECT' and case['resume_error']['type']=='UncertainPromptCall'
-        assert 'automatic regeneration is forbidden' in case['resume_error']['message']
+        assert case['initial_error']['code']=='UNKNOWN_EFFECT' and case['resume_error']['type']=='DataflowError'
+        assert case['resume_error']['code']=='INCOMPATIBLE_HISTORY'
+        assert 'No committed cut with journal proof' in case['resume_error']['message']
         assert len(case['http'])==1 and not case['commits']
         assert case['attempt_after']==case['attempt_before']+1 and case['fence_after']!=case['fence_before']
         before, after = case['before_resume'],case['after_resume']
-        assert before['keys']==after['keys'] and len(before['keys'])==1
+        assert before['keys']==after['keys']==[]
         assert before['requests_consumed']==after['requests_consumed']==1
-        assert before['unresolved']==after['unresolved']==1 and before['confirmed']==after['confirmed']==0
+        assert before['unresolved']==after['unresolved']==0 and before['confirmed']==after['confirmed']==0
         assert case['death']['confirmed_dead']['state']==case['death']['after_resume_dead']['state']=='DEAD'
         assert case['death']['confirmed_dead']['num_restarts']==case['death']['after_resume_dead']['num_restarts']==0
         rpc=case['death']['pending_rpc']

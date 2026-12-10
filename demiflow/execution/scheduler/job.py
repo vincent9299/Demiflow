@@ -23,7 +23,21 @@ class JobAllocation:
                                self.run.fence, operation + '-' + self.key, revision)
 
     def admit(self, scheduler, occurrence, profile, launch, *, authority, timeout_ms):
-        host, budget = scheduler.place_job(occurrence, profile, self.key)
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Job admission requires a positive remaining deadline')
+        scratch = profile.requests.get('scratch_bytes', 0)
+        if scratch:
+            from demiflow.execution.hosts.training_provider_io import job_scratch_capacity
+            capacity = job_scratch_capacity(self.manager)
+            if capacity is None:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job deployment declares no scratch capacity')
+            if type(capacity) is not int or not 0 <= capacity < 2**63:
+                raise DataflowError('INVALID_CONTRACT', 'Job scratch capacity must be finite nonnegative bytes')
+            if scratch > capacity or scratch > self.run.limits['max_scratch_bytes']:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Managed job scratch exceeds original deployment or run capacity')
+        host, budget = scheduler.place_job(occurrence, profile, self.key, provider=self.manager.provider)
+        if 'scratch_bytes' in profile.requests:
+            budget = {**budget, 'scratch_bytes': min(profile.requests['scratch_bytes'], self.run.limits['max_scratch_bytes'])}
         if host != 'local':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'The managed process carrier needs one local resource host')
         binding = job_provider_binding(self.manager, profile, authority)
@@ -49,13 +63,18 @@ class JobAllocation:
         if not observe_only:
             self.manager.reconcile_once(self.run.fence, deadline, 1)
         status = self.manager.state.read_allocation(self.scope_id, self.key)
-        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status)
+        return observe_job_phase(self.manager.provider, self.scope_id, self.key, status, deadline=deadline)
 
     def retire(self, *, cancelled, timeout_ms):
+        if type(timeout_ms) is not int or timeout_ms <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Job retirement requires a positive remaining deadline')
+        deadline = time.monotonic() + timeout_ms / 1000
         scope = self.manager.state.scope(self.scope_id)
-        if scope['state'] == 'OPEN':
+        remaining_ms = int((deadline - time.monotonic()) * 1000)
+        if scope['state'] == 'OPEN' and remaining_ms > 0:
             self.manager.close(self._context('release', scope['desired_revision']),
                 dict(mode='ABANDON' if cancelled else 'DRAINED', engine_receipt_ref=self.key,
-                     terminate_deadline_ms=timeout_ms, reason='job_cancelled' if cancelled else 'job_ended'))
-        self.manager.reconcile_once(self.run.fence, time.monotonic() + timeout_ms / 1000, 1)
+                     terminate_deadline_ms=remaining_ms, reason='job_cancelled' if cancelled else 'job_ended'))
+        if time.monotonic() < deadline:
+            self.manager.reconcile_once(self.run.fence, deadline, 1)
         return self.manager.state.cleanup_complete(self.scope_id)

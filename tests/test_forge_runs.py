@@ -89,21 +89,21 @@ def test_real_ab_receipts_case_comparison_and_fixed_continuation(root):
     assert {r['case_id'] for r in rows(root, b)} == {'c01'}
     assert {r['normalized_question'] for r in rows(root, a)} == {'三角形的面积是多少？', '增长率是多少？'}
     assert a['outputs'][0]['uri'] != b['outputs'][0]['uri']
-    assert a['outputs'][0]['receipt']['written_rows'] == 2
+    assert a['outputs'][0]['result']['ref']['row_count'] == 2
     assert not (root / 'data/selected_a.lance').exists()
     assert lance.dataset(str(root / 'data/candidates.lance')).version == 3
     assert runs.compare(root, a['run_id'], b['run_id'])['same_source']
     assert runs.compare(root, a['run_id'], b['run_id'])['same_inputs']
     next_run = custom(root, '''
 def run(*, source, target):
-    return data.read_lance(source['uri'], version=source['version']).limit(1).write_lance(target['uri'], mode='create', return_receipt=True)
+    return data.read_lance(source['uri'], version=source['version']).limit(1).write_lance(target['uri'], mode='create').run()
 ''', arguments={'source': {'kind': 'table', 'alias': 'run:' + a['run_id'] + ':target'},
                'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'continued.lance'}})
     followed = execute(root, next_run)
     assert followed['status'] == 'succeeded', followed
     assert len(rows(root, followed)) == 1
     source_ref = next_run['report']['binding']['tables']['run:' + a['run_id'] + ':target']
-    assert source_ref['version'] == a['outputs'][0]['receipt']['committed_version']
+    assert source_ref['version'] == a['outputs'][0]['result']['ref']['lance_version']
 
 
 def test_prepare_does_not_execute_and_rejects_changed_basis(root):
@@ -164,11 +164,16 @@ def test_unrelated_source_change_and_start_retry(root):
 
 
 def test_native_materialize_union_columns_and_independent_outputs(root):
+    from demiflow.forge.platform import content_digest
+    _, workspace, _ = ws.load_workspace(root)
+    # Three consumers of the same materialization retain independent replay
+    # and publication owners; admit their complete bounded windows together.
+    ws.set_budgets(root, {'memory_bytes': 512 * 1024**2}, expected=content_digest(workspace))
     value = custom(root, '''
 def run(*, source, target, other):
     d = data.read_lance(source['uri'], version=source['version'], columns=['case_id', 'question']).materialize()
-    first = d.select_columns(['case_id']).rename_columns({'case_id': 'id'}).write_lance(target['uri'], mode='create', return_receipt=True)
-    second = d.union(d).union(d).drop_columns(['question']).limit(4).write_lance(other['uri'], mode='create', return_receipt=True)
+    first = d.select_columns(['case_id']).rename_columns({'case_id': 'id'}).write_lance(target['uri'], mode='create').run()
+    second = d.union(d).union(d).drop_columns(['question']).limit(4).write_lance(other['uri'], mode='create').run()
     return first, second
 ''', arguments={'source': {'kind': 'table', 'alias': 'candidates'},
                'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'x.lance'},
@@ -176,15 +181,21 @@ def run(*, source, target, other):
     result = execute(root, value)
     assert result['status'] == 'succeeded', (result, runs.logs(root, result['run_id']))
     assert sorted(o['result']['ref']['row_count'] for o in result['outputs']) == [3, 4]
-    assert {e['kind'] for e in runs.journal(root, result['run_id']).execution_view()['events']} >= {'materialized', 'receipt', 'result'}
+    journal = runs.journal(root, result['run_id'])
+    assert {e['kind'] for e in journal.execution_view()['events']} >= {'materialized', 'result'}
+    for output in result['outputs']:
+        fact = output['result']['write_fact']
+        commit = journal.execution_commit(fact['commit_id'])
+        assert commit['status'] == 'acked' and commit['action_id'] == fact['scope_id']
+        assert commit['receipts']['lance']['data']['written_rows'] == output['result']['ref']['row_count']
 
 
 def test_partial_commit_and_empty_output_failure(root):
     value = custom(root, '''
 def run(*, source, target, other):
     d = data.read_lance(source['uri'], version=source['version'])
-    first = d.write_lance(target['uri'], mode='create', return_receipt=True)
-    second = d.limit(0).write_lance(other['uri'], mode='create', return_receipt=True)
+    first = d.write_lance(target['uri'], mode='create').run()
+    second = d.limit(0).write_lance(other['uri'], mode='create').run()
     return first, second
 ''', arguments={'source': {'kind': 'table', 'alias': 'candidates'},
                'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'x.lance'},
@@ -218,42 +229,45 @@ def test_cancel_and_timeout_own_run_only(root):
     assert result['status'] == 'failed' and result['state']['reason'] == 'timeout', result
 
 
-def test_create_reconciliation_uses_marker_and_preserves_fixed_version(root, monkeypatch):
-    value = prepared(root)
+@pytest.mark.parametrize('point,confirmed', [
+    ('after_sink_commit_before_receipt', False), ('after_acked', True),
+])
+def test_create_reconciliation_uses_marker_and_preserves_fixed_version(root, point, confirmed):
+    import subprocess
+    import sys
+    value = custom(root, """
+def run(*, source, target):
+    return data.from_items([{'case_id': 'recovered'}]).write_lance(target['uri'], mode='create').run()
+""")
     output = value['outputs'][0]
-    from demiflow.lance.model import LanceWriteSpec
-    spec = LanceWriteSpec(uri=output['uri'], mode='create')
     run = runs.journal(root, value['run_id'])
-    # This fault fixture has no live child; persist the stopped unit identity.
-    (runs.directory(root,value['run_id'])/'unit-1.lock').touch()
-    run.transition({'prepared'}, 'running')
-    from demiflow.execution import RunContext, SourcePosition
-    from demiflow.execution.checkpoint.commit import CommitCoordinator
-    from demiflow.execution.outputs.lance_sink import LanceSink
-    from demiflow.execution.seal.program_identity import plan_identity
-    import demiflow.execution.checkpoint.commit as protocol
-    def fail(name, commit_id):
-        if name == 'after_sink_commit_before_receipt':
-            raise RuntimeError('lost receipt')
-    monkeypatch.setattr(protocol, 'fault_point', fail)
-    with pytest.raises(RuntimeError, match='lost receipt'):
-        with RunContext.attach(run) as context:
-            declaration = plan_identity('write_table', None, None, spec)
-            with context.action(declaration, action_id=output['action_id']) as action:
-                from demiflow.execution.contracts.recovery_contract import identity
-                operation_id = identity([context.ref.run_id, action.action_id, 1])
-                run.action_event(output['action_id'], 'intent', {'kind': 'write_table',
-                    'spec': spec.to_dict(), 'request_hash': spec.content_hash, 'operation_id': operation_id})
-                CommitCoordinator(action).commit(1, outputs={'lance': (LanceSink(action, spec),
-                    [pa.table({'case_id': ['recovered']})])}, position=SourcePosition('fixed', 1))
-    monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
+    (runs.directory(root, value['run_id']) / 'unit-1.lock').touch()
+    run.transition({'prepared'}, 'starting')
+    # Host reconciliation may publish only an original ACK. An effect before
+    # that boundary remains unconfirmed until native execution resumes.
+    script = ("import os,sys\nfrom pathlib import Path\n"
+        "from demiflow.execution.checkpoint import commit\n"
+        "from demiflow.forge.runs.worker import execute\n"
+        "def fail(name, commit_id):\n"
+        f"    if name == {point!r}: os._exit(91)\n"
+        "commit.fault_point = fail\n"
+        "sys.exit(execute(Path(sys.argv[1]), sys.argv[2], attempt=1))\n")
+    crashed = subprocess.run([sys.executable, '-B', '-c', script, str(root), value['run_id']],
+        text=True, capture_output=True, timeout=60,
+        env=runs.worker_environment(runs.directory(root, value['run_id']),
+            runs._load(root, value['run_id'])[1]['manifest']['limits']))
+    assert crashed.returncode == 91, crashed.stderr
     # An external writer advances the head independently of native recovery.
     lance.write_dataset(pa.Table.from_pylist([{'case_id': 'later'}]), output['uri'], mode='append')
     result = runs.reconcile(root, value['run_id'])
     assert result['status'] == 'interrupted'
     assert result['reconciliation_errors'] == [], result['reconciliation_errors']
-    assert result['outputs'][0]['result']['ref']['lance_version'] == 1
-    assert rows(root, result)[0]['case_id'] == 'recovered'
+    if confirmed:
+        assert result['outputs'][0]['result']['ref']['lance_version'] == 1
+        assert rows(root, result)[0]['case_id'] == 'recovered'
+    else:
+        assert result['outputs'][0]['result'] is None
+        assert lance.dataset(output['uri'], version=1).to_table().to_pylist() == [{'case_id': 'recovered'}]
     again = runs.reconcile(root, value['run_id'])
     assert again['outputs'] == result['outputs']
     assert lance.dataset(output['uri']).version == 2
@@ -313,3 +327,24 @@ def test_journal_cas_immutable_events_and_readonly(tmp_path):
     with pytest.raises(ValueError, match='budget'):
         run.action_event('b', 'intent', {'text': 'x' * 300000})
     assert len(run.execution_view()['events']) == 1
+
+
+def test_readonly_reader_verifies_run_output_without_nested_process(root):
+    from demiflow.workbench.reader import Reader
+    result = execute(root, prepared(root))
+    assert result['status'] == 'succeeded', result
+    alias = 'run:' + result['run_id'] + ':target:1'
+    reader = Reader()
+    try:
+        identity = None
+        for _ in range(2):
+            response = reader.call(dict(operation='table', root=str(root), arguments={'alias': alias}))
+            assert response['ok'], response
+            assert response['value']['metadata']['row_count'] == 2
+            assert response['value']['binding']['reference']['ref'] == result['outputs'][0]['result']['ref']
+            assert not reader.children
+            if identity is not None:
+                assert reader.identity == identity
+            identity = reader.identity
+    finally:
+        reader.close()

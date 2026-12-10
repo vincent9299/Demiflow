@@ -15,11 +15,11 @@ class _Session:
 def test_search_web_rejects_retired_checkpoint_options(tmp_path, options):
     if 'checkpoint' in options:
         options = {'checkpoint': tmp_path / options['checkpoint']}
-    with pytest.raises(RecoveryContractError, match='Explicit search checkpoint orchestration is retired'):
+    with pytest.raises(TypeError, match='unexpected keyword argument'):
         SearchWeb('requests', 'results', _Session(), None, 5, 2, **options)
     assert not list(tmp_path.iterdir())
 
 
 def test_search_web_without_checkpoint_options_is_accepted():
     actor = SearchWeb('requests', 'results', _Session(), None, 5, 2)
-    assert (actor.requests, actor.output, actor.max_candidates, actor.request_concurrency) == ('requests', 'results', 5, 2)
+    assert (actor.requests, actor.output, actor.max_candidates, actor.query_concurrency) == ('requests', 'results', 5, 2)

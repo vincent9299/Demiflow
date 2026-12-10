@@ -9,7 +9,7 @@ from demiflow import data
 from demiflow.data.plan import CallableSpec
 from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory
 from demiflow.execution.pipeline.managed_native import capture_pipeline
-from demiflow.execution.journal.program_materials import program_prompt_materials
+from demiflow.execution.operator_bindings.prompt_materials import program_prompt_materials
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.workbench.graph.plan_details import build_plan_details
 from test_map_prompt_async import PACK
@@ -21,9 +21,9 @@ def predicate(row):
 
 
 def prompt_capture(**kwargs):
-    return capture_pipeline(lambda: data.from_items([{'item': 'x', 'which': 'first'}]).map_prompt_async(
+    return capture_pipeline(lambda: data.from_items([{'item': 'x', 'which': 'first'}]).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
-        max_requests=2, when=predicate, **kwargs).take_all(), {})
+        max_requests=2, when=predicate, **kwargs).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
 
 
 @pytest.mark.parametrize('routed', [False, True])
@@ -35,6 +35,9 @@ def test_exact_selected_definition_bindings_and_predicate_without_factories(no_e
     monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
     result = program_prompt_materials(declaration)
     assert result.state == 'available' and result.occurrence_id == declaration.occurrence_id
+    assert type(result).__module__ == 'demiflow.execution.operator_bindings.prompt_materials'
+    assert all(type(item).__module__ == type(result).__module__ for item in result.prompts)
+    assert result.implementation_predicates == (predicate,) * (2 if routed else 1)
     assert [p.name for p in result.prompts] == (['first/enrich', 'second/enrich'] if routed else ['enrich'])
     for item in result.prompts:
         assert item.inputs == {'payload': 'item'} and item.output == 'answer' and item.outputs is None
@@ -63,19 +66,16 @@ def test_cache_wraps_the_same_prompt_and_keeps_original_binding_shape(no_executi
     assert result.inputs is unusual.inputs and result.outputs is unusual.outputs
 
 
-def test_real_cached_prompt_declaration_remains_passive(tmp_path, no_execution, monkeypatch):
+def test_real_cached_prompt_is_rejected_without_constructing_or_requesting(tmp_path, no_execution, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
     source = data.from_items([{'item': 'x'}])
-    prompt = source.map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
+    prompt = source.map_prompt('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'},
         output='answer', when=predicate, max_requests=2)
-    cached = source.map_cached(prompt._plan.operations[-1].callable.target,
-        cache_dir=str(tmp_path / 'unused-cache'), version='fixture')
-    captured = capture_pipeline(cached.take_all, {})
-    declaration = next(d for d in captured.compiled.declarations if d.callable_spec is not None)
-    assert declaration.callable_spec.target is CacheFactory
+    cached = source.map(prompt._plan.operations[-1].callable.target,
+        cache={'cache_dir': str(tmp_path / 'unused-cache'), 'version': 'fixture'})
     monkeypatch.setattr(CallableSpec, 'instantiate', forbidden)
-    value = program_prompt_materials(declaration)
-    assert value.state == 'available' and len(value.prompts) == 1
-    assert value.prompts[0].name == 'enrich' and value.prompts[0].predicate is predicate
+    with pytest.raises(DataflowError, match='Native external effects'):
+        capture_pipeline(cached.take_all, {'max_rows': 4, 'max_bytes': 65536})
     assert not (tmp_path / 'unused-cache').exists()
 
 
@@ -111,7 +111,7 @@ def test_sdk_sequence_inputs_and_multiple_outputs_keep_ui_metadata(no_execution)
         'required': ['a', 'b'], 'additionalProperties': False}
     captured = capture_pipeline(lambda: data.from_items([{'payload': 'x'}]).map_prompt(
         'enrich', config=parse_prompt_pack(json.dumps(raw)), inputs=['payload'],
-        outputs={'a': 'left', 'b': 'right'}).take_all(), {})
+        outputs={'a': 'left', 'b': 'right'}).take_all(max_rows=1_000_000, max_bytes=1024**3), {})
     declaration = next(d for d in captured.compiled.declarations if d.callable_spec is not None)
     item = program_prompt_materials(declaration).prompts[0]
     assert item.inputs == {'payload': 'payload'} and item.outputs == {'a': 'left', 'b': 'right'}

@@ -1,4 +1,5 @@
 """SQLite allocation admission uses locked page geometry and the original run."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 import sqlite3
 
@@ -62,8 +63,8 @@ def test_locked_page_geometry_and_concurrent_growth_are_reserved(tmp_path, monke
         return AuditedConnection(db) if chosen else db
 
     monkeypatch.setattr(_kv_sink, '_connection', raced)
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, worker_mode='thread'):
-        data.from_items([{'key':'new','value':1}]).write_datasink(store.datasink())
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, worker_mode='thread'):
+        data.from_items([{'key':'new','value':1}]).write(store.datasink(), mode='write').run()
     assert audits and all(item[0] == 65536 for item in audits)
     assert store.get('history')['value'] == 'keep' and store.get('new')['value'] == 1
     if grow:

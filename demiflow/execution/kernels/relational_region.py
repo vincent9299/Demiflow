@@ -7,14 +7,16 @@ of a wide row. Public Record/transport and original ACK formats are unchanged.
 
 from .join_spool import bind_spool
 from demiflow.operators.join_spool import JoinChain, PARTITIONS
-from demiflow.operators.relational_region import RegionSpool, RowReference, offset_query, matching_references
-from demiflow.execution.kernels.dataflow import _check_stop, _err, _output_record, RECORD_DOMAIN, _OutputBudget
+from demiflow.operators.relational_region import RegionSpool, RowReference, select_offsets, matching_references
+from demiflow.execution.kernels.dataflow import _check_stop, _err, _output_record, RECORD_DOMAIN, _OutputBudget, logical_work_record_id
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.storage.streams import materialize_row as materialize_row
 
 
 class RelationalRegionRuntime:
     def __init__(self, plan, *, kernels, services, edges):
+        if plan.sql_offsets:
+            raise _err('INCOMPATIBLE_HISTORY', 'sealed region requires retired SQL matching')
         self.plan, self.kernels, self.services = plan, kernels, services
         self.internal = {}
         for edge in edges:
@@ -26,8 +28,8 @@ class RelationalRegionRuntime:
                              partition_builds=0, intermediate_key_rebuilds=0,
                              sort_runs=0, sort_window_bytes=0, sort_run_bytes=0,
                              sort_frame_bytes=0, sort_read_chunk_bytes=0, sort_fan_in_limit=0)
-        if plan.sql_offsets:
-            self.counters.update(offset_sql_queries=0, offset_sql_inputs=0, offset_sql_pairs=0)
+        if plan.native_offsets:
+            self.counters.update(native_offset_regions=0, native_offset_inputs=0, native_offset_pairs=0)
         self.completed = None
         self.on_complete_member = None
         self.on_input_member = None
@@ -56,42 +58,38 @@ class RelationalRegionRuntime:
     def records(self):
         bounds = self.services.bounds
         store = self.services.store
-        from ..storage.objects import RunArtifactStore
-        if isinstance(store, RunArtifactStore):
-            store.require_file_slots(store.SCRATCH_FILES + 2 * store.READ_FILES,
-                                     maximum=bounds.max_open_files)
-        elif bounds.max_open_files < 2:
-            raise _err('RESOURCE_INFEASIBLE', 'relational region needs a scratch file and owner lease')
+        files = store.file_window(maximum=bounds.max_open_files)
+        files.require(files.scratch_files + 2 * files.read_files)
         self.active = True
-        self.counters = {key: 0 for key in self.counters}
-        specs = [self.kernels[o].spec for o in self.plan.occurrences]
-        with store.scratch(max_bytes=bounds.max_spill_bytes,
-                           max_io_bytes=max(1, bounds.max_row_bytes * 2)) as file:
-            def hydrate_record(record):
-                return materialize_row(record, store=store, bounds=bounds,
-                    assignment=getattr(self.services, 'assignment', None)), record.schema_ref
-            configurations = [spec.configuration for spec in specs]
-            arena = bind_spool(file, self.services, spool_type=RegionSpool,
-                configurations=configurations, counters=self.counters, hydrate_record=hydrate_record,
-                reference_id=lambda index, sequence: _hash_id([
-                    RECORD_DOMAIN, specs[index].configuration['occurrence_id'], 'join', sequence]))
-            relations = {}
-            leaf_sizes = {}
-            entries = {(entry.consumer, entry.port): entry for entry in self.plan.inputs}
-            def read_leaf(entry, **filters):
-                member = (entry.consumer, entry.port)
-                records = self.kernels[entry.consumer].finite_join_records(entry.port, entry.fields)
-                self.counters['partition_builds'] += 1
-                try:
-                    relations[member], leaf_sizes[member] = arena.partition_input(records, entry.fields, **filters)
-                finally:
-                    records.close()
-            def input_size(occurrence, port):
-                member = (occurrence, port)
-                if member in leaf_sizes:
-                    return leaf_sizes[member]
-                return sum(chain.count for chain in relations[member])
-            try:
+        try:
+            self.counters = {key: 0 for key in self.counters}
+            specs = [self.kernels[o].spec for o in self.plan.occurrences]
+            with store.scratch(max_bytes=bounds.max_spill_bytes,
+                               max_io_bytes=max(1, bounds.max_row_bytes * 2)) as file:
+                def hydrate_record(record):
+                    return materialize_row(record, store=store, bounds=bounds,
+                        assignment=getattr(self.services, 'assignment', None)), record.schema_ref
+                configurations = [spec.configuration for spec in specs]
+                arena = bind_spool(file, self.services, spool_type=RegionSpool,
+                    configurations=configurations, counters=self.counters, hydrate_record=hydrate_record,
+                    reference_id=lambda index, sequence: logical_work_record_id(
+                        self.services, specs[index].configuration['occurrence_id'], 'join', sequence))
+                relations = {}
+                leaf_sizes = {}
+                entries = {(entry.consumer, entry.port): entry for entry in self.plan.inputs}
+                def read_leaf(entry, **filters):
+                    member = (entry.consumer, entry.port)
+                    records = self.kernels[entry.consumer].finite_join_records(entry.port, entry.fields)
+                    self.counters['partition_builds'] += 1
+                    try:
+                        relations[member], leaf_sizes[member] = arena.partition_input(records, entry.fields, **filters)
+                    finally:
+                        records.close()
+                def input_size(occurrence, port):
+                    member = (occurrence, port)
+                    if member in leaf_sizes:
+                        return leaf_sizes[member]
+                    return sum(chain.count for chain in relations[member])
                 for entry in self.plan.inputs:
                     if (entry.consumer, entry.port) in relations:
                         continue
@@ -109,8 +107,8 @@ class RelationalRegionRuntime:
                         membership.finish()
                         read_leaf(left, probe_filter=membership)
                         del membership
-                native = offset_query(arena, relations, configurations, occurrences=self.plan.occurrences,
-                    query=self.services.query_region_offsets, check_stop=self.services.check_stop, counters=self.counters) if self.plan.sql_offsets else None
+                native = select_offsets(arena, relations, configurations, occurrences=self.plan.occurrences,
+                    check_stop=self.services.check_stop, counters=self.counters) if self.plan.native_offsets else None
                 intermediates = {}
                 for index, occurrence in enumerate(self.plan.occurrences):
                     spec = specs[index]
@@ -147,18 +145,19 @@ class RelationalRegionRuntime:
                         for chain in outputs:
                             for offset, header in arena.entries(chain):
                                 ref = RowReference(offset, header)
-                                row, schema = arena.hydrate_with_schema(ref)
-                                rid = _hash_id([RECORD_DOMAIN, occurrence, 'join', header[4]])
+                                row, schema, materials = arena.hydrate_with_materials(ref)
+                                rid = logical_work_record_id(self.services, occurrence, 'join', header[4])
                                 yield _output_record(rid, {'join_index': header[4]}, row, header[4], self.services,
-                                                     schema_ref=schema)
-            finally:
-                self.active = False
+                                                     schema_ref=schema, material_refs=materials)
+        finally:
+            self.active = False
+
 
     def _ordered_groups(self, arena, chains, spec):
-        from .relational import _group_sort_spec, reduce_ordered_groups, batch_ordered_groups, admit_reducer
-        from .ordering import build_sort_runs, merge_sort_runs
-        from demiflow.operators.ordering import reducer_sort_window as sort_window
-        from demiflow.operators.relational import group_key as group_key, group_key_values
+        from .relational import reduce_ordered_groups, batch_ordered_groups, admit_reducer
+        from .ordering import build_sort_runs, merge_sort_runs, _release_runs
+        from demiflow.operators.ordering import field_sort_key, reducer_sort_window as sort_window
+        from demiflow.operators.relational import group_key as group_key, group_key_values, group_key_row
         keys = tuple(spec.configuration['on'])
         if spec.kind == 'reduce':
             admit_reducer(spec,self.services,join_depth=self.plan.join_depth)
@@ -175,27 +174,29 @@ class RelationalRegionRuntime:
                         # SQL null never matches. A null-containing composite
                         # key has no join token; its other fields still sort.
                         row = arena.hydrate(RowReference(offset, header))
-                        keyrow = {key: row[key] for key in keys}
+                        keyrow = group_key_row(row, keys)
                         del row
-                    rid = _hash_id(['region-sort-v1', self.plan.region_id, offset])
+                    rid = logical_work_record_id(self.services, 'region-sort-v1', self.plan.region_id, offset)
                     yield _output_record(rid, {'join_index': header[4]}, keyrow, offset, self.services)
-        sort_spec = _group_sort_spec(spec, keys)
         window = sort_window(self.services.bounds,key_only=True)
-        runs = build_sort_runs(references(), spec=sort_spec, services=self.services, window=window)
+        runs = build_sort_runs(references(), spec=spec, services=self.services, window=window,
+                               key_for_row=lambda row: field_sort_key(row, keys, False))
         self.counters.update(sort_runs=len(runs), sort_window_bytes=window.resident_bytes,
             sort_run_bytes=window.run_bytes, sort_frame_bytes=window.frame_bytes,
             sort_read_chunk_bytes=window.read_chunk_bytes, sort_fan_in_limit=window.merge_fan_in)
         null_key = group_key(dict.fromkeys(keys), keys) if len(keys) == 1 else None
+        merged = merge_sort_runs(runs, spec=spec, services=self.services, window=window)
         def ordered():
-            for record in merge_sort_runs(runs, spec=sort_spec, services=self.services, window=window):
+            for record in merged:
                 offset = record.sequence
                 header = arena.header(offset)
                 token = arena.key(offset, header)
-                row = arena.hydrate(RowReference(offset, header))
+                row, _, materials = arena.hydrate_with_materials(RowReference(offset, header))
                 # A preserved nonnull key is already the exact equality token,
                 # including scalar types. Group output still needs its row.
                 group = token.decode('utf-8') if token else null_key or group_key(row, keys)
-                yield group, row, record
+                from demiflow.execution.contracts.dataflow import clone_record
+                yield group, row, clone_record(record, material_refs=materials)
                 del row,record
         rows = ordered()
         try:
@@ -206,4 +207,10 @@ class RelationalRegionRuntime:
                 yield from reduce_ordered_groups(rows, spec=spec, services=self.services,
                     memory_join_depth=self.plan.join_depth,retain=self.root.retain_reducer_peers)
         finally:
-            rows.close()
+            try:
+                rows.close()
+            finally:
+                try:
+                    merged.close()
+                finally:
+                    _release_runs(runs, self.services)

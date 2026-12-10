@@ -19,38 +19,6 @@ _CODE_PIN_MEDIA = "application/x-demiflow-code-pin"
 RUN_STORE_ID = "run"
 
 
-def offline_model_declaration(directory, action_id, node_id, *, route, store, bounds):
-    """Verify the original sealed factory and return its offline input declaration."""
-    from demiflow.execution.seal.plan import load_dataflow, load_sealed_dataflow, verify_dataflow_program
-    from demiflow.execution.operator_bindings.dataflow_model_factory import PromptFactory, RoutedPromptFactory
-    from demiflow.data.plan import CallableSpec
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    graph, _, sealed = load_dataflow(directory, action_id,
-                                    store=store, bounds=bounds)
-    node = next((node for node in graph.nodes if node.occurrence_id == node_id), None)
-    if node is None or node.kernel.kind not in {'prompt', 'agent'} or node.program_ref is None:
-        raise DataflowError('INVALID_CONTRACT', 'Offline lookup has no sealed model occurrence')
-    _, _, pin = load_sealed_dataflow(sealed, action_id=action_id, store=store, bounds=bounds)
-    program = verify_dataflow_program(node.program_ref,
-        expected_pin=pin['programs'][node_id], store=store, bounds=bounds)
-    spec = program.value
-    if route is not None:
-        if (not isinstance(spec, CallableSpec) or spec.target is not RoutedPromptFactory
-                or len(spec.constructor_args) != 5 or route not in spec.constructor_args[0]):
-            raise DataflowError('INVALID_CONTRACT', 'Offline route is absent from the sealed prompt factory')
-        spec = spec.constructor_args[0][route]
-    if (not isinstance(spec, CallableSpec) or spec.target is not PromptFactory
-            or len(spec.constructor_args) != 2):
-        raise DataflowError('INVALID_CONTRACT', 'Offline lookup requires the original prompt factory')
-    operation, _ = spec.constructor_args
-    options = dict(operation.options or {})
-    if set(options) not in ({'offline_dir'}, {'offline_store'}):
-        raise DataflowError('INVALID_CONTRACT', 'Occurrence declares no offline input store')
-    declaration = options, operation.config.prompt_definitions[operation.prompt_name].model
-    maximum = sum(len(node.kernel.configuration.get('routes', {})) or 1 for node in graph.nodes)
-    return declaration, maximum
-
-
 def load_v3_binding(run_id, directory, action_id, marker):
     _validate_seal_marker(marker)
     schema = marker["schema"]
@@ -63,20 +31,20 @@ def load_v3_binding(run_id, directory, action_id, marker):
             identifier(marker[key])
         except (RecoveryContractError, ValueError) as exc:
             raise _err("INVALID_CONTRACT", key + " invalid: " + str(exc))
-    refs = {key: _ref_from_json(marker[key], key) for key in _SEALED_REF_KEYS}
-    programs = tuple(_ref_from_json(item, "programs[]") for item in _ref_list(marker["programs"]))
-    source_refs = tuple(_ref_from_json(item, "source_refs[]") for item in _ref_list(marker["source_refs"]))
-    sealed = SealedExecution(logical_ref=refs["logical_ref"], physical_ref=refs["physical_ref"],
-                             programs=programs, code_pin_ref=refs["code_pin_ref"],
-                             identity_bridge_ref=refs["identity_bridge_ref"],
-                             source_refs=source_refs, constants_ref=refs["constants_ref"])
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.storage.objects import readonly_run_store
-    from demiflow.execution.seal.plan import load_sealed_dataflow
+    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.contracts.dataflow import thaw_json
     bounds = sealed_read_bounds()
-    store = readonly_run_store(directory, store_id=sealed.physical_ref.store_id, bounds=bounds)
-    graph, physical, _ = load_sealed_dataflow(sealed, action_id=action_id, store=store, bounds=bounds)
-    verify_fit_membership(marker, graph)
+    ref = _ref_from_json(marker['physical_ref'], 'physical_ref')
+    store = readonly_run_store(directory, store_id=ref.store_id, bounds=bounds)
+    try:
+        projection = read_sealed_projection(directory, action_id, store=store, bounds=bounds)
+    finally:
+        store.close()
+    if thaw_json(projection['facts']) != marker:
+        raise _err('CORRUPT_ARTIFACT', 'Historical binding differs from its journal marker')
+    graph, physical, sealed = projection['graph'], projection['physical'], projection['sealed']
     if "observation_labels" in marker:
         labels = marker["observation_labels"]
         if (type(labels) is not dict
@@ -89,9 +57,9 @@ def load_v3_binding(run_id, directory, action_id, marker):
             document(labels, bounds.max_control_bytes)
         except RecoveryContractError as exc:
             raise _err("INVALID_CONTRACT", "v3 observation labels exceed their original control budget") from exc
-    if (graph.dag_id != marker["dag_id"] or physical.plan_id != marker["plan_id"]
-            or graph.dag_id != marker["graph_digest"] or physical.plan_id != marker["physical_digest"]
-            or physical.plan_revision != marker["plan_revision"]):
+    if (graph.dag_id != marker["dag_id"] or physical['plan_id'] != marker["plan_id"]
+            or graph.dag_id != marker["graph_digest"] or physical['plan_id'] != marker["physical_digest"]
+            or physical['plan_revision'] != marker["plan_revision"]):
         raise _err("CORRUPT_ARTIFACT", "sealed facts differ from original graph/physical artifacts")
     return HistoricalBinding(schema_version=schema, original_plan_ref=sealed.physical_ref,
                              original_code_pin_ref=sealed.code_pin_ref, compatible=True,

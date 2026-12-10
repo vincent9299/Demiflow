@@ -1,4 +1,6 @@
-"""Finite local fixtures shared by the three source wiring examples."""
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Finite local fixtures shared by the three source wiring examples."""
 import argparse
 from collections import Counter
 from contextlib import contextmanager
@@ -98,7 +100,7 @@ def finish(channel,producer,root,calls,*,kind,explicit=False):
     with RunContext.start(root/'postprocessing',limits=RUN_LIMITS):
         rows=(data.read_queue_records(channel.config,pool='objects',through=snapshot,results=True,
                     limits=HistoryReadLimits(max_rows=8,max_record_bytes=65536,max_total_record_bytes=512*1024,max_hash_bytes=8*MAX_BYTES))
-              .map(summary).filter(accepted).take_all())
+              .map(summary).filter(accepted).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert len(rows)==2 and channel.state('objects')['queue_drained']
     assert calls['/a']==calls['/b']==1
     print(json.dumps(dict(source=kind,root=str(root),http_gets=dict(calls),results=rows,explicit=explicit),indent=2))

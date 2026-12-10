@@ -1,6 +1,5 @@
-"""Native search declarations and bounded response facts; no search scheduling."""
-from ..data.datasink import Datasink
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit, document, identity
+"""Passive search declarations and ordinary output bounds; no scheduling."""
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError, document
 from ..secrets import public
 from pathlib import Path
 from dataclasses import asdict
@@ -37,65 +36,36 @@ def session_declaration(session):
     return declaration
 
 
-def search_facts(actor):
+def search_facts(actor, *, concurrency=1):
+    if type(concurrency) is not int or not 0 < concurrency < 2**63:
+        raise RecoveryContractError('Search needs its actual finite callback concurrency')
     declaration=actor.recovery_identity()
     config=actor.session.search_config
     if config is not None:
         if config.workers>8 or len(config.engines)>32 or len(config.networks)>16 or config.max_bytes>4*1024**2 or config.max_results>500 or config.retries>3:
             raise RecoveryContractError('Search resource declaration exceeds native source bounds')
-        if any(source.get('backend')=='browser' for source in config.source_configs()):
-            raise RecoveryContractError('Native Dataset search currently admits HTTP adapter sources; browser execution has a separate retained runtime')
-        reserved=32*1024**2+config.workers*8*1024**2+actor.request_concurrency*len(config.engines)*8*config.max_bytes
+        reserved=32*1024**2+config.workers*8*1024**2+concurrency*actor.query_concurrency*len(config.engines)*8*config.max_bytes
     else:
         maximum=actor.session.options.get('max_bytes',2*1024**2)
         if type(maximum) is not int or not 1<=maximum<=4*1024**2:
             raise RecoveryContractError('Search response bound exceeds native source budget')
-        reserved=16*1024**2+actor.request_concurrency*8*maximum
-    return dict(native=declaration, effects=['network','source_response'],
+        reserved=16*1024**2+concurrency*actor.query_concurrency*8*maximum
+    requirements = {}
+    if config is not None and any(source.get('backend') == 'browser' for source in config.source_configs()):
+        requirements = {'browser_network': 'isolated_http_v1'}
+        # The original sender remains alive beside its isolated renderer. The
+        # domain declaration reserves the browser tree, bounded paused request
+        # documents and response/base64/JSON copies on both guarded pipes before
+        # either process starts. Host process accounting additionally admits its
+        # real pipe windows; these costs do not grant any memory themselves.
+        reserved += config.workers * (config.browser['max_rss_bytes'] +
+            config.browser['max_total_bytes'] +
+            (32 + 8 * config.browser['max_requests']) * config.max_bytes)
+    return dict(**requirements, native=declaration, effects=['network','source_response'],
                 resources=[dict(kind='network',source='native_search',config=declaration['session'])],
                 reserved_bytes=reserved)
 
 
 def response_bytes(max_row_bytes):
-    """Canonical JSON bytes of one committed native search response row: one MiB, within a row."""
+    """Canonical JSON bytes of one ordinary search output row: one MiB, within a row."""
     return min(1024**2, max_row_bytes)
-
-
-class NativeSearchResultSink(Datasink):
-    """The native prepared record itself is the immutable response artifact."""
-    sink_id='search'
-
-    def __init__(self,action):
-        self.action=action
-        self.maximum=response_bytes(action.context.limits['max_row_bytes'])
-
-    def write(self,blocks,context):
-        raise RecoveryContractError('Search response facts require native commit')
-
-    def prepare(self,blocks,context):
-        raw=document(blocks,self.maximum)
-        return dict(format=1,row=blocks,sha256=identity(blocks),bytes=len(raw))
-
-    def _validate(self,prepared):
-        if type(prepared) is not dict or set(prepared)!={'format','row','sha256','bytes'} or prepared['format']!=1:
-            raise RecoveryContractError('Invalid native search response fact')
-        raw=document(prepared['row'],self.maximum)
-        if len(raw)!=prepared['bytes'] or identity(prepared['row'])!=prepared['sha256']:
-            raise UnresolvedCommit('Fixed native search response changed')
-
-    def inspect(self,prepared,context):
-        self._validate(prepared)
-        fact=self.action.context.journal.execution_commit(context.commit_id)
-        if fact is None or fact['prepared'] is None:return None
-        if fact['prepared']['sinks']!={'search':prepared}:
-            raise UnresolvedCommit('Search response differs from its native prepared fact')
-        return dict(commit_id=context.commit_id,sink_id=self.sink_id,status='committed',
-                    data=dict(sha256=prepared['sha256'],bytes=prepared['bytes']))
-
-    def commit(self,prepared,context):
-        result=self.inspect(prepared,context)
-        if result is None:raise UnresolvedCommit('Search response was not durably prepared')
-        return result
-
-    def abort(self,prepared,context):
-        return None

@@ -1,36 +1,14 @@
-"""E package: real business acceptance from public entry points (upgrade 20261113).
+"""Public business acceptance through ordinary kernels and original native facts.
 
-Proves observable business results through the genuine engine, persistence and
-workers. Production classes are reused, never mocked: RunPromptJournal (its
-check_recovery is the native recovery gate), StreamLanceWriter (native keyed commit
-reconciliation), QueueHistoryDatasource and the workbench runs manager
-(prepare/start/show/cancel/resume). The only fake is a local origin object server; no
-real effect journal / queue settlement / writer / recovery check is replaced. Prompt
-process loss through the real actor is covered by tests/test_prompt_stream_recovery.py. The standalone
-StreamCheckpoint orchestration is retired on current disk, so keyed recovery is proven
-through the writer's own commit reconciliation (the public delivery-only save_lance
-resume needs its P3 native sink adapter — reported separately as a C integration gap).
-
-Scenarios: workbench normal flow; function-dependency recovery (module helper /
-closure / default args); model calls and unknown effects (known_completed / unknown /
-confirmed-unsent); keyed save_lance interrupt recovery (append/overwrite contract,
-conflict refusal); queue publish/consume/settle/fixed-prefix history. The static
-graph adapter is covered by tests/test_u3_graph_*.py.
-
-Resource/perf evidence records result consistency, elapsed time, allocated budget
-occupancy and temporary disk file counts under identical inputs/budgets. Only
-allocated quotas are observed -- never claimed as process RSS. Small controlled
-budgets cover oversized rows, slow consumers, cancel and recovery; real resource
-state is checked after success/failure returns without calling an external release
-helper first.
-
-Tests write only under pytest tmp_path (run with --basetemp=/tmp/demiflow-e-*).
-No Ray, no paid model, no full business data. L2 plan-driven / identity-bridge
-acceptance that depends on B/C/D merged implementation is reported separately as
-pending integration, never faked green here.
+Real worker loss, code pins, request accounting, ambiguous native publication,
+CAS, output types and actual resource release remain acceptance requirements.
+D15 retires queue history and private keyed-writer orchestration; the original
+inventory and scenario mapping are retained in the external W17 evidence pack.
+HTTP/search/fetch composition is exercised by runtime_v3_operator_business_scenarios.
+D13 retires default node reports; original sealed plans and ACKs prove execution.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from _forge_project_fixtures import declare_existing_flow
-import asyncio
 import importlib
 import importlib.util
 import json
@@ -47,24 +25,18 @@ import pyarrow as pa
 import pytest
 
 import demiflow.data as data
-from demiflow.execution.checkpoint.commit import CommitCoordinator
-from demiflow.execution.native_queue.queue import QueueChannel, QueueConfig, ProducerSourceSpec, task_message
-from demiflow.execution.native_queue.queue_commit import producer_action
-from demiflow.execution.contracts.queue_contract import HistoryReadLimit, HistoryReadLimits
-from demiflow.execution.native_queue.queue_sinks import QueuePublishSink, QueueResultSink
-from demiflow.execution.contracts.recovery_contract import SourcePosition, identity
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.operator_llm.journal import UncertainPromptCall
-from demiflow.operator_llm.stream_recovery import CALL_RESERVATION
-from demiflow.execution.journal.prompt import RunPromptJournal
 from demiflow.workbench.graph import model as graph_model
 from demiflow.workbench import project_operations as project_ops
 from demiflow.forge.runs import manager as runs
 
-from demiflow.workbench.runs import facts
+from demiflow.lance.model import LanceWriteSpec
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from unittest.mock import patch
 
-from test_raw_fetch import origin_server
 from runtime_v3_owned_crash import run_capacity
 
 LIMITS = {"checkpoint_rows": 2, "checkpoint_interval_ms": 60000}
@@ -206,9 +178,13 @@ def build_owned_fixture(tmp_path, *, scenario, monkeypatch=None, **options):
     """
     tmp_path = Path(tmp_path)
     if scenario == 'workbench':
-        from examples.forge_workspace import make_demo
+        from demiflow.forge.project import initialize_project
+        from demiflow.workbench.projects import workspace as ws
         root = tmp_path / 'workbench'
-        make_demo.create(root)
+        initialize_project(root,name='ordinary-business-acceptance')
+        for name in ('flows','operators','tables','data'):
+            (root/name).mkdir()
+        ws.add_location(root,'local',root/'data',writable=True)
         expected = [
             {'case_id': 'c01', 'question': '  三角形的面积是多少？  ',
              'image_uri': 'media/triangle.png', 'normalized_question': '三角形的面积是多少？',
@@ -216,6 +192,24 @@ def build_owned_fixture(tmp_path, *, scenario, monkeypatch=None, **options):
             {'case_id': 'c02', 'question': '增长率是多少？', 'image_uri': None,
              'normalized_question': '增长率是多少？', 'score': 0.84, 'selected': True},
         ]
+        source=[{k:v for k,v in row.items() if k not in ('normalized_question','selected')} for row in expected]
+        source.append({'case_id':'c03','question':'not selected','image_uri':None,'score':0.1})
+        lance.write_dataset(pa.Table.from_pylist(source),str(root/'data/candidates.lance'),mode='create')
+        project_ops.attach_table(root,'candidates',relative_uri='candidates.lance',version=1,
+            dataset_id='candidates',schema_name='candidates',schema_version='1')
+        (root/'operators/rules.py').write_text(
+            "def selected(row):\n    return row['score']>=0.8\n"
+            "def normalize(row):\n    return {**row,'normalized_question':row['question'].strip(),'selected':True}\n")
+        (root/'flows/questions.py').write_text(
+            "from demiflow import data\nfrom demiflow.lance.model import LanceWriteSpec\n"
+            "from operators.rules import selected,normalize\n"
+            "def select(*,candidates,target):\n"
+            "    rows=data.read_lance(candidates['uri'],version=candidates['version'])\n"
+            "    rows.filter(selected).map(normalize).write(LanceWriteSpec(target['uri'],mode='create'),mode='create').run()\n")
+        (root/PARAMS).write_text(json.dumps({'format':'demiflow_forge_flow_parameters_v2',
+            'arguments':{'candidates':{'kind':'table','alias':'candidates'},
+                'target':{'uri':str(root/'data/selected.lance'),'mode':'create'}}}))
+        declare_existing_flow(root,ENTRY,params=PARAMS)
         return dict(scenario=scenario, root=root, entry=ENTRY, params=PARAMS, expected=expected)
 
     if scenario == 'chain':
@@ -251,12 +245,6 @@ def build_owned_fixture(tmp_path, *, scenario, monkeypatch=None, **options):
                     identity=options.get('identity', {'input': 1}),
                     expected=[dict(r) for r in rows])
 
-    if scenario == 'queue':
-        root = tmp_path / 'queue'
-        root.mkdir(parents=True)
-        config = QueueConfig(backend='sqlite', queue_id='e-queue', path=str(root / 'q.sqlite'))
-        return dict(scenario=scenario, root=root, config=config, pool='p')
-
     raise ValueError('unknown scenario ' + repr(scenario))
 
 
@@ -264,7 +252,7 @@ def run_workbench_scenario(root, *, entry, params):
     """Drive real prepare/start/show; read actual results, logs and sealed facts."""
     root = Path(root)
     started = time.monotonic()
-    prepared = runs.prepare(root, entry, params=params)
+    prepared = runs.prepare(root, entry, params=params,limits={'max_row_bytes':262144,'max_batch_bytes':524288})
     run_id = prepared['run_id']
     runs.start(root, run_id, expected=prepared['digest'])
     deadline = time.monotonic() + 120
@@ -285,9 +273,10 @@ def run_workbench_scenario(root, *, entry, params):
             # _rowid is the preview scanner's internal Lance row id, not a saved column.
             rows = [{k: v for k, v in row.items() if k != '_rowid'} for row in sampled]
             break
-    sealed = {}
-    for action_id in value['actions']:
-        sealed[action_id] = facts.read_sealed_plan(target, action_id)
+    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    parents={output['result']['write_fact']['parent_action_id'] for output in outputs.values()
+        if output.get('result') is not None}
+    sealed={action_id:load_sealed_plan(target,action_id) for action_id in parents}
     graph = graph_model.get(root, basis_kind='run', run_id=run_id, attempt=value['attempt'])
     return dict(run_id=run_id, attempt=value['attempt'], status=value['status'],
                 execution_status=status, outputs=outputs, rows=rows, sealed=sealed,
@@ -336,12 +325,12 @@ def _chain_recovery(fixture, *, fault):
     rows_in = fixture['rows_in']
 
     def pipeline():
-        return (data.from_items(rows_in).map_async(transform, concurrency=1)
-                .map_async(hook, concurrency=1))
+        return (data.from_items(rows_in).map(transform, concurrency=1)
+                .map(hook, concurrency=1))
 
     def execute():
-        with data.local_execution(workers=1, worker_mode='process', partitions=1):
-            return pipeline().materialize().take_all()
+        with _local_execution(workers=1, worker_mode='process', partitions=1):
+            return pipeline().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     run_dir = root / 'run'
     started = time.monotonic()
@@ -382,165 +371,53 @@ def _chain_recovery(fixture, *, fault):
                 refused=refused, reference=reference)
 
 
-class _SimulatedPromptLoss(Exception):
-    """First-attempt transport/process loss after the effect was reserved."""
-
-
 def _prompt_journal_recovery(fixture, *, fault):
-    run_dir = fixture['root'] / 'run'
-    request = {'kind': 'effect', 'id': fault, 'native_response_bytes': 1024}
+    from driver_operator_test_support import private_history_recovery
+    root = fixture['root']
     started = time.monotonic()
-    # The first attempt reserves the effect then loses the transport, leaving the
-    # run failed (resumable) — never cleanly succeeded, which cannot be resumed.
-    with pytest.raises(_SimulatedPromptLoss):
-        with RunContext.start(run_dir) as run:
-            reference = run.ref
-            journal = run._native_prompt_journal = RunPromptJournal(run)
-            CALL_RESERVATION.set(('attempt-one', {'requests': (1, 10)}))
-            assert journal.reserve(request) is True
-            if fault == 'known_completed':
-                journal.response(request, {'ok': True})
-            elif fault == 'confirmed_unsent':
-                error = RuntimeError('cancelled in transport batch queue')
-                error.call = {'request_sent': False, 'batch_cancelled_before_dispatch': True}
-                journal.failed(request, error, .01)
-            journal.close()  # flush the batched native journal before the loss
-            raise _SimulatedPromptLoss('transport loss after effect reservation')
-    before = _resource_evidence(run_dir, started=started)
-
-    reused, raised = None, False
-    with RunContext.resume(reference) as run2:
-        journal2 = run2._native_prompt_journal = RunPromptJournal(run2)
-        if fault == 'unknown':
-            with pytest.raises(UncertainPromptCall, match='automatic regeneration is forbidden'):
-                journal2.check_recovery()
-            raised = True
-        else:
-            journal2.check_recovery()
-            CALL_RESERVATION.set(('attempt-two', {'requests': (1, 10)}))
-            reused = journal2.reserve(request)
-        budget = run2.journal.budget_consumed('requests')
-        journal2.close()
-    after = _resource_evidence(run_dir, started=started)
-    return dict(before=before, after=after, reused=reused, refused=raised,
-                requests_budget=budget, reference=reference)
+    observed = private_history_recovery(root, fault)
+    return dict(before=_resource_evidence(root/'run', started=started),
+        after=_resource_evidence(root/'new-run', started=started), reused=observed['reused'],
+        refused=observed['refused'], requests_budget=observed['requests_budget'],
+        reference=observed['first'].ref)
 
 
 def _keyed_recovery(fixture, *, fault):
-    """Native keyed writer recovery: an ambiguous commit is reconciled in place.
-
-    On current disk the standalone StreamCheckpoint orchestration is retired and
-    the public delivery-only run_stream resume needs a P3 native sink adapter
-    (reported separately as a C integration gap). The real keyed-write recovery
-    authority that IS available is StreamLanceWriter's own commit reconciliation:
-    a transport loss after the native Lance commit resolves the committed version
-    instead of blindly resending, and a replay of the same logical keys is
-    idempotent under the append contract.
-    """
-    import demiflow.execution.native_queue.stream_lance as stream_lance
-    from demiflow.execution.native_queue.stream_lance import StreamLanceWriter
-    root = fixture['root']
-    schema, rows = fixture['schema'], fixture['rows']
-    target = root / 'out.lance'
-    started = time.monotonic()
-    writer = StreamLanceWriter(target, schema, key='id', mode='append')
-    writer.initialize()
-    real_write = stream_lance.write_lance
-    commits = [0]
-
-    def commit_then_loss(spec, tables, **kwargs):
-        commits[0] += 1
-        receipt = real_write(spec, tables, **kwargs)  # the native commit really lands
-        raise OSError('connection lost after commit')
-
-    stream_lance.write_lance = commit_then_loss
-    try:
-        forwarded = asyncio.run(writer(rows))  # reconciles the ambiguous commit, no blind resend
-    finally:
-        stream_lance.write_lance = real_write
-    before = dict(commits=commits[0], version=writer.version,
-                  committed_rows=lance.dataset(str(target)).count_rows(),
-                  forwarded=forwarded,
-                  evidence=_resource_evidence(root, started=started))
-    assert commits[0] == 1, 'an ambiguous commit must be reconciled, not resent'
-    # A fresh writer replays the same logical keys/content: append stays idempotent.
-    replay = StreamLanceWriter(target, schema, key='id', mode='append')
-    replay.initialize()
-    asyncio.run(replay(rows))
-    final_rows = lance.dataset(str(target)).to_table().to_pylist()
-    after = dict(ref=replay.reference(), final_rows=final_rows, commits=commits[0],
-                 evidence=_resource_evidence(root, started=started))
-    return dict(before=before, after=after)
-
-
-# ---------------------------------------------------------------------------
-# Prompt end-to-end setup (real PromptActor through map_prompt_async + fake transport).
-# ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Queue seeding through the real native publication protocol.
-# ---------------------------------------------------------------------------
-
-def _queue_source():
-    return ProducerSourceSpec(kind='manifest', source_id='e-fixture-source',
-                              uri='file:///fixture', sha256='1' * 64)
-
-
-def _queue_publish(parent, channel, producer, index, messages=(), eos=False):
-    occurrence = identity(['e-fixture', index, 'eos' if eos else 'tasks'])
-    action = producer_action(parent, channel, producer, occurrence, 'e-fixture-contract')
-    sink = QueuePublishSink(action, producer, 'e-fixture-contract')
-    prepared = dict(format=2, occurrence=occurrence, source_position=index, output_ordinal=0,
-                    messages=list(messages), unit_end=True, eos=eos)
-    return CommitCoordinator(action).commit(
-        1, outputs={'publish': (sink, prepared)},
-        position=SourcePosition(producer.source.source_id, index))
-
-
-def _queue_seed(fixture, url, *, count=3):
-    root = fixture['root']
-    channel = QueueChannel(fixture['config'])
-    producer = channel.open(fixture['pool'], producer_id='e-seed', source=_queue_source())
-    with RunContext.start(root / 'seed-run') as run, run.action({'kind': 'producer-fixture'}) as parent:
-        messages = [task_message('t' + str(i), {'request': {'uri': url + '/file'}}, pool=fixture['pool'])
-                    for i in range(count)]
-        _queue_publish(parent, channel, producer, 0, messages)
-        _queue_publish(parent, channel, producer, 1, [], eos=True)
-        parent.complete({'kind': 'producer-fixture', 'finished': True})
-    channel.seal(producer)
-    return channel
-
-
-def _queue_settle(fixture, root, *, url, max_tasks=10000):
-    cfg = fixture['config']
-
-    class PureAnnotation:
-        def __call__(self, row):
-            return {**row, 'accepted': False, 'temporary': 'remove-me'}
-
-    def receipt_status(result):
-        return result['status']
-
-    def annotate(status):
-        return 'downloaded' if status == 'ok' else 'failed'
-
-    with RunContext.start(root, limits=LIMITS):
-        with data.local_execution(workers=1, worker_mode='thread', partitions=1):
-            ds = data.read_queue(cfg, pool=fixture['pool'], max_tasks=max_tasks,
-                                 max_inflight=1, idle_timeout_s=.2).fetch(
-                store=LocalObjectStore(root / 'objects'), concurrency=1,
-                policy=FetchPolicy(max_object_bytes=131072, http=HttpSource(allow_private=True)))
-            ds = (ds.map(PureAnnotation).drop_columns(['request', 'temporary'])
-                  .rename_columns({'accepted': 'business_accepted'})
-                  .select_columns(['result', 'business_accepted', '_queue_delivery'])
-                  .map(receipt_status, inputs={'result': 'result'}, output='status')
-                  .map(annotate, inputs={'status': 'status'}, output='label'))
-            assert ds.write_datasink(QueueResultSink(cfg, pool=fixture['pool'])) is None
-
-
-from demiflow.collect import FetchPolicy, HttpSource  # noqa: E402
-from demiflow.objects import LocalObjectStore  # noqa: E402
+    """Recover the same prepared WriteOp scope after its real native commit."""
+    from demiflow.execution.outputs.lance_sink import LanceSink
+    from demiflow.execution.checkpoint import commit
+    root,rows=fixture['root'],fixture['rows']
+    target=root/'out.lance'
+    lance.write_dataset(pa.Table.from_pylist([],schema=KEYED_SCHEMA),str(target),mode='create')
+    spec=LanceWriteSpec(str(target),schema=KEYED_SCHEMA,mode='append',expected_version=1)
+    calls=[]
+    original=LanceSink.commit
+    def counted(sink,prepared,context):
+        calls.append(context.commit_id)
+        return original(sink,prepared,context)
+    def execute():
+        return data.from_items(rows).write(spec,mode='append').take_all(max_rows=16,max_bytes=65536)
+    def after_commit(where,commit_id):
+        fact=run.journal.execution_commit(commit_id)
+        if where=='after_sink_commit_before_receipt' and fact['action_id']!='action-1':
+            raise OSError('connection lost after commit')
+    with patch.object(LanceSink,'commit',counted):
+        with pytest.raises(OSError,match='connection lost after commit'),RunContext.start(root/'run') as run:
+            reference=run.ref
+            with patch.object(commit,'fault_point',after_commit):
+                execute()
+        before=dict(commits=len(calls),version=lance.dataset(str(target)).version,
+            committed_rows=lance.dataset(str(target)).count_rows(),
+            evidence=_resource_evidence(root/'run'))
+        assert before['commits']==1 and before['version']==2
+        with RunContext.resume(reference):
+            forwarded=execute()
+        assert_semantics_equal(rows,forwarded)
+        result=lance.dataset(str(target))
+        after=dict(ref={'uri':str(target),'version':result.version},
+            final_rows=result.to_table().to_pylist(),commits=len(calls),
+            evidence=_resource_evidence(root/'run'))
+    return dict(before=before,after=after)
 
 
 # ===========================================================================
@@ -562,31 +439,25 @@ def test_workbench_normal_flow_real_worker(tmp_path, pidfds):
     assert observed['graph'] is not None
     assert observed['graph']['binding']['run_id'] == observed['run_id']
     assert observed['graph']['completeness']['total_nodes'] > 0
-    # New runs must display their executed v3 graph and a complete identity
-    # bridge; a declared projection or an unavailable result is not acceptance.
-    assert observed['sealed'], 'no sealed-plan reader results for the run actions'
-    for action_id, sealed in observed['sealed'].items():
-        assert sealed.get('action_id') == action_id
-        assert sealed.get('available') is True, sealed
-        assert sealed['version'] == 'v3'
-        dag = sealed['plan_view']['dag']
-        assert dag['nodes']
-        from demiflow.execution.journal.run_journal import RunJournal
-        import json
-        journal = RunJournal(observed['target'])
-        bridge_ref = journal.source_binding(action_id + '-identity-bridge')
-        assert bridge_ref is not None
-        bridge = json.loads((observed['target'] / bridge_ref['path']).read_text())
-        assert bridge['dag_id'] == sealed['dag_id']
-        assert {e['occurrence_id'] for e in bridge['entries']} == {n['occurrence_id'] for n in dag['nodes']}
-        report_ids = {n['id'] for n in observed['graph']['nodes']}
-        assert {e['report_node_id'] for e in bridge['entries']} <= report_ids
-        with journal._connection() as db:
-            docs = [json.loads(row[0]) for row in db.execute(
-                'SELECT document FROM node_observations WHERE attempt=? AND action_id=?',
-                (observed['attempt'], action_id))]
-        assert len(docs) >= len(bridge['entries'])
-        assert all(d['rows_output'] is not None and d['state'] == 'succeeded' for d in docs)
+    # Original sealed execution and confirmed publication prove the run. D13
+    # does not create a default node-observation/identity-bridge reporting ledger.
+    assert observed['sealed']
+    journal=RunJournal(observed['target'])
+    for action_id,sealed in observed['sealed'].items():
+        assert sealed['graph'].nodes and sealed['physical']['plan_id']
+        assert journal.source_binding(action_id+'-dataflow-sealed') is not None
+        commits=journal.execution_commits(action_id)
+        assert commits and all(item['status']=='acked' for item in commits)
+    for output in observed['outputs'].values():
+        if output.get('result') is None:
+            continue
+        fact=output['result']['write_fact']
+        original=journal.execution_commit(fact['commit_id'])
+        assert original['status']=='acked' and original['action_id']==fact['scope_id']
+    with journal._connection() as db:
+        tables={row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if 'node_observations' in tables:
+            assert db.execute('SELECT count(*) FROM node_observations').fetchone()[0]==0
     # Real resource state after success: capacity released, single control database.
     assert observed['evidence']['capacity_held'] == [] and observed['evidence']['capacity_released'] > 0
 
@@ -604,16 +475,16 @@ def test_workbench_cancel_releases_resources(tmp_path, pidfds):
         '    return case_id\n')
     (root / 'flows/slow.py').write_text(
         'from demiflow import data\n'
+        'from demiflow.lance.model import LanceWriteSpec\n'
         'from operators.slow_rules import slow_marker\n'
         'def run(*, candidates, target):\n'
         '    return (data.read_lance(candidates["uri"], version=candidates["version"])\n'
         '            .map(slow_marker, inputs={"case_id": "case_id"}, output="slow_marker")\n'
-        '            .write_lance(target["uri"], mode="create", return_receipt=True))\n')
+        '            .write(LanceWriteSpec(target["uri"],mode="create"),mode="create").run())\n')
     (root / 'flows/slow.json').write_text(json.dumps({
-        'format': 'demiflow_forge_flow_parameters_v1',
+        'format': 'demiflow_forge_flow_parameters_v2',
         'arguments': {'candidates': {'kind': 'table', 'alias': 'candidates'},
-                      'target': {'kind': 'output', 'location_id': 'local',
-                                 'relative_uri': 'slow_out.lance'}}}))
+                      'target': {'uri':str(root/'data/slow_out.lance'),'mode':'create'}}}))
     declare_existing_flow(root, 'flows/slow.py:run', params='flows/slow.json')
     prepared = runs.prepare(root, 'flows/slow.py:run', params='flows/slow.json')
     run_id = prepared['run_id']
@@ -688,129 +559,82 @@ def test_prompt_journal_recovery_three_states(tmp_path, fault):
 
 
 # ===========================================================================
-# Scenario 4: keyed save_lance (native StreamLanceWriter commit authority).
+# Scenario 4: ordinary WriteOp with original prepare/ACK, CAS and explicit merge.
 # ===========================================================================
 
-def test_keyed_native_writer_interrupt_append_recovery(tmp_path):
+def test_original_write_scope_recovers_ambiguous_append_without_duplicate_commit(tmp_path):
     fixture = build_owned_fixture(tmp_path, scenario='keyed_lance')
     observed = run_recovery_scenario(fixture, fault='ambiguous_commit')
     assert observed['before']['commits'] == 1
     assert observed['before']['committed_rows'] == len(fixture['rows'])
     assert_semantics_equal(fixture['expected'], observed['after']['final_rows'], ordering='unordered')
-    # Idempotent append replay: same logical keys, no duplicate rows.
+    # Reuse the original scope and prepared input, not a new writer keyed by business values.
     assert lance.dataset(**observed['after']['ref']).count_rows() == len(fixture['rows'])
-    assert observed['after']['commits'] == 1, 'replay of known keys must not re-commit'
+    assert observed['after']['commits'] == 1, 'original prepared publication must not re-commit'
+    assert observed['after']['ref']['version']==2
+    assert observed['before']['evidence']['capacity_held']==[]
+    assert observed['after']['evidence']['capacity_held']==[]
 
 
-def test_keyed_append_conflicting_content_refused(tmp_path):
-    fixture = build_owned_fixture(tmp_path, scenario='keyed_lance',
-                                  rows=[{'id': 'a', 'value': 'one'}])
-    root = fixture['root']
-    uri = root / 'out.lance'
-
-    def save(rows):
-        return (data.from_items(rows).save_lance(uri, schema=KEYED_SCHEMA, key='id',
-                                                 stage='out', mode='append', max_batch=1).run_stream())
-
-    save([{'id': 'a', 'value': 'one'}])
-    with pytest.raises(ValueError, match='conflicting'):
-        save([{'id': 'a', 'value': 'changed'}])
-    assert lance.dataset(str(uri)).count_rows() == 1
-
-
-def test_keyed_overwrite_duplicate_key_refused(tmp_path):
-    # The managed public save_lance contract now requires append; the native keyed
-    # writer still enforces overwrite uniqueness directly.
-    from demiflow.execution.native_queue.stream_lance import StreamLanceWriter
-    root = tmp_path / 'keyed'
-    root.mkdir()
-    writer = StreamLanceWriter(root / 'out.lance', KEYED_SCHEMA, key='id', mode='overwrite')
-    writer.initialize()
-    with pytest.raises(ValueError, match='unique'):
-        asyncio.run(writer([{'id': 'a', 'value': 'one'}, {'id': 'a', 'value': 'two'}]))
+def test_stale_append_cas_refuses_before_business_or_native_write(tmp_path):
+    from demiflow.errors import LanceWriteConflict
+    uri=tmp_path/'out.lance'
+    old=[{'id':'a','value':'one'}]
+    lance.write_dataset(pa.Table.from_pylist(old,schema=KEYED_SCHEMA),str(uri),mode='create')
+    target=LanceWriteSpec(str(uri),schema=KEYED_SCHEMA,mode='append',expected_version=1)
+    foreign=[{'id':'a','value':'foreign'}]
+    lance.write_dataset(pa.Table.from_pylist(foreign,schema=KEYED_SCHEMA),str(uri),mode='overwrite')
+    calls=[]
+    def source():
+        calls.append(True)
+        yield {'id':'a','value':'changed'}
+    with pytest.raises((LanceWriteConflict,DataflowError)),RunContext.start(tmp_path/'run'):
+        data.from_iter(source).write(target,mode='append').run()
+    assert calls==[]
+    assert lance.dataset(str(uri)).version==2
+    assert_semantics_equal(foreign,lance.dataset(str(uri)).to_table().to_pylist())
 
 
-def test_keyed_public_save_lance_append_commits(tmp_path):
-    fixture = build_owned_fixture(tmp_path, scenario='keyed_lance')
-    root = fixture['root']
-    with RunContext.start(root / 'run') as run:
-        stats = (data.from_items(fixture['rows'])
-                 .save_lance(root / 'out.lance', schema=KEYED_SCHEMA, key='id',
-                             stage='out', mode='append', max_batch=1).run_stream())
-        assert stats.outputs['out']['version'] >= 1
-    rows = lance.dataset(str(root / 'out.lance')).to_table().to_pylist()
-    assert_semantics_equal(fixture['expected'], rows, ordering='unordered')
+@pytest.mark.parametrize('keys',[['a','a'],[None]])
+def test_explicit_merge_rejects_duplicate_or_null_keys_before_commit(tmp_path,keys):
+    from demiflow.errors import InvalidLanceRequest
+    uri=tmp_path/'out.lance'
+    old=[{'id':'a','value':'one'}]
+    lance.write_dataset(pa.Table.from_pylist(old,schema=KEYED_SCHEMA),str(uri),mode='create')
+    spec=LanceWriteSpec(str(uri),schema=pa.schema([('id',pa.string()),('added',pa.string())]),
+        mode='merge',on=('id',),expected_version=1)
+    rows=[{'id':key,'added':'changed'} for key in keys]
+    with pytest.raises((InvalidLanceRequest,DataflowError),match='[Dd]uplicate|unique|null'),RunContext.start(
+            tmp_path/'run',limits={'memory_bytes':1024**3,'max_scratch_bytes':64*1024**2}),_local_execution(
+                workers=2,worker_mode='thread',memory_bytes=1024**3):
+        data.from_arrow(pa.Table.from_pylist(rows,schema=spec.schema)).write(spec,mode='merge').run()
+    assert lance.dataset(str(uri)).version==1
+    assert_semantics_equal(old,lance.dataset(str(uri)).to_table().to_pylist())
 
 
-def test_keyed_oversized_row_refused_before_commit(tmp_path):
-    from demiflow.execution.native_queue.stream_lance import StreamLanceWriter
-    root = tmp_path / 'keyed'
-    root.mkdir()
-    target = root / 'out.lance'
-    writer = StreamLanceWriter(target, KEYED_SCHEMA, key='id', mode='append', max_row_bytes=512)
-    writer.initialize()
-    with pytest.raises(ValueError):
-        asyncio.run(writer([{'id': 'a', 'value': 'x' * 4096}]))
-    assert lance.dataset(str(target)).count_rows() == 0
+def test_public_write_append_preserves_duplicate_rows_without_hidden_key_dedup(tmp_path):
+    fixture=build_owned_fixture(tmp_path,scenario='keyed_lance')
+    root,rows=fixture['root'],fixture['rows']
+    uri=root/'out.lance'
+    lance.write_dataset(pa.Table.from_pylist([],schema=KEYED_SCHEMA),str(uri),mode='create')
+    spec=LanceWriteSpec(str(uri),schema=KEYED_SCHEMA,mode='append',expected_version=1)
+    with RunContext.start(root/'run',execution=ExecutionConfig(batch_rows=1)):
+        result=data.from_items(rows+rows).write(spec,mode='append',commit_scope='batch').run()
+    receipt,=result.write_receipts.values()
+    assert receipt['data']['reference']=={'uri':str(uri),'version':5}
+    assert_semantics_equal(rows+rows,lance.dataset(str(uri)).to_table().to_pylist())
+    assert _resource_evidence(root/'run')['capacity_held']==[]
 
 
-# ===========================================================================
-# Scenario 5: queue publish / consume / settle / fixed-prefix history.
-# ===========================================================================
-
-def test_queue_settle_and_fixed_prefix_history(tmp_path, pidfds):
-    fixture = build_owned_fixture(tmp_path, scenario='queue')
-    with origin_server() as (url, calls):
-        channel = _queue_seed(fixture, url, count=3)
-        _queue_settle(fixture, fixture['root'] / 'settle', url=url)
-        fetches = calls['/file']
-    assert fetches == 3, 'each task acquired exactly once'
-    assert channel.state(fixture['pool'])['queue_drained']
-    assert channel.state(fixture['pool'])['counts'] == {'done_ok': 3}
-    # Fixed publication prefix: results history with native ACK + proof + types.
-    snapshot = channel.snapshot(fixture['pool'])
-    rows = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                   through=snapshot, results=True).take_all()
-    assert len(rows) == 3
-    assert [r['queue_record']['ordinal'] for r in rows] == [1, 2, 3]
-    for row in rows:
-        assert row['verification']['status'] == 'verified'
-        assert row['result']['status'] == 'ok'
-        assert row['queue_record']['proof']['settled'] is True
-        assert type(row['queue_record']['task_id']) is str
-    # Task prefix preserves payload types and occurrence identity.
-    tasks = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                    through=channel.snapshot(fixture['pool'], kind='tasks')).take_all()
-    assert len(tasks) == 3
-    assert all(type(t['payload']) is dict and 'request' in t['payload'] for t in tasks)
-    assert all(t['verification']['status'] == 'verified' for t in tasks)
-
-
-def test_queue_history_unknown_effect_excluded_from_prefix(tmp_path, pidfds):
-    fixture = build_owned_fixture(tmp_path, scenario='queue')
-    with origin_server() as (url, calls):
-        channel = _queue_seed(fixture, url, count=3)
-        # Settle only one task; the other two remain claimed/unfinished (unknown effect).
-        _queue_settle(fixture, fixture['root'] / 'partial', url=url, max_tasks=1)
-    snapshot = channel.snapshot(fixture['pool'])
-    assert snapshot.cursor == 1, 'unsettled tasks must stay outside the results prefix'
-    rows = data.read_queue_records(fixture['config'], pool=fixture['pool'],
-                                   through=snapshot, results=True).take_all()
-    assert len(rows) == 1
-    assert channel.state(fixture['pool'])['counts'].get('done_ok') == 1
-    assert not channel.state(fixture['pool'])['queue_drained']
-
-
-def test_queue_history_budget_cursor_resumes(tmp_path, pidfds):
-    fixture = build_owned_fixture(tmp_path, scenario='queue')
-    with origin_server() as (url, calls):
-        channel = _queue_seed(fixture, url, count=3)
-        _queue_settle(fixture, fixture['root'] / 'settle', url=url)
-    snapshot = channel.snapshot(fixture['pool'])
-    with pytest.raises(HistoryReadLimit) as caught:
-        data.read_queue_records(fixture['config'], pool=fixture['pool'], through=snapshot,
-                                results=True, limits=HistoryReadLimits(max_rows=2)).take_all()
-    resumed = data.read_queue_records(fixture['config'], pool=fixture['pool'], through=snapshot,
-                                      results=True, after=caught.value.next_cursor).take_all()
-    assert len(resumed) == 1
-    assert resumed[0]['queue_record']['ordinal'] == 3
+def test_original_row_budget_refuses_oversized_input_before_target_commit(tmp_path):
+    uri=tmp_path/'out.lance'
+    old=[{'id':'a','value':'preserved'}]
+    lance.write_dataset(pa.Table.from_pylist(old,schema=KEYED_SCHEMA),str(uri),mode='create')
+    spec=LanceWriteSpec(str(uri),schema=KEYED_SCHEMA,mode='overwrite',expected_version=1)
+    with pytest.raises(DataflowError,match='[Bb]ound|[Bb]udget') as error,RunContext.start(
+            tmp_path/'run',limits={'max_row_bytes':512,'max_batch_bytes':2048}):
+        data.from_items([{'id':'a','value':'x'*4096}]).write(spec,mode='overwrite').run()
+    assert error.value.code=='BUDGET_EXCEEDED'
+    assert lance.dataset(str(uri)).version==1
+    assert_semantics_equal(old,lance.dataset(str(uri)).to_table().to_pylist())
+    assert _resource_evidence(tmp_path/'run')['capacity_held']==[]

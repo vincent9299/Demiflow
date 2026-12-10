@@ -1,15 +1,6 @@
 {
   "all": [
-    "require",
     "schema",
-    "open_checkpoint",
-    "read_checkpoint",
-    "read_queue",
-    "read_queue_records",
-    "read_legacy_queue_records",
-    "add_lance_columns",
-    "ensure_lance_vector_index",
-    "local_execution",
     "from_items",
     "from_iter",
     "read_records",
@@ -26,8 +17,6 @@
     "read_sql",
     "read_datasource",
     "read_lance",
-    "read_document_receipts",
-    "vector_search_lance",
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
@@ -38,6 +27,7 @@
     "Datasource",
     "ReadTask",
     "Datasink",
+    "FileWriteTarget",
     "WriteResult",
     "AbsMax",
     "AggregateFnV2",
@@ -49,45 +39,9 @@
     "Sum"
   ],
   "objects": {
-    "require": [
-      "demiflow.data.guards",
-      "require"
-    ],
     "schema": [
       "demiflow.lance.schema",
       "schema"
-    ],
-    "open_checkpoint": [
-      "demiflow.execution.executors.stream_checkpoint",
-      "open_checkpoint"
-    ],
-    "read_checkpoint": [
-      "demiflow.execution.executors.stream_checkpoint",
-      "read_checkpoint"
-    ],
-    "read_queue": [
-      "demiflow.data.read_api",
-      "read_queue"
-    ],
-    "read_queue_records": [
-      "demiflow.data.read_api",
-      "read_queue_records"
-    ],
-    "read_legacy_queue_records": [
-      "demiflow.data.read_api",
-      "read_legacy_queue_records"
-    ],
-    "add_lance_columns": [
-      "demiflow.lance",
-      "add_lance_columns"
-    ],
-    "ensure_lance_vector_index": [
-      "demiflow.lance",
-      "ensure_lance_vector_index"
-    ],
-    "local_execution": [
-      "demiflow.execution.pipeline.local_kernel",
-      "local_execution"
     ],
     "from_items": [
       "demiflow.data.read_api",
@@ -153,14 +107,6 @@
       "demiflow.data.read_api",
       "read_lance"
     ],
-    "read_document_receipts": [
-      "demiflow.data.read_api",
-      "read_document_receipts"
-    ],
-    "vector_search_lance": [
-      "demiflow.data.read_api",
-      "vector_search_lance"
-    ],
     "Dataset": [
       "demiflow.data.dataset",
       "Dataset"
@@ -184,6 +130,10 @@
     "Datasink": [
       "demiflow.data.datasink",
       "Datasink"
+    ],
+    "FileWriteTarget": [
+      "demiflow.data.datasink",
+      "FileWriteTarget"
     ],
     "WriteResult": [
       "demiflow.data.datasink",

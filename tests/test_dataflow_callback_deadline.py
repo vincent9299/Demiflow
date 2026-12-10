@@ -1,9 +1,9 @@
 """Only fully drained explicit callback deadlines may become business misses."""
 import asyncio
+import json
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
 
 import pytest
 
@@ -12,10 +12,21 @@ from demiflow.execution.kernels.async_instance import AsyncInstance, CallbackDea
 
 
 def services(timeout_ms=2000):
-    return SimpleNamespace(bounds=SimpleNamespace(timeout_ms=timeout_ms), check_stop=lambda: None)
+    from demiflow.execution.contracts.dataflow import RuntimeServices
+    from test_runtime_v3_s import make_assignment, make_bounds
+    from test_runtime_v3_k import FakeStore
+    bounds = make_bounds(timeout_ms=timeout_ms)
+    # Lifecycle component fixture: an actual physical RuntimeServices view has
+    # work/assignment_epoch=None, not missing attributes or invented work grants.
+    return RuntimeServices(store=FakeStore(), journal=None, bounds=bounds,
+        assignment=make_assignment('callback-deadline', bounds),
+        clock_ms=lambda: int(time.monotonic() * 1000), check_stop=lambda: None,
+        constants={}, programs={}, host_source_domains=(), host_store_domains=('fake',))
 
 
-def test_explicit_callback_deadline_drains_child_and_finally():
+@pytest.mark.parametrize('kind', ['row', 'batch'])
+@pytest.mark.parametrize('caught', [False, True])
+def test_explicit_callback_deadline_drains_child_and_finally(kind, caught):
     seen=[]
     async def child():
         try:
@@ -30,11 +41,24 @@ def test_explicit_callback_deadline_drains_child_and_finally():
         finally:
             await asyncio.sleep(.01)
             seen.append('call')
+    from demiflow import data
+    from demiflow.execution.kernels.dataflow import _business_miss
+    from demiflow.planning.dataflow_compile import compile_kernel_spec
+    from demiflow.planning.dataflow_policy import PREFLIGHT_BOUNDS
+    source=data.from_items([{'id':i} for i in range(3)])
+    options=dict(concurrency=1,hard_timeout=.01,label='probe',catch=(TimeoutError,) if caught else ())
+    ds=(source.map_batches(call,batch_size=2,**options,batch_format='rows') if kind=='batch'
+        else source.map(call,**options))
+    spec=compile_kernel_spec(ds._plan.operations[-1],program_ref=None,bounds=PREFLIGHT_BOUNDS)
     instance=AsyncInstance(call,services(),timeout=.01)
     try:
-        with pytest.raises(CallbackDeadlineExceeded):
+        with pytest.raises(CallbackDeadlineExceeded) as failure:
             instance(None)
         assert sorted(seen)==['call','child']
+        # Classification uses the actual drained exception and the compiler's
+        # sealed catch policy; it does not depend on optional diagnostics.
+        assert _business_miss(failure.value,spec.configuration)==(
+            'TimeoutError' if caught else 'hard_timeout')
     finally:
         instance.close()
 
@@ -137,29 +161,36 @@ class ObservedDeadline:
         try:
             await asyncio.Event().wait()
         finally:
+            # Fixture-owned evidence records the actual callback input when
+            # cancellation drains, independently of optional platform samples.
+            with open(self.path+'.rows','a') as stream:
+                stream.write(json.dumps(rows)+'\n')
             with open(self.path,'a') as stream:
                 stream.write('cancelled\n')
 
 
 @pytest.mark.parametrize('kind', ['row','batch'])
 @pytest.mark.parametrize('caught', [False,True])
-def test_real_stream_deadline_preserves_catch_statistics_and_dead_rows(tmp_path, kind, caught):
+def test_native_deadline_preserves_inputs_and_actual_drain_without_diagnostics(tmp_path, kind, caught):
     from demiflow import data
     actor=ObservedDeadline(tmp_path/'cancelled')
     source=data.from_items([{'id':i} for i in range(3)])
     options=dict(concurrency=1,hard_timeout=.01,label='probe',catch=(TimeoutError,) if caught else ())
-    ds=(source.batch_map(actor,max_batch=2,**options) if kind=='batch'
-        else source.map_async(actor,**options))
-    stats=ds.run_stream()
+    ds=(source.map_batches(actor,batch_size=2,**options, batch_format='rows') if kind=='batch'
+        else source.map(actor,**options))
+    drained=[]
+    result=ds.run(on_drain=drained.append)
+    stats,=drained
+    assert result.completion=='source_exhausted' and result.committed_output_rows==0
     calls=2 if kind=='batch' else 3
-    reason='TimeoutError' if caught else 'hard_timeout'
-    assert stats.emitted==0 and stats.miss=={'probe:'+reason:calls}
     assert (tmp_path/'cancelled').read_text().splitlines()==['cancelled']*calls
-    if kind=='batch':
-        assert [v['reason'] for v in stats.dead_batches]==[reason]*calls
-        assert [v['rows'] for v in stats.dead_batches]==[[{'id':0},{'id':1}],[{'id':2}]]
-    else:
-        assert stats.dead_batches==[]
+    actual_inputs=[json.loads(line) for line in (tmp_path/'cancelled.rows').read_text().splitlines()]
+    expected=([[{'id':0},{'id':1}],[{'id':2}]] if kind=='batch'
+              else [{'id':0},{'id':1},{'id':2}])
+    assert actual_inputs==expected
+    # D13 retires the default miss/failed-body writer. Actual cancellation,
+    # members, and sealed exception classification are proved independently.
+    assert stats.emitted==0 and stats.miss=={} and stats.dead_batches==[]
 
 
 @pytest.mark.parametrize('reason,settled', [('cooperative:operator_stop_file',True),('cancel',False),('cooperative:other',False),(None,False)])

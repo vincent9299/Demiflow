@@ -20,7 +20,6 @@ def allocation_guard(limits, *, native_execution=None):
     # Import the trusted native libraries before establishing virtual headroom.
     import pyarrow as pa
     import lance
-    import datafusion
     import cloudpickle
     pa.set_cpu_count(2)
     pa.set_io_thread_count(2)
@@ -58,8 +57,8 @@ def _execute(root, run_id, run, attempt=None):
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.platform_worker import bind_parent
     from demiflow.execution.host.control import RunJournal
-    from demiflow.execution.host.control import CheckedExecution
-    from demiflow.execution.host.control import local_execution
+    from demiflow.execution.host.control import NativeExecution
+    from demiflow.execution.host.control import ExecutionConfig
     from demiflow.execution.host.control import RunContext
 
     bind_parent()
@@ -127,38 +126,42 @@ def _execute(root, run_id, run, attempt=None):
             filename = getattr(loaded, '__file__', None)
             if filename and (Path(filename).is_relative_to(source) or Path(filename) in shared_paths):
                 cloudpickle.register_pickle_by_value(loaded)
-        limits = runs.remaining_limits(manifest['limits'], value['state'])
+        runs.remaining_limits(manifest['limits'], value['state'])
         work.mkdir(parents=True, exist_ok=True)
         def record(action_id, kind, fact):
             run.action_event(action_id, kind, fact)
-            if kind == 'stage_commit' or kind == 'receipt' and fact['status'] == 'committed':
+            # Native graph writes publish their original ACKs inside the
+            # action. Register those fixed results at its consumption boundary,
+            # before a later action can keep the Flow running for a long time.
+            # Registration verifies the ACK; consumed is never publication proof.
+            if kind in {'stage_commit', 'consumed', 'materialized'} or kind == 'receipt' and fact['status'] == 'committed':
                 errors = runs.register_results(root, run_id, attempt=attempt)
                 if errors:
                     registration_failed[0] = True
                     raise RuntimeError('Committed output registration failed: ' + '; '.join(errors))
-        context_type = CheckedExecution
-        context_options = {}
-        if manifest.get('native_submission'):
-            from demiflow.execution.host.control import NativeExecution
-            context_type = NativeExecution
-            context_options['contract'] = report['native_contract']
-        context = context_type(**context_options, nodes=report['nodes'], edges=report['edges'], actions=report['actions'],
-            operators=report['operators'], source_root=source, resource_root=target, work_root=work, limits=limits,
-            record=record, check_stop=check_stop, observe=run.observe_nodes,
+        context = NativeExecution(contract=report['native_contract'], nodes=(), edges=(), actions=report['actions'],
+            operators=(), source_root=source, resource_root=target, work_root=work, limits=manifest['limits'],
+            record=record, check_stop=check_stop,
             targets=report['binding']['targets'], report_digest=manifest['report_digest'])
         from demiflow.forge.pipeline_policy import native_limits
-        # Use the unified bounded host default; the manifest still owns all resource ceilings.
-        with RunContext.attach(run, entry_identity=manifest.get('source_digest'), training_project_root=root,
-                limits=manifest['limits'], explicit_limits=manifest.get('limits_explicit'), check_stop=check_stop), local_execution(
-                worker_mode=(manifest.get('native_execution') or {}).get('worker_mode', 'thread'), partitions=1,
-                batch_rows=limits['batch_rows'], memory_bytes=limits['memory_bytes'],
-                inherited_native_resources=native_limits(limits), resource_root=source,
-                diagnostics_root=target / 'diagnostics', block_size=limits['batch_rows']):
+        from demiflow.forge.runs.storage import _resource_domain
+        # Preserve the full admitted identity across attempts. Remaining time is
+        # still checked by the original run/host lifecycle, never resealed as a
+        # smaller configuration on each resume.
+        execution = ExecutionConfig(
+            worker_mode=(manifest.get('native_execution') or {}).get('worker_mode', 'thread'),
+            workers=4, partitions=1, batch_rows=manifest['limits']['batch_rows'],
+            memory_bytes=manifest['limits']['memory_bytes'],
+            native_resources=native_limits(manifest['limits']), resource_root=source,
+            diagnostics_root=target / 'diagnostics', block_size=manifest['limits']['batch_rows'])
+        with _resource_domain(run, manifest), RunContext.attach(run, entry_identity=manifest.get('source_digest'), training_project_root=root,
+                limits=manifest['limits'], explicit_limits=manifest.get('limits_explicit'),
+                check_stop=check_stop, execution=execution):
             with context.bind_context():
                 entry(**report['binding']['arguments'])
         errors = runs.register_results(root, run_id, attempt=attempt)
         outputs = runs.show(root, run_id, attempt=attempt)['outputs']
-        if errors or any(o['result'] is None for o in outputs):
+        if errors or any(o['result'] is None and o['status'] != 'no_effect' for o in outputs):
             registration_failed[0] = True
             raise RuntimeError('Output registration incomplete: ' + '; '.join(errors))
         runs.verify_seal(target, manifest, environment=dependencies is None)
@@ -301,7 +304,7 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
     import time
     from demiflow.forge.runs import manager as runs
     from demiflow.execution.host.control import RunJournal
-    from demiflow.resources.process_observation import inherited_unit
+    from demiflow.resources.capacity import ENVELOPE_ENV, inherited_process_allocation
     from demiflow.resources.process_observation import signal_owned
     from demiflow.resources.process_observation import UNIT_ENV
 
@@ -338,7 +341,7 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
     def sample_output():
         nonlocal accounting_valid
         try:
-            return output_watch.poll()
+            return output_watch.poll() if output_watch is not None else 0
         except BaseException:
             accounting_valid = False
             raise
@@ -360,8 +363,10 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
         # A new native output directory may also contain business delivery
         # files (for example image archives). Account the admitted directory,
         # while published table identities remain the exact compiled URIs.
-        output_watch = OutputWatch(list(dict.fromkeys(
-            output.get('allocation_root', output['uri']) for output in manifest['outputs'].values())))
+        output_roots = list(dict.fromkeys(
+            output.get('allocation_root', output['uri']) for output in manifest['outputs'].values()))
+        if output_roots:
+            output_watch = OutputWatch(output_roots)
         env = runs.worker_environment(target, limits, manifest.get('credential_names', []),
                                       native_execution=manifest.get('native_execution'),
                                       training_deployment=manifest.get('training_deployment'),
@@ -370,9 +375,10 @@ def _supervise(root, run_id, lease, attempt=None, *, run):
                                       project_root=root)
         env['DEMIFLOW_INSPECTION_PARENT'] = str(os.getpid())
         env['TMPDIR'] = str(work)
-        unit_fds = inherited_unit()
-        if unit_fds:
-            env[UNIT_ENV] = str(unit_fds[0])
+        inherited_environment, unit_fds = inherited_process_allocation()
+        for name in (UNIT_ENV, ENVELOPE_ENV):
+            env.pop(name, None)
+        env.update(inherited_environment)
         dependencies = manifest.get('project_dependencies')
         python = sys.executable
         if dependencies is not None:

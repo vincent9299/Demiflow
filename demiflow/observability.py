@@ -119,9 +119,13 @@ class ActionObserver:
             **source_summary(source),
             **fields,
         }
-        self.stages = plan_summary(plan)
+        self.stages = plan_summary(plan) if logger.isEnabledFor(logging.DEBUG) else ()
         self.started = time.monotonic()
         self.last_progress = self.started
+        try:
+            self._heartbeat_seconds = max(.1, float(os.getenv("DEMIFLOW_LOG_HEARTBEAT_SECONDS", "30")))
+        except ValueError:
+            self._heartbeat_seconds = 30.
         self.rows = 0
         self.batches = 0
         self.phase = "starting"
@@ -162,6 +166,20 @@ class ActionObserver:
                 self.phase_started = time.monotonic()
             self.progress_fields.update(fields)
 
+    def _report_execution_progress(self, phase, confirmed_rows):
+        self.set_phase(phase, confirmed_output_rows=confirmed_rows)
+        if self._heartbeat is not None or not logger.isEnabledFor(logging.WARNING):
+            return
+        # Default logging reuses the driver's existing pump, without a new
+        # thread, timer owner, journal write or row-progress message.
+        now = time.monotonic()
+        if now - self.last_progress >= self._heartbeat_seconds:
+            self.last_progress = now
+            logger.warning(
+                "DemiFlow action %s is still running: phase=%s, elapsed=%.1fs, "
+                "confirmed_output_rows=%s", self.action, phase, now-self.started,
+                confirmed_rows)
+
     def complete(self, **fields: Any) -> None:
         if not self._finish_once():
             return
@@ -194,9 +212,7 @@ class ActionObserver:
 
 
     def _heartbeat_loop(self) -> None:
-        interval = max(
-            0.1, float(os.getenv("DEMIFLOW_LOG_HEARTBEAT_SECONDS", "30"))
-        )
+        interval = self._heartbeat_seconds
         while not self._stop.wait(interval):
             with self._lock:
                 rows = self.rows
@@ -319,6 +335,7 @@ def observe_action(action: str, source: Any, plan: Any, executor: Any, **fields:
         observer.fail(exc)
         raise
     finally:
+        observer._finish_once()
         try:
             _CURRENT_ACTION.reset(token)
         except ValueError:

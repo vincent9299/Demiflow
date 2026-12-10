@@ -2,7 +2,7 @@
 import math
 from pathlib import Path
 from demiflow.services.inference_options import CALL_OPTION_DEFAULTS, normalize_call_options
-from demiflow.inference import request_admission_config
+from demiflow.inference import request_policy_reference
 
 
 def embedding_options(options=None):
@@ -15,14 +15,19 @@ def embedding_options(options=None):
                     max_image_bytes=64 * 1024**2,
                     max_decode_pixels=100_000_000, max_request_bytes=96 * 1024**2,
                     batch_request_bytes=None, batch_decode_pixels=None,
-                    # Fits the run-owned 16 MiB journal record with metadata.
-                    # Explicit larger ceilings are rejected at native admission.
+                    # Business bytes use the original work/response window;
+                    # optional response records have their own smaller bound.
                     max_response_bytes=8 * 1024**2, timeout_s=300,
                     connect_timeout_s=10, read_timeout_s=120, write_timeout_s=120,
                     pool_timeout_s=10, trust_env=False, sqlite_journal=None)
-    if options is not None and (not isinstance(options, dict) or set(options) - (defaults.keys() | {'object_read'})):
+    if options is not None and (not isinstance(options, dict) or set(options) - (defaults.keys() | {'object_read', 'response_records', 'http_error_retry'})):
         raise ValueError('Unknown embedding runtime options')
+    from demiflow.operator_llm.response_records import response_record_policy
+    response_record_policy(options)
     result = normalize_call_options({**defaults, **(options or {})})
+    if 'http_error_retry' in result:
+        from demiflow.operator_llm.http_retry import http_error_retry_policy
+        result['http_error_retry'] = http_error_retry_policy(result['http_error_retry'])
     # Add only when explicitly declared: old programs/default identities keep
     # exactly their original option mapping and unrestricted native API path.
     if 'object_read' in result:
@@ -47,9 +52,7 @@ def embedding_options(options=None):
     if type(result['png_compress_level']) is not int or not 0 <= result['png_compress_level'] <= 9:
         raise ValueError('png_compress_level must be an integer from 0 to 9')
     if result['profile_path'] is not None:
-        if not isinstance(result['profile_path'], (str, Path)) or not str(result['profile_path']).strip():
-            raise ValueError('profile_path must be a nonempty path or None')
-        result['profile_path'] = str(result['profile_path'])
+        raise ValueError('profile_path has retired; configure RunContext execution diagnostics instead')
     journal = result['sqlite_journal']
     target = result['batch_request_bytes']
     if target is not None and (type(target) is not int or not 1 <= target <= result['max_request_bytes']):
@@ -91,8 +94,11 @@ def embedding_execution_config(*, batch_size=16, concurrency=1, queue_depth=None
         raise ValueError('flush_interval must be positive and finite')
     if max_requests is not None and (type(max_requests) is not int or max_requests < 1):
         raise ValueError('max_requests must be positive or None')
+    reference = request_policy_reference(request_policy)
+    from demiflow.inference import named_http_options
+    options = named_http_options(options, reference, transport='openai_compatible')
     return dict(batch_size=batch_size, concurrency=concurrency, queue_depth=queue_depth,
                 flush_interval=flush_interval, prefetch_batches=prefetch_batches,
                 max_requests=max_requests,
-                request_policy=request_admission_config(request_policy, concurrency=concurrency),
+                request_policy=reference,
                 options=embedding_options(options))

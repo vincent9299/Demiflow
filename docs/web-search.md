@@ -29,7 +29,7 @@ rows = (
     }])
     .search_web(requests="requests", output="search_results", session=web, concurrency=2)
     .materialize()
-    .take_all()
+    .take_all(max_rows=1000, max_bytes=8 * 1024**2)
 )
 
 for result in rows[0]["search_results"]:
@@ -121,13 +121,13 @@ SearchConfig(engines=({"name": "google", "backend": "browser"},), language="en")
 | `search_failed` | 没有来源正常完成；具体原因看 `engine_receipts`，例如 `captcha`、`rate_limited`、`timeout`、`parse_error` |
 | `response_too_large` | 结果超出输出上限 |
 
-检索失败不会让整个动作失败：它作为状态写在结果里，由你的下游逻辑决定如何处理。
+普通来源检索失败写入结果状态，由下游处理。取消、配置或额度错误、无法确认的请求结果以及服务级故障仍可终止动作；不能把这些情况当作正常的无结果。
 
 需要注意：网站改版时，个别来源可能解析出空列表而不报错，所以 `no_results` 不等于“网上确实没有”。结果是否相关、是否属实，仍然要由下游判断。
 
 ## 缓存、重试与暂停
 
-- **缓存**：每个来源的结果和失败都保存在 `cache_path` 指向的 SQLite 文件里。相同的请求再次执行时直接复用，不再访问网站；多个进程同时发起相同请求时只执行一次。
+- **缓存**：每个来源的结果和失败都保存在 `cache_path` 指向的 SQLite 文件里。相同的请求再次执行时直接复用，不再访问网站；同一缓存中的并发重复请求通过原请求键合并；结果未知时不承诺重新执行恰好一次。
 - 来源配置、语言、页码、网络或凭据任何一项变化，都算新的请求。
 - **重试**：默认 0 次。设置后只对网络错误、超时和 HTTP 5xx 重试；验证码、认证失败和限流不会自动重试。
 - **暂停**：某个来源遇到验证码、认证失败或限流时，在本次 session 内立即暂停；其他失败连续达到上限也会暂停。被暂停的来源在结果里标为 `suspended`，其他来源不受影响。
@@ -177,7 +177,7 @@ SearchConfig(engines=({"name": "catalog", "module": "my_sources.catalog", "revis
 
 ## 需要知道的限制
 
-- 一次检索的结果有条数和字节数上限，超出时以 `response_too_large` 结束，不截断。
+- `max_candidates` 显式选取合并后的前 K 个候选；完整合并结果保留在 `response_json`，仍受响应上限约束。来源或响应的条数／字节保护超限会报告 `response_too_large`，不能与正常的前 K 筛选混淆。
 - 一个 session 最多声明 32 个来源、16 组网络，`workers` 最多 8，`retries` 最多 3。
 - 进程被强制杀死时，自定义来源里的清理代码不保证执行；有外部副作用的来源需要自己保证幂等。
 - 平台只提供检索能力。目标网站的可用性、访问条款和结果质量由使用者负责确认。

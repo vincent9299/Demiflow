@@ -6,14 +6,38 @@ its parent-death signal. This is participant coordination, not a sandbox.
 """
 
 import fcntl
+import hashlib
 import ctypes
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import platform
+import re
 from pathlib import Path
 import signal
 import time
 
 UNIT_ENV = "DEMIFLOW_EXECUTION_UNIT_FD"
+_allocation_unit_fd = ContextVar('demiflow_allocation_unit_fd', default=None)
+
+
+@contextmanager
+def allocation_unit(fd):
+    """Carry an actually held unit through a same-process worker's context."""
+    if fd is not None and (type(fd) is not int or fd < 3):
+        raise ValueError('Invalid execution unit descriptor')
+    token = _allocation_unit_fd.set(fd)
+    try:
+        if fd is not None and held_unit() != (fd,):
+            raise ValueError('Allocation unit descriptor is not actually held')
+        yield
+    finally:
+        _allocation_unit_fd.reset(token)
+
+
+def _current_unit_fd():
+    current = _allocation_unit_fd.get()
+    return current if current is not None else os.environ.get(UNIT_ENV)
 
 
 def _pidfd(pid):
@@ -50,7 +74,7 @@ def require_pidfds():
 
 
 def inherited_unit():
-    value = os.environ.get(UNIT_ENV)
+    value = _current_unit_fd()
     if value is None:
         return ()
     fd = int(value)
@@ -66,7 +90,7 @@ def held_unit():
     Empty outside a unit, and in a process that inherited the unit's environment
     without the lock itself: only a descriptor still holding the flock is the lock.
     """
-    value = os.environ.get(UNIT_ENV)
+    value = _current_unit_fd()
     if value is None:
         return ()
     try:
@@ -77,10 +101,75 @@ def held_unit():
     return (int(value),) if held else ()
 
 
+def machine_identity():
+    """Read the configured Linux machine identity without exposing control files."""
+    machine = _read("/etc/machine-id", maximum=64).decode("ascii").strip()
+    if not re.fullmatch(r"[0-9a-f]{32}", machine) or machine == "0" * 32:
+        raise ValueError("Invalid Linux machine identity")
+    return machine
+
+
 def visibility():
     """The boot and PID namespace in which this process can observe process identities."""
     return {"boot_id": _read("/proc/sys/kernel/random/boot_id").decode().strip(),
             "pid_namespace": os.readlink("/proc/self/ns/pid")}
+
+
+def transport_process_key(identity, *, visible=None):
+    """Encode a real Linux process birth so cleanup can observe it after restart."""
+    visible = visibility() if visible is None else visible
+    pid, start = identity.get('pid'), identity.get('start')
+    namespace = re.fullmatch(r'pid:\[([0-9]+)\]', visible['pid_namespace'])
+    if (type(pid) is not int or not 0 < pid < 2**63 or type(start) is not str
+            or re.fullmatch(r'[0-9]{1,20}', start) is None or namespace is None
+            or re.fullmatch(r'[0-9a-f-]{36}', visible['boot_id']) is None):
+        raise ValueError('Transport process requires an observed Linux birth identity')
+    return '/'.join(('linux-v1', visible['boot_id'], namespace[1], str(pid), start))
+
+
+def transport_process_identity(key):
+    """Decode the original process birth and observation domain, without trusting it."""
+    if type(key) is not str or len(key) > 256:
+        raise ValueError('Invalid transport process key')
+    parts = key.split('/')
+    if len(parts) != 5 or parts[0] != 'linux-v1':
+        raise ValueError('Unsupported transport process key')
+    _, boot, namespace, pid, start = parts
+    if not re.fullmatch(r'[0-9]{1,20}', namespace) or not re.fullmatch(r'[1-9][0-9]{0,18}', pid):
+        raise ValueError('Invalid transport process observation domain')
+    identity = {'pid': int(pid), 'start': start}
+    visible = {'boot_id': boot, 'pid_namespace': 'pid:[' + namespace + ']'}
+    if transport_process_key(identity, visible=visible) != key:
+        raise ValueError('Noncanonical transport process key')
+    return identity, visible
+
+
+def transport_process_alive(key):
+    """Return true/false only for a visible exact birth; unknown remains an error."""
+    identity, visible = transport_process_identity(key)
+    if visible != visibility():
+        raise ValueError('Transport reader process is outside this observation domain')
+    return process_birth_alive(identity)
+
+
+def process_birth_alive(identity):
+    """Observe an exact PID/start pair in this host's current process view.
+
+    A missing, reused or zombie PID is false. Observation errors remain errors;
+    this query does not establish remote reachability or signal permission.
+    """
+    from .process_unit import _live
+    transport_process_key(identity)
+    return _live(identity['pid'], identity['start'])
+
+
+def transport_sharing_domain(*, pid=None):
+    """Return a candidate domain; an actual FD/seal probe is still required."""
+    visible = visibility()
+    process = 'self' if pid is None else str(pid)
+    facts = (machine_identity(), visible['boot_id'], os.readlink('/proc/' + process + '/ns/pid'),
+             os.readlink('/proc/' + process + '/ns/mnt'))
+    return 'linux-shm-' + hashlib.sha256('\0'.join(facts).encode()).hexdigest()
 
 
 def unit_lock_status(path, identity=None):

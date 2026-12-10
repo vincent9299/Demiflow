@@ -1,4 +1,6 @@
-"""Bounded local HTTP fixture, incremental producer and two native worker processes.
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Bounded local HTTP fixture, incremental producer and two native worker processes.
 
 python -B examples/raw_fetch_queue.py
 python -B examples/raw_fetch_queue.py --backend postgresql
@@ -88,7 +90,7 @@ def demonstrate(root, backend):
         assert state['queue_drained'] and state['counts']=={'done_ok':7,'done_failed':1}
         snapshot=channel.snapshot('objects',kind='results')
         history=data.read_queue_records(config,pool='objects',through=snapshot,results=True,
-            limits=HistoryReadLimits(max_rows=8,max_total_record_bytes=1024**2,max_hash_bytes=8*65536)).take_all()
+            limits=HistoryReadLimits(max_rows=8,max_total_record_bytes=1024**2,max_hash_bytes=8*65536)).take_all(max_rows=8, max_bytes=8 * 1024**2)
         assert len(history)==8 and sum(calls.values())==8
         print(json.dumps(dict(root=str(root),backend=backend,worker_processes=2,
             completed=state['counts'],http_gets=sum(calls.values()),history_rows=len(history)),indent=2))

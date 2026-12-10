@@ -130,7 +130,12 @@ def owner(store, limits, rec):
     native = frames._typed_shape(rec.inline, limits.max_row_bytes)[1]
     source = NS(_pending_record=rec, pending_inline_bytes=native, retained_bytes=native)
     runner.e = NS(_kernels={}, _readers={'source': source})
-    runner._peer = NS(_bytes=0)
+    runner._peer = NS(retained_bytes=0)
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    runner.e._frame_workspace = FrameWorkspace(limits.max_resident_bytes, lambda owner: None)
+    runner._checkpoint_window = None
+    runner._checkpoint_metadata_bytes = 0
+    runner._queue_metadata_bytes = 0
     runner._finite_input = NS(retained_bytes=0)
     runner._condition, runner._wake_generation = threading.Condition(), 0
     runner._queue = deque()
@@ -160,9 +165,9 @@ def test_real_frame_owner_accounts_current_owners_and_deduplicates_same_source(
         if other_owner == 'same_source':
             # Exactly enough room for one copy of source pending row. The
             # original _frame_call sees the same Record and de-duplicates it.
-            runner._peer._bytes = free - 1
+            runner._peer.retained_bytes = free - 1
         elif other_owner == 'peer':
-            runner._peer._bytes = free + 1
+            runner._peer.retained_bytes = free + 1
         elif other_owner == 'kernel':
             runner.e._kernels['kernel'] = NS(retained_resident_bytes=free+1)
         elif other_owner == 'reader':

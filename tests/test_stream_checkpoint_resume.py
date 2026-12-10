@@ -1,3 +1,4 @@
+"""Original prefix/recovery guarantees through ordinary WriteOp scopes."""
 import asyncio
 
 import lance
@@ -5,43 +6,52 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
+from demiflow.lance.model import LanceWriteSpec
 from _worker_event_fixtures import emit, events
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit
+from demiflow.execution.pipeline.execution_config import ExecutionConfig
+from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from test_stream_checkpoint_contract import native_scopes, interrupt_after_success
+from test_stream_checkpoint_contract import native_scopes, interrupt_after_success, output_reference
 
 
 SCHEMA = pa.schema([('id', pa.string()), ('value', pa.string())])
 
 
-def test_append_checkpoint_preserves_head_and_verifies_repeated_keys(tmp_path):
-    uri = tmp_path/'out.lance'
-    def save(rows):
-        return data.from_items(rows).save_lance(uri, schema=SCHEMA, key='id',
-            stage='out', mode='append', max_batch=1, output_ref='ref').run_stream()
-    first = save([{'id': 'a', 'value': 'one'}]).outputs['out']
-    replay = save([{'id': 'a', 'value': 'one'}]).outputs['out']
-    assert replay == first
-    second = save([{'id': 'b', 'value': 'two'}]).outputs['out']
+def write(source, uri, *, mode='create', expected_version=None, **options):
+    return source.write(LanceWriteSpec(str(uri), schema=SCHEMA, mode=mode,
+        expected_version=expected_version), mode=mode, commit_scope='batch', **options)
+
+
+def test_append_preserves_fixed_history_and_requires_explicit_original_cas(tmp_path):
+    uri = tmp_path / 'out.lance'
+    first = output_reference(write(data.from_items([{'id': 'a', 'value': 'one'}]), uri).run())
+    repeated = output_reference(write(data.from_items([{'id': 'a', 'value': 'one'}]), uri,
+        mode='append', expected_version=first['version']).run())
+    second = output_reference(write(data.from_items([{'id': 'b', 'value': 'two'}]), uri,
+        mode='append', expected_version=repeated['version']).run())
+    # S-F02 removes implicit keyed deduplication: valid duplicate rows survive.
     assert lance.dataset(**first).count_rows() == 1
-    assert lance.dataset(**second).count_rows() == 2
-    with pytest.raises(ValueError, match='conflicting'):
-        save([{'id': 'a', 'value': 'changed'}])
+    assert lance.dataset(**repeated).count_rows() == 2
+    assert lance.dataset(**second).count_rows() == 3
+    from demiflow.errors import LanceWriteConflict
+    with pytest.raises(LanceWriteConflict, match='CAS|baseline'):
+        write(data.from_items([{'id': 'a', 'value': 'changed'}]), uri,
+            mode='append', expected_version=first['version']).run()
     assert lance.dataset(str(uri)).version == second['version']
 
 
 def test_prepend_injects_pending_at_boundary_even_when_upstream_empty(tmp_path):
     seen = str(tmp_path / 'pending-seen.jsonl')
     upstream = str(tmp_path / 'upstream-seen.jsonl')
-    (data.from_items([]).map_async(lambda r: emit(upstream, 'row', row=r) or r)
-        .prepend(data.from_items([{'id': 'pending', 'value': 'saved'}]), max_rows=1)
-        .map(lambda r: emit(seen, 'seen', value=r['id']) or r)
-        .save_lance(tmp_path/'out.lance', schema=SCHEMA, key='id', stage='out').run_stream())
+    source = ((data.from_items([{'id': 'pending', 'value': 'saved'}])).union(data.from_items([]).map(lambda r: emit(upstream, 'row', row=r) or r), ordered=True)
+        .map(lambda r: emit(seen, 'seen', value=r['id']) or r))
+    write(source, tmp_path / 'out.lance').run()
     assert events(upstream) == [] and [e['value'] for e in events(seen)] == ['pending']
 
 
-def test_prepend_streams_without_waiting_for_upstream(tmp_path):
+@pytest.mark.parametrize('restart_after_prefix', [False, True])
+def test_prepend_streams_without_waiting_for_upstream(tmp_path, monkeypatch, restart_after_prefix):
     released = tmp_path / 'prefix-consumed'
     seen = str(tmp_path / 'prepend-order.jsonl')
     async def wait(row):
@@ -54,36 +64,53 @@ def test_prepend_streams_without_waiting_for_upstream(tmp_path):
         emit(seen, 'seen', value=row['id'])
         released.touch()
         return row
-    (data.from_items([{'id': 'new', 'value': 'x'}]).map_async(wait)
-        .prepend(data.from_items([{'id': 'old', 'value': 'y'}]), max_rows=1)
-        .map(consume).save_lance(tmp_path/'out.lance', schema=SCHEMA, key='id', stage='out')
-        .run_stream())
+    source = ((data.from_items([{'id': 'old', 'value': 'y'}])).union(data.from_items([{'id': 'new', 'value': 'x'}]).map(wait), ordered=True).map(consume))
+    def execute():
+        write(source, tmp_path / 'out.lance').run()
+    if restart_after_prefix:
+        from demiflow.execution.action_driver.dataflow import DataflowExecution
+        finish = DataflowExecution._finish_publication
+        def stop_after_prefix(execution, image):
+            if image.completed_work and not image.cut.final and not released.exists():
+                # The original prefix producer has ACKed its whole output;
+                # the live consumer cohort has not started business yet.
+                raise RuntimeError('prefix frontier acknowledged')
+            return finish(execution, image)
+        monkeypatch.setattr(DataflowExecution, '_finish_publication', stop_after_prefix)
+        with pytest.raises(RuntimeError, match='prefix frontier acknowledged'):
+            with RunContext.start(tmp_path / 'run') as run:
+                reference = run.ref
+                execute()
+        monkeypatch.setattr(DataflowExecution, '_finish_publication', finish)
+        with RunContext.resume(reference):
+            execute()
+    else:
+        execute()
     assert [e['value'] for e in events(seen)] == ['old', 'new']
 
 
-@pytest.mark.parametrize('rows,bounds,error', [
-    ([{'id': 'a'}], {'max_rows': 0}, 'max_rows'),
-    ([{'id': 'a', 'payload': 'x'*1000}], {'max_rows': 1, 'max_row_bytes': 512}, 'chunk_bytes'),
-])
-def test_prepend_bounds(rows, bounds, error):
-    reason = 'max_row_bytes' if error == 'chunk_bytes' else error
-    with pytest.raises(DataflowError, match=reason) as failure:
-        data.from_items([]).prepend(data.from_items(rows), **bounds).run_stream()
-    assert failure.value.code == 'BUDGET_EXCEEDED'
+@pytest.mark.parametrize('bounds', [{'max_rows': 1}, {'max_row_bytes': 512}])
+def test_ordered_union_has_no_private_prefix_budget(bounds):
+    # These retired per-prefix options do not masquerade as generic run bounds.
+    with pytest.raises(TypeError, match='unexpected keyword'):
+        data.from_items([{'id': 'a'}]).union(data.from_items([]), ordered=True, **bounds)
 
 
-def test_save_when_passes_unsaved_rows_and_append_bound(tmp_path):
+def test_selected_write_preserves_unsaved_rows_without_private_target_row_quota(tmp_path):
     seen = str(tmp_path / 'save-when.jsonl')
-    uri = tmp_path/'out.lance'
-    (data.from_items([{'id': 'a', 'value': 'one'}, {'id': 'skip'}])
-        .save_lance(uri, schema=SCHEMA, key='id', stage='out', mode='append',
-            when=lambda r: r['id'] != 'skip', max_rows=1)
-        .map(lambda r: emit(seen, 'seen', value=r['id']) or r).run_stream())
+    uri = tmp_path / 'out.lance'
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(batch_rows=1)):
+        (write(data.from_items([{'id': 'a', 'value': 'one'}, {'id': 'skip'}]), uri,
+            when=lambda r: r['id'] != 'skip')
+            .map(lambda r: emit(seen, 'seen', value=r['id']) or r).run())
     assert [e['value'] for e in events(seen)] == ['a', 'skip']
     assert lance.dataset(str(uri)).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
-    with pytest.raises(ValueError, match='max_rows'):
-        (data.from_items([{'id': 'b', 'value': 'two'}])
-            .save_lance(uri, schema=SCHEMA, key='id', stage='out', mode='append', max_rows=1).run_stream())
+    # D06/D15 retires the old writer's cumulative target max_rows control.
+    # Generic run output budgets are tested separately and are not equivalent.
+    with pytest.raises(TypeError, match='max_rows'):
+        write(data.from_items([{'id': 'b', 'value': 'two'}]), uri,
+            mode='append', expected_version=1, max_rows=1)
+    assert lance.dataset(str(uri)).version == 1
 
 
 def test_global_checkpoint_recovers_commit_before_manifest_publication(tmp_path, monkeypatch):
@@ -91,8 +118,7 @@ def test_global_checkpoint_recovers_commit_before_manifest_publication(tmp_path,
     uri = tmp_path / 'out.lance'
     calls = []
     def execute():
-        return data.from_items([{'id': 'a', 'value': 'one'}]).save_lance(
-            uri, schema=SCHEMA, key='id', stage='out', mode='append').run_stream()
+        return write(data.from_items([{'id': 'a', 'value': 'one'}]), uri).run()
     def interrupt(name, commit_id):
         if name == 'after_sink_commit_before_receipt':
             fact = run.journal.execution_commit(commit_id)
@@ -101,8 +127,9 @@ def test_global_checkpoint_recovers_commit_before_manifest_publication(tmp_path,
                 raise OSError('crash after table commit before original receipt')
     with monkeypatch.context() as patch:
         patch.setattr(commit, 'fault_point', interrupt)
-        with pytest.raises(OSError, match='crash after table commit'):
-            with RunContext.start(tmp_path / 'run', entry_identity={'input': 1}) as run:
+        with pytest.raises((OSError, DataflowError), match='crash after table commit'):
+            with RunContext.start(tmp_path / 'run', entry_identity={'input': 1},
+                                  execution=ExecutionConfig(batch_rows=1)) as run:
                 reference = run.ref
                 execute()
     assert len(calls) == 1
@@ -112,54 +139,59 @@ def test_global_checkpoint_recovers_commit_before_manifest_publication(tmp_path,
         with RunContext.resume(reference, entry_identity={'input': 2}):
             execute()
     with RunContext.resume(reference) as recovered:
-        stats = execute()
-    assert stats.outputs['out'] == {'uri': str(uri), 'version': version}
-    assert lance.dataset(**stats.outputs['out']).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
+        result = execute()
+    saved = output_reference(result)
+    assert saved == {'uri': str(uri), 'version': version}
+    assert lance.dataset(**saved).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
     assert recovered.journal.execution_commit(calls[0])['status'] == 'acked'
     assert not (tmp_path / 'checkpoint.json').exists()
 
 
 def test_global_checkpoint_never_publishes_downstream_without_upstream(tmp_path, monkeypatch):
-    from demiflow.execution.native_queue.stream_lance import NativeStreamLanceService
-    vectors = []
-    original = NativeStreamLanceService.request
-    def observe(self, command, record):
-        reply = original(self, command, record)
-        vector = self.outputs
-        if 'down' in vector:
-            assert 'up' in vector
-            assert lance.dataset(**vector['down']).count_rows() <= lance.dataset(**vector['up']).count_rows()
-            vectors.append(vector)
+    from demiflow.execution.contracts.dataflow import thaw_json
+    from demiflow.execution.outputs.write_operator import GraphWriteService
+    vectors, observed = [], {}
+    original = GraphWriteService.request
+    def observe(self, command, record, **kwargs):
+        reply = original(self, command, record, **kwargs)
+        value = thaw_json(reply.value)['receipt']['data']
+        native = value['native']
+        reference = value['reference'] if native is None else {
+            'uri': native['data']['uri'], 'version': native['data']['committed_version']}
+        if reference is not None:
+            name = 'up' if reference['uri'] == str(tmp_path / 'up.lance') else 'down'
+            observed[name] = reference
+            if name == 'down':
+                assert 'up' in observed
+                assert lance.dataset(**observed['down']).count_rows() <= lance.dataset(**observed['up']).count_rows()
+                vectors.append(dict(observed))
         return reply
-    monkeypatch.setattr(NativeStreamLanceService, 'request', observe)
-    with RunContext.start(tmp_path / 'run') as run:
-        stats = (data.from_items([{'id': 'a', 'value': 'one'}])
-            .save_lance(tmp_path/'up.lance', schema=SCHEMA, key='id', stage='up', mode='append')
-            .save_lance(tmp_path/'down.lance', schema=SCHEMA, key='id', stage='down', mode='append')
-            .run_stream())
-    assert vectors and stats.outputs == vectors[-1]
-    assert lance.dataset(**stats.outputs['up']).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
-    assert lance.dataset(**stats.outputs['down']).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
+    monkeypatch.setattr(GraphWriteService, 'request', observe)
+    with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(batch_rows=1)) as run:
+        source = write(data.from_items([{'id': 'a', 'value': 'one'}]), tmp_path / 'up.lance')
+        result = write(source, tmp_path / 'down.lance').run()
+    assert vectors and len(result.write_receipts) == 2
+    for reference in vectors[-1].values():
+        assert lance.dataset(**reference).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
     facts = [f for key, _ in native_scopes(run.journal) for f in run.journal.execution_commits(key)]
     assert facts and all(f['status'] == 'acked' for f in facts)
 
 
-def test_checkpoint_rejects_missing_stage_and_foreign_table_head(tmp_path):
+def test_checkpoint_rejects_changed_graph_and_keeps_confirmed_history_after_head_changes(tmp_path):
     uri = tmp_path / 'out.lance'
     def execute():
-        return data.from_items([{'id': 'a', 'value': 'one'}]).save_lance(
-            uri, schema=SCHEMA, key='id', stage='out', mode='append').run_stream()
+        return write(data.from_items([{'id': 'a', 'value': 'one'}]), uri).run()
     reference = interrupt_after_success(tmp_path / 'run', execute, entry_identity='graph')
     original_version = lance.dataset(str(uri)).version
     with pytest.raises(RecoveryContractError, match='identity|changed|declaration'):
         with RunContext.resume(reference):
-            data.from_items([]).map_async(lambda r: r).run_stream()
+            data.from_items([]).map(lambda r: r).run()
     foreign = [{'id': 'foreign', 'value': 'unrelated'}]
-    data.from_items(foreign).write_lance(str(uri), schema=SCHEMA, mode='overwrite')
+    lance.write_dataset(pa.Table.from_pylist(foreign, schema=SCHEMA), str(uri), mode='overwrite')
     foreign_version = lance.dataset(str(uri)).version
-    with pytest.raises(UnresolvedCommit, match='head differs|outside|original native receipts'):
-        with RunContext.resume(reference):
-            execute()
+    with RunContext.resume(reference):
+        saved = output_reference(execute())
+    assert saved == {'uri': str(uri), 'version': original_version}
     assert lance.dataset(str(uri)).version == foreign_version
     assert lance.dataset(str(uri)).to_table().to_pylist() == foreign
-    assert lance.dataset(str(uri), version=original_version).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]
+    assert lance.dataset(**saved).to_table().to_pylist() == [{'id': 'a', 'value': 'one'}]

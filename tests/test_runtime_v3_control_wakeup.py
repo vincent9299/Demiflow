@@ -12,11 +12,12 @@ from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
 def event(index):
-    return WorkerEvent(schema='demiflow.dataflow_event.v3', kind='artifact',
+    return WorkerEvent(schema='demiflow.dataflow_event.v4', kind='read_action',
         operation_id=hashlib.sha256(str(index).encode()).hexdigest(),
         run_id='run', attempt=1, fence='fence', allocation_id='allocation',
         boot_id='boot', plan_revision=0, scope_id='scope', controller_epoch=1,
-        payload_ref=None, payload={'index': index})
+        work_id='a' * 64, assignment_epoch=1,
+        payload_ref=None, payload={'action_id': 'action', 'operation_id': f'read-{index}'})
 
 
 def test_notifications_coalesce_only_until_the_outbox_is_drained():

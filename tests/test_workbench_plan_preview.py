@@ -41,7 +41,7 @@ def source(): return data.from_items([{'id': 1}])
 def run_pipeline(*, combine=False):
     ds = source().map(clean)
     if combine: ds = ds.union(source().filter(clean))
-    return ds.take_all()
+    return ds.take_all(max_rows=128, max_bytes=65536)
 ''')
     path = original / 'settings/compile.json'
     register_fixture_flow(original, 'settings/compile.json')
@@ -67,7 +67,7 @@ from demiflow import data
 def config(): return {}
 def run_pipeline():
     Path('should-not-exist').write_text('bad')
-    return data.from_items([1]).take_all()
+    return data.from_items([1]).take_all(max_rows=128, max_bytes=65536)
 ''')
     register_fixture_flow(original)
     before = business_bytes(original)
@@ -82,7 +82,7 @@ def test_http_node_details_keep_exact_compiled_source_and_require_matching_ident
     (original / 'dispatch.py').write_text('from demiflow import data\n'
         'from operators.clean import clean\n'
         'def config(): return {}\n'
-        'def run_pipeline(): return data.from_items([{\"id\":1}]).map(clean).take_all()\n')
+        'def run_pipeline(): return data.from_items([{\"id\":1}]).map(clean).take_all(max_rows=128, max_bytes=65536)\n')
     register_fixture_flow(original)
     with explicit_python_service(original, tmp_path / 'registry.json', sys.executable) as (app, prefix):
         code, result = request(app, prefix + 'plan-preview', dict(entry='dispatch.py:run_pipeline', params=None))
@@ -115,7 +115,7 @@ def test_http_accepts_null_params_and_explains_required_arguments(original, tmp_
     signature = '*, stage, target' if required else ''
     (original / 'dispatch.py').write_text('from demiflow import data\n'
         'def config(): return {}\n'
-        f'def run_pipeline({signature}):\n    return data.from_items([1]).take_all()\n')
+        f'def run_pipeline({signature}):\n    return data.from_items([1]).take_all(max_rows=128, max_bytes=65536)\n')
     register_fixture_flow(original)
     before = business_bytes(original)
     with explicit_python_service(original, tmp_path / 'registry.json', sys.executable) as (app, prefix):

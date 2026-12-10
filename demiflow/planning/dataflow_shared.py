@@ -1,7 +1,7 @@
 """Explicit same-instance ownership; no changes to historical unshared plans."""
 from dataclasses import replace
 from ..execution.contracts.dataflow_errors import DataflowError
-from demiflow.data.plan import actor_owner
+from demiflow.execution.operator_bindings.dataflow_model_factory import operator_owner_facts
 from demiflow.execution.contracts.dataflow import shared_binding
 
 
@@ -9,10 +9,13 @@ def bind_shared_actors(nodes, edges, declarations):
     from .dataflow_compile import _plain
     owners = {}
     recovery_owners = set()
+    auxiliary = set()
     by_occ = {n.occurrence_id: n for n in nodes}
     for declaration in declarations:
         spec = declaration.callable_spec
-        owner = actor_owner(spec.target) if spec is not None else None
+        owner, has_auxiliary = operator_owner_facts(spec)
+        if has_auxiliary:
+            auxiliary.add(declaration.occurrence_id)
         if owner is not None:
             owners.setdefault(id(owner), []).append(declaration.occurrence_id)
             import inspect
@@ -38,88 +41,23 @@ def bind_shared_actors(nodes, edges, declarations):
     return tuple(replace(n, kernel=replace(n.kernel, configuration={
         **_plain(n.kernel.configuration), 'actor_binding_version': 1,
         **({'actor_recovery_rows': True} if n.occurrence_id in recovery else {}),
-        **({'shared_actor': bindings[n.occurrence_id]} if n.occurrence_id in bindings else {})}))
+        **({'shared_actor': bindings[n.occurrence_id]} if n.occurrence_id in bindings else {}),
+        **({'shared_auxiliary_state': True} if n.occurrence_id in auxiliary else {})}))
         if n.occurrence_id in marked else n for n in nodes)
 
 
-def colocate_shared_actors(graph, stages, *, bounds, hosts):
+def colocate_shared_actors(graph, stages, *, bounds, hosts, source_domains=None):
     """Contract each topologically convex closure, never just its endpoints.
 
     Mandatory ownership is independent of optional fusion. Keep every original
     resource request and state allowance; incompatible profiles fail admission.
     """
+    from .dataflow_place import _source_hosts
     from ..resources.contracts import ResourceProfile
-    groups = {b['owner']: set(b['members']) for n in graph.nodes
-              if (b := shared_binding(n.kernel.configuration, n.occurrence_id))}
-    if not groups:
+    from demiflow.execution.contracts.shared_actor_groups import shared_actor_groups
+    closures = [set(group) for group in shared_actor_groups(graph)]
+    if not closures:
         return stages
-    children = {n.occurrence_id: set() for n in graph.nodes}
-    parents = {n.occurrence_id: set() for n in graph.nodes}
-    for edge in graph.edges:
-        children[edge.producer].add(edge.consumer)
-        parents[edge.consumer].add(edge.producer)
-    def reach(seed, adjacency):
-        result, pending = set(seed), list(seed)
-        while pending:
-            for nxt in adjacency[pending.pop()] - result:
-                result.add(nxt); pending.append(nxt)
-        return result
-    def closure(selected):
-        return reach(selected, children) & reach(selected, parents)
-    closures = [closure(members) for members in groups.values()]
-    changed = True
-    while changed:
-        changed = False
-        for i in range(len(closures)):
-            for j in range(i + 1, len(closures)):
-                if closures[i] & closures[j]:
-                    closures[i] = closure(closures[i] | closures.pop(j))
-                    changed = True
-                    break
-            if changed:
-                break
-    # Two disjoint convex contractions can together create a cycle (crossed
-    # branches). Compute SCCs of the quotient, then close/merge those owners too.
-    while True:
-        owner = {o: i for i, selected in enumerate(closures) for o in selected}
-        for occ in children:
-            if occ not in owner:
-                owner[occ] = len(closures)
-                closures.append({occ})
-        adjacency = {i: set() for i in range(len(closures))}
-        reverse = {i: set() for i in adjacency}
-        for left, rights in children.items():
-            for right in rights:
-                a, b = owner[left], owner[right]
-                if a != b:
-                    adjacency[a].add(b); reverse[b].add(a)
-        visited, order = set(), []
-        for node in adjacency:
-            stack = [(node, False)]
-            while stack:
-                current, finishing = stack.pop()
-                if finishing:
-                    order.append(current)
-                elif current not in visited:
-                    visited.add(current)
-                    stack.append((current, True))
-                    stack.extend((v, False) for v in adjacency[current] if v not in visited)
-        visited, components = set(), []
-        for node in reversed(order):
-            if node in visited:
-                continue
-            component, pending = set(), [node]
-            while pending:
-                current = pending.pop()
-                if current in visited:
-                    continue
-                visited.add(current); component.add(current)
-                pending.extend(reverse[current] - visited)
-            components.append(component)
-        if all(len(c) == 1 for c in components):
-            break
-        closures = [set().union(*(closures[i] for i in c)) for c in components]
-    closures = [selected for selected in closures if len(selected) > 1]
     by_occ = {n.occurrence_id: n for n in graph.nodes}
     replacements, consumed = {}, set()
     for selected in closures:
@@ -145,13 +83,30 @@ def colocate_shared_actors(graph, stages, *, bounds, hosts):
             for occ in stage.occurrences:
                 config = by_occ[occ].kernel.configuration
                 binding = shared_binding(config, occ)
-                if binding and occ != binding['state_owner'] and 'codec_min_bytes' in config:
+                if (binding and occ != binding['state_owner'] and 'codec_min_bytes' in config
+                        and not config.get('shared_auxiliary_state', False)):
                     resident -= stage.state_bytes
                     state_bytes -= stage.state_bytes
+        # Every member grant includes its fixed instance bytes. Only the frozen
+        # shared part belongs to the one shared instance and is granted once;
+        # per-occurrence resources (e.g. explicit request clients) stay summed.
+        from .dataflow_distribution import instance_bytes
+        instance_owners = {}
+        for stage in members:
+            for occ in stage.occurrences:
+                _, shared, owner = instance_bytes(by_occ[occ].kernel.configuration, occ)
+                if owner is None:
+                    continue
+                if owner not in instance_owners:
+                    instance_owners[owner] = shared
+                elif instance_owners[owner] != shared:
+                    raise DataflowError('INVALID_CONTRACT', 'Shared instance residency facts disagree')
+                else:
+                    resident -= shared
         if resident > bounds.max_resident_bytes - max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)) or not any(
                 cpu <= h.logical_resources.get('cpu_millis', h.logical_resources.get('cpu', 0)*1000)
-                and resident <= h.logical_resources.get('memory_bytes', 0) for h in hosts):
-            raise DataflowError('BUDGET_EXCEEDED', 'Shared actor closure does not fit one original host grant')
+                and resident <= h.logical_resources.get('memory_bytes', 0) for h in _source_hosts(hosts, selected, source_domains)):
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Shared actor closure does not fit one original host grant')
         first = members[0]
         replacements[first.stage_id] = replace(first,
             occurrences=tuple(o for s in members for o in s.occurrences),

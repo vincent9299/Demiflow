@@ -1,4 +1,4 @@
-"""Queue discovery reports native facts without inventing a payload schema."""
+"""Retired business queue API is refused by read-only flow inspection."""
 from pathlib import Path
 
 from demiflow import data
@@ -10,12 +10,13 @@ from test_collect_flow_contract import base, root
 def test_queue_catalog_and_typed_rejection_are_pure(root):
     path = root/'data/queue.sqlite'
     source = root/'flows/queue.py'
-    source.write_text('from demiflow import data\nfrom demiflow.queue import QueueConfig,QueueLimits\n'
+    source.write_text('from demiflow import data\n'
         'def run():\n'
-        f"    return data.read_queue(QueueConfig(backend='sqlite',queue_id='q',path={str(path)!r},limits=QueueLimits())).run_stream()\n")
-    catalog = inspect_modules(['demiflow.data', 'demiflow.queue'], Path(data.__file__).resolve().parents[1], LIMITS)
+        f"    return data.read_queue({str(path)!r}).run_stream()\n")
+    catalog = inspect_modules(['demiflow.data'], Path(data.__file__).resolve().parents[1], LIMITS)
     assert catalog['inspection_complete'], catalog['diagnostics']
     report = FlowChecker(root, catalog, {}, []).inspect('flows/queue.py:run', {})
     assert report['status'] != 'checked'
-    assert 'additional managed contract' in str(report['diagnostics']), report['diagnostics']
+    assert report['diagnostics']
+    assert not hasattr(data,'read_queue')
     assert not path.exists() and not list((root/'data').iterdir())

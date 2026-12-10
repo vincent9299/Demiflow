@@ -128,9 +128,23 @@ def _worker(directory):
 
 
 class EncodeImage:
-    def __init__(self, **arguments):
+    """Bounded image row tool for ordinary Dataset.map.
+
+    Column contains verified image bytes; output holds JPEG data_url and SHA256.
+    Profile fixes pixel conversion order. Decoder memory, pixels, bytes and time
+    remain bounded in the original isolated subprocess; input bytes stay intact.
+    Null propagates. error_output optionally retains a bounded row failure.
+    """
+    def __init__(self, *, column, output, profile, max_side=1536, quality=90,
+                 max_source_pixels=160000000, max_bytes=32 * 1024**2, memory_bytes=1536 * 1024**2,
+                 timeout_s=45, error_output=None, concurrency=1, queue_depth=None, label='encode_image'):
         from .flow_contract import normalize_image
-        self.arguments = normalize_image(arguments)
+        self.arguments = normalize_image(dict(
+            column=column, output=output, profile=profile,
+            max_side=max_side, quality=quality, max_source_pixels=max_source_pixels,
+            max_bytes=max_bytes, memory_bytes=memory_bytes, timeout_s=timeout_s,
+            error_output=error_output, concurrency=concurrency, queue_depth=queue_depth,
+            label=label))
 
     def snapshot_state(self):
         # Profile/limits are bound by collect_facts. Each call owns and drains

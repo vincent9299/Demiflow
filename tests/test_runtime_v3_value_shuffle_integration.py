@@ -45,23 +45,22 @@ def test_values_shuffle_materialize_and_final_ack_share_one_runtime(provider, tm
     with pytest.raises(_AfterAck):
         with RunContext.start(tmp_path / 'first', limits=LIMITS) as run:
             reference = run.ref
-            first = _flow(calls).take_all()
+            first = _flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3)
             commits = run.journal.execution_commits('action-1')
             assert commits and all(item['status'] == 'acked' for item in commits)
             raise _AfterAck('interrupt the run only after the actual action ACK')
     assert Counter(_encoded(first)) == Counter(_encoded(VALUES))
 
     with RunContext.start(tmp_path / 'second', limits=LIMITS):
-        second = _flow(calls).take_all()
+        second = _flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert _encoded(second) == _encoded(first)
 
     with RunContext.start(tmp_path / 'materialize', limits=LIMITS):
         saved = _flow(calls).materialize()
     try:
-        assert saved.columns(fetch_if_missing=False) is None
-        assert saved.schema(fetch_if_missing=False) is None
+        assert saved.schema() is None
         with RunContext.start(tmp_path / 'consume', limits=LIMITS):
-            boxed = saved.map(_box).take_all()
+            boxed = saved.map(_box).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert Counter(_encoded(row['value'] for row in boxed)) == Counter(_encoded(VALUES))
     finally:
         saved.release()
@@ -71,6 +70,6 @@ def test_values_shuffle_materialize_and_final_ack_share_one_runtime(provider, tm
         raise AssertionError('final ACK replay must not launch workers')
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', forbidden)
     with RunContext.resume(reference) as run:
-        assert _encoded(_flow(calls).take_all()) == _encoded(first)
+        assert _encoded(_flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3)) == _encoded(first)
         assert run.journal.execution_commits('action-1') == commits
     assert calls.read_bytes() == before

@@ -1,4 +1,5 @@
 """The eleven qualified rules, actual compiler boundaries, and original replay owners."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace, make_dataclass
 import json
 import logging
@@ -94,7 +95,7 @@ def test_each_mature_stage_rejects_before_the_next_phase(monkeypatch, stage):
 
 @reports_on_purpose
 def test_unqualified_shapes_unknown_and_task_semantics_still_report(monkeypatch):
-    corrupt_capture(monkeypatch, values={'native_operation': {}, 'native_key': 'x',
+    corrupt_capture(monkeypatch, values={'resource_budget': [], 'native_key': 'x',
         'default_batch_size': 1, 'unregistered-private-key': 'private value', '_configuration_purpose': 'history'})
     compiled = compiler.lower_action(request(), bounds=corpus.bounds())
     codes = {f.code for f in schema._graph_findings(compiled.graph)}
@@ -104,10 +105,11 @@ def test_unqualified_shapes_unknown_and_task_semantics_still_report(monkeypatch)
         original = compiler._Capture.capture_terminal
         def omit(capture, producer):
             result = original(capture, producer)
-            capture.nodes[:] = [replace(n, kernel=replace(n.kernel, configuration={k:v for k,v in compiler._plain(n.kernel.configuration).items() if k!='task_group'})) if n.kernel.kind=='MapOp' else n for n in capture.nodes]
+            capture.nodes[:] = [replace(n, kernel=replace(n.kernel, configuration={k:v for k,v in compiler._plain(n.kernel.configuration).items() if k!='task_group'})) if n.kernel.kind=='FilterOp' else n for n in capture.nodes]
             return result
         patch.setattr(compiler._Capture, 'capture_terminal', omit)
-        result = compiler.lower_action(request(), bounds=corpus.bounds())
+        task_request = replace(request(), plan=data.from_items([{'id': 1}]).filter(lambda row: True)._plan)
+        result = compiler.lower_action(task_request, bounds=corpus.bounds())
         assert any(f.code=='task_complete' for f in schema._graph_findings(result.graph))
 
 
@@ -164,13 +166,14 @@ def test_checker_error_alone_does_not_add_a_production_refusal(monkeypatch):
 def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(tmp_path, monkeypatch):
     from demiflow.execution.action_driver import dataflow as engine
     import pyarrow as pa
+    from demiflow.lance.model import LanceWriteSpec
     touched=[]
     def forbidden(name):
         def call(*args,**kwargs):
             touched.append(name)
             raise AssertionError(name+' reached after rejected compilation')
         return call
-    for name in ('stage_dataflow_programs','snapshot_source','seal_dataflow','stage_runtime_bundle'):
+    for name in ('stage_dataflow_programs','snapshot_source','seal_dataflow'):
         monkeypatch.setattr(engine,name,forbidden(name))
     monkeypatch.setattr(engine.DataflowExecution,'_prepare_launch',forbidden('worker'))
     def source():
@@ -179,8 +182,10 @@ def test_actual_new_execution_rejects_before_staging_source_seal_worker_or_sink(
     corrupt_capture(monkeypatch)
     target=tmp_path/'never.lance'
     with pytest.raises(DataflowError,match='task_origin'):
-        with RunContext.start(tmp_path/'run', limits={'max_row_bytes':1024**2,'max_batch_bytes':1024**2,'max_state_bytes':1024**2}) as run, data.local_execution(worker_mode='thread',workers=2):
-            data.from_iter(source).map(identity).write_lance(str(target),schema=pa.schema([('id',pa.int64())]))
+        with RunContext.start(tmp_path/'run', limits={'max_row_bytes':1024**2,'max_batch_bytes':1024**2,'max_state_bytes':1024**2}) as run, _local_execution(worker_mode='thread',workers=2):
+            data.from_iter(source).map(identity).write(
+                LanceWriteSpec(
+                    str(target), mode='create', schema=pa.schema([('id', pa.int64())])), mode='create').run()
     assert touched==[] and not target.exists()
     assert not run.journal.execution_commits('action-1')
 
@@ -191,10 +196,10 @@ def test_real_literal_schema_replay_reports_new_bad_shape_but_preserves_old_sche
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     original=pa.schema([('id',pa.int32())]);changed=pa.schema([('id',pa.large_string())])
     def pipeline(types):
-        return data.from_arrow(pa.Table.from_batches([],schema=types)).map(identity).take_all()
+        return data.from_arrow(pa.Table.from_batches([],schema=types)).map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(worker_mode='thread',workers=2):
             ref=run.ref
             assert pipeline(original)==[]
             commits=run.journal.execution_commits('action-1')
@@ -207,9 +212,9 @@ def test_real_literal_schema_replay_reports_new_bad_shape_but_preserves_old_sche
     monkeypatch.setattr(schema,'report_configuration_stage',observed)
     corrupt_capture(monkeypatch)
     with pytest.raises(DataflowError) as failure:
-        with RunContext.resume(ref),data.local_execution(worker_mode='thread',workers=2):pipeline(changed)
+        with RunContext.resume(ref),_local_execution(worker_mode='thread',workers=2):pipeline(changed)
     assert failure.value.code=='SOURCE_CHANGED'
-    with RunContext.resume(ref) as resumed,data.local_execution(worker_mode='thread',workers=2):
+    with RunContext.resume(ref) as resumed,_local_execution(worker_mode='thread',workers=2):
         assert pipeline(original)==[]
         assert resumed.journal.execution_commits('action-1')==commits
     assert schema._HISTORY_REVALIDATION in purposes and schema._NEW not in purposes
@@ -224,10 +229,10 @@ def test_real_completed_live_revalidation_warns_without_reexecuting_callback(tmp
         def callback(row):
             observations.append(row['id'])
             return row
-        return data.from_items([{'id':1}]).map(callback,execution='thread',concurrency=1).take_all()
+        return data.from_items([{'id':1}]).map(callback,execution='thread',concurrency=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     class Finished(Exception):pass
     with pytest.raises(Finished):
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(worker_mode='thread',workers=2):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(worker_mode='thread',workers=2):
             ref=run.ref
             assert pipeline(seen)==[{'id':1}]
             commits=run.journal.execution_commits('action-1')
@@ -241,7 +246,7 @@ def test_real_completed_live_revalidation_warns_without_reexecuting_callback(tmp
     monkeypatch.setattr(schema,'report_configuration_stage',observed)
     corrupt_capture(monkeypatch)
     replay_seen=[]
-    with RunContext.resume(ref) as resumed,data.local_execution(worker_mode='thread',workers=2):
+    with RunContext.resume(ref) as resumed,_local_execution(worker_mode='thread',workers=2):
         assert pipeline(replay_seen)==[{'id':1}]
         assert resumed.journal.execution_commits('action-1')==commits
     assert seen==[1] and replay_seen==[] and schema._HISTORY_REVALIDATION in purposes and schema._NEW not in purposes
@@ -259,7 +264,7 @@ def test_public_capture_rejects_on_first_lowering(monkeypatch):
     monkeypatch.setattr(schema, 'report_configuration_stage', observed)
     corrupt_capture(monkeypatch)
     with pytest.raises(DataflowError, match='task_origin'):
-        capture_pipeline(lambda: data.from_items([{'id':1}]).map(identity).take_all(), {},
+        capture_pipeline(lambda: data.from_items([{'id':1}]).map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3), {},
                          on_compiled=lambda _:pytest.fail('callback ran'))
     assert purposes == [schema._NEW]
 
@@ -287,7 +292,7 @@ if __name__=='__main__':
     observer=ProcessEvidence(source_binding(Path(__file__).resolve().parents[1]),
                              {'qualified_shape':'DataflowError:INVALID_CONTRACT'})
     with observer, observer.case('qualified_shape') as case, pytest.MonkeyPatch.context() as patch:
-        corrupt_capture(patch)
+        corrupt_capture(patch, kind='take', values={'terminal_memory': {}})
         try:compiler.lower_action(request(),bounds=corpus.bounds())
         except DataflowError as exc:
             case['outcome']='DataflowError:'+exc.code

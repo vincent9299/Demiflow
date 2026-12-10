@@ -15,43 +15,7 @@ from demiflow.forge.runtime.context.sdk import api_markdown, build_reference, se
 LEGACY_MISSING_DOCSTRINGS = frozenset({
     'demiflow.data:BlockMetadata',
     'demiflow.data:ReadTask',
-    'demiflow.data:WriteResult',
-    'demiflow.data:add_lance_columns',
-    'demiflow.data:ensure_lance_vector_index',
-    'demiflow.execution:BundlePackages',
-    'demiflow.execution:PipelineBackend.run',
-    'demiflow.execution:PipelineBundleRef',
-    'demiflow.execution:PipelineBundleRef.load',
-    'demiflow.execution:PipelineBundleRef.verify',
-    'demiflow.execution:PipelineExecutionEnvironment',
-    'demiflow.execution:PipelineExecutionEnvironment.declaration_id',
-    'demiflow.execution:PipelineExecutionEnvironment.verify_artifacts',
-    'demiflow.execution:PipelineExecutionTarget',
-    'demiflow.execution:PipelineExecutionTarget.from_mapping',
-    'demiflow.execution:PipelineExecutionTarget.to_dict',
-    'demiflow.execution:PipelineRunObservation',
-    'demiflow.execution:PipelineRunObservation.to_dict',
-    'demiflow.execution:PipelineRunReadiness',
-    'demiflow.execution:PipelineRunRequest',
-    'demiflow.execution:PipelineRunResult',
-    'demiflow.execution:PlatformRuntimeIdentity',
-    'demiflow.execution:PlatformRuntimeIdentity.from_mapping',
-    'demiflow.execution:PlatformRuntimeIdentity.to_dict',
-    'demiflow.execution:RunContext.action',
-    'demiflow.execution:RunContext.allocate_artifact',
-    'demiflow.execution:RunContext.check_stop',
-    'demiflow.execution:RunContext.quarantine_worker',
-    'demiflow.execution:RunContext.release_temporaries',
-    'demiflow.execution:RunContext.reserve',
-    'demiflow.execution:RunContext.reserve_artifact_bytes',
-    'demiflow.execution:RunContext.resume',
-    'demiflow.execution:RunContext.start',
-    'demiflow.execution:RunRef',
     'demiflow.execution:SourcePosition.to_dict',
-    'demiflow.execution:backend_for',
-    'demiflow.execution:current_run',
-    'demiflow.execution:inspect_pipeline_run_readiness',
-    'demiflow.execution:load_bundle_packages',
     'demiflow.objects:LocalObjectStore.put',
     'demiflow.objects:LocalObjectStore.recovery_identity',
     'demiflow.objects:LocalObjectStore.reference',
@@ -127,7 +91,8 @@ def test_training_contract_docstrings_and_api_source_excerpt():
         'demiflow.data:FitRef',
         'demiflow.data:FitRef.select',
         'demiflow.data:ModelSelection',
-        'demiflow.data:ModelSelection.predict',
+        'demiflow.data:Dataset.map',
+        'demiflow.data:Dataset.map_batches',
     ):
         rows = select_apis(reference, api=symbol)
         assert len(rows) == 1
@@ -151,3 +116,5 @@ def test_training_contract_docstrings_and_api_source_excerpt():
     # Bulk essential SDK listing stays compact without source excerpts.
     essential_rows = select_apis(reference, api=None)
     assert all('source_excerpt' not in row for row in essential_rows)
+    assert any(row['id'] == 'demiflow.data:Dataset.map_batches' for row in essential_rows)
+    assert all(row['id'] != 'demiflow.data:Dataset.map_async' for row in essential_rows)

@@ -10,7 +10,7 @@ ray = pytest.importorskip('ray')
 
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.hosts.run_state import RunResourceState
-from demiflow.execution.hosts.ray_worker_host import RayControlConnector
+from _ray_resource_shell import ResourceShellConnector
 from demiflow.resources.manager import ResourceManager
 from demiflow.resources.ray import RayResourceProvider
 from demiflow.resources.contracts import (
@@ -19,30 +19,12 @@ from demiflow.resources.contracts import (
 )
 
 
-@ray.remote(max_restarts=0, max_task_retries=0)
-class OwnedShell:
-    def __init__(self, launch, spec, boot):
-        self.spec, self.boot = spec, boot
-        self.delay = launch.get('identity_delay', 0)
-
-    def identity(self):
-        time.sleep(self.delay)
-        self.delay = 0
-        return {'spec_hash': self.spec, 'boot_id': self.boot}
-
-    def close(self):
-        return None
-
-
-class StrictConnector(RayControlConnector):
+class StrictConnector(ResourceShellConnector):
     def __init__(self):
         super().__init__()
         self.validations = 0
         self.adoptions = 0
         self.reject = False
-
-    def host_class(self):
-        return OwnedShell
 
     def validate_device_binding(self, allocation_id, identity, **kwargs):
         self.validations += 1

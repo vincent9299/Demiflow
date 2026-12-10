@@ -167,3 +167,211 @@ def test_csv_invalid_row_handler_runs_and_business_helper_drift_refuses_loaded_p
     finally:
         sys.modules.pop(handler_name, None)
         sys.modules.pop(helper_name, None)
+
+
+def test_string_csv_replays_pending_multiline_and_accepts_real_eof(tmp_path):
+    from dataclasses import replace
+
+    path = tmp_path / 'input.csv'
+    path.write_bytes(b'id,value,note\r\n001,"one\r\ntwo",\r\n\r\n002,NULL\r\n')
+    reader, snapshot, split, services = reader_for(path, options={'include_paths': True})
+    try:
+        first = reader.next_record().record
+        pending = reader.snapshot()
+        rest = drain(reader)
+        eoi = reader.snapshot()
+    finally:
+        reader.close()
+    assert dict(first.inline) == {'id': '001', 'value': 'one\r\ntwo', 'note': '', 'path': str(path)}
+    assert [dict(record.inline) for record in rest] == [
+        {'id': '002', 'value': 'NULL', 'note': None, 'path': str(path)}]
+    assert pending.pending_refs and pending.offset['record_index'] == 1
+
+    for cursor, expected in ((pending, [first, *rest]),
+                             (replace(pending, offset={'file_index': 0, 'record_index': 2},
+                                      next_sequence=2, pending_refs=()), []),
+                             (eoi, [])):
+        resumed = open_reader(snapshot, split, services, cursor=cursor)
+        try:
+            rows = drain(resumed)
+            assert [(r.record_id, r.sequence, r.inline) for r in rows] == [
+                (r.record_id, r.sequence, r.inline) for r in expected]
+            assert resumed.snapshot().end_of_input
+        finally:
+            resumed.close()
+
+    beyond = replace(pending, offset={'file_index': 0, 'record_index': 3})
+    with pytest.raises(DataflowError, match='ended before its saved cursor') as failure:
+        open_reader(snapshot, split, services, cursor=beyond)
+    assert failure.value.code == 'SOURCE_CHANGED'
+
+
+@pytest.mark.parametrize('oversized', [
+    'x' * 10000,
+    '"line\n' + 'next\n' * 500 + 'last"',
+    ',' * 150,
+])
+def test_string_csv_bounds_physical_logical_and_field_amplification(tmp_path, oversized):
+    path = tmp_path / 'oversized.csv'
+    path.write_text('value\n' + oversized + '\n')
+    reader, *_ = reader_for(path, options={},
+        bounds=make_bounds(max_batch_bytes=8192, max_row_bytes=512))
+    try:
+        with pytest.raises(DataflowError, match='CSV record exceeds its input workspace') as failure:
+            reader.next_record()
+        assert failure.value.code == 'BUDGET_EXCEEDED'
+        assert reader._next_sequence == 0 and reader._pending_record is None
+    finally:
+        reader.close()
+
+
+@pytest.mark.parametrize('arrow', [False, True])
+def test_csv_split_uses_its_bound_file_options_and_descriptor(tmp_path, monkeypatch, arrow):
+    from demiflow.execution.sources import snapshots
+
+    monkeypatch.chdir(tmp_path)
+    Path('first.csv').write_text('n\nold\n')
+    Path('other.csv').write_text('n\nsecond\n')
+    options = {'include_paths': True}
+    if arrow:
+        options['read_options'] = pacsv.ReadOptions(block_size=64)
+    source = FileSource('csv', ('first.csv', 'other.csv'), options)
+    store = FakeStore()
+    snapshot = make_snapshot(source, store)
+    first, other = snapshots.plan_source_splits(snapshot, source, target_partitions=8, bounds=make_bounds())
+    services = make_services(store, source, snapshot.source_id)
+    different = make_services(store, FileSource('csv', source.paths, {}), snapshot.source_id)
+    with pytest.raises(DataflowError, match='declaration differs') as failure:
+        open_reader(snapshot, first, different)
+    assert failure.value.code == 'SOURCE_CHANGED'
+    different_path = make_services(store, FileSource('csv', source.paths[::-1], source.options), snapshot.source_id)
+    with pytest.raises(DataflowError, match='file path differs') as failure:
+        open_reader(snapshot, first, different_path)
+    assert failure.value.code == 'SOURCE_CHANGED'
+
+    # The other split can fail without changing this split's bound input.
+    Path('other.csv').write_text('n\nchange\n')
+    worker_directory = tmp_path / 'worker'
+    worker_directory.mkdir()
+    monkeypatch.chdir(worker_directory)
+    Path('first.csv').write_text('n\nwrong\n')
+    reader = open_reader(snapshot, first, services)
+    try:
+        assert [dict(record.inline) for record in drain(reader)] == [{'n': 'old', 'path': 'first.csv'}]
+    finally:
+        reader.close()
+
+    with pytest.raises(DataflowError, match='file changed') as failure:
+        open_reader(snapshot, other, services)
+    assert failure.value.code == 'SOURCE_CHANGED'
+
+    # Model a same-size overwrite on a filesystem that exposes the same stamp.
+    monkeypatch.setattr(snapshots, '_version_stamp', lambda stat: ())
+    reader = open_reader(snapshot, first, services)
+    try:
+        (tmp_path / 'first.csv').write_text('n\nnew\n')
+        with pytest.raises(DataflowError, match='file changed') as failure:
+            reader.next_record()
+        assert failure.value.code == 'SOURCE_CHANGED'
+        assert reader._next_sequence == 0
+    finally:
+        reader.close()
+
+
+def test_csv_fingerprint_spill_is_bounded_and_closed_with_reader(tmp_path):
+    path = tmp_path / 'many-blocks.csv'
+    path.write_text('n\n' + '1\n' * 20_000)
+    bounds = make_bounds(max_control_bytes=512, max_row_bytes=384, max_batch_bytes=1024,
+                         max_spill_bytes=2048)
+    reader, snapshot, split, services = reader_for(path, options={}, bounds=bounds)
+    fingerprints = reader._stream.raw._fingerprints
+    try:
+        assert dict(reader.next_record().record.inline) == {'n': '1'}
+    finally:
+        reader.close()
+    assert fingerprints.closed
+    too_small = make_services(services.store, FileSource('csv', (str(path),), {}), snapshot.source_id,
+                              bounds=make_bounds(max_control_bytes=512, max_row_bytes=384,
+                                                 max_batch_bytes=1024, max_spill_bytes=1024))
+    with pytest.raises(DataflowError, match='fingerprint index exceeds') as failure:
+        open_reader(snapshot, split, too_small)
+    assert failure.value.code == 'BUDGET_EXCEEDED'
+
+
+def test_public_csv_runs_in_local_worker_with_datafusion_import_blocked(tmp_path):
+    import os
+    import subprocess
+    import textwrap
+
+    (tmp_path / 'sitecustomize.py').write_text(textwrap.dedent("""
+        import importlib.abc
+        import sys
+
+        class ImportBarrier(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname == 'datafusion' or fullname.startswith('datafusion.'):
+                    raise ModuleNotFoundError('DataFusion intentionally blocked', name=fullname)
+
+        sys.meta_path.insert(0, ImportBarrier())
+    """))
+    (tmp_path / 'csv_worker_check.py').write_text(textwrap.dedent("""
+        import os
+        import sys
+
+        def assert_isolated(row):
+            assert not any(n == 'datafusion' or n.startswith('datafusion.') for n in sys.modules)
+            try:
+                import datafusion
+            except ModuleNotFoundError as exc:
+                assert str(exc) == 'DataFusion intentionally blocked'
+            else:
+                raise AssertionError('DataFusion import unexpectedly succeeded')
+            return {**row, 'worker_pid': os.getpid()}
+    """))
+    script = tmp_path / 'public_csv.py'
+    script.write_text(textwrap.dedent("""
+        import json
+        import os
+        from pathlib import Path
+
+        import pyarrow as pa
+        import pyarrow.csv as pacsv
+        from csv_worker_check import assert_isolated
+        from demiflow import data
+        from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+        from demiflow.execution.pipeline.run_context import RunContext
+
+        if __name__ == '__main__':
+            file = Path.cwd() / 'input.csv'
+            file.write_text('id,value\\n001,"line\\nnext"\\n002,NULL\\n')
+            assert_isolated({})
+            with RunContext.start('run'), _local_execution(workers=1, worker_mode='process'):
+                cases = {
+                    'string': ({}, [{'id': '001', 'value': 'line\\nnext'}, {'id': '002', 'value': 'NULL'}]),
+                    'arrow': ({
+                        'read_options': pacsv.ReadOptions(block_size=64),
+                        'parse_options': pacsv.ParseOptions(newlines_in_values=True),
+                        'convert_options': pacsv.ConvertOptions(column_types={'id': pa.int32(), 'value': pa.string()},
+                            null_values=['NULL'], strings_can_be_null=True),
+                    }, [{'id': 1, 'value': 'line\\nnext'}, {'id': 2, 'value': None}]),
+                }
+                evidence = {}
+                for kind, (options, expected) in cases.items():
+                    ds = data.read_csv(str(file), include_paths=True, **options).map(assert_isolated)
+                    rows = ds.take_all()
+                    pids = {row.pop('worker_pid') for row in rows}
+                    assert pids and os.getpid() not in pids, pids
+                    assert rows == [{**row, 'path': str(file)} for row in expected], rows
+                    diagnostics = ds.execution_metadata().diagnostics
+                    assert {pid for pid, _ in diagnostics['workers_used']} == pids
+                    evidence[kind] = {'driver': os.getpid(), 'worker': sorted(pids), 'rows': rows}
+                print(json.dumps(evidence))
+    """))
+    root = Path(__file__).resolve().parents[1]
+    env = {**os.environ, 'PYTHONPATH': os.pathsep.join((str(tmp_path), str(root)))}
+    completed = subprocess.run([sys.executable, '-B', str(script)], cwd=tmp_path, env=env,
+                               text=True, capture_output=True, timeout=90)
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    evidence = json.loads(completed.stdout.splitlines()[-1])
+    assert set(evidence) == {'string', 'arrow'}
+    print(json.dumps(evidence))

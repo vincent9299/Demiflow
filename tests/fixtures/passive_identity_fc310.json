@@ -1,0 +1,742 @@
+{
+  "baseline_commit": "fc3103721ff2f33add8432be2a851e1642dbbf8f",
+  "fixture_sha256": "42d1ae94bd5b5aee4506134f3d00d9d3b522bea21a88c471dc55b67322329afa",
+  "values": {
+    "map:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "529c0aedbb22a5e6ae5919c65302344b542c1d7b0b853eebfdb744b40357c777"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "467a439903e56fafe6290989a94878789e81ae05874ee6ec2d1de33de8cf840b"
+        }
+      }
+    },
+    "map_streaming:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":2,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":2,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "e27641e08fb6b2e6a76e225e35f586d17bac7eb4a013a3136fc4ea0f1ba13d19"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":2,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":201334784}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "be6c17aa187769292d3be9b1b89f184a853477c52e578e2fc119ca7e39ee19c0"
+        }
+      }
+    },
+    "map_streaming_catch:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[\"builtins.ValueError\"],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "0f09d5fdb9c2d07c7d2d3b7930f9733506893bc4ca8c5ecee7b75050de159cc9"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[\"builtins.ValueError\"],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "b29ed3b7edbb22cb5b6f36654e286c81e63bd2afb7ca95a4a15661cde2e5da85"
+        }
+      }
+    },
+    "map_streaming_labelled:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":2,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"named\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":4,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "8ad6471eaa898b28078a6b9ed5fafbb1e6ce92a29debf5b6d33556606421552d"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":2,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":4,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":201334784}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "37c6d5b0146b24219c33dd353bbc9d7a8dfa58bff02e9e1076f3b845d31a022d"
+        }
+      }
+    },
+    "batch_map:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "1c76ea9a25a4eeddc716b244f0841001647d0b860e78f41908a75c770c549c0e"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"batch_format\":\"default\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":4,\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"flush_interval\":null,\"hard_timeout\":null,\"label\":null,\"node_concurrency\":null,\"queue_depth\":1,\"request_policy\":null,\"zero_copy_batch\":false},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "752ef9deb0baeabc621933c49b2ff15e28b233d8837c2b52c5ab6db98372489f"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"batch_format\":\"default\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":4,\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapBatchesOp\",\"version\":\"1\"},\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution_contract\":{\"batch_membership\":\"fixed\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"flush_interval\":null,\"hard_timeout\":null,\"node_concurrency\":null,\"ordered_output\":false,\"queue_depth\":null,\"request_policy\":null,\"zero_copy_batch\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapBatchesOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "14918d9a501171c6e0ad2c877d0297d88ec87417b0bfea839745f2701213e789"
+        }
+      }
+    },
+    "batch_map_flush:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "1c76ea9a25a4eeddc716b244f0841001647d0b860e78f41908a75c770c549c0e"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"batch_format\":\"default\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":4,\"catch\":[],\"concurrency\":2,\"concurrency_group\":null,\"flush_interval\":1.0,\"hard_timeout\":null,\"label\":null,\"node_concurrency\":null,\"queue_depth\":2,\"request_policy\":null,\"zero_copy_batch\":false},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "e5e47d586ab634aaa098edfbeebb9b7129d9ab4e62d58a8f10d55aaccac4ffb5"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"batch_format\":\"default\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":4,\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapBatchesOp\",\"version\":\"1\"},\"catch\":[],\"concurrency\":2,\"concurrency_group\":null,\"execution_contract\":{\"batch_membership\":\"fixed\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"flush_interval\":1.0,\"hard_timeout\":null,\"node_concurrency\":null,\"ordered_output\":false,\"queue_depth\":null,\"request_policy\":null,\"zero_copy_batch\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapBatchesOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":201334784}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "e1f24fd112a01505827bf0575354c9040ca52531a5788c02b9d74a7a433b3e26"
+        }
+      }
+    },
+    "select_drop_rename:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"project\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "d9068e8c6c3d4cef7fad82458d4d5b02d9fa101670782b6501b853d62893f17c"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"cols\":[\"x\",\"k\"]},\"bound\":false,\"driver\":\"pull\",\"kind\":\"project\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "b885ca349a72337f99d4404163affdf015ca1b4d4e27c97da648512faa32b684"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.SelectColumnsOp\",\"version\":\"1\"},\"columns\":[\"x\",\"k\"],\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":{\"k\":\"k\",\"x\":\"x\"},\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"one\",\"replay_equivalence\":\"exact\",\"row_local\":true,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"SelectColumnsOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "9930ad6597de1e1d9d2e1ea8750d427ded752e61353f482e97e1e48052ff41a5"
+        }
+      }
+    },
+    "select_drop_rename:1": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"rename\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "c3320880664e70cce7496409cd78a6c93c0b051c5cdc6e3f4d3c905bc3757456"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"names\":{\"x\":\"y\"}},\"bound\":false,\"driver\":\"pull\",\"kind\":\"rename\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "42ecaa4bb0e565580096dc987efcc76595e67eda1e366c26b3099f0ff793a9a5"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.RenameColumnsOp\",\"version\":\"1\"},\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":{\"y\":\"x\"},\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"one\",\"replay_equivalence\":\"exact\",\"row_local\":true,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"names\":{\"x\":\"y\"},\"ordered_output\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"RenameColumnsOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "e90a24d40d037be388b9cc48670a3d81410a989fe21cc137c518355e474573d2"
+        }
+      }
+    },
+    "sort_descending:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"sort\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "cae85a88978c009d48fb3271415dabefea23ceaa9db82fd155a3291d663f0f61"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"boundaries\":null,\"descending\":[true],\"key\":[\"x\"]},\"bound\":false,\"driver\":\"pull\",\"kind\":\"sort\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "3cab8be313ed6b32d8187475f7bfb3c7e7e9da7ffb2005e63d24e29e2e445b53"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.SortOp\",\"version\":\"1\"},\"boundaries\":null,\"descending\":[true],\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"single\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"keys\":[\"x\"],\"ordered_output\":true,\"wide_body_refs\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"global\",\"requirement\":\"finite_complete\",\"schema_ref\":null}],\"kind\":\"SortOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "4badea6191117873d14ac3a5d9be9f6a4e5b4ce79b2583590019f995ddafc715"
+        }
+      }
+    },
+    "repartition_shuffle_keys:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"repartition\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "eab72452e178172d6cf493c527202f6c6b8fd6720da9c1b93ffbe37b90f48bf5"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"keys\":[\"k\"],\"num_blocks\":2,\"shuffle\":true,\"sort\":false,\"target_num_rows_per_block\":null},\"bound\":false,\"driver\":\"pull\",\"kind\":\"repartition\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "b510f85154dfb7e825b4259229b2f0eca8a494321ff4d071250136c0ec2f76dc"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.RepartitionOp\",\"version\":\"1\"},\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"keys\":[\"k\"],\"num_blocks\":2,\"ordered_output\":false,\"shuffle\":true,\"sort\":false,\"target_num_rows_per_block\":null},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"finite_complete\",\"schema_ref\":null}],\"kind\":\"RepartitionOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "b498582b702cb99e1df5618bc6d213220fbbc4290a1f3b14848995d3e164d711"
+        }
+      }
+    },
+    "map_prompt:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"enrich\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"call_output\":null,\"contract\":\"demiflow.prompt.http\",\"error_output\":null,\"inputs\":{\"payload\":\"item\"},\"max_requests\":null,\"options\":null,\"output\":\"answer\",\"outputs\":null,\"prompt\":{\"input_mode\":\"template\",\"message_limits\":{},\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"name\":\"enrich\",\"response_format\":\"json\",\"response_schema\":{\"additionalProperties\":false,\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\"},\"schema_retries\":0,\"systemone\":{},\"template\":{\"placeholders\":[{\"end\":20,\"kind\":\"json\",\"name\":\"payload\",\"start\":0}],\"source\":\"{{ payload | json }}\\n\"},\"version\":\"v1\"},\"token_budget\":null,\"when\":false},\"native_options\":false,\"reserved_bytes\":0,\"stream_options\":true}",
+          "sha256": "2294cf0e1955cfe598b14087a65c19ae6c990789b4b870bbc74b7a451d7e7a68"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.prompt.detachable_http\",\"version\":\"1\"},\"catch\":[],\"concurrency\":1,\"content_hash\":\"sha256:01b1e1a4a48c1bbedbdce7ed4bd28cb4db3ab40e198c31036899ce0caaf5951f\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"instance\",\"output_cardinality\":\"one\",\"replay_equivalence\":\"unproven\",\"row_local\":true,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"inputs\":{\"payload\":\"item\"},\"max_requests\":null,\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"node_id\":\"e6196c7f77334640963d3eb019a85d7f8371cbd4ef966a80bd0bf0b1fb8cae4a\",\"options\":{},\"ordered_output\":false,\"output\":\"answer\",\"outputs\":null,\"prompt_name\":\"enrich\",\"response_format\":\"json\"},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"prompt\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":100,\"memory_bytes\":100667392}},\"resource_role\":\"remote_api\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "3bc4d66214466f3f7bea2b0b72de33d34be53ba3670b5572c572410dd9b856b6"
+        }
+      },
+      "nested": {
+        "ok": {
+          "canonical": "{\"native_prompt\":{\"call_output\":null,\"contract\":\"demiflow.prompt.http\",\"error_output\":null,\"inputs\":{\"payload\":\"item\"},\"max_requests\":null,\"options\":null,\"output\":\"answer\",\"outputs\":null,\"prompt\":{\"input_mode\":\"template\",\"message_limits\":{},\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"name\":\"enrich\",\"response_format\":\"json\",\"response_schema\":{\"additionalProperties\":false,\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\"},\"schema_retries\":0,\"systemone\":{},\"template\":{\"placeholders\":[{\"end\":20,\"kind\":\"json\",\"name\":\"payload\",\"start\":0}],\"source\":\"{{ payload | json }}\\n\"},\"version\":\"v1\"},\"token_budget\":null,\"when\":false}}",
+          "sha256": "8878e63c8cfc4e5ff1c00bebb47395116c40b7761af002604d8459db3e7525fb"
+        }
+      }
+    },
+    "map_prompt_async_options:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[\"builtins.ValueError\"],\"concurrency\":2,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"named\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":2,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"call_output\":\"call\",\"contract\":\"demiflow.prompt.http\",\"error_output\":\"error\",\"inputs\":{\"payload\":\"item\"},\"max_requests\":null,\"options\":null,\"output\":\"answer\",\"outputs\":null,\"prompt\":{\"input_mode\":\"template\",\"message_limits\":{},\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"name\":\"enrich\",\"response_format\":\"json\",\"response_schema\":{\"additionalProperties\":false,\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\"},\"schema_retries\":0,\"systemone\":{},\"template\":{\"placeholders\":[{\"end\":20,\"kind\":\"json\",\"name\":\"payload\",\"start\":0}],\"source\":\"{{ payload | json }}\\n\"},\"version\":\"v1\"},\"token_budget\":null,\"when\":false},\"native_options\":false,\"reserved_bytes\":0,\"stream_options\":true}",
+          "sha256": "38c12ed7ed26899c181aa55214baff36a1c12ccf001595c6496e356daae84f79"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.prompt\",\"version\":\"1\"},\"catch\":[\"builtins.ValueError\"],\"concurrency\":2,\"content_hash\":\"sha256:01b1e1a4a48c1bbedbdce7ed4bd28cb4db3ab40e198c31036899ce0caaf5951f\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"inputs\":{\"payload\":\"item\"},\"max_requests\":null,\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"node_id\":\"e6196c7f77334640963d3eb019a85d7f8371cbd4ef966a80bd0bf0b1fb8cae4a\",\"options\":{},\"ordered_output\":false,\"output\":\"answer\",\"outputs\":null,\"prompt_name\":\"enrich\",\"response_format\":\"json\"},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"prompt\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":100,\"memory_bytes\":201334784}},\"resource_role\":\"remote_api\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "d6b11b350cb7a7462366943e4bcce4f23c9e40f9a064ecb7508ce11b926b47b2"
+        }
+      }
+    },
+    "agentmap_async:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"agent:enrich\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4ede303c8b99ab0879a3c8ec8d122c4abc5785ef41d8c33b85c54d8c7d2d4545"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.agent\",\"version\":\"1\"},\"catch\":[],\"concurrency\":1,\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"label\":\"agent:enrich\",\"node_id\":\"3676fd681e35648f3ebb7273e50075de4934ae6c79df6f16ac6570274791350f\",\"ordered_output\":false,\"queue_depth\":null,\"resources\":\"resources\",\"runtime\":\"demiflow\"},\"effect\":\"unknown_replay_forbidden\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"agent\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":100,\"memory_bytes\":100667392}},\"resource_role\":\"remote_api\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "71bc705b2daa04303e8f0467bdfff1bc44327d73516572e8ac8970e3a74f2e6d"
+        }
+      },
+      "nested": {
+        "ok": {
+          "canonical": "{\"native_prompt\":{\"call_output\":null,\"contract\":\"demiflow.agent.node.v3\",\"environment\":{\"document_concurrency\":2,\"max_calls_per_turn\":2,\"max_context_chars\":60000,\"max_document_bytes\":8388608,\"max_material_chars\":12000,\"max_observation_chars\":24000,\"max_operator_calls\":6,\"max_resources\":64,\"max_response_chars\":24000,\"max_tool_image_bytes\":8388608,\"max_tool_image_candidates\":64,\"max_tool_image_pixels\":20000000,\"max_tool_image_total_bytes\":33554432,\"max_tool_images\":8,\"max_turns\":4,\"operator_contracts\":[{\"arguments\":{\"additionalProperties\":false,\"properties\":{\"request\":{\"additionalProperties\":false,\"properties\":{\"documents\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"bindings\":{\"items\":{\"maxLength\":4096,\"type\":\"string\"},\"maxItems\":256,\"type\":\"array\"},\"document_ref\":{\"additionalProperties\":false,\"properties\":{\"sha256\":{\"maxLength\":4096,\"type\":\"string\"},\"uri\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"uri\",\"sha256\"],\"type\":\"object\"},\"eligible\":{\"type\":\"boolean\"},\"url\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"document_ref\",\"url\"],\"type\":\"object\"},\"type\":\"array\"},\"new_chars\":{\"minimum\":0,\"type\":\"integer\"},\"questions\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"id\":{\"maxLength\":4096,\"type\":\"string\"},\"text\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"id\",\"text\"],\"type\":\"object\"},\"type\":\"array\"},\"requests\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"bindings\":{\"items\":{\"maxLength\":4096,\"type\":\"string\"},\"maxItems\":256,\"type\":\"array\"},\"block_ids\":{\"items\":{\"maxLength\":4096,\"type\":\"string\"},\"maxItems\":256,\"type\":\"array\"},\"document_ref\":{\"additionalProperties\":false,\"properties\":{\"sha256\":{\"maxLength\":4096,\"type\":\"string\"},\"uri\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"uri\",\"sha256\"],\"type\":\"object\"},\"request_id\":{\"maxLength\":4096,\"type\":\"string\"},\"section_id\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"request_id\",\"document_ref\",\"block_ids\",\"bindings\"],\"type\":\"object\"},\"type\":\"array\"},\"retained\":{\"items\":{\"additionalProperties\":false,\"properties\":{\"bindings\":{\"items\":{\"maxLength\":4096,\"type\":\"string\"},\"maxItems\":256,\"type\":\"array\"},\"block_id\":{\"maxLength\":4096,\"type\":\"string\"},\"document_ref\":{\"additionalProperties\":false,\"properties\":{\"sha256\":{\"maxLength\":4096,\"type\":\"string\"},\"uri\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"uri\",\"sha256\"],\"type\":\"object\"},\"evidence_id\":{\"maxLength\":4096,\"type\":\"string\"}},\"required\":[\"evidence_id\",\"document_ref\",\"block_id\",\"bindings\"],\"type\":\"object\"},\"type\":\"array\"},\"selection\":{\"additionalProperties\":false,\"properties\":{\"excluded_kinds\":{\"items\":{\"maxLength\":4096,\"type\":\"string\"},\"maxItems\":16,\"type\":\"array\"},\"fallback_blocks\":{\"maximum\":4,\"minimum\":0,\"type\":\"integer\"},\"heading_weight\":{\"maximum\":8,\"minimum\":1,\"type\":\"integer\"},\"include_neighbors\":{\"type\":\"boolean\"},\"min_matches\":{\"maximum\":32,\"minimum\":0,\"type\":\"integer\"}},\"required\":[],\"type\":\"object\"},\"total_chars\":{\"minimum\":0,\"type\":\"integer\"}},\"required\":[\"documents\",\"questions\",\"new_chars\",\"total_chars\"],\"type\":\"object\"}},\"required\":[\"request\"],\"type\":\"object\"},\"bindings\":{\"context\":\"context\",\"document_concurrency\":\"limits.document_concurrency\",\"max_bytes\":\"limits.max_document_bytes\",\"timeout_s\":\"limits.timeout_s\"},\"execution\":\"async\",\"fixed_schema\":{\"additionalProperties\":false,\"properties\":{},\"type\":\"object\"},\"function\":\"demiflow.collect.reading:read_documents\",\"name\":\"read_documents\",\"replay\":\"verify\",\"requires_resources\":true,\"result_images\":null,\"validate_arguments\":\"demiflow.collect.reading_api:validate_arguments\",\"validate_resources\":\"demiflow.collect.reading_api:validate_resources\",\"version\":\"2\"}],\"operator_settings\":{},\"operators\":[\"read_documents\"],\"resources\":\"resources\",\"runtime\":\"demiflow\",\"timeout_s\":30.0},\"error_output\":null,\"inputs\":{\"payload\":\"item\"},\"max_requests\":1000,\"options\":{},\"output\":\"answer\",\"outputs\":null,\"prompt\":{\"input_mode\":\"template\",\"message_limits\":{},\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"name\":\"enrich\",\"response_format\":\"json\",\"response_schema\":{\"additionalProperties\":false,\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\"},\"schema_retries\":0,\"systemone\":{},\"template\":{\"placeholders\":[{\"end\":20,\"kind\":\"json\",\"name\":\"payload\",\"start\":0}],\"source\":\"{{ payload | json }}\\n\"},\"version\":\"v1\"},\"token_budget\":null,\"when\":false}}",
+          "sha256": "5c57216482d6294766924e954f18af71d37b488318bb3075bc29b77ad288347b"
+        }
+      }
+    },
+    "map_embeddings:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "1c76ea9a25a4eeddc716b244f0841001647d0b860e78f41908a75c770c549c0e"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"batch_format\":\"rows\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":16,\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"flush_interval\":null,\"hard_timeout\":null,\"label\":\"map_embeddings\",\"node_concurrency\":null,\"queue_depth\":1,\"request_policy\":null,\"zero_copy_batch\":false},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native\":{\"arguments\":{\"api_key_env\":\"\",\"call_output\":null,\"concurrency\":1,\"endpoint\":\"http://127.0.0.1:1/v1\",\"error_output\":null,\"inputs\":{\"text\":\"text\"},\"max_requests\":null,\"model_contract\":{\"dimensions\":3,\"encoding_parameters\":{},\"image_preprocessing\":\"verified-sha256-first-frame-exif-rgb-png-v1\",\"input_format\":\"text\",\"name\":\"fixture\",\"normalize\":true,\"protocol\":\"embeddings-v1\",\"request_options\":{},\"revision\":\"fixed-revision\"},\"options\":{\"batch_decode_pixels\":null,\"batch_request_bytes\":null,\"collect_journal_totals\":true,\"connect_timeout_s\":10,\"document_cache_bytes\":134217728,\"document_cache_entries\":256,\"io_workers\":2,\"keepalive_expiry_s\":5,\"max_decode_pixels\":100000000,\"max_document_blocks\":100000,\"max_document_bytes\":8388608,\"max_document_spans\":4096,\"max_document_text_bytes\":262144,\"max_image_bytes\":67108864,\"max_request_bytes\":100663296,\"max_response_bytes\":8388608,\"png_compress_level\":6,\"pool_timeout_s\":10,\"prepare_workers\":2,\"profile_path\":null,\"read_timeout_s\":120,\"response_workers\":2,\"sqlite_journal\":null,\"timeout_s\":300,\"trust_env\":false,\"write_timeout_s\":120},\"output\":\"embedding\",\"request_policy\":null},\"contract\":\"demiflow.embeddings.v2\"},\"native_options\":false,\"stream_options\":false}",
+          "sha256": "84b18db6eaac277f28aa9db3235eb9b947973d10583d64ae09987d7a3e1cac54"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.embedding\",\"version\":\"1\"},\"concurrency\":1,\"execution_contract\":{\"batch_membership\":\"fixed\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"flush_interval\":null,\"inputs\":{\"text\":\"text\"},\"max_batch\":16,\"model_contract\":{\"dimensions\":3,\"encoding_parameters\":{},\"image_preprocessing\":\"verified-sha256-first-frame-exif-rgb-png-v1\",\"input_format\":\"text\",\"name\":\"fixture\",\"normalize\":true,\"protocol\":\"embeddings-v1\",\"request_options\":{},\"revision\":\"fixed-revision\"},\"node_id\":\"37ab0ad9cb3590943d98bf7fe67dd00d0d3360d4abbe25cd57b919f3b7f919eb\",\"ordered_output\":false,\"output\":\"embedding\"},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"embedding\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":100,\"memory_bytes\":100667392}},\"resource_role\":\"remote_api\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "f672b45b4aaca8d428eba35a174c35fd630ec40e2c021caedb6303c0129a2f04"
+        }
+      }
+    },
+    "map_embeddings_options:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "1c76ea9a25a4eeddc716b244f0841001647d0b860e78f41908a75c770c549c0e"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"batch_format\":\"rows\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":4,\"catch\":[],\"concurrency\":2,\"concurrency_group\":null,\"flush_interval\":null,\"hard_timeout\":null,\"label\":\"map_embeddings\",\"node_concurrency\":null,\"queue_depth\":2,\"request_policy\":null,\"zero_copy_batch\":false},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native\":{\"arguments\":{\"api_key_env\":\"\",\"call_output\":\"call\",\"concurrency\":2,\"endpoint\":\"http://127.0.0.1:1/v1\",\"error_output\":\"error\",\"inputs\":{\"text\":\"text\"},\"max_requests\":null,\"model_contract\":{\"dimensions\":3,\"encoding_parameters\":{},\"image_preprocessing\":\"verified-sha256-first-frame-exif-rgb-png-v1\",\"input_format\":\"text\",\"name\":\"fixture\",\"normalize\":true,\"protocol\":\"embeddings-v1\",\"request_options\":{},\"revision\":\"fixed-revision\"},\"options\":{\"batch_decode_pixels\":null,\"batch_request_bytes\":null,\"collect_journal_totals\":true,\"connect_timeout_s\":10,\"document_cache_bytes\":134217728,\"document_cache_entries\":256,\"io_workers\":2,\"keepalive_expiry_s\":5,\"max_decode_pixels\":100000000,\"max_document_blocks\":100000,\"max_document_bytes\":8388608,\"max_document_spans\":4096,\"max_document_text_bytes\":262144,\"max_image_bytes\":67108864,\"max_request_bytes\":100663296,\"max_response_bytes\":8388608,\"png_compress_level\":6,\"pool_timeout_s\":10,\"prepare_workers\":2,\"profile_path\":null,\"read_timeout_s\":120,\"response_workers\":2,\"sqlite_journal\":null,\"timeout_s\":300,\"trust_env\":false,\"write_timeout_s\":120},\"output\":\"embedding\",\"request_policy\":null},\"contract\":\"demiflow.embeddings.v2\"},\"native_options\":false,\"stream_options\":false}",
+          "sha256": "aadd7e74aff2529ff7a332641b28055f7cf0fc14a1959958bbe9e8db4498d272"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.embedding\",\"version\":\"1\"},\"concurrency\":2,\"execution_contract\":{\"batch_membership\":\"fixed\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"flush_interval\":null,\"inputs\":{\"text\":\"text\"},\"max_batch\":4,\"model_contract\":{\"dimensions\":3,\"encoding_parameters\":{},\"image_preprocessing\":\"verified-sha256-first-frame-exif-rgb-png-v1\",\"input_format\":\"text\",\"name\":\"fixture\",\"normalize\":true,\"protocol\":\"embeddings-v1\",\"request_options\":{},\"revision\":\"fixed-revision\"},\"node_id\":\"13a13a2ca149e447ed0ee804bd53997acb51b225da230ae152a4ea24d25c0a06\",\"ordered_output\":false,\"output\":\"embedding\"},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"embedding\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":100,\"memory_bytes\":201334784}},\"resource_role\":\"remote_api\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "94f21c6c537e76692bad162e39c87b263465b217b13661c98a50f7fb5385038d"
+        }
+      }
+    },
+    "map_cached:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "529c0aedbb22a5e6ae5919c65302344b542c1d7b0b853eebfdb744b40357c777"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":369102848}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "49069bb555e46fe9bfa5907bfae1416a4445f41205e961e7879f3d1e4ad125e5"
+        }
+      }
+    },
+    "map_lookup_lance:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"lookup_matches\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"columns\":null,\"max_bytes\":1048576,\"max_matches\":1,\"on\":[\"k\"],\"output\":\"matches\",\"source\":{\"uri\":\"/__demiflow_passive_identity_fixture__/t.lance\",\"version\":1},\"when\":null},\"contract\":\"demiflow.lookup_lance\"},\"native_options\":false,\"reserved_bytes\":10485760,\"stream_options\":true}",
+          "sha256": "efa96ccf4647f0bfe6cb2297cb41ca6918a17f81888c153a3dbea66e1e5c293e"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"instance_resident_bytes\":8388608,\"ordered_output\":false,\"queue_depth\":1,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":379588608}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "4a754228c24cd0fa1ce820641b71e67aba1c6b7a5dfeec996c54885c9d20f9d3"
+        }
+      }
+    },
+    "map_search_vectors:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":4,\"concurrency_group\":null,\"execution\":\"thread\",\"inputs\":null,\"label\":\"map_search_vectors\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":4,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"columns\":[\"x\"],\"filter\":null,\"filter_column\":null,\"metric\":null,\"options\":{\"batch_size\":64,\"batch_size_bytes\":1048576,\"ef\":null,\"index_cache_size_bytes\":8388608,\"io_buffer_size\":1048576,\"max_python_result_bytes\":33554432,\"max_query_dimensions\":65536,\"max_result_bytes\":4194304,\"max_search_candidates\":10000,\"metadata_cache_size_bytes\":2097152,\"nprobes\":null,\"refine_factor\":null,\"use_index\":true},\"output\":\"hits\",\"query\":\"vec\",\"storage_options\":{\"keys\":[],\"sha256\":\"4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945\"},\"top_k\":20,\"uri\":\"/__demiflow_passive_identity_fixture__/t.lance\",\"vector_column\":\"vec\",\"version\":1},\"contract\":\"demiflow.search_vectors\"},\"native_options\":false,\"stream_options\":true}",
+          "sha256": "79461dd02074a0b6e2a58ce7ba46511b07a7ba16db819c7608a039090dceba53"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.VectorSearchOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":4,\"execution\":\"thread\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"instance_resident_bytes\":10485760,\"ordered_output\":false,\"output\":\"hits\",\"query\":\"vec\",\"queue_depth\":null,\"row_result\":\"mapping\",\"search_spec\":{\"columns\":[\"x\"],\"filter\":null,\"filter_column\":null,\"metric\":null,\"options\":{\"batch_size\":64,\"batch_size_bytes\":1048576,\"ef\":null,\"index_cache_size_bytes\":8388608,\"io_buffer_size\":1048576,\"max_python_result_bytes\":33554432,\"max_query_dimensions\":65536,\"max_result_bytes\":4194304,\"max_search_candidates\":10000,\"metadata_cache_size_bytes\":2097152,\"nprobes\":null,\"refine_factor\":null,\"use_index\":true},\"storage_options\":{},\"top_k\":20,\"uri\":\"/__demiflow_passive_identity_fixture__/t.lance\",\"vector_column\":\"vec\",\"version\":1},\"streaming_map\":true},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"VectorSearchOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":838877184}},\"resource_role\":\"io\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "a1014442e473cb9dcae4071f31ac1465f1df2baa6c5de27579446a1d4a48b510"
+        }
+      }
+    },
+    "map_search_web:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"map_search_web\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"effects\":[\"network\",\"source_response\"],\"kind\":\"map\",\"native\":{\"contract\":\"demiflow.collect.search_web.v2\",\"max_candidates\":5,\"output\":\"found\",\"query_concurrency\":1,\"request_policy_ref\":null,\"requests\":\"queries\",\"session\":{\"adaptive\":null,\"connection_policy\":{\"close_timeout_s\":10.0,\"keepalive_expiry_s\":5.0,\"maintenance_interval_s\":5.0,\"max_clients\":128,\"max_connections_per_client\":128,\"max_total_connections\":2048},\"cooldown_s\":1800,\"failure_limit\":2,\"failure_scope\":\"pool\",\"fallback\":null,\"options\":{\"cache_path\":\"/__demiflow_passive_identity_fixture__/web-cache.sqlite\",\"object_directory\":\"/__demiflow_passive_identity_fixture__/web-objects\"},\"request_interval_s\":0,\"reuse\":[],\"reuse_pools\":[],\"route_attempts\":2,\"routes\":[],\"search\":{\"browser\":{\"max_context_queries\":24,\"max_requests\":48,\"max_rss_bytes\":1610612736,\"max_total_bytes\":8388608,\"proxy_connections_per_worker\":8,\"ready_timeout_s\":12.0},\"engines\":[{\"base_url\":\"http://127.0.0.1:1/alpha\",\"enable_http\":true,\"module\":\"tests.native_search_fixtures.adapter\",\"name\":\"alpha\",\"revision\":\"fixture-v1\",\"weight\":1}],\"failure_limit\":3,\"host_concurrency\":2,\"host_interval_s\":0,\"language\":\"en\",\"max_bytes\":65536,\"max_redirects\":5,\"max_results\":8,\"networks\":{},\"proxy\":null,\"query_failure_limit\":null,\"request_concurrency\":4,\"retries\":0,\"retry_delay_s\":1.0,\"source_concurrency\":1,\"source_interval_s\":0.0,\"startup_timeout_s\":30.0,\"suspend_s\":60.0,\"timeout_s\":30.0,\"workers\":1},\"session_pool\":null},\"when\":null},\"native_options\":false,\"reserved_bytes\":42467328,\"resources\":[{\"config\":{\"adaptive\":null,\"connection_policy\":{\"close_timeout_s\":10.0,\"keepalive_expiry_s\":5.0,\"maintenance_interval_s\":5.0,\"max_clients\":128,\"max_connections_per_client\":128,\"max_total_connections\":2048},\"cooldown_s\":1800,\"failure_limit\":2,\"failure_scope\":\"pool\",\"fallback\":null,\"options\":{\"cache_path\":\"/__demiflow_passive_identity_fixture__/web-cache.sqlite\",\"object_directory\":\"/__demiflow_passive_identity_fixture__/web-objects\"},\"request_interval_s\":0,\"reuse\":[],\"reuse_pools\":[],\"route_attempts\":2,\"routes\":[],\"search\":{\"browser\":{\"max_context_queries\":24,\"max_requests\":48,\"max_rss_bytes\":1610612736,\"max_total_bytes\":8388608,\"proxy_connections_per_worker\":8,\"ready_timeout_s\":12.0},\"engines\":[{\"base_url\":\"http://127.0.0.1:1/alpha\",\"enable_http\":true,\"module\":\"tests.native_search_fixtures.adapter\",\"name\":\"alpha\",\"revision\":\"fixture-v1\",\"weight\":1}],\"failure_limit\":3,\"host_concurrency\":2,\"host_interval_s\":0,\"language\":\"en\",\"max_bytes\":65536,\"max_redirects\":5,\"max_results\":8,\"networks\":{},\"proxy\":null,\"query_failure_limit\":null,\"request_concurrency\":4,\"retries\":0,\"retry_delay_s\":1.0,\"source_concurrency\":1,\"source_interval_s\":0.0,\"startup_timeout_s\":30.0,\"suspend_s\":60.0,\"timeout_s\":30.0,\"workers\":1},\"session_pool\":null},\"kind\":\"network\",\"source\":\"native_search\"}],\"stream_options\":true}",
+          "sha256": "43e9b9545cf5f31a486bae2607d0fc987232e782cf18dcda886da2a5b56d4360"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.SearchWebOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"output\":\"found\",\"queue_depth\":1,\"request_policy\":null,\"requests\":\"queries\",\"resource_budget\":{\"declaration_digest\":\"fa15ba2da3939f3b3eab4dceecdb0b0feb7c2afb4dc3a00b195eaade88ef99ac\",\"max_attempts\":1,\"max_object_bytes\":0,\"max_transfer_bytes\":131072,\"redirects\":0,\"total_timeout_s\":30.0},\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"SearchWebOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"io\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "86c5cafa7a22f805e698f29d3616a4692626b1e727bd7f8104ddb3dbae7583f2"
+        }
+      }
+    },
+    "group_batches_streaming:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "1c76ea9a25a4eeddc716b244f0841001647d0b860e78f41908a75c770c549c0e"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"batch_format\":\"rows\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":2,\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"flush_interval\":1.0,\"hard_timeout\":null,\"label\":\"group_batches\",\"node_concurrency\":null,\"queue_depth\":1,\"request_policy\":null,\"zero_copy_batch\":false},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map_batches\",\"native\":{\"arguments\":{\"buffer_bytes\":67108864,\"chunk_bytes\":33554432,\"max_groups\":64,\"on\":[\"k\"],\"output\":\"items\"},\"contract\":\"demiflow.stream_group_batches\"},\"native_options\":false,\"stream_options\":false}",
+          "sha256": "f07cca522c523e674096759c90a3dc8d627e49f3a59ea4537809e6a87fcb97f2"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"batch_format\":\"rows\",\"batch_semantics\":\"batch_dependent\",\"batch_size\":2,\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.StreamGroupBatchesOp\",\"version\":\"1\"},\"buffer_bytes\":67108864,\"catch\":[],\"chunk_bytes\":33554432,\"concurrency\":1,\"concurrency_group\":null,\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"partition\"},\"flush_interval\":1.0,\"hard_timeout\":null,\"max_groups\":64,\"node_concurrency\":null,\"on\":[\"k\"],\"ordered_output\":false,\"output\":\"items\",\"queue_depth\":1,\"request_policy\":null,\"zero_copy_batch\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"StreamGroupBatchesOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":369102848}},\"resource_role\":\"cpu\",\"state\":\"auto_json\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "e9e93a1eb69d0b21496eebd165d09ef1f474d7282825db30eb0121f1b6626afc"
+        }
+      }
+    },
+    "map_fetch:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"map_fetch\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "20ad273105e85c491369b0307c2621e32ff63b03477b256391aa516648a02647"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp.material_output\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":true,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"material_output\":true,\"ordered_output\":false,\"queue_depth\":1,\"resource_budget\":{\"declaration_digest\":\"662d0c34f3d93cb39b9ba69cdac47ffb6da557bf8c4d344a54db80d92f38318e\",\"max_attempts\":3,\"max_object_bytes\":65536,\"max_transfer_bytes\":1179649,\"redirects\":5,\"total_timeout_s\":600},\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":101388288}},\"resource_role\":\"io\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "8fa937eec297fcf1bf707f67672ba961c3a2d322af8342d8e600a226cc419f91"
+        }
+      }
+    },
+    "map_fetch_bytes:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"map_fetch\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "20ad273105e85c491369b0307c2621e32ff63b03477b256391aa516648a02647"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp.material_output\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":true,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"material_output\":true,\"ordered_output\":false,\"queue_depth\":1,\"resource_budget\":{\"declaration_digest\":\"65e3e0d6b2f9f6c7ffc1a7ee0fa40e56415fbed3d5614e3a4086906c05f2eae8\",\"max_attempts\":3,\"max_object_bytes\":65536,\"max_transfer_bytes\":1179649,\"redirects\":5,\"total_timeout_s\":600},\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"replayable_external\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":101523456}},\"resource_role\":\"io\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "1b2f450ba4c33a6ed3858797c3c144013aeab9cafb75a6c79322248fb5876a5c"
+        }
+      }
+    },
+    "deduplicate:0": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"deduplicate_deduplication\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"key\":\"k\",\"max_disk_bytes\":268435456,\"max_entries\":100000,\"max_key_bytes\":16384,\"on\":[\"k\"],\"output\":\"deduplication\",\"quotas\":[],\"when\":null},\"contract\":\"demiflow.deduplicate\"},\"native_options\":false,\"stream_options\":true}",
+          "sha256": "079330fc61ce7216a1258f42f1e8014fe1ac01367a04822ec542870674ac3a18"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.DeduplicateOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"unsupported\",\"state_ownership\":\"semantic_owner\"},\"key\":\"k\",\"on\":[\"k\"],\"ordered_output\":false,\"output\":\"deduplication\",\"queue_depth\":1,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"committing\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"DeduplicateOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":369102848}},\"resource_role\":\"cpu\",\"state\":\"nonrecoverable\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "d52386f154c48f218c8d13051df29978470fc5ac1a842ffe0a99d438fb827f6c"
+        }
+      }
+    },
+    "deduplicate:1": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"filter\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "d7d3e43155e9301b35c87183ade5ab055bf8edd4cfb547412eb3a242ecafb9b7"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{},\"bound\":false,\"driver\":\"pull\",\"kind\":\"filter\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "9f723d8a56c757eee89bd96984ddac748791188181ba48defd911a8787aecf7f"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.FilterOp\",\"version\":\"1\"},\"concurrency\":1,\"concurrency_group\":null,\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"node_concurrency\":null,\"ordered_output\":false},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"FilterOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "31a880dc2faebd12a0b61058b8bd24eb707f57ce3cea3941d3321a7bf2e7ea54"
+        }
+      }
+    },
+    "document": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"thread\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"column\":\"raw\",\"concurrency\":1,\"error_output\":null,\"label\":\"decode_document\",\"max_blocks\":16384,\"max_bytes\":65536,\"output\":\"document\",\"queue_depth\":1},\"contract\":\"demiflow.collect.decode_document.v1\"},\"native_options\":false,\"reserved_bytes\":1048576,\"stream_options\":true}",
+          "sha256": "89b82858c1046022c5868edd64b8dbee0d550eb39d00f260b23df91bafca354b"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"thread\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":370151424}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "094e1c65d8d2fa5d78204d530fbe7b3f3c39f815a6befd563c4395ef4a44440e"
+        }
+      }
+    },
+    "image": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"thread\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"column\":\"raw\",\"concurrency\":1,\"error_output\":null,\"label\":\"encode_image\",\"max_bytes\":65536,\"max_side\":17,\"max_source_pixels\":160000000,\"memory_bytes\":268435456,\"output\":\"image\",\"profile\":\"oriented_white_bicubic_v1\",\"quality\":90,\"queue_depth\":1,\"timeout_s\":5},\"contract\":\"demiflow.collect.encode_image.v1\"},\"native_options\":false,\"reserved_bytes\":302120960,\"stream_options\":true}",
+          "sha256": "b2b56b74e29fb53bbd74be8d039a4ee9403a253042df68840b66fa8c6d3c3dfc"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"thread\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":671223808}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "a4725424556a0fd82f91a1a9fe0886a53034a7483d1c8ae42f75ca458e70a662"
+        }
+      }
+    },
+    "wiki": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"thread\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"column\":\"text\",\"concurrency\":1,\"error_output\":null,\"label\":\"parse_wikitext\",\"max_bytes\":65536,\"max_chars\":4096,\"max_depth\":32,\"max_nodes\":16384,\"output\":\"syntax\",\"queue_depth\":1},\"contract\":\"demiflow.collect.parse_wikitext.v1\"},\"native_options\":false,\"reserved_bytes\":1179648,\"stream_options\":true}",
+          "sha256": "73802e921d66c83ccc16bbc19f09b7146f9399d3e9f531b1f170965a98f637d2"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"thread\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":370282496}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "856828d51bc572bccb563e07223a07b2e2c94d6c2afaa78f839a595b2ec24c35"
+        }
+      }
+    },
+    "packing": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"thread\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"concurrency\":1,\"config\":\"<loaded-prompt-pack>\",\"inputs\":{\"payload\":\"items\"},\"item_argument\":\"payload\",\"label\":\"pack_prompt_inputs\",\"max_expansion_bytes\":65536,\"max_input_chars\":4096,\"max_input_items\":10000,\"max_items\":4,\"max_measure_bytes\":268435456,\"max_request_bytes\":65536,\"output\":\"packed\",\"prompt\":\"enrich\",\"queue_depth\":1},\"contract\":\"demiflow.prompt.packing.v1\",\"prompt\":{\"input_mode\":\"template\",\"message_limits\":{},\"model\":{\"api_key_env\":\"TEST_PROMPT_KEY\",\"api_version\":\"\",\"base_url\":\"\",\"base_url_env\":\"TEST_PROMPT_URL\",\"deployment\":null,\"name\":\"mock-model\",\"provider\":{},\"transport\":\"openai_compatible\"},\"name\":\"enrich\",\"response_format\":\"json\",\"response_schema\":{\"additionalProperties\":false,\"properties\":{\"result\":{\"type\":\"string\"}},\"required\":[\"result\"],\"type\":\"object\"},\"schema_retries\":0,\"systemone\":{},\"template\":{\"placeholders\":[{\"end\":20,\"kind\":\"json\",\"name\":\"payload\",\"start\":0}],\"source\":\"{{ payload | json }}\\n\"},\"version\":\"v1\"}},\"native_options\":false,\"reserved_bytes\":17825792,\"stream_options\":true}",
+          "sha256": "5f15e60f114a5801745f11b91d4037e7363b81b81e2858cf85f52ad2c710df18"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"thread\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"quiescent\",\"state_ownership\":\"semantic_owner\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":386928640}},\"resource_role\":\"cpu\",\"state\":\"adapter\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "3ac9dc87e5ea94e5bdf5fe60dc3c705b173a92ac1b2a97e9c7d9508529e01d6a"
+        }
+      }
+    },
+    "catch-empty": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "529c0aedbb22a5e6ae5919c65302344b542c1d7b0b853eebfdb744b40357c777"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":null,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "467a439903e56fafe6290989a94878789e81ae05874ee6ec2d1de33de8cf840b"
+        }
+      }
+    },
+    "catch-unordered": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[\"builtins.TypeError\",\"builtins.ValueError\"],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":null,\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":7,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "52c4532c7daf04c7d312de58d4ffc1f6556447def3d43520bebb20f07f5aca36"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.MapOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[\"builtins.ValueError\",\"builtins.TypeError\"],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"work\",\"output_cardinality\":\"at_most_one\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"none\",\"state_ownership\":\"none\"},\"ordered_output\":false,\"queue_depth\":7,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"pure\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"MapOp\",\"mergeable\":true,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":100667392}},\"resource_role\":\"cpu\",\"state\":\"none\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "8af298fdc0df7453ed2e3a471ecd6f7cf18f57bf86db2bad507239d931298da3"
+        }
+      }
+    },
+    "dedup-when-1": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"deduplicate_deduplication\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"key\":\"k\",\"max_disk_bytes\":268435456,\"max_entries\":100000,\"max_key_bytes\":16384,\"on\":[\"k\"],\"output\":\"deduplication\",\"quotas\":[],\"when\":{\"closure\":[1],\"code\":\"2c61fc40881ba019289ac02eb2390f957e1efae30d732678a550b4c0f7885492\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"passive_identity_fixtures\",\"name\":\"predicate.<locals>.selected\",\"source_hash\":\"42d1ae94bd5b5aee4506134f3d00d9d3b522bea21a88c471dc55b67322329afa\"}},\"contract\":\"demiflow.deduplicate\"},\"native_options\":false,\"stream_options\":true}",
+          "sha256": "f6f25facebfd6c671e40e63dd0c29b1922264131dcb2f4a2696d16474bee1156"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.DeduplicateOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"unsupported\",\"state_ownership\":\"semantic_owner\"},\"key\":\"k\",\"on\":[\"k\"],\"ordered_output\":false,\"output\":\"deduplication\",\"queue_depth\":1,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"committing\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"DeduplicateOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":369102848}},\"resource_role\":\"cpu\",\"state\":\"nonrecoverable\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "d52386f154c48f218c8d13051df29978470fc5ac1a842ffe0a99d438fb827f6c"
+        }
+      }
+    },
+    "dedup-when-2": {
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      },
+      "identity": {
+        "ok": {
+          "canonical": "{\"arguments\":{\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"concurrency_group\":null,\"execution\":\"inline\",\"inputs\":null,\"label\":\"deduplicate_deduplication\",\"node_concurrency\":null,\"output\":null,\"outputs\":null,\"queue_depth\":1,\"row_result\":\"mapping\"},\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native\":{\"arguments\":{\"key\":\"k\",\"max_disk_bytes\":268435456,\"max_entries\":100000,\"max_key_bytes\":16384,\"on\":[\"k\"],\"output\":\"deduplication\",\"quotas\":[],\"when\":{\"closure\":[2],\"code\":\"2c61fc40881ba019289ac02eb2390f957e1efae30d732678a550b4c0f7885492\",\"defaults\":null,\"kwdefaults\":null,\"module\":\"passive_identity_fixtures\",\"name\":\"predicate.<locals>.selected\",\"source_hash\":\"42d1ae94bd5b5aee4506134f3d00d9d3b522bea21a88c471dc55b67322329afa\"}},\"contract\":\"demiflow.deduplicate\"},\"native_options\":false,\"stream_options\":true}",
+          "sha256": "f7569ea469556c3b1dbc5c51fc3b1e937081f0b508bcd7531bbbe33f1e6ec603"
+        }
+      },
+      "kernel": {
+        "ok": {
+          "canonical": "{\"payload\":{\"configuration\":{\"binding_adapter\":{\"adapter_id\":\"demiflow.operator.DeduplicateOp\",\"version\":\"1\"},\"callable_scope\":\"stage\",\"catch\":[],\"concurrency\":1,\"execution\":\"inline\",\"execution_contract\":{\"batch_membership\":\"row\",\"field_lineage\":null,\"input_distribution\":{\"main\":{\"key_encoding_version\":null,\"keys\":[],\"kind\":\"unknown\",\"partition_function\":null}},\"instance_scope\":\"shared_owner\",\"output_cardinality\":\"unknown\",\"replay_equivalence\":\"unproven\",\"row_local\":false,\"snapshot_mode\":\"unsupported\",\"state_ownership\":\"semantic_owner\"},\"key\":\"k\",\"on\":[\"k\"],\"ordered_output\":false,\"output\":\"deduplication\",\"queue_depth\":1,\"row_result\":\"mapping\",\"streaming_map\":true},\"effect\":\"committing\",\"implementation_ref\":null,\"inputs\":[{\"name\":\"main\",\"ordering\":\"none\",\"requirement\":\"incremental\",\"schema_ref\":null}],\"kind\":\"DeduplicateOp\",\"mergeable\":false,\"output_bound_bytes\":16777216,\"profile\":{\"requests\":{\"cpu_millis\":1000,\"memory_bytes\":369102848}},\"resource_role\":\"cpu\",\"state\":\"nonrecoverable\"},\"schema\":\"demiflow.runtime_wire.v3\",\"type\":\"KernelSpec\"}",
+          "sha256": "d52386f154c48f218c8d13051df29978470fc5ac1a842ffe0a99d438fb827f6c"
+        }
+      }
+    },
+    "reject:unknown-subclass": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "Unknown actual operation contract: UnknownMap"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"pull\",\"kind\":\"unknown\",\"native_options\":false,\"stream_options\":false}",
+          "sha256": "238467f6fe087eaa430e48191168ccf634a2efaebdea787d864b85e99c0ed663"
+        }
+      }
+    },
+    "reject:search-output": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "Search declaration differs from actual native actor"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    },
+    "reject:search-policy": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "Search request policy differs from the sealed declaration"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    },
+    "reject:vector-query": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "VectorSearch actor differs from its declared plan"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    },
+    "reject:dedup-key": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "Deduplicate actor differs from its declared plan"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    },
+    "reject:live-prompt": {
+      "identity": {
+        "error": "builtins.ValueError",
+        "message": "Native prompt lowering/configuration copies differ"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    },
+    "reject:dedup-quotas": {
+      "identity": {
+        "error": "demiflow.data.runtime_contract.RuntimeContractError",
+        "message": "Deduplicate actor policy differs from its configuration"
+      },
+      "capability": {
+        "ok": {
+          "canonical": "{\"bound\":false,\"driver\":\"stream\",\"kind\":\"map\",\"native_options\":false,\"stream_options\":true}",
+          "sha256": "4e5ee42442542e4b5b142fe6193c81452f046f08e3c5e2f93fda1a66ba65c7a1"
+        }
+      }
+    }
+  }
+}

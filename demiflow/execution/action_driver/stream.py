@@ -8,13 +8,13 @@ from types import SimpleNamespace
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.action_driver.dataflow import execute_action
 from demiflow.execution.kernels.async_instance import AsyncInstance
-from demiflow.services.request_limits import ServiceStopped
+from demiflow.execution.contracts.control_errors import ServiceStopped
 from demiflow.execution.journal.stream import StreamStats
 
 
 def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
-                      cancellation=None, stall_timeout=None, stop_file=None):
-    """Callbacks stay on the driver; business operators only run in workers."""
+                      cancellation=None, stall_timeout=None, stop_file=None, _check_declaration=None):
+    """Return original TerminalResult; callbacks retain driver-only StreamStats."""
     if type(log_every) is not int or log_every < 0:
         raise ValueError('log_every must be a nonnegative integer')
     if stall_timeout is not None and (type(stall_timeout) not in (int, float) or stall_timeout <= 0):
@@ -31,17 +31,26 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         capture.intercept(request, policy=policy, bounds=bounds)
     callbacks = AsyncInstance(lambda value: value,
         SimpleNamespace(bounds=bounds, check_stop=request.action.context.check_stop))
-    stats, handle, failure = StreamStats(), None, None
+    stats, handle, failure, labels = StreamStats(), None, None, None
     body_failed = False
     tick = time.monotonic()
     previous, reported = 0, 0
-    request.action._observation_rows = log_every if on_progress is not None else 0
 
     def observe():
         if handle is None:
             return 0
+        if getattr(handle.execution, '_confirmed_readonly', False):
+            # Final ACK replay has no live observation/control owner. Expose
+            # its authenticated result count, without inventing stage input
+            # counts or allocating execution resources for optional telemetry.
+            rows = handle.execution.execution_metadata()['confirmed_rows']
+            stats._committed_output = rows
+            stats.metrics['committed_output'] = {'rows': rows}
+            stats.stages = {'output': {'in': None, 'input_scope': 'unavailable', 'emitted': None}}
+            stats.metrics['diagnostics'] = {'availability': 'unavailable'}
+            return 0
         from demiflow.execution.journal.run_telemetry import observe_stream_progress
-        return observe_stream_progress(handle._execution, stats)
+        return observe_stream_progress(handle.execution, stats, labels=labels)
 
     def report_progress():
         nonlocal reported
@@ -49,7 +58,7 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
         # Use the actual first business input frontier, not the sum of every
         # physical edge. Worker progress events preserve intermediate samples.
         frontier = next(iter(stats.stages.values()), {'in': 0})['in']
-        if on_progress is not None and log_every and frontier - reported >= log_every:
+        if on_progress is not None and log_every and frontier is not None and frontier - reported >= log_every:
             callbacks.resolve(on_progress(stats))
             reported = frontier
 
@@ -66,49 +75,52 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
     try:
         if stop_file is not None and Path(stop_file).exists():
             raise ServiceStopped('operator_stop_file')
-        handle = execute_action(request, policy=policy, bounds=bounds)
-        execution = handle._execution
+        handle = execute_action(request, policy=policy, bounds=bounds,
+                                check_declaration=_check_declaration,
+                                observation_rows=log_every if on_progress is not None else 0,
+                                track_input_progress=bool(on_progress is not None or on_drain is not None
+                                                          or stall_timeout is not None))
+        execution = handle.execution
+        if not getattr(execution, '_confirmed_readonly', False):
+            labels = execution._load_observation_labels()
         execution._observe_progress = report_progress
         while True:
             if stop_file is not None and Path(stop_file).exists():
                 raise ServiceStopped('operator_stop_file')
             if cancellation is not None and cancellation.requested:
-                execution.satisfy_terminal()
-            status = execution.pump(deadline_ms=50)
+                execution.satisfy_terminal(completion='cancelled' if request.kind == 'run' else 'terminal_satisfied')
+            status = handle.advance(50)
             total = observe()
             if total != previous:
                 tick, previous = time.monotonic(), total
             elif stall_timeout is not None and time.monotonic() - tick >= stall_timeout:
                 from demiflow.errors import StallError
                 frontier = next(iter(stats.stages.values()), {'in': 0})['in']
-                raise StallError('unified stream made no observed progress for %gs; %d input rows observed before it stalled'
+                raise StallError('unified stream made no observed progress for %gs; %s input rows observed before it stalled'
                                  % (stall_timeout, frontier))
             if on_progress is not None and log_every == 0:
                 callbacks.resolve(on_progress(stats))
             if status.state in ('succeeded', 'failed', 'cancelled'):
                 break
         result = handle.result()
-        if execution._acquisition is not None:
-            stats.metrics['resources'] = execution._acquisition.search_metrics()
         # The committed terminal receipt supplies the final count, including
         # an earlier attempt's prefix; no counter is inferred from the plan.
         stats._committed_output = result.rows or 0
         stats.metrics['committed_output'] = {'rows': result.rows or 0}
-        return stats
+        return result
     except BaseException as exc:
         body_failed = True
         failure = exc
         if isinstance(exc, ServiceStopped) and str(exc) == 'operator_stop_file' and handle is not None:
-            from demiflow.services.request_limits import COOPERATIVE_STOP_REASON
+            from demiflow.execution.contracts.control_errors import COOPERATIVE_STOP_REASON
             try:
-                handle._execution.cancel(COOPERATIVE_STOP_REASON)
+                handle.execution.cancel(COOPERATIVE_STOP_REASON)
             except BaseException as cleanup:
                 note_cleanup_error('cooperative stop: ', cleanup)
         raise
     finally:
         if handle is not None:
-            handle._execution._observe_progress = None
-        request.action._observation_rows = 0
+            handle.execution._observe_progress = None
         def cleanup(operation, *args):
             nonlocal failure
             try:
@@ -121,18 +133,16 @@ def run_stream_action(request, *, on_progress=None, on_drain=None, log_every=0,
 
         if handle is not None:
             def record_metadata():
+                from demiflow.data.stats import observe_execution_metadata
                 from demiflow.execution.journal.run_telemetry import record_execution_metadata
-                record_execution_metadata(request, handle._execution)
-
-            def finish_audit():
-                from demiflow.execution.journal.dataflow_model_observations import finish_journal_audit
-                finish_journal_audit(handle._execution, stats)
+                observe_execution_metadata(request.observe,
+                    record_execution_metadata(request, handle.execution, force=True))
 
             cleanup(observe)
             cleanup(handle.close)
             cleanup(observe)
+            labels = None
             cleanup(record_metadata)
-            cleanup(finish_audit)
         if on_drain is not None:
             cleanup(lambda: callbacks.resolve(on_drain(stats), closing=True))
         cleanup(callbacks.close)

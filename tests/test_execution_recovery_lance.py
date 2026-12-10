@@ -1,4 +1,6 @@
 """Real Lance publication without a returned receipt, using ordinary Dataset."""
+from _publication_consumer_fixtures import consume_lance, write_facts
+from demiflow.lance.model import LanceWriteSpec
 import json
 import os
 from pathlib import Path
@@ -10,7 +12,8 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, RunRef, UnresolvedCommit
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RunRef, UnresolvedCommit
 from demiflow.execution.journal.run_journal import RunJournal
 
 
@@ -22,12 +25,11 @@ def write_graph(root, mode, window=None):
     if window:
         import demiflow.execution.checkpoint.commit as protocol
         def crash(name, commit_id):
-            if name == window:
+            if name == window and RunJournal(directory).execution_commit(commit_id)['action_id'] != 'action-1':
                 os._exit(37)
         protocol.fault_point = crash
     with scope:
-        return data.from_items([{'value': 2}, {'value': None}, {'value': 2}]).write_lance(
-            str(root / 'out.lance'), mode=mode, schema=pa.schema([('value', pa.int64())]), return_receipt=True)
+        return consume_lance(data.from_items([{'value': 2}, {'value': None}, {'value': 2}]), LanceWriteSpec(str(root / 'out.lance'), mode=mode, schema=pa.schema([('value', pa.int64())])))
 
 
 @pytest.mark.parametrize('mode', ['create', 'append', 'overwrite'])
@@ -49,7 +51,7 @@ def test_native_write_has_one_version_after_process_loss(tmp_path, mode, window)
     assert table.version == (1 if mode == 'create' else 2)
     values = table.to_table()['value'].to_pylist()
     assert values == ([1] if mode == 'append' else []) + [2, None, 2]
-    fact = RunJournal(tmp_path / 'run').execution_commits('action-1')[0]
+    fact, = write_facts(RunJournal(tmp_path / 'run'))
     assert fact['status'] == 'acked'
     transaction = table.read_transaction(table.version)
     assert transaction.transaction_properties['__lance_commit_message'] == 'demiflow-lance:' + fact['commit_id']
@@ -59,31 +61,41 @@ def test_foreign_successor_is_not_adopted_or_overwritten(tmp_path, monkeypatch):
     import demiflow.execution.checkpoint.commit as protocol
     target = str(tmp_path / 'out.lance')
     def stop(name, commit_id):
-        if name == 'after_prepared':
+        if name == 'after_prepared' and RunJournal(tmp_path/'run').execution_commit(commit_id)['action_id'] != 'action-1':
             raise RuntimeError('prepared')
     monkeypatch.setattr(protocol, 'fault_point', stop)
     with pytest.raises(RuntimeError, match='prepared'):
         write_graph(tmp_path, 'create')
     lance.write_dataset(pa.table({'value': [999]}), target)
     monkeypatch.setattr(protocol, 'fault_point', lambda *args: None)
-    with pytest.raises(UnresolvedCommit, match='does not prove'):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    with pytest.raises(DataflowError, match='does not prove') as unknown:
         write_graph(tmp_path, 'create')
+    assert unknown.value.code == 'UNKNOWN_EFFECT'
     assert lance.dataset(target).version == 1
     assert lance.dataset(target).to_table()['value'].to_pylist() == [999]
 
 
 def test_observer_projects_the_same_native_receipt_without_advancing_progress(tmp_path, monkeypatch):
     import demiflow.execution.checkpoint.commit as protocol
-    from demiflow.execution.journal.publication_facts import inspect_write_receipt
+    from demiflow.execution.journal.publication_facts import observation_action
+    from demiflow.execution.journal.dataflow_stage_facts import stream_scope
+    from demiflow.execution.outputs.target_grants import inspect_write_fact
     def stop(name, commit_id):
-        if name == 'after_sink_commit_before_receipt':
+        if name == 'after_sink_commit_before_receipt' and RunJournal(tmp_path/'run').execution_commit(commit_id)['action_id'] != 'action-1':
             raise RuntimeError('lost response')
     monkeypatch.setattr(protocol, 'fault_point', stop)
     with pytest.raises(RuntimeError, match='lost response'):
         write_graph(tmp_path, 'create')
     journal = RunJournal(tmp_path / 'run')
-    before = journal.execution_commits('action-1')
-    receipt = inspect_write_receipt(journal, 'action-1')
+    before = write_facts(journal)
+    fact, = before
+    declaration = stream_scope(journal, 'action-1', fact['action_id'])
+    action = observation_action(journal, fact['action_id'], declaration)
+    output = dict(parent_action_id='action-1', occurrence_id=declaration['node_id'],
+                  target_kind='lance_whole', target=declaration['target'],
+                  mode='create', commit_scope='whole')
+    receipt = inspect_write_fact(action, output, {'declaration': declaration}, fact)['data']
     assert receipt['committed_version'] == 1
-    assert journal.execution_commits('action-1') == before
+    assert write_facts(journal) == before
     assert before[0]['status'] == 'prepared' and before[0]['receipts'] == {}

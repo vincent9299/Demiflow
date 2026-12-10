@@ -6,6 +6,7 @@ checkout and candidate checkout. Timed work always enters the public Dataset API
 Process/disk samples are bounded observations, not an RSS/physical-copy guarantee.
 """
 from __future__ import annotations
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 
 import argparse
 from contextlib import ExitStack, contextmanager
@@ -502,8 +503,8 @@ class Observations:
         self.patch(dataflow.DataflowExecution, 'start', started)
         if self.ray_observer is not None:
             activate = dataflow.DataflowExecution._activate
-            def activated(execution, lease, stage):
-                result = activate(execution, lease, stage)
+            def activated(execution, lease, stage, *, deadline_ms):
+                result = activate(execution, lease, stage, deadline_ms=deadline_ms)
                 self.ray_observer.register(execution, lease)
                 return result
             self.patch(dataflow.DataflowExecution, '_activate', activated)
@@ -737,7 +738,7 @@ def run_child(config):
                     if provider == 'local':
                         native = dict(spec.get('native_resources', {})) or None
                         if native: native['partitions'] = config.get('partitions', 1)
-                        session = execution.enter_context(data.local_execution(workers=spec['workers'],
+                        session = execution.enter_context(_local_execution(workers=spec['workers'],
                             worker_mode=spec.get('worker_mode', 'process'),
                             batch_rows=spec.get('batch_rows', 8192), memory_bytes=spec['limits']['memory_bytes'],
                             temp_directory=str(root / 'temporary'), native_resources=native))
@@ -759,7 +760,7 @@ def run_child(config):
                         executor = RayDatasetExecutor(**options)
                         execution.callback(executor.close); api = DataAPI(executor)
                     dataset = build_dataset(api, spec, root, endpoint=endpoint, cancellation=cancellation)
-                    rows = (dataset.take_all() if spec['id'] == 'small_data' and not cancellation
+                    rows = (dataset.take_all(max_rows=1_000_000, max_bytes=1024**3) if spec['id'] == 'small_data' and not cancellation
                             else dataset.iter_rows())
                     if hasattr(rows, 'close'): execution.callback(rows.close)
                     def observed_rows():

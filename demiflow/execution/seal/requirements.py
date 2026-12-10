@@ -176,8 +176,8 @@ def render_effective_requirements(
         else:
             output.append(_direct_reference(requirement, reference))
         consumed.add(name)
-    if consumed != set(references):
-        missing = sorted(set(references) - consumed)
+    missing = sorted(set(references) - consumed)
+    if missing:
         raise ValueError(f"platform wheel references are not declared: {missing}")
     if candidate_wheel_references is None:
         output.extend(candidate.text.splitlines())
@@ -311,7 +311,8 @@ def _read_requirements_file(
     resolved = target.resolve()
     if owner is not None:
         resolved.relative_to(owner)
-    raw = resolved.read_bytes()
+    with resolved.open('rb') as stream:
+        raw = stream.read(MAX_REQUIREMENTS_BYTES + 1)
     if len(raw) > MAX_REQUIREMENTS_BYTES:
         raise ValueError(f"requirements exceed {MAX_REQUIREMENTS_BYTES} bytes")
     if b"\0" in raw:

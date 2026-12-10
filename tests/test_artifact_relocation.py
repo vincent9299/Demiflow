@@ -81,12 +81,12 @@ def test_artifact_mapping_rejects_escape_and_does_not_guess(tmp_path):
 def test_moved_offline_journal_reuses_original_request_bytes(tmp_path, monkeypatch):
     from demiflow.operator_llm.sqlite_offline import materialize
     from demiflow.operator_llm.sqlite_journal import SQLitePromptJournal
-    record = {'request_sha256': 'fixed', 'image': 'data:image/png;base64,aW1hZ2U='}
+    record = {'request_sha256': 'a' * 64, 'image': 'data:image/png;base64,aW1hZ2U='}
     monkeypatch.setattr('demiflow.operator_llm.sqlite_offline.request_record', lambda _: dict(record))
     old = tmp_path / 'old/calls.sqlite'
     _, ref = materialize(None, {'path': str(old)})
     journal = SQLitePromptJournal(old)
-    before = journal._connect().execute('SELECT request_json FROM calls').fetchone()[0]
+    before = journal.read_serialized(record['request_sha256'], kind='request')
     journal.close()
     (tmp_path / 'old').rename(tmp_path / 'new')
     manifest = tmp_path / '_demiflow/artifact_locations.json'
@@ -98,5 +98,6 @@ def test_moved_offline_journal_reuses_original_request_bytes(tmp_path, monkeypat
     current, new_ref = materialize(None, {'path': str(old)})
     assert ref.read() == current == record == new_ref.read()
     journal = SQLitePromptJournal(old)
-    assert journal._connect().execute('SELECT request_json FROM calls').fetchall() == [(before,)]
+    assert journal.read_serialized(record['request_sha256'], kind='request') == before
+    assert journal.request_ids() == {record['request_sha256']}
     journal.close()

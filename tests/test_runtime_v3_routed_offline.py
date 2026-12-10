@@ -1,4 +1,5 @@
 """Routed offline inputs use the sealed child store, never a provider or worker DB."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import replace
 import os
 import sqlite3
@@ -21,7 +22,7 @@ def _routes(tmp_path, storage):
 def _pipeline(routes):
     # Both routes intentionally use the same model and request content. Only
     # their originally declared external input store is different.
-    return data.from_items([{'item': 'same-question', 'route': name} for name in ('left', 'right')]).map_prompt_async(
+    return data.from_items([{'item': 'same-question', 'route': name} for name in ('left', 'right')]).map_prompt(
         'enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'item'}, output='answer',
         call_output='call', error_output='error', routes=routes, route='route',
         concurrency=2, max_requests=0)
@@ -46,7 +47,7 @@ def test_routed_offline_same_model_request_uses_each_sealed_store(tmp_path, stor
     routes = _routes(tmp_path, storage)
     fx = SimpleNamespace(root=tmp_path, provider=provider)
     with _provider(fx, workers=3), RunContext.start(tmp_path/'pending') as run:
-        pending = _pipeline(routes).take_all()
+        pending = _pipeline(routes).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert all(row['error']['type'] == 'PromptResponsePending' for row in pending)
     assert len(pending) == 2
     traces = {row['route']: row['error']['call'] for row in pending}
@@ -71,11 +72,11 @@ def test_routed_offline_same_model_request_uses_each_sealed_store(tmp_path, stor
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowExecution, 'pump', interrupt)
-                _pipeline(routes).take_all()
+                _pipeline(routes).take_all(max_rows=1_000_000, max_bytes=1024**3)
     prefix = run.journal.execution_commits('action-1')
     assert prefix and all(c['status'] == 'acked' for c in prefix)
     with _provider(fx, workers=3), RunContext.resume(ref) as run:
-        rows = _pipeline(routes).take_all()
+        rows = _pipeline(routes).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted((row['route'], row['answer']) for row in rows) == [('left', 'left'), ('right', 'right')]
         assert all(row['call']['provider_called'] is False for row in rows)
         assert all(row['call']['request_sha256'] == traces[row['route']]['request_sha256'] for row in rows)
@@ -89,17 +90,17 @@ def test_routed_offline_same_model_request_uses_each_sealed_store(tmp_path, stor
 
 @pytest.mark.parametrize('injected', [{'route': 'absent'}, {'route': None}, {'path': '/tmp/not-the-sealed-store'}])
 def test_routed_offline_rejects_rpc_store_or_route_override(tmp_path, monkeypatch, injected):
-    from demiflow.execution.journal import dataflow_offline
-    original = dataflow_offline.offline_lookup
+    from demiflow.execution.operator_bindings.driver_model_records import DriverModelRecords
+    original = DriverModelRecords.offline_lookup
     seen = []
     def inject(service, command, record):
         # Adversarial wire options at the real driver boundary; the original
         # store authorization and worker/commit path are still executed.
         seen.append(command.options)
         return original(service, replace(command, options=injected), record)
-    monkeypatch.setattr(dataflow_offline, 'offline_lookup', inject)
-    with RunContext.start(tmp_path/'run'), data.local_execution():
-        rows = _pipeline(_routes(tmp_path, 'offline_dir')).take_all()
+    monkeypatch.setattr(DriverModelRecords, 'offline_lookup', inject)
+    with RunContext.start(tmp_path/'run'), _local_execution():
+        rows = _pipeline(_routes(tmp_path, 'offline_dir')).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(seen) == 2
     assert all(row.get('error') and 'answer' not in row for row in rows)
     assert all(row['error']['type'] == 'DataflowError' for row in rows)

@@ -24,7 +24,15 @@ def _read(path):
         raise ResourceError('INVALID_SPEC', 'resource evidence path cannot be resolved') from exc
     try:
         with path.open('rb') as stream:
-            raw = stream.read(8193)
+            import os
+            from .recovery_workspace import admit_document
+            size = os.fstat(stream.fileno()).st_size
+            if size > 8192:
+                raise ResourceError('INVALID_SPEC', 'resource evidence exceeds its byte budget')
+            admit_document(size + 1)
+            raw = stream.read(size + 1)
+            if len(raw) > size:
+                raise ResourceError('OUTCOME_UNKNOWN', 'Original evidence changed during its admitted read', retriable=True)
     except FileNotFoundError:
         return None
     if len(raw) > 8192:

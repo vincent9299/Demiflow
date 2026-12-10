@@ -22,12 +22,16 @@ def test_attempt_ref_stays_with_observed_response_during_another_client_retry(tm
     first.reserve(request)
     if mode == 'lookup': first.response(request, rejected)
     observed, release = threading.Event(), threading.Event()
-    shard = first._shards[0]; original = shard._references_at
-    def references(key, attempt):
-        observed.set()
-        assert release.wait(5)
-        return original(key, attempt)
-    monkeypatch.setattr(shard, '_references_at', references)
+    from demiflow.operator_llm import sqlite_journal as domain
+    original = domain._references
+    def references(position):
+        # Pause after the original store captured the immutable attempt/result.
+        # A retry on another handle must not retarget this observed reference.
+        if position.attempt == 1:
+            observed.set()
+            assert release.wait(5)
+        return original(position)
+    monkeypatch.setattr(domain, '_references', references)
     def action():
         return (first.lookup_with_references(request) if mode=='lookup'
                 else (rejected, first.response(request, rejected)))
@@ -89,9 +93,9 @@ def test_native_refs_are_fresh_and_other_dataclass_values_keep_deep_copy():
 
 
 def test_process_identity_is_scoped_to_pid_and_failed_read_is_not_cached(tmp_path, monkeypatch):
-    from demiflow.operator_llm import sqlite_journal as module
-    journal = SQLitePromptJournal(tmp_path/'calls.sqlite', throughput={})
-    shard = journal._shards[0]; pid = [10]; reads = []
+    from demiflow.execution.journal import request_history as module
+    history = module.RequestHistory(tmp_path/'calls.sqlite', throughput={})
+    shard = history._shards[0]; pid = [10]; reads = []
     monkeypatch.setattr(module.os, 'getpid', lambda:pid[0])
     def start(number): reads.append(number); return None if len(reads)==1 else 'start-'+str(number)
     monkeypatch.setattr(module, '_process_start', start)
@@ -101,7 +105,7 @@ def test_process_identity_is_scoped_to_pid_and_failed_read_is_not_cached(tmp_pat
         pid[0] = 11
         lease = shard._lease('e'*64)
         assert reads == [10,10,11] and (lease.pid,lease.start) == (11,'start-11')
-    finally: journal.close()
+    finally: history.close()
 
 
 @pytest.mark.asyncio

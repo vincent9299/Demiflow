@@ -12,11 +12,12 @@ from demiflow.forge.runs import manager as runs
 
 def test_join_expansion_stops_without_truncation(root):
     value = custom(root, '''
+from demiflow.lance import LanceWriteSpec
 def run(*, source, target):
     d = data.read_lance(source['uri'], version=source['version'], columns=['case_id'])
     a = d.union(d, d)
     b = d.union(d, d)
-    return a.join(b, on='case_id').write_lance(target['uri'], mode='create', return_receipt=True)
+    return a.join(b, on='case_id').write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 ''', limits={'max_output_rows': 10})
     result = execute(root, value)
     assert result['status'] == 'failed', result
@@ -27,10 +28,11 @@ def run(*, source, target):
 @pytest.mark.parametrize('size,needle', [(12000000, 'byte budget'), (4000000000, 'MemoryError')])
 def test_single_value_and_allocation_guards(root, size, needle):
     value = custom(root, '''
+from demiflow.lance import LanceWriteSpec
 from operators.custom import expand
 def run(*, source, target):
     d = data.read_lance(source['uri'], version=source['version'])
-    return d.map(expand, inputs={'text': 'question'}, output='wide').write_lance(target['uri'], mode='create', return_receipt=True)
+    return d.map(expand, inputs={'text': 'question'}, output='wide').write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 ''', operators=f'''def expand(text: str | None) -> str:
     return 'x' * {size}
 ''', limits={'max_row_bytes': 4 * 1024**2, 'max_batch_bytes': 4 * 1024**2})
@@ -55,11 +57,12 @@ def test_scratch_guard_and_owned_cleanup(root):
 
 def _slow(root):
     return custom(root, '''
+from demiflow.lance import LanceWriteSpec
 from operators.custom import slow
 def run(*, source, target, other):
     d = data.read_lance(source['uri'], version=source['version'])
-    first = d.write_lance(target['uri'], mode='create', return_receipt=True)
-    second = d.map(slow, inputs={'text': 'question'}, output='waiting').write_lance(other['uri'], mode='create', return_receipt=True)
+    first = d.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
+    second = d.map(slow, inputs={'text': 'question'}, output='waiting').write(LanceWriteSpec(other['uri'], mode='create'), mode='create').run()
     return first, second
 ''', operators='''def slow(text: str | None) -> str | None:
     n = 0
@@ -89,6 +92,18 @@ def test_partial_commit_cancel_and_workspace_admission(root):
     second = prepared(root)
     try:
         result = _first_committed(root, first)
+        from demiflow.forge.runs.context import snapshot
+        projected = snapshot(root, first['run_id'])
+        # The bounded observer must see a completed first action while the
+        # next action remains running; full show() must not be the only view.
+        deadline = time.monotonic() + 20
+        while not any(o['result'] for o in projected['outputs']) and time.monotonic() < deadline:
+            time.sleep(.1)
+            projected = snapshot(root, first['run_id'])
+        committed = next(o for o in result['outputs'] if o['result'])
+        observed = next(o for o in projected['outputs'] if o['name'] == committed['name'])
+        assert projected['status'] in runs.ACTIVE
+        assert observed['status'] == 'committed' and observed['result']['ref'] == committed['result']['ref']
         with pytest.raises(ValueError, match='owns|active'):
             runs.start(root, second['run_id'], expected=second['digest'])
         assert runs.start(root, first['run_id'], expected=first['digest'])['run_id'] == first['run_id']

@@ -88,7 +88,7 @@ def run_boundaries(root, base, calls):
                 if kind=='lance': stream.write_lance(str(case/'forbidden.lance'),mode='create')
                 elif kind=='model':
                     config=AgentConfig(parse_prompt_pack(PACK),OperatorEnvironment(resources='resources'),{},2)
-                    stream.agentmap_async('review',config=config,inputs={'payload':'item'},output='answer',
+                    stream.map_agent('review',config=config,inputs={'payload':'item'},output='answer',
                         concurrency=1,queue_depth=1).write_datasink(QueueResultSink(channel.config,pool='p'))
                 else: stream.flat_map(_messages).write_datasink(QueueResultSink(channel.config,pool='p'))
         assert dict(calls)==before and channel.state('p')['counts']=={'pending':1}
@@ -135,7 +135,7 @@ def run_boundaries(root, base, calls):
     path,digest=archive(case)
     with RunContext.start(case/'reader'):
         for results in (False,True):
-            rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all()
+            rows=data.read_legacy_queue_records(str(path),sha256=digest,pool='p',through=1,results=results).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(rows)==1 and rows[0]['verification']['status']=='legacy_not_certified'
     assert hashlib.sha256(path.read_bytes()).hexdigest()==digest
     assert not Path(str(path)+'-wal').exists() and not Path(str(path)+'-shm').exists()

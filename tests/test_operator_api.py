@@ -1,4 +1,5 @@
 """Arbitrary native API dispatch and field-declared images; no model service."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import io
 import json
@@ -48,7 +49,7 @@ def declaration(APIs, runtime, **kw):
 
 
 def node(environment, options=None, storage=None):
-    return data.from_items([{'q': 'author'}]).agentmap_async('enrich',
+    return data.from_items([{'q': 'author'}]).map_agent('enrich',
         config=configured_agent(PACK, environment, options, max_requests=4),
         inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call', options=storage)
 
@@ -66,7 +67,7 @@ def test_http_dispatches_two_native_apis_and_attaches_images(APIs, server):
         return {'api_calls': [], 'response': {'result': 'done'}}
     server['respond'] = respond
     # Thread workers share operators.fixtures.calls with this test.
-    with data.local_execution(worker_mode='thread'):
+    with _local_execution(worker_mode='thread'):
         row = collect(node(declaration(APIs, 'demiflow')))[0]
     assert row.get('answer') == 'done', row.get('error')
     observations = row['call']['environment']['observations']
@@ -98,7 +99,7 @@ def test_image_budget_and_read_failure_remain_visible(APIs, app_server, monkeypa
     monkeypatch.setenv('DF_TEST_CODEX_CALLS', json.dumps([
         {'method': 'fixture_pictures', 'arguments': {'query': 'one'}},
         {'method': 'fixture_pictures', 'arguments': {'query': 'again'}}]))
-    with data.local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
+    with _local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
         row = collect(node(declaration(APIs, 'codex', max_tool_images=1),
             {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}))[0]
     observations = row['call']['environment']['observations']
@@ -138,7 +139,7 @@ def test_bad_api_arguments_are_returned_for_repair(APIs, app_server, monkeypatch
         {'method': 'fixture_scale', 'arguments': {'value': 'wrong'}},
         {'method': 'fixture_scale', 'arguments': {'value': 2}},
         {'method': 'not_exposed', 'arguments': {}}]))
-    with data.local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
+    with _local_execution(worker_mode='thread'):  # shares operators.fixtures.calls
         row = collect(node(declaration(APIs, 'codex'), {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}))[0]
     assert row.get('answer') == 'done', row.get('error')
     observed = row['call']['environment']['observations']
@@ -182,14 +183,21 @@ def test_recorded_api_is_not_reexecuted_and_cached_pixels_are_verified(APIs, app
     env = declaration(APIs, 'codex')
     options = {'codex_agent': {'bin': str(app_server[0])}, 'timeout_s': 4}
     storage = {'sqlite_journal': {'path': str(tmp_path / 'api-calls.sqlite')}}
-    first = collect(node(env, options, storage))[0]
+    from _agent_runtime_fixtures import collect_actor_component
+    def component():
+        declaration = node(env, options)
+        declaration._stages[-1]._runtime.options.update(storage)
+        return collect_actor_component(declaration)[0]
+    # Private recorded API replay is the explicit domain-client contract.
+    # Native Dataset confirmation is exercised by the YAML test below.
+    first = component()
     assert first.get('answer') == 'done', first.get('error')
     before = len(events(app_server))
-    cached = collect(node(env, options, storage))[0]
+    cached = component()
     assert cached['call']['reused'] and len(APIs[0]) == 1
     assert len(events(app_server)) == before
     Path(unquote(urlsplit(APIs[2]['uri']).path)).unlink()
-    failed = collect(node(env, options, storage))[0]
+    failed = component()
     assert 'error' in failed and failed['error']['call']['reused']
     assert len(APIs[0]) == 1 and len(events(app_server)) == before
     with pytest.raises(ValueError, match='Recorded-only'):
@@ -207,7 +215,7 @@ def test_single_agent_yaml_exposes_functions_without_registration(APIs, tmp_path
     server['respond'] = lambda body, index: ({'api_calls': [{'method': 'fixture_scale', 'arguments': {'value': 4}}],
         'response': None} if not index else {'api_calls': [], 'response': {'result': 'done'}})
     cfg = load_agent_config(path)
-    row = collect(data.from_items([{'q': 'test'}]).agentmap_async('enrich', config=cfg,
+    row = collect(data.from_items([{'q': 'test'}]).map_agent('enrich', config=cfg,
         inputs={'payload': 'q'}, output='answer', call_output='call'))[0]
     assert row['answer'] == 'done' and row['call']['environment']['observations'][0]['result'] == [12]
 
@@ -347,6 +355,10 @@ def test_actor_thread_cancellation_drains_before_close(APIs):
 @pytest.mark.parametrize('runtime', ['demiflow', 'codex'])
 def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server, app_server, monkeypatch, runtime):
     import yaml
+    lifecycle = tmp_path/'operator-lifecycle.jsonl'
+    monkeypatch.setenv('DEMIFLOW_TEST_OPERATOR_LIFECYCLE', str(lifecycle))
+    def actual_calls():
+        return [json.loads(line) for line in lifecycle.read_text().splitlines()] if lifecycle.exists() else []
     from demiflow.agent import load_agent_config
     task = yaml.safe_load(PACK)['prompts']['enrich']; model = task.pop('model')
     path = tmp_path / 'actor.yaml'
@@ -364,17 +376,25 @@ def test_yaml_actor_runs_and_closes_through_real_runtime(APIs, tmp_path, server,
     monkeypatch.setenv('DF_TEST_CODEX_CALLS', json.dumps(calls))
     server['respond'] = lambda body, index: ({'api_calls': calls, 'response': None} if index == 0
         else {'api_calls': [], 'response': {'result': 'done'}})
-    ds = data.from_items([{'q': 'one'}]).agentmap_async('enrich', config=cfg,
-        inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call',
-        options={'sqlite_journal': {'path': str(tmp_path / 'actor.sqlite')}})
-    row = collect(ds)[0]
+    ds = data.from_items([{'q': 'one'}]).map_agent('enrich', config=cfg,
+        inputs={'payload': 'q'}, output='answer', error_output='error', call_output='call')
+    from demiflow.execution.pipeline.run_context import RunContext
+    class InterruptedAfterOutput(Exception):
+        pass
+    with pytest.raises(InterruptedAfterOutput):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread'):
+            reference = run.ref
+            row = collect(ds)[0]
+            assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+            raise InterruptedAfterOutput()
     assert row.get('answer') == 'done', row.get('error')
     assert [o['result'] for o in row['call']['environment']['observations']] == [11, 13]
-    assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
+    assert [c[0] for c in actual_calls()] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
     if runtime == 'codex':
-        cached = collect(ds)[0]
-        assert cached['call']['reused']
-        assert [c[0] for c in fixtures.calls] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
+        with RunContext.resume(reference), _local_execution(worker_mode='thread'):
+            cached = collect(ds)[0]
+        assert cached == row
+        assert [c[0] for c in actual_calls()] == ['construct', 'start', 'invoke', 'invoke', 'stop', 'close']
 
 
 def test_standard_yaml_forms_preserve_historical_contract_identity():

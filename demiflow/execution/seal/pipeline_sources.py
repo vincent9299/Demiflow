@@ -24,8 +24,8 @@ def source_map(bundle_root:str|Path,entrypoint:str)->Mapping[str,str]:
     root=Path(bundle_root).resolve();return {str(path.relative_to(root)).replace("\\","/"):path.read_text(encoding="utf-8") for path in reachable_pipeline_sources(root,entrypoint)}
 
 def uses_lance(bundle_root:str|Path,entrypoint:str)->bool:
-    methods={"read_lance","vector_search_lance","write_lance"}
-    return any(any(isinstance(node,ast.Attribute) and node.attr in methods for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"),filename=str(path)))) for path in reachable_pipeline_sources(bundle_root,entrypoint))
+    methods={"read_lance","LanceVectorSource","LanceWriteSpec"}
+    return any(any((isinstance(node,ast.Attribute) and node.attr in methods or isinstance(node,ast.Name) and node.id in methods) for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"),filename=str(path)))) for path in reachable_pipeline_sources(bundle_root,entrypoint))
 
 def _module_path(pipeline:Path,module:str)->Path:
     base=pipeline.joinpath(*module.split("."));candidates=(base.with_suffix(".py"),base/"__init__.py")

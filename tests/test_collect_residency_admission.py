@@ -1,4 +1,5 @@
 """Native collect declarations retain their fixed memory through v3 fitting."""
+from demiflow.collect.image_resize import EncodeImage
 from dataclasses import replace
 
 import pytest
@@ -16,9 +17,7 @@ MIB = 1024**2
 
 
 def image_operation(concurrency=1):
-    return data.from_items([{'raw': None}]).encode_image(column='raw', output='image',
-        profile='oriented_white_bicubic_v1', memory_bytes=256*MIB,
-        max_bytes=65536, concurrency=concurrency)._plan.operations[-1]
+    return data.from_items([{'raw': None}]).map(EncodeImage(column='raw', output='image', profile='oriented_white_bicubic_v1', memory_bytes=256 * MIB, max_bytes=65536, concurrency=concurrency), execution='thread', concurrency=concurrency)._plan.operations[-1]
 
 
 def bounds(memory=1024*MIB):
@@ -27,7 +26,8 @@ def bounds(memory=1024*MIB):
 
 @pytest.mark.parametrize('declared,actual', [(1, 1), (1, 2), (2, 1)])
 def test_actual_concurrency_counts_fixed_workspace_once(declared, actual):
-    operation = replace(image_operation(declared), concurrency=actual)
+    original = image_operation(declared)
+    operation = replace(original, stream_options=replace(original.stream_options, concurrency=actual))
     fixed = actual * (256*MIB + 2*65536 + 32*MIB)
     assert collect_fixed_residency(operation, concurrency=actual) == fixed
     limits = bounds()

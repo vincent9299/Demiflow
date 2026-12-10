@@ -35,6 +35,7 @@ DECLARATION = 'planning/dataflow_declaration.py'
 PREFLIGHT = ('validate_native_operation', 'make_native_operation')
 NATIVE_DECLARATION = 'execution/operator_bindings/dataflow_model_factory.py'
 PLAN_FACTS = 'execution/seal/plan_facts.py'
+OPERATOR_FACTS = 'execution/operator_bindings/passive_facts.py'
 LEGACY_TRAITS = 'planning/traits.py'
 # Files on the call chain of capture_graph(): the compile stage proper.
 COMPILE_STAGE = (COMPILER, 'planning/dataflow_shared.py', 'planning/dataflow_graph_adapter.py',
@@ -173,33 +174,36 @@ def tables():
 PREDICATES = (
     ('admitted', KERNELS, 'if kind not in KERNEL_KINDS:',
      lambda t, kind: kind in t['runtime.kernel_kinds']),
-    ('needs_instance', OPERATOR, 'if self._spec.kind in _INSTANCE_KINDS:',
+    ('needs_instance', OPERATOR, "if self._adapter.requires_instance:",
      lambda t, kind: kind in t['runtime.instance_kinds']),
     ('row_call', OPERATOR, 'if kind in _RECORD_CALL_KINDS:',   # the kind table's record_call_kinds()
      lambda t, kind: kind in t['runtime.unary_kinds'] or (
          kind in t['runtime.model_kinds'] and kind not in t['runtime.batch_instance_kinds'])),
     ('row_call_uses_slot_instance', OPERATOR, 'instance=self._slot_instance(0) if kind in _INSTANCE_KINDS else self._instance,',
      lambda t, kind: kind in t['runtime.instance_kinds']),
-    ('batch_call', OPERATOR, 'elif kind in _BATCH_INSTANCE_KINDS:',
+    ('batch_call', OPERATOR, 'elif kind in _BATCH_INSTANCE_KINDS or self._fixed_write_batch:',
      lambda t, kind: kind in t['runtime.batch_instance_kinds']),
     ('stream_group', OPERATOR, 'elif kind in _STREAM_GROUP_KINDS:',
      lambda t, kind: kind in t['runtime.stream_group_kinds']),
     ('ordering_finish', OPERATOR, 'elif kind in _ORDERING_KINDS:',
      lambda t, kind: kind in t['runtime.ordering_kinds']),
-    ('aggregate_finish', OPERATOR, 'elif kind in _AGGREGATE_KINDS:',
-     lambda t, kind: kind in t['runtime.aggregate_kinds']),
-    ('native_batch_membership', OPERATOR, 'if self._spec.kind in KINDS:',
+    ('aggregate_finish', OPERATOR, "elif kind == 'AggregateOp':",
+     lambda t, kind: kind == 'AggregateOp'),
+    ('native_batch_membership', OPERATOR, 'if self._spec.kind in KINDS or self._fixed_write_batch:',
      lambda t, kind: kind in t['runtime.batch_membership_kinds']),
     ('layout_preserving', TERMINAL_BLOCKS, "preserving = kinds_with('keeps_layout')",
      lambda t, kind: kind in t['runtime.layout_preserving_kinds']),
-    ('task_scoped', COMPILER, "if kernel.kind in TASK_KINDS and not kernel.configuration.get('streaming_map'):",
+    ('task_scoped', 'planning/dataflow_configuration.py',
+     "return (kind in TASK_KINDS and not configuration.get('streaming_map')\n"
+     "            and type(concurrency) is int and concurrency == 1)",
      lambda t, kind: kind in t['runtime.task_kinds']),
-    ('input_finite_complete', COMPILER, 'finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right", "prefix"}',
+    ('input_finite_complete', COMPILER, 'finite = kind in _FINITE_COMPLETE_KINDS or name in {"left", "right"}',
      lambda t, kind: kind in t['compiler.finite_complete_kinds']),
     ('input_global_ordering', COMPILER, 'ordering = "global" if kind in _ORDERING_KINDS else "none"',
      lambda t, kind: kind in t['compiler.ordering_kinds']),
-    ('sealable_without_program_as_transform', SEAL, 'return node.kind != "source" and node.kernel.kind in table',
-     lambda t, kind: kind in t['registry.operators']),
+    ('sealable_without_program_as_transform', SEAL, 'return node.kernel.kind in table',
+     lambda t, kind: kind in t['registry.operators'] and kind in t['runtime.kernel_kinds']
+         and kind not in t['runtime.instance_kinds'] and kind not in t['runtime.aggregate_kinds']),
 )
 UNKNOWN_KINDS = ('NoSuchOp', 'no_such_native')
 
@@ -210,6 +214,9 @@ def universe(t):
 
 
 def predicates(t):
+    # These are the kind-only branches with optional configuration disabled.
+    # Write selection, fixed batches, streaming maps and named relation ports
+    # also have configuration-dependent paths, recorded with their use sites.
     return {kind: {name: bool(rule(t, kind)) for name, _, _, rule in PREDICATES} for kind in universe(t)}
 
 
@@ -322,6 +329,8 @@ def class_dispatch():
             NATIVE_DECLARATION, {'native_model_declaration'}, follow_predicates=True),
         'execution.plan_facts': _classes_tested(
             PLAN_FACTS, {'operation_facts', 'operation_capability'}, follow_predicates=True),
+        'execution.operator_bindings.passive_facts': _classes_tested(
+            OPERATOR_FACTS, {'_operation_facts', '_operation_capability'}, follow_predicates=True),
         'planning.compiler': _classes_tested(COMPILER),
         'planning.legacy_traits': _classes_tested(LEGACY_TRAITS),
     }
@@ -407,6 +416,9 @@ def inventory():
     return _sorted({
         'tables': t,
         'predicates': predicates(t),
+        'predicate_scope': 'kind-only defaults; conditional use sites recorded separately',
+        'configuration_dependent_use_sites': {name: snippet for name, _, snippet, _ in PREDICATES
+            if any(token in snippet for token in ('configuration.get', '_fixed_write_batch', 'name in'))},
         'differences': differences(t),
         'entries': entries(),
         'class_dispatch': class_dispatch(),

@@ -31,30 +31,10 @@ def _digest(path):
 
 
 def prompt_identities():
-    from demiflow import data
-    from demiflow.operator_llm.parser import parse_prompt_pack
-    from demiflow.execution.contracts.recovery_contract import identity
-    from demiflow.execution.seal.program_identity import plan_identity
-    from demiflow.execution.seal.plan_facts import operation_facts
-    from demiflow.execution.seal.business_sources import plan_code_pin
-
-    golden = json.loads(GOLDEN.read_text())
-    text = golden["prompt"]
-    assert hashlib.sha256(text.encode()).hexdigest() == golden["prompt_sha256"]
-    measured = {}
-    for size in (1024, 1025, 1500):
-        configured = text.replace("result: {type: string}", "result: {type: string, enum: "
-            + json.dumps([str(index) for index in range(size)]) + "}")
-        dataset = data.from_items([{"item": "one"}]).map_prompt_async("enrich",
-            config=parse_prompt_pack(configured), inputs={"payload": "item"}, output="answer")
-        native = operation_facts(dataset._plan.operations[-1])["native"]
-        action = plan_identity("materialize", dataset._source, dataset._plan)
-        measured[str(size)] = {"native_id": identity(native),
-            "operation_id": identity(action["operations"][0]), "action_id": identity(action),
-            "code_operations_id": identity(plan_code_pin(dataset._plan)["operations"])}
-        assert measured[str(size)] == golden["identities"][str(size)], (size, measured[str(size)])
-    return {"original_commit": golden["original_commit"], "fixture_sha256": _digest(GOLDEN),
-            "identities": measured}
+    # Preserve the b4dd417 golden and verify its five-field policy projection.
+    # Current MapStreamOptions has its own complete execution identity.
+    from test_module_06_prompt_history import verify_prompt_identities
+    return verify_prompt_identities(GOLDEN)
 
 
 def _extract_original(root, revision):

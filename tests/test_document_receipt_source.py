@@ -4,7 +4,14 @@ import sqlite3
 import pytest
 import pyarrow as pa
 from demiflow import data
+from demiflow.collect.receipt_source import document_receipt_factory
 from demiflow.collect.contracts import DOCUMENT_RESULT
+
+
+def historical_receipts(path, **options):
+    limits=dict(max_journal_bytes=8*1024**3,max_receipt_bytes=8*1024**2,max_rows=2_000_000)
+    limits.update(options)
+    return document_receipt_factory(path, **limits)()
 
 
 def snapshot(tmp_path):
@@ -20,26 +27,29 @@ def snapshot(tmp_path):
 
 def test_read_document_receipts_preserves_failed_and_is_read_only(tmp_path):
     path,sha=snapshot(tmp_path)
-    rows=data.read_document_receipts(str(path),sha256=sha).take(10)
+    assert not hasattr(data, 'read_document_receipts')
+    rows=list(historical_receipts(str(path),sha256=sha))
     assert [r['receipt']['status'] for r in rows]==['ok','timeout']
     assert rows[1]['receipt']['document_ref'] is None
     assert hashlib.sha256(path.read_bytes()).hexdigest()==sha
     output=tmp_path/'receipts.lance'
-    data.read_document_receipts(str(path),sha256=sha).write_lance(str(output),mode='create',
-        schema=pa.schema([('receipt_id',pa.string()),('receipt',DOCUMENT_RESULT)]))
-    assert data.read_lance(str(output),version=1).count()==2
+    from demiflow.lance import LanceWriteSpec
+    data.from_items(rows).write(LanceWriteSpec(str(output),mode='create',
+        schema=pa.schema([('receipt_id',pa.string()),('receipt',DOCUMENT_RESULT)])),mode='create').run()
+    assert len(data.read_lance(str(output),version=1).take_all(max_rows=2,max_bytes=65536)) == 2
+
 
 
 def test_receipt_source_checks_pin_and_budgets_before_decode(tmp_path):
     path,sha=snapshot(tmp_path)
     with pytest.raises(ValueError,match='SHA256'):
-        data.read_document_receipts(str(path),sha256='b'*64).count()
+        list(historical_receipts(str(path),sha256='b'*64))
     with pytest.raises(ValueError,match='max_journal_bytes'):
-        data.read_document_receipts(str(path),sha256=sha,max_journal_bytes=10).count()
+        list(historical_receipts(str(path),sha256=sha,max_journal_bytes=10))
     with pytest.raises(ValueError,match='max_receipt_bytes'):
-        data.read_document_receipts(str(path),sha256=sha,max_receipt_bytes=100).count()
+        list(historical_receipts(str(path),sha256=sha,max_receipt_bytes=100))
     with pytest.raises(ValueError,match='max_rows'):
-        data.read_document_receipts(str(path),sha256=sha,max_rows=1).count()
+        list(historical_receipts(str(path),sha256=sha,max_rows=1))
     path.with_name(path.name+'-wal').touch()
     with pytest.raises(ValueError,match='live journal'):
-        data.read_document_receipts(str(path),sha256=sha).count()
+        list(historical_receipts(str(path),sha256=sha))

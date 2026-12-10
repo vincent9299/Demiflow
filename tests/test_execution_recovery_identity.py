@@ -9,7 +9,8 @@ import pytest
 import demiflow
 
 from demiflow import data
-from demiflow.execution import RunContext, RecoveryContractError
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RecoveryContractError
 from demiflow.execution.seal.program_identity import describe
 
 
@@ -37,7 +38,7 @@ def test_changed_set_source_is_rejected_on_resume(tmp_path):
     with pytest.raises(RuntimeError, match='stop-after-materialized'):
         with RunContext.start(tmp_path / 'run') as run:
             reference = run.ref
-            assert data.from_items([{'value': {1, 2}}]).materialize().take_all() == [{'value': {1, 2}}]
+            assert data.from_items([{'value': {1, 2}}]).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'value': {1, 2}}]
             raise RuntimeError('stop-after-materialized')
     with pytest.raises(RecoveryContractError, match='changed|differ'):
         with RunContext.resume(reference):

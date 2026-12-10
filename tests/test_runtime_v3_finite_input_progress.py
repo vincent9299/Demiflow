@@ -8,6 +8,8 @@ import pytest
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.worker.finite_input import FiniteInputDrain
 from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
+from demiflow.execution.worker.frame_workspace import FrameWorkspace
+from demiflow.execution.exchange.dataflow_transport import PeerBuffers
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_runtime_v3_finite_borrow import fixture, make_seal
 
@@ -19,12 +21,48 @@ def reader(services, spec):
         _exchange={spec.edge_id: spec}, e=NS(_graph=NS(edges=(edge,)), _node_specs={'terminal': None}, _kernels={}),
         _finished_inputs=set(), _finished=set(), _closed_inputs=set(), _paused=False, _cut=None,
         _park_requested=False, _park_mode=False, _park_finish_pending=False,
-        _condition=threading.Condition(), _wake_generation=0, _peer=NS(_bytes=0))
+        _queue=[],
+        _condition=threading.Condition(), _wake_generation=0,
+        _checkpoint_metadata_bytes=0, _checkpoint_window=None,
+        _peer=PeerBuffers(bounds=services.bounds, serve=False))
+    runner.e._frame_workspace = FrameWorkspace(services.bounds.max_resident_bytes, lambda _: None)
+    from functools import partial
+    runner._peer.bind_native_accounting(
+        partial(runner.e._frame_workspace.account_native, bounds=services.bounds), bounds=services.bounds)
+    runner.input_ready = WorkerGraphRunner.input_ready.__get__(runner)
     runner._edge_eoi = lambda edge, producer: runner._finished_inputs.add((edge, producer))
     runner._frame_call = WorkerGraphRunner._frame_call.__get__(runner)
     runner._push = lambda occurrence, port, record: rows.append(dict(record.inline))
     runner._finite_input = FiniteInputDrain(runner)
     return runner._finite_input, runner, rows
+
+
+def test_closed_finite_input_keeps_actual_cursor_across_restore(tmp_path):
+    with store_fixture(tmp_path) as (_, store, _):
+        services, spec = fixture(store)
+        seal, _, expected = make_seal(services, spec)
+        drain, runner, rows = reader(services, spec)
+        restored = None
+        try:
+            drain.adopt(spec.edge_id, seal)
+            drain.step(max_records=1, deadline_ms=1000)
+            consumed = deepcopy(drain.snapshot())
+            runner._closed_inputs.add(spec.edge_id)
+            while drain.step(max_records=1, deadline_ms=1000):
+                pass
+            assert rows == expected[:1]
+            assert drain.snapshot() == consumed
+            assert runner._finished_inputs == {(spec.edge_id, p) for p in spec.producer_partitions}
+            restored, owner, suffix = reader(services, spec)
+            owner._closed_inputs = set(runner._closed_inputs)
+            owner._finished_inputs = set(runner._finished_inputs)
+            restored.restore(consumed)
+            assert restored.snapshot() == consumed
+            assert restored.step(max_records=1, deadline_ms=1000) == 0 and suffix == []
+        finally:
+            drain.close()
+            if restored is not None:
+                restored.close()
 
 
 @pytest.mark.parametrize('routing', ['forward', 'rebalance', 'broadcast', 'hash', 'target'])

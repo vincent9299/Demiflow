@@ -1,5 +1,6 @@
 """Pure public ordering declarations; execution stays in the v3 registry."""
 import copy
+import math
 
 
 def normalize_ordering(kind, arguments):
@@ -14,24 +15,24 @@ def normalize_ordering(kind, arguments):
         values['descending'] = descending
         if values['boundaries'] is not None:
             values['boundaries'] = list(values['boundaries'])
-            if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in values['boundaries']):
+            if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)
+                   for v in values['boundaries']):
                 raise TypeError('Dataset.sort boundaries must be numeric')
     elif kind == 'repartition':
         if (values['num_blocks'] is None) == (values['target_num_rows_per_block'] is None):
             raise ValueError('Dataset.repartition requires exactly one block-count argument')
         for name in ('num_blocks', 'target_num_rows_per_block'):
             if values[name] is not None:
-                values[name] = int(values[name])
-                if values[name] < 1:
+                if type(values[name]) is not int or values[name] < 1:
                     raise ValueError('Dataset.repartition block count must be positive')
         if values['keys'] is not None:
             values['keys'] = list(_columns(tuple(values['keys']), 'Dataset.repartition keys'))
-        values['shuffle'], values['sort'] = bool(values['shuffle']), bool(values['sort'])
+        if type(values['shuffle']) is not bool or type(values['sort']) is not bool:
+            raise TypeError('Dataset.repartition shuffle and sort must be bools')
     elif kind in {'shuffle', 'block_order', 'sample'}:
         values['seed'] = _optional_seed(values['seed'], 'Dataset.' + kind)
         if kind == 'shuffle' and values['num_blocks'] is not None:
-            values['num_blocks'] = int(values['num_blocks'])
-            if values['num_blocks'] < 1:
+            if type(values['num_blocks']) is not int or values['num_blocks'] < 1:
                 raise ValueError('Dataset.random_shuffle num_blocks must be positive')
         if kind == 'sample':
             values['fraction'] = float(values['fraction'])

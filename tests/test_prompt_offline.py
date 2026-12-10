@@ -34,10 +34,10 @@ prompts:
 
 def evaluate(ctx, tmp_path, images=()):
     rows = (ctx.from_items([{'task': 'original context', 'images': list(images)}])
-        .map_prompt_async('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
+        .map_prompt('author', config=parse_prompt_pack(PACK), options={'offline_dir':str(tmp_path)}, max_requests=0, inputs=['task', 'images'],
                           output='answer', call_output='call', error_output='error')
         .map(lambda row: {**row, 'applied': True})
-        .map_async(lambda row: row).take_all())
+        .map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3))
     assert rows[0]['applied']
     return rows[0]
 
@@ -45,15 +45,20 @@ def evaluate(ctx, tmp_path, images=()):
 def test_pending_and_resume_use_native_schema_without_provider_call(tmp_path, monkeypatch):
     monkeypatch.delenv('OFFLINE_FIXTURE_KEY', raising=False)
     ctx = DataAPI()
-    first = evaluate(ctx, tmp_path)
+    from demiflow.execution.pipeline.run_context import RunContext
+    with RunContext.start(tmp_path/'run-first') as first_run:
+        first = evaluate(ctx, tmp_path)
+        assert first_run.journal.budget_consumed('requests') == 0
     assert first['error']['type'] == 'PromptResponsePending'
     request = next((tmp_path / 'requests').glob('*.json'))
     response = tmp_path / 'responses' / request.name
     submit_response(request, response, {'result': 7}, model='fixture-author', metadata={'author': 'fixture'})
-    actual = evaluate(ctx, tmp_path)
+    with RunContext.start(tmp_path/'run-second') as second_run:
+        actual = evaluate(ctx, tmp_path)
+        assert second_run.journal.budget_consumed('requests') == 0
     assert actual['answer'] == 7
     assert actual['call']['offline_metadata'] == {'author': 'fixture'}
-    assert ctx.prompt_usage()['provider_requests_started'] == 0
+    assert not actual['call'].get('provider_called', False)
     assert len(list((tmp_path / 'requests').glob('*.json'))) == 1
 
 
@@ -113,14 +118,14 @@ def test_sync_map_after_async_preserves_arguments_and_failure_boundary(tmp_path)
     def add(row, increment, *, suffix):
         return {'value': row['value'] + increment, 'label': suffix}
     target = tmp_path / 'ok.lance'
-    (data.from_items([{'value': 2}]).map_async(lambda row: row)
+    (data.from_items([{'value': 2}]).map(lambda row: row)
         .map(add, fn_args=[3], fn_kwargs={'suffix': 'mapped'})
         .write_lance(str(target)))
-    actual = data.read_lance(str(target)).take_all()
+    actual = data.read_lance(str(target)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'value': 5, 'label': 'mapped'}]
     def fail(row):
         raise ValueError('business validation failed')
     with pytest.raises(ValueError, match='business validation failed'):
-        (data.from_items([{'value': 2}]).map_async(lambda row: row).map(fail)
+        (data.from_items([{'value': 2}]).map(lambda row: row).map(fail)
          .write_lance(str(tmp_path / 'failed.lance')))
     assert not (tmp_path / 'failed.lance').exists()

@@ -47,8 +47,10 @@ def normalize_prompt(arguments):
         raise ValueError('Prompt requires exactly one of output or outputs')
     if any(result.get(k) is not None for k in ('service', 'routes', 'route')) or result['isolate_route_failures']:
         raise ValueError('This managed prompt contract requires a fixed external HTTP endpoint without routing or service construction')
-    from ..inference import request_admission_config
-    result['request_policy'] = request_admission_config(result.get('request_policy'), concurrency=result['concurrency'])
+    from ..inference import request_policy_reference
+    result['request_policy'] = request_policy_reference(result.get('request_policy'))
+    from ..inference import named_http_options
+    result['options'] = named_http_options(result['options'], result['request_policy'], transport='openai_compatible')
     if type(result['max_requests']) is not int or not 0 <= result['max_requests'] <= 2**40:
         raise ValueError('Managed prompt requires a finite nonnegative request budget <= 2**40')
     from .tokens import budget_declaration
@@ -104,7 +106,7 @@ def _native(prompt, inputs, output, outputs, options, maximum, when, call_output
             'call_output': call_output, 'error_output': error_output, 'token_budget': budget_declaration(budget)}
     # No-policy facts retain their historical bytes and identity.
     if request_policy is not None:
-        result['request_policy'] = dict(request_policy)
+        result['request_policy'] = request_policy
     return result
 
 
@@ -242,13 +244,18 @@ def analyze_prompt(arguments, *, inputs, callables, resources):
             if image:
                 typ=dict(_trace_type(),nullable=True) if name=='call_output' else scalar('str',nullable=True)
             result[target] = field(typ, required=False)
-    return {'fields': result, 'cardinality': 'one', 'order': 'unspecified', 'driver': 'stream', 'kind': 'async_map',
+    return {'fields': result, 'cardinality': 'one', 'order': 'unspecified', 'driver': 'stream', 'kind': 'map',
             'callable_form': 'awaitable', 'placement': 'inline', 'scope': 'stage',
             'native': _native(prompt, a['inputs'], a['output'], a['outputs'], options, a['max_requests'], when, a['call_output'], a['error_output'], budget, a.get('request_policy')),
-            'stream_arguments': dict(concurrency=a['concurrency'], queue_depth=a['queue_depth'], catch=[], label=a['label'] or a['prompt'], hard_timeout=None, execution='inline'),
+            'stream_arguments': dict(inputs=None, output=None, outputs=None,
+                concurrency=a['concurrency'], queue_depth=a['queue_depth'], catch=a.get('catch') or [],
+                label=a['label'] or a['prompt'], hard_timeout=None, execution='inline',
+                callable_scope='stage', row_result='mapping', node_concurrency=a.get('node_concurrency'),
+                concurrency_group=a.get('concurrency_group')),
             'reserved_bytes': (reserved_media_bytes(options,a['concurrency']) if image else a['concurrency'] * 8 * (options['max_request_bytes'] + options['max_response_bytes']))
                               + (64 * resources['tokenizer']['size'] + 64 * 1024**2 if 'tokenizer' in resources else 0),
-            'resources': [{'kind': 'network', 'endpoint': model.base_url}, {'kind': 'credential', 'name': model.api_key_env}]
+            'resources': [{'kind': 'network', 'endpoint': model.base_url}]
+                         + ([{'kind': 'credential', 'name': model.api_key_env}] if model.api_key_env else [])
                          +([resources['objects'],{'kind':'network','source':'provider_image_url',
                              'schemes':['http','https'],'max_bytes':media_limits(options)['max_image_bytes'],
                              'credentials':False,'redirects':False}] if image else []),
@@ -264,16 +271,11 @@ def prompt_facts(actor):
     prompt = resolve_prompt(op.config, op.prompt_name)
 
     prompt_service_declaration(actor)
-    from demiflow.services.adaptive_requests import AdaptiveRequestGate
-    from ..inference import request_admission_config
-    declaration = getattr(actor, '_request_policy', None)
-    policy = request_admission_config(dict(declaration), concurrency=runtime.concurrency) if declaration is not None else None
-    gate = runtime.request_gate
-    gate_matches = gate is None if policy is None else (
-        type(gate) is AdaptiveRequestGate
-        and gate is getattr(actor, '_owned_request_gate', None)
-        and gate.policy == policy and gate.concurrency == policy['max_concurrency']
-        and gate.state_path is None and gate.failures == 5 and gate.interval_s == 0)
+    from ..inference import request_policy_reference
+    policy = request_policy_reference(getattr(actor, '_request_policy', None))
+    # A plan carries only a name. Mutable gates are created from run bindings
+    # after the original Worker/work authority has been authenticated.
+    gate_matches = runtime.request_gate is None
     if (_value(prompt) != _value(resolve_prompt(runtime.config, op.prompt_name)) or _value(prompt) != _value(actor._prompt)
             or op.options != runtime.options or runtime.coordinator.max_requests != op.max_requests
             or actor.environment is not None
@@ -343,31 +345,9 @@ def prompt_constructor_settings(actor, operation):
     settings = {name: getattr(actor, name) for name in ('when', 'call_output', 'error_output', 'environment')}
     settings.update(concurrency=actor._runtime.concurrency,
                     token_budget=actor._runtime.token_budget,
-                    request_policy=dict(actor._request_policy) if hasattr(actor, '_request_policy') else None)
+                    request_policy=getattr(actor, '_request_policy', None))
 
     service = prompt_service_declaration(actor)
     if service is not None:
         settings['service'] = service
     return settings
-
-
-_MODEL_MAP_OPTION_KEYS = (
-    "model_revision", "verify_model", "require_finish_reason_stop",
-    "stream", "stream_include_usage", "gateway", "request_options",
-    "nonfatal_http_errors", "http_error_retry", "image_encoding",
-    "limits", "input_limits", "systemone_batch",
-    "max_request_bytes", "max_response_bytes", "max_event_bytes", "max_stream_events",
-)
-
-def model_map_options(options):
-    if options is None:
-        return None
-    projected = {}
-    for name in _MODEL_MAP_OPTION_KEYS:
-        if name not in options:
-            continue
-        value = options[name]
-        if name == "request_options":
-            value = {k: v for k, v in dict(value).items() if k not in {"api_key", "extra_headers"}}
-        projected[name] = value
-    return projected

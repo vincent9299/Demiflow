@@ -1,6 +1,6 @@
 # 图片生成
 
-图片生成沿用 `Dataset.map_prompt_async`，没有单独的 API：在 prompt pack 里把 `response_format` 设为 `image`，每次调用产出一张图片，写入对象目录，行里得到这张图片的引用 `{uri, sha256}`。
+图片生成沿用 `Dataset.map_prompt`，没有单独的 API：在 prompt pack 里把 `response_format` 设为 `image`，每次调用产出一张图片，写入对象目录，行里得到这张图片的引用 `{uri, sha256}`。
 
 ## 快速开始
 
@@ -27,7 +27,7 @@
 ```
 
 ```python
-images = rows.map_prompt_async(
+images = rows.map_prompt(
     "generate", config="flows/images.json",
     inputs={"instruction": "instruction", "references": "references"},
     output="image", call_output="call", error_output="error",
@@ -44,10 +44,11 @@ images = rows.map_prompt_async(
         },
     },
 )
-images.write_lance("/data/generated.lance", mode="create")
 ```
 
 `references` 列是参考图的字节列表（`list[bytes]`），顺序和重复都会保留；没有参考图时模板里去掉这个占位符即可。
+
+上面先声明惰性生成节点，后文的 `with_bytes.take_all(...)` 触发生成与读取这同一次执行。需要保存为表时，显式声明完整 schema 并使用 `write_lance(...).run()`；失败列处理见[调用大模型](llm.md#保留失败行并写表)。
 
 ## 必须给出的参数
 
@@ -90,8 +91,17 @@ images.write_lance("/data/generated.lance", mode="create")
 - 返回的 `uri` 在同一条管线里立即可读，可以直接接后续节点，例如读取像素、打分或再次编辑：
 
 ```python
-images.read_object(reference="image", output="pixels", root="assets/images",
-                   layout="sha256_prefix2", max_bytes=1024 * 1024)
+from pathlib import Path
+from demiflow.collect import FetchPolicy, LocalSource
+
+image_root = str(Path("assets/images").resolve())
+with_bytes = images.map_fetch(
+    request="image", output="image_bytes", layout="bytes", max_bytes=1024 * 1024,
+    policy=FetchPolicy(max_object_bytes=1024 * 1024,
+                       local=LocalSource(root=image_root, path_layout="path")),
+)
+rows_with_bytes = with_bytes.take_all(max_rows=8, max_bytes=16 * 1024**2)
+# A successful fetch has rows_with_bytes[0]["image_bytes"]["body"].
 ```
 
 ## 文件放在哪里
@@ -124,4 +134,6 @@ images.read_object(reference="image", output="pixels", root="assets/images",
 
 - 只支持一次调用返回一张图片的同步接口；异步任务式的接口、多图返回不支持。
 - 不会在失败时自动换另一个模型或服务。
-- 目前只支持本地执行。
+- 本节示例按本地可访问的对象目录编写。远程部署须另外具备图片存储、原始路径和模型服务能力，本地目录不会自动复制到远程宿主。
+
+读取使用生成结果中的原始 `uri/sha256`，`LocalSource.root` 是实际允许读取的绝对目录；这里使用真实路径，不按 hash 猜文件名。`body` 是原始编码图片字节，解码像素需另一个有界算子。若前面已经执行过生成动作，再消费未物化的 `images` 会开启新运行并可能再次调用模型；应将生成与读取连成一个动作，或复用物化结果／已保存的固定版本表。远程宿主需要原路径访问证明。

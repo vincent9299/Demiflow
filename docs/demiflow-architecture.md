@@ -1,6 +1,6 @@
 # DemiFlow 架构规约
 
-版本 v1.14，2026-11-30。本规约以定版方案规定模块职责、调用方向、状态归属与交互契约。代码入口供定位，实施差异不改变职责与边界。
+版本 v1.15，2026-12-08。本规约以定版方案规定模块职责、调用方向、状态归属与交互契约。代码入口供定位，实施差异不改变职责与边界。
 
 [1 总体架构](#1-总体架构) · [2 分模块架构](#2-分模块架构) · [2.1 Forge](#21-forge) · [2.2 Workbench（可选）](#22-workbench可选) · [2.3 计算底座（Engine / SDK）](#23-计算底座engine--sdk)
 
@@ -500,6 +500,10 @@ sequenceDiagram
 
 ### 2.3 计算底座（Engine / SDK）
 
+新运行默认使用算子级独立异步 checkpoint：各算子在自己的合法边界冻结输入进度、状态和必要原输出，在有界内存中合批，由原 Worker 保存器后台持久化；确认不要求其他算子进入同一轮。交换与恢复复用同一批原输出材料，保留仍需补发的范围。共享可变实例按实际共享状态形成一个原子边界，任意用户迭代器仍须等待自身可安全保存的位置。
+
+保存成功、确认进度、传输 ACK 和目标发布分别核验。下游确认依赖原上游已确认的材料覆盖；恢复扣除已处理及状态中持有的输入，再补发所需原答案。外部可变回调没有可恢复状态时，仍只允许当前尝试执行；完整原结果可以继续发布，部分进度不能授权重新构造回调。容量不足明确背压或失败，不回退到全图 cut。旧封存计划按原协议读取和恢复，原 `checkpoint_rows`／`checkpoint_interval_ms` 仅供旧 cut 计划解释，新运行不使用它们发起统一轮次。
+
 #### 2.3.1 子模块职责与边界
 
 | 子模块 | 职责 | 边界 | 代码入口 |
@@ -509,18 +513,18 @@ sequenceDiagram
 | 03　Action driver | 处理一个 ActionRequest，协调阶段、整批准入截止、逐项放置重试和终止，持有 ActionHandle。 | 等待与重试截止归 driver，单项选机与租约归 07，物理分配和实际退出归 08。 | [DataflowExecution](../demiflow/execution/action_driver/dataflow.py) |
 | 04　编译器 | 完成逻辑降级，再依据真实分片与策略选择 stage、融合及 exchange，生成逻辑和物理计划。 按实际同时驻留的阶段核算窗口和资源请求。 | 物理规划消费实际 splits、主机描述和常量引用。读取源元数据归 05，发布封存归 06。 内存交接须容纳同时驻留的上下游，持久化交接可分时启动。资源请求按执行方式推导，无法可靠推导的共享实例或自定义恢复任务保留固定需求。 | [逻辑编译](../demiflow/planning/dataflow_compile.py)、[物理规划](../demiflow/planning/dataflow_place.py)、[算子登记](../demiflow/planning/dataflow_registry.py) |
 | 05　数据源 | 固定源版本并生成 SourceSnapshot、SourceSplit 与起始游标，在 worker 打开对应读取器。 普通源依据执行策略 default_partitions 切分，原生队列源沿自身布局。 | 源格式负责解析位置与产生带来源位置的记录，恢复从原位置继续。07 选机，08 在所选主机派发，09 执行分区。 | [源声明](../demiflow/data/sources.py)、[源切分](../demiflow/execution/sources/snapshots.py)、[Lance 读取](../demiflow/lance/read.py) |
-| 06　程序准备与封存 | 固定程序、图、常量、源及实际物理计划，使既有 action 可重载并核验 SealedExecution。 | 引擎封存对应原生 action。项目入口、参数和应用依赖版本由上层固定，一致恢复点与提交归 13。 原 action 重载原物理计划。封存载荷字节可用于核算程序加载缓冲，解码后的 Python 堆占用仍取决于对象实现。 | [程序准备与封存](../demiflow/execution/seal/plan.py) |
+| 06　程序准备与封存 | 固定程序、图、常量、源及实际物理计划，使既有 action 可重载并核验 SealedExecution。 | 引擎封存对应原生 action。项目入口、参数和应用依赖版本由上层固定，局部版本相容性、材料核验与提交归 13。 原 action 重载原物理计划。封存载荷字节可用于核算程序加载缓冲，解码后的 Python 堆占用仍取决于对象实现。 | [程序准备与封存](../demiflow/execution/seal/plan.py) |
 | 07　调度器 | 判断整批可行性，按当前占用和有效上限逐项选机、预留、发放 WorkerLease，观察退役。 | 03 持有重试和截止时间。07 给出 host、租约或等待原因，由 08 向后端申请和归还物理资源。 | [DataflowScheduler](../demiflow/execution/scheduler/placement.py) |
 | 08　主机适配与资源管理 | 在选定主机准备 endpoint 并派发任务。ResourceManager 向 provider 申请、核对和收回物理资源。 | 按给定 assignment、租约和资源计划记录实际分配、退出或待清理证据。选机归 07。ExecutionUnit 与 ResourceLease 绑定物理实例。每个实例有唯一生命周期所有者及计量记录，按部署域核算 CPU、内存、磁盘、FD 和并发。 同一部署域计入 driver、supervisor、worker 及退出未确认的占用，每个 worker 使用获配额度。后端按实际能力施加限制，部分失败时逐实例对账，未确认退出仍占额度。 | [主机端点](../demiflow/execution/hosts/endpoints.py)、[ResourceManager](../demiflow/resources/manager.py) |
-| 09　Worker 与分区执行 | 执行分区循环，装配并调用算子，处理批次、进度与取消，向 checkpoint 提供分区状态。 接收输入、产生输出和保存状态时核算同时存活的数据。 | 09 驱动行或批的处理，具体算法归 10，跨分区传输和确认归 11。 工作区使用获配额度，任务状态与恢复镜像受 max_state_bytes 约束。 | [分区执行](../demiflow/execution/worker/dataflow_execution.py)、[图推进](../demiflow/execution/worker/dataflow_graph_runner.py)、[算子绑定与调用](../demiflow/execution/kernels/operator.py) |
-| 10　算子实现 | 实现普通函数、Actor、关系计算、模型、检索及媒体操作，经获准的账本或服务端口处理外部效果。 | 同一算子的不同算法遵守相同公开契约。算子确认请求、响应及未明结果，服务管理器持有 service、endpoint、lease 及就绪、观察和停止。搜索与模型操作沿各自的领域协议。 算子内 Agent 受行预算和公开工具契约约束。max_requests 约束节点跨 worker 的新请求，并发与受支持的重试影响实际请求数，结果未明须沿原账本处理。 | [算子实现](../demiflow/operators/)、[关系计算](../demiflow/operators/relational.py)、[DataFusion 查询](../demiflow/operators/relational_sql.py)、[Prompt](../demiflow/operator_llm/runtime.py)、[Embedding](../demiflow/embeddings/)、数据获取类算子（[SearchWeb](../demiflow/collect/operators.py)、[Fetch](../demiflow/collect/fetch_flow.py)、[ReadDocuments](../demiflow/collect/reading.py)、[RegisterDocuments](../demiflow/collect/document_library.py)、[DecodeDocument](../demiflow/collect/documents.py)、[EncodeImage](../demiflow/collect/image_resize.py)、[ParseWikitext](../demiflow/collect/wiki_syntax.py)）、[模型服务](../demiflow/services/manage.py) |
-| 11　Exchange | 管理跨分区投递登记、路由、额度、ACK 和恢复所需的通道进度。 | driver 进程中转通知，Exchange 持有通道状态并向 cut 提供进度，输出是否提交由 12/13 核实。 融合算子可在分区内传值，物理计划存在跨分区边时才经过 exchange。 | [通道与传输](../demiflow/execution/exchange/)、[投递状态](../demiflow/execution/exchange/deliveries.py) |
-| 12　终端结果交付与写出 | 向调用方交付 count、take 或流式读取结果。需要写出时，由对应 sink 准备输出、检查发布并提交。 | 终端交付的标量、行、物化句柄或 WriteResult 依其公开契约返回，写出状态依目标协议确认。 | [终端](../demiflow/execution/outputs/terminals.py)、[sink](../demiflow/execution/outputs/sinks.py)、[写出契约](../demiflow/data/datasink.py) |
-| 13　Checkpoint 与提交 | 收集源位置、核与缓冲状态、通道进度和 sink 准备结果，协调一致恢复点与提交对账。 | 13 依据参与者事实生成 RecoveryImage 并确认输出。存储中的字节和传输 ACK 各自只证明对应步骤。 CommitCoordinator 经 driver 的原事务写提交事实，算子经 worker 已绑定的请求接口写领域事实。恢复 prepared 单元从原准备描述对账。 | [checkpoint 协调](../demiflow/execution/checkpoint/coordinator.py)、[提交](../demiflow/execution/checkpoint/commit.py) |
+| 09　Worker 与分区执行 | 执行分区循环，装配并调用算子，处理批次、进度与取消，逐算子冻结局部状态并由同一有界保存器后台合批保存。 接收输入、产生输出和保存状态时核算同时存活的数据。 | 09 驱动行或批的处理，具体算法归 10，跨分区传输和确认归 11。 工作区使用获配额度，任务状态与恢复镜像受 max_state_bytes 约束。 | [分区执行](../demiflow/execution/worker/dataflow_execution.py)、[图推进](../demiflow/execution/worker/dataflow_graph_runner.py)、[算子绑定与调用](../demiflow/execution/kernels/operator.py) |
+| 10　算子实现 | 实现普通函数、Actor、关系计算、模型、检索及媒体操作，经获准的账本或服务端口处理外部效果。 | 同一算子的不同算法遵守相同公开契约。算子确认请求、响应及未明结果，服务管理器持有 service、endpoint、lease 及就绪、观察和停止。搜索与模型操作沿各自的领域协议。 算子内 Agent 受行预算和公开工具契约约束。max_requests 约束节点跨 worker 的新请求，并发与受支持的重试影响实际请求数，结果未明须沿原账本处理。 | [算子实现](../demiflow/operators/)、[关系计算](../demiflow/operators/relational.py)、[原生键匹配](../demiflow/operators/typed_join.py)、[Prompt](../demiflow/operator_llm/runtime.py)、[Embedding](../demiflow/embeddings/)、数据获取类算子（[SearchWeb](../demiflow/collect/operators.py)、[Fetch](../demiflow/collect/fetch_flow.py)、[ReadDocuments](../demiflow/collect/reading.py)、[RegisterDocuments](../demiflow/collect/document_library.py)、[DecodeDocument](../demiflow/collect/documents.py)、[EncodeImage](../demiflow/collect/image_resize.py)、[ParseWikitext](../demiflow/collect/wiki_syntax.py)）、[模型服务](../demiflow/services/manage.py) |
+| 11　Exchange | 管理跨分区投递登记、路由、额度、ACK 和恢复所需的通道进度。 | driver 进程中转通知，Exchange 持有通道进度、原输出引用与按消费范围补发的能力，输出是否提交由 12/13 核实。 融合算子可在分区内传值，物理计划存在跨分区边时才经过 exchange。 | [通道与传输](../demiflow/execution/exchange/)、[投递状态](../demiflow/execution/exchange/deliveries.py) |
+| 12　终端结果交付与写出 | 经 Dataset.run 或直接消费接口交付行、物化结果和写入回执；count 保持惰性聚合。需要写出时，由对应 sink 准备输出、检查发布并提交。 | 终端返回值依其公开契约交付，写出状态依目标协议确认。 | [终端](../demiflow/execution/outputs/terminals.py)、[sink](../demiflow/execution/outputs/sinks.py)、[写出契约](../demiflow/data/datasink.py) |
+| 13　Checkpoint 与提交 | 核验各算子局部版本、原材料及直接输入依赖，经 15 原子确认，负责恢复选择和原目标对账。 | 不组织新运行的全图采集轮次；等待依赖时释放保存器和事务。存储成功与传输 ACK 不代替确认。外部写入仍经原 CommitCoordinator 按目标能力发布，prepared 记录必须依原材料和回执对账。 | [局部核验](../demiflow/execution/checkpoint/operator_validation.py)、[结果发布](../demiflow/execution/checkpoint/operator_publication.py)、[原提交](../demiflow/execution/checkpoint/commit.py) |
 | 14　运行产物存储 | 按 ArtifactRef 保存和校验有界字节，管理引用、租约、释放与安全回收。 | 存储对字节与引用负责，ResultRef、ArtifactRef 保留生产者、输入、程序和环境来源。sink、Notebook 和查询分别确认自己的结果发布，产品核验后登记引用。 状态制品与 dataflow 字节对象沿各自存储写入。 | [对象存储](../demiflow/execution/storage/objects.py)、[引用与租约](../demiflow/execution/storage/lease.py)、[回收](../demiflow/execution/storage/gc.py) |
 | 15　运行账本、观测与历史接口 | 沿原事务记录运行事实、观测和用量，按 run/attempt 提供只读历史与 P4 读取接口。 | 观测由事件生产者记录，历史按指定 attempt 返回有界日志、指标、节点映射与新鲜度。取消及恢复仍经有授权的控制入口。 运行与故障信息标明来源、版本、时间与覆盖范围。 | [账本](../demiflow/execution/journal/run_journal.py)、[观测](../demiflow/execution/journal/run_telemetry.py)、[历史读取](../demiflow/execution/journal/run_reader.py)、[P4 端口](../demiflow/execution/host/) |
 | 16　声明、协议与编码 | 定义逻辑声明、跨模块消息与身份、受支持的编码和解码。 | 公共协议表达中立身份和可校验的值。引擎通过绑定核验 fence，各领域自行授权、执行和确认。 | [逻辑声明](../demiflow/data/plan.py)、[引擎协议](../demiflow/execution/contracts/)、[恢复协议](../demiflow/execution/contracts/recovery_contract.py)、[资源协议](../demiflow/resources/contracts.py) |
-| 17　原生队列、获取和流式写入 | 在原生路径领取和结算源单元，管理外部效果、分区写入与确认，提供原生回执及可继续位置。 | 领域确认归原生队列或写端，向 driver 和 checkpoint 提供可核实的事实。 | [原生 producer](../demiflow/execution/native_queue/dataflow_queue.py)、[队列](../demiflow/execution/native_queue/queue_producer.py)、[流式写出](../demiflow/execution/native_queue/dataflow_stream_lance.py) |
+| 17　原专用执行模块已退役 | 获取、搜索等领域实现归 10 的普通算子；输出由下游显式 write 声明交 12。 | 交换与背压归 11，检查点及发布确认归 13，存储和原运行账分别归 14/15；不保留业务队列、专用调度或另一套确认协议。 | [普通获取](../demiflow/execution/operator_bindings/dataflow_fetch.py)、[普通搜索](../demiflow/execution/operator_bindings/dataflow_search.py)、[统一写入](../demiflow/execution/outputs/write_operator.py)、[原提交协调](../demiflow/execution/checkpoint/commit.py) |
 
 #### 2.3.2 子模块时序图
 
@@ -583,7 +587,7 @@ sequenceDiagram
 
 ##### 2.3.2.2 行处理、投递与提交
 
-接续分区激活，展开行处理、跨分区投递和一致提交。Prompt 调用、跨分区传输和 sink 按实际计划参与。[2.3.2.1 从 Dataset 到可激活的分区](#2321-从-dataset-到可激活的分区)
+接续分区激活，展开行处理、跨分区投递、局部确认和目标提交。Prompt 调用、跨分区传输和 sink 按实际计划参与。[2.3.2.1 从 Dataset 到可激活的分区](#2321-从-dataset-到可激活的分区)
 
 ```mermaid
 sequenceDiagram
@@ -620,18 +624,30 @@ sequenceDiagram
         X-->>T: 提供已登记结果的定位
         T->>X: 读取或关闭后确认传输
     end
-    D->>X: 查询通道进度、在途及可切条件
-    D->>C: begin，固定本轮参与者
-    D->>W: 请求 cut 贡献
-    W-->>D: 源位置、状态、缓冲、通道及准备结果
-    D->>C: 交付贡献并协调发布
+    loop 每个算子的合法局部边界
+        W->>O: 固定本算子输入进度、状态与必要输出
+        O-->>W: 不可变镜像／原材料引用
+        W->>W: 有界内存合批，计算继续推进
+        W->>S: 原保存器后台写材料，复用原输出块
+        W->>C: 原候选身份、版本和保存事实
+        C->>S: 核验原材料与可重放范围
+        C->>J: 核直接输入依赖、fence 和原 head
+        alt 依赖完整
+            C->>J: 原子推进局部 head 与保留关系
+            C-->>W: 原确认回执
+        else 依赖尚未确认
+            C-->>W: 等待依赖，释放保存器与事务
+        end
+    end
+    Note over W,C: 无全图参与者轮次；下游不参与本次保存或另行 ACK
+    D->>C: 真实终结／写目标依赖就绪后发布原结果
     C->>J: 经原事务记录提交意图
-    C->>S: 保存状态或核验原制品引用
-    C->>K: 准备本轮各 sink 的输出
+    C->>S: 核验已保存的原制品引用
+    C->>K: 准备原目标和固定输入的输出
     C->>J: 持久记录 prepared 描述
     C->>K: 按 sink 检查或发布，恢复时对账
     C->>J: 按原事务记录各 sink 的发布回执与完成状态
-    C-->>D: 已确认恢复点及结果
+    C-->>D: 已确认目标回执及原结果
 ```
 
 ##### 2.3.2.3 取消、清理与恢复
@@ -649,8 +665,8 @@ sequenceDiagram
     participant Q as 调度器与资源后端
     participant C as Checkpoint 与各效果账本
     participant S as 存储 GC
-    alt 直接 SDK 请求取消
-        U->>R: RunContext.cancel 校验原 RunRef，登记 stopping
+    alt 内部宿主请求取消
+        U->>R: 内部 RunContext.cancel 校验原 RunRef，登记 stopping
         R-->>U: 返回请求受理结果
     else 受管 Pipeline 请求取消
         U->>M: 按 run_id 和预期 attempt 请求停止
@@ -660,8 +676,9 @@ sequenceDiagram
     end
     R-->>D: 执行侧在停止检查中观察请求
     D->>D: 关闭新模型请求准入，排空已启动的发布
-    opt 排空后当前 cut 仍待处理
-        D->>C: abort 当前 cut
+    D->>C: 核对已确认头、在途候选与未决目标发布
+    opt 旧封存计划的 cut 仍待处理
+        D->>C: 按原协议 abort 旧 cut
     end
     D->>W: 停止、排空并关闭本地句柄
     D->>Q: 退役或关闭物理分配
@@ -672,9 +689,9 @@ sequenceDiagram
     end
     opt 调用方显式恢复
         alt 直接 SDK
-            U->>R: RunContext.resume 校验原 RunRef，取得上下文
-            U->>R: 进入上下文，取得运行租约并建立后续 attempt
-            U->>B: 调用原业务入口
+            U->>B: 原 Dataset.run(resume=原结果／引用／目录)
+            B->>R: 内部校验原 RunRef 与配置，取得运行上下文
+            B->>R: 进入上下文，取得运行租约并建立后续 attempt
         else 受管 Pipeline
             U->>M: 以原 run_id、预期 attempt 与封存依据请求恢复
             M->>R: 准入后在原 journal 建立后续 attempt

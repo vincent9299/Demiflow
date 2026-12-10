@@ -20,9 +20,9 @@ from .schema import ForgeError
 
 
 PUBLIC_MODULES = (
-    "demiflow", "demiflow.data", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
+    "demiflow", "demiflow.data", "demiflow.lance", "demiflow.execution", "demiflow.operator_llm", "demiflow.agent",
     "demiflow.inference", "demiflow.services", "demiflow.objects", "demiflow.embeddings",
-    "demiflow.collect.raw_contract", "demiflow.secrets", "demiflow.queue",
+    "demiflow.collect", "demiflow.collect.raw_contract", "demiflow.secrets",
 )
 _SDK_ROOT = Path(__file__).resolve().parents[1]
 
@@ -31,6 +31,7 @@ def discover_public_sdk_modules(*, include_unlisted: bool = False) -> tuple[str,
     """Return active public SDK modules, including `demiflow.training` whenever public."""
     candidates = (
         'demiflow.data',
+        'demiflow.lance',
         'demiflow.training',
         'demiflow.execution',
         'demiflow.operator_llm',
@@ -167,6 +168,12 @@ def _signature(value, kind, maximum):
                 if (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
                         and any(declared.default_factory is factory for factory in (dict, list, tuple))):
                     declared_default = {} if declared.default_factory is dict else [] if declared.default_factory is list else ()
+                elif (type(declared) is dataclasses.Field and p.default is dataclasses._HAS_DEFAULT_FACTORY
+                        and 'demiflow_flow_default' in declared.metadata):
+                    # A native pure declaration may provide an accepted literal
+                    # equivalent. Catalogue inspection never runs its factory.
+                    declared_default = declared.metadata['demiflow_flow_default']
+                    bounded_json(declared_default, maximum)
             item["default"] = _literal(declared_default)
             item["default_value"] = default_value(declared_default)
             label += " = " + item["default"]
@@ -264,7 +271,9 @@ def _record(identifier, value, owner_module, root, limits, member_owner=None, *,
         if version == 2 and "format" in semantics:
             ports = semantics['callable_ports']
             semantics = {key: semantics[key] for key in ("format", "kind", "datasets", "effects", "execution")}
-            semantics['callable'] = ports[0]['name'] if len(ports) == 1 and ports[0]['role'] == 'transform' else None
+            transforms = [port for port in ports if port['role'] == 'transform'
+                          and tuple(port.get('path', (port['name'],))) == (port['name'],)]
+            semantics['callable'] = transforms[0]['name'] if len(transforms) == 1 else None
             semantics["format"] = "demiflow_api_flow_v1"
     return {
         "id": identifier, "kind": kind, "origin": origin,
@@ -276,7 +285,7 @@ def _record(identifier, value, owner_module, root, limits, member_owner=None, *,
 
 
 def _public_export(module, label, root, *, depth=0):
-    """Resolve the two owned lazy facades without calling arbitrary getters.
+    """Resolve the declared owned lazy facades without calling arbitrary getters.
 
     Public names and canonical targets are data declarations. Underlying module
     imports remain trusted platform imports; class descriptors are not evaluated.
@@ -286,6 +295,7 @@ def _public_export(module, label, root, *, depth=0):
         return namespace[label]
     expected = {"demiflow": root / "__init__.py",
                 "demiflow.data": root / "data/__init__.py",
+                "demiflow.collect": root / "collect/__init__.py",
                 "demiflow.execution": root / "execution/__init__.py",
                 "demiflow.execution.contracts": root / "execution/contracts/__init__.py"}
     name = namespace.get("__name__")
@@ -378,7 +388,7 @@ def native_handlers(record):
     The enclosing inspection binds and rechecks the complete platform snapshot.
     """
     from functools import partial
-    from ..data.flow_contract import handler_identity
+    from ..data.flow_contract import handler_identity, validate_semantics
 
     root = Path(__file__).resolve().parents[1]
     origin = record["origin"]
@@ -396,7 +406,16 @@ def native_handlers(record):
         value = value.__func__
     if not (isinstance(value,types.FunctionType) or type(value) is type) or type(value) is type and record["native_semantics"].get("role")!="value":
         raise ForgeError("Native API has no function or pure declaration contract")
-    if vars(value).get("__demiflow_flow__") != record["native_semantics"]:
+    # The native owner canonicalizes optional callable paths. Catalog JSON
+    # encodes its tuples as arrays; compare the same validated declaration on
+    # both sides, never accept a caller-supplied path or handler as authority.
+    parameters = record['signature'].get('parameters', [])
+    try:
+        original = validate_semantics(vars(value).get('__demiflow_flow__'), parameters)
+        inspected = validate_semantics(record['native_semantics'], parameters)
+    except (TypeError, ValueError) as error:
+        raise ForgeError('Native callable declaration is invalid') from error
+    if original != inspected:
         raise ForgeError("Native declaration differs from the inspected catalogue")
     handlers = vars(value).get("__demiflow_flow_handlers__", {})
     if set(handlers) != {"normalize", "resource_references", "analyze"}:

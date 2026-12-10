@@ -6,14 +6,14 @@ import pytest
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from demiflow.execution.worker.row_scope import RowScope, set_row_scope
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from driver_operator_test_support import remote_embedding
 from demiflow.operator_llm.journal import RequestRecord
 
 
 def _bound_rec(run):
     actor = SimpleNamespace(_journal=None, options={'max_response_bytes': 4096})
     action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-    rec = NativeEmbeddingRecovery(actor, action, 'node')
+    rec = remote_embedding(actor, action, 'node')
     rec.bind_actor()
     return rec
 

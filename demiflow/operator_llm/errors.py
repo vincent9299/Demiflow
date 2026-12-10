@@ -64,31 +64,33 @@ class PromptCapabilityUnavailable(PromptError, RuntimeError):
 
 
 class PromptProviderUnavailableError(PromptError, RuntimeError):
-    pass
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptProviderUnavailableError', 'business')
 
 
 class PromptProviderCapabilityError(PromptError, RuntimeError):
-    pass
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptProviderCapabilityError', 'business')
 
 
 class PromptBudgetExceededError(PromptError, RuntimeError):
-    pass
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptBudgetExceededError', 'business')
 
 
 class PromptReplayMissError(PromptError, RuntimeError):
     """Read-only replay has no saved response for the exact request."""
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptReplayMissError', 'business')
 
 
 class PromptResponseParseError(PromptError, ValueError):
-    pass
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptResponseParseError', 'business')
 
 
 class PromptResponseContractError(PromptError, ValueError):
-    pass
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptResponseContractError', 'business')
 
 
 class PromptStreamError(PromptError, RuntimeError):
     """The HTTP response did not deliver one complete supported SSE completion."""
+    __operator_failure_spec__ = ('demiflow.operator_llm.errors.PromptStreamError', 'business')
 
 
 def error_category(error):

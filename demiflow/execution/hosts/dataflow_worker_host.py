@@ -19,7 +19,6 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from demiflow.execution.storage.artifacts import read as _read_artifact
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
@@ -28,7 +27,7 @@ from demiflow.execution.worker.mailbox import ControlMailbox
 from demiflow.execution.worker.runtime import WorkerRuntime
 
 if TYPE_CHECKING:
-    from demiflow.execution.contracts.dataflow import ControlReply, CutRequest, WorkerAssignment, WorkerEvent
+    from demiflow.execution.contracts.dataflow import ControlReply, WorkerAssignment, WorkerEvent
 
 _MAX_CONTROL_OUTBOX = 4096
 
@@ -38,6 +37,8 @@ _MAX_CONTROL_OUTBOX = 4096
 
 class HostedDataflowWorker:
     def __init__(self, launch_spec: dict, spec_hash: str, boot_id: str):
+        from .worker_bootstrap import _validate_v3_launch
+        _validate_v3_launch(launch_spec)
         self._spec_hash = spec_hash
         self._boot_id = boot_id
         self._resource_envelope = None
@@ -48,11 +49,15 @@ class HostedDataflowWorker:
         self._control_outbox: deque = deque()
         config = dict(launch_spec.get("dataflow_v3") or {})
         self._ray_host = str(config.get('host_id', '')).startswith('ray-')
+        self._ray_unit = None
+        self._unit_files = None
         self._resource_directory = (str(Path(config['cache']) / launch_spec['allocation_id'])
                                     if self._ray_host else None)
+        peer_bind_host = "127.0.0.1"
         if self._ray_host:
             import ray
             import os
+            peer_bind_host = ray.util.get_node_ip_address()
             if not ray.get_runtime_context().get_accelerator_ids().get('GPU'):
                 # Ray may leave visibility unset for a zero-GPU actor. Narrow
                 # this owned shell before any business import or activation.
@@ -68,23 +73,35 @@ class HostedDataflowWorker:
         from demiflow.execution.storage.objects import RunArtifactStore
         self._mailbox.check_stop = check_stop
         self._mailbox.store = RunArtifactStore(root=Path(config["store_root"]),
-            store_id=config["store_id"], journal=None, bounds=bounds)
+            store_id=config["store_id"], journal=None, bounds=bounds,
+            reclamation_binding=config['reclamation_binding'])
+        if self._ray_host:
+            import time
+            from .ray_unit import RayAllocationUnit
+            # Charge the original instance file account before opening the
+            # persistent unit FD plus transient evidence/directory descriptors.
+            self._unit_files=self._mailbox.store.file_slots(1)
+            self._unit_files.__enter__()
+            try:
+                with self._mailbox.store.file_slots(2):
+                    self._ray_unit=RayAllocationUnit(launch_spec,spec_hash,boot_id,
+                        deadline=time.monotonic()+max(0,(launch_spec['grant']['expires_at_ms']-int(time.time()*1000))/1000))
+            except BaseException:
+                self._unit_files.__exit__(*__import__('sys').exc_info())
+                self._unit_files=None
+                raise
         config["mailbox"] = self._mailbox
         config["transport"] = self._mailbox
         launch_spec = dict(launch_spec)
         launch_spec["dataflow_v3"] = config
-        directory = launch_spec["directory"]
-
-        def manifest_loader(ref):
-            return _read_artifact(Path(directory) / (ref["sha256"] + ".json"))
-
         def control(envelope):
             with self._lock:
                 if len(self._control_outbox) >= _MAX_CONTROL_OUTBOX:
                     raise DataflowError("BUDGET_EXCEEDED", "worker control outbox exceeded its budget")
                 self._control_outbox.append(envelope)
 
-        self._runtime = WorkerRuntime(launch_spec, control=control, manifest_loader=manifest_loader)
+        self._runtime = WorkerRuntime(launch_spec, control=control,
+                                      peer_bind_host=peer_bind_host)
         self._runtime.register()
 
 
@@ -94,7 +111,21 @@ class HostedDataflowWorker:
         if self._ray_host:
             from demiflow.execution.hosts.ray_devices import worker_device_binding
             result['accelerator_binding'] = worker_device_binding()
+            import ray
+            result['process_unit']=dict(self._ray_unit.fact)
+            result['node_id']=ray.get_runtime_context().get_node_id()
         return result
+
+    def transport_facts(self, *, encoded=False):
+        """Observe this original actor process without exposing Ray handles to the Worker."""
+        if encoded:
+            from demiflow.execution.contracts.transport import validate_transport_birth_result
+            return self._encoded_transport_reply(lambda: validate_transport_birth_result(self.transport_facts()))
+        import os
+        from demiflow.execution.hosts.transport_identity import observed_transport_facts
+        from demiflow.resources.process_unit import process_identity
+        return {'allocation_id': self._runtime.allocation_id, 'boot_id': self._boot_id,
+                'facts': observed_transport_facts(process_identity(os.getpid()))}
 
     def activate(self, assignment: "WorkerAssignment") -> None:
         self._runtime.activate_assignment(assignment)
@@ -109,18 +140,24 @@ class HostedDataflowWorker:
         from demiflow.resources.capacity import allocation_envelope
         if not self._ray_host:
             raise DataflowError('FENCED', 'only the Ray host borrows a delivered resource envelope')
-        with allocation_envelope(value):  # original closed shape and byte bound
-            if (value['allocation_id'] != self._runtime.allocation_id
-                    or value['spec_hash'] != self._spec_hash
-                    or value['resource_directory'] != self._resource_directory):
-                raise DataflowError('FENCED', 'Ray envelope differs from original allocation identity')
-            import ray
-            actual = ray.get_runtime_context().get_assigned_resources()
-            if (type(value['cpu_millis']) is not int or value['cpu_millis'] <= 0
-                    or type(value['memory_bytes']) is not int or value['memory_bytes'] <= 0
-                    or value['cpu_millis'] != round(actual.get('CPU', 0) * 1000)
-                    or value['memory_bytes'] != actual.get('memory', 0)):
-                raise DataflowError('FENCED', 'Ray envelope differs from actual assigned CPU or memory')
+        from demiflow.resources.contracts import decode_allocation_envelope, ResourceError
+        try:
+            decode_allocation_envelope(value)
+        except ResourceError as error:
+            raise DataflowError('FENCED', 'Ray envelope differs from its original allocation contract') from error
+        if value['scratch_bytes'] != 0 or value['control_reserved'] is not None:
+            raise DataflowError('FENCED', 'Ray envelope has no original local scratch authority')
+        if (value['allocation_id'] != self._runtime.allocation_id
+                or value['spec_hash'] != self._spec_hash
+                or value['resource_directory'] != self._resource_directory):
+            raise DataflowError('FENCED', 'Ray envelope differs from original allocation identity')
+        import ray
+        actual = ray.get_runtime_context().get_assigned_resources()
+        if (type(value['cpu_millis']) is not int or value['cpu_millis'] <= 0
+                or type(value['memory_bytes']) is not int or value['memory_bytes'] <= 0
+                or value['cpu_millis'] != round(actual.get('CPU', 0) * 1000)
+                or value['memory_bytes'] != actual.get('memory', 0)):
+            raise DataflowError('FENCED', 'Ray envelope differs from actual assigned CPU or memory')
         with self._lock:
             if self._closed:
                 raise DataflowError('FENCED', 'Ray resource envelope belongs to a closed worker')
@@ -129,12 +166,21 @@ class HostedDataflowWorker:
             self._resource_envelope = dict(value)
 
     def _allocation_context(self):
-        from contextlib import nullcontext
+        from contextlib import ExitStack
         from demiflow.resources.capacity import allocation_envelope
-        return (allocation_envelope(self._resource_envelope)
-                if self._resource_envelope is not None else nullcontext())
+        from demiflow.resources.process_observation import allocation_unit
+        stack=ExitStack()
+        try:
+            if self._resource_envelope is not None:
+                stack.enter_context(allocation_envelope(self._resource_envelope))
+            if self._ray_unit is not None:
+                stack.enter_context(allocation_unit(self._ray_unit.fd))
+        except BaseException:
+            stack.close()
+            raise
+        return stack
 
-    def handle(self, message: dict, *, resource_envelope=None) -> dict:
+    def handle(self, message: dict, *, resource_envelope=None, encoded=False):
         if resource_envelope is not None:
             self._bind_resource_envelope(resource_envelope)
         if (self._ray_host and self._resource_envelope is None
@@ -143,7 +189,11 @@ class HostedDataflowWorker:
         # GraphRunner copies this context into its business thread. Ray's actor
         # pool threads return to their previous context after each command.
         with self._allocation_context():
-            return self._handle(message)
+            result = self._handle(message)
+        if encoded:
+            from demiflow.execution.contracts.recovery_contract import document
+            return document(result)
+        return result
 
     def _handle(self, message: dict) -> dict:
         if message.get("response_to") is not None:
@@ -157,9 +207,18 @@ class HostedDataflowWorker:
     def poll(self, *, max_events: int, deadline_ms: int) -> tuple["WorkerEvent", ...]:
         return self.pull_events(max_events)
 
-    def pull_events(self, limit: int) -> tuple["WorkerEvent", ...]:
+    def wait_control(self, *, deadline_ms: int) -> bool:
+        """Wait for original mailbox readiness; leave receipt admission to pull."""
+        return self._mailbox.wait_ready(deadline_ms=deadline_ms)
+
+    def pull_events(self, limit: int, *, admission=None, encoded=False):
         # K3 Register/Ready are lifecycle envelopes, never scheduling ReadyWork.
-        return self._mailbox.drain(max_events=limit)
+        if encoded:
+            from demiflow.execution.contracts.dataflow_codec import encode_wire
+            from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+            return self._mailbox.drain_encoded(max_events=limit, maximum=MAX_DOCUMENT_BYTES,
+                encode=lambda event: encode_wire(event, type_name='WorkerEvent', bounds=self._mailbox._bounds))
+        return self._mailbox.drain(max_events=limit, admission=admission)
 
     def pull_control(self, limit: int) -> tuple[dict, ...]:
         if type(limit) is not int or limit < 1:
@@ -170,13 +229,34 @@ class HostedDataflowWorker:
                 batch.append(self._control_outbox.popleft())
         return tuple(batch)
 
-    def request_cut(self, request: "CutRequest") -> None:
-        if not self._activated:
-            raise DataflowError("FENCED", "cut requested before activation")
-        self._runtime.request_cut(request)
 
-    def receive(self, command):
-        self._runtime.receive(command)
+    def renew_control(self, command):
+        """Use the original instance and bounded application reply for renewal."""
+        from .lease_renewal import application_reply
+        from ..contracts.recovery_contract import document
+        return document(application_reply(self._runtime, command, bounds=self._mailbox._bounds),
+                        maximum=self._mailbox._bounds.max_control_bytes)
+
+    def receive(self, command, *, encoded=False):
+        if encoded:
+            from demiflow.execution.contracts.transport import validate_transport_result
+            return self._encoded_transport_reply(lambda: validate_transport_result(
+                command.get('kind'), self.receive(command)))
+        if command.get('kind') == 'assign_work':
+            with self._allocation_context():
+                return self._runtime.receive(command)
+        else:
+            return self._runtime.receive(command)
+
+    @staticmethod
+    def _encoded_transport_reply(call):
+        """Bound one original reply, including its original failure, before Ray gets it."""
+        from demiflow.execution.contracts.dataflow_failures import failure_payload
+        from demiflow.execution.contracts.recovery_contract import document
+        try:
+            return document({'result': call()})
+        except BaseException as error:
+            return document({'error': failure_payload(error)})
 
     def receive_many(self, commands):
         """One transport RPC; every original command retains its own receive."""
@@ -215,12 +295,16 @@ class HostedDataflowWorker:
         with self._lock:
             if self._closed:
                 return
-            self._closed = True
         self._cancel_event.set()
+        self._mailbox.cancel_pending()
+        with self._allocation_context():
+            self._runtime.close()
         self._mailbox.close()
-        try:
-            with self._allocation_context():
-                self._runtime.close()
-        finally:
+        with self._lock:
+            self._closed = True
             self._control_outbox.clear()
             self._resource_envelope = None
+            if self._ray_unit is not None:
+                self._ray_unit.close()
+                self._unit_files.__exit__(None,None,None)
+                self._unit_files=None

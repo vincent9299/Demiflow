@@ -112,8 +112,8 @@ def _build_resumable_project(tmp_path: Path) -> tuple[Path, Path, Path]:
         '    rows = data.from_items([{"x": 1, "marker": marker}, {"x": 2, "marker": marker}])\n'
         '    return (\n'
         '        rows.map(enrich)\n'
-        '        .save_lance(stage, schema=schema, key="x", stage="s", mode="append", max_rows=2, max_index_bytes=8388608)\n'
-        '        .write_lance(target, schema=schema, mode="create", return_receipt=True)\n'
+        '        .write_lance(stage, schema=schema, mode="create", commit_scope="batch")\n'
+        '        .write_lance(target, schema=schema, mode="create").run()\n'
         '    )\n',
         encoding='utf-8',
     )
@@ -261,7 +261,7 @@ def test_forge_run_index_interruption_rebuild_preserves_commits_and_attempts(tmp
         'from demiflow import data\n'
         'def run(*, target):\n'
         '    schema = pa.schema([("v", pa.int64())])\n'
-        '    return data.from_items([{"v": 7}]).write_lance(target, schema=schema, mode="create", return_receipt=True)\n',
+        '    return data.from_items([{"v": 7}]).write_lance(target, schema=schema, mode="create").run()\n',
         encoding='utf-8',
     )
     (proj / 'configs/simple.json').write_text(json.dumps({

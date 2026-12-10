@@ -132,6 +132,10 @@ class _HTTPOwner:
     def base_url(self):
         return self.declaration.base_url
 
+    @property
+    def request_capacity(self):
+        return self.declaration.request_concurrency or 1
+
     def _report(self, message):
         try:
             (self.declaration.log or logger.info)(message)
@@ -211,7 +215,7 @@ class _HTTPOwner:
         if self._closed:
             raise ModelServiceError('Service owner has already closed')
         if self._startup is None:
-            self._startup = asyncio.create_task(self._start())
+            self._startup = (getattr(self, '_create_service_task', None) or asyncio.create_task)(self._start())
         await asyncio.shield(self._startup)
         if self._log_pump is not None and self._log_pump.error is not None:
             raise ModelServiceError('Service log failed: '+str(self._log_pump.error))
@@ -240,10 +244,16 @@ class _HTTPOwner:
                     if self._process.poll() is not None:
                         raise ModelServiceError(f'HTTP service exited ({self._process.returncode}); see {spec.log_path}')
                     try:
-                        response = await asyncio.wait_for(bounded_metadata_get(client,origin+spec.ready_path), max(0.01,deadline-time.monotonic()))
+                        # A failed readiness probe is an expected retry within
+                        # this startup, not a failed supervised service task.
+                        # Keep the timeout on the owner task; wait_for would
+                        # create a separately observed failing child per probe.
+                        async with asyncio.timeout(max(0.01, deadline-time.monotonic())):
+                            response = await bounded_metadata_get(client, origin+spec.ready_path)
                         response.raise_for_status()
                         if spec.expected_model is not None:
-                            response = await asyncio.wait_for(bounded_metadata_get(client,spec.base_url+'/models'),max(0.01,deadline-time.monotonic()))
+                            async with asyncio.timeout(max(0.01, deadline-time.monotonic())):
+                                response = await bounded_metadata_get(client, spec.base_url+'/models')
                             response.raise_for_status()
                             names = served_model_names(response.json())
                             matched = (names == [spec.expected_model] if spec.model_match == 'exact'

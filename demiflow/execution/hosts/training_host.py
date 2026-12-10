@@ -75,17 +75,42 @@ class ManagedFitHost:
         if topology.get('nodes', 1) != 1 or self.services.policy.provider != 'local':
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'This deployment supports one process host per job')
         options = binding.provider_options
-        requests = {key: options[key] for key in ('cpu_millis','memory_bytes')}
-        gpus = topology.get('gpus_per_node', 0)
-        if type(gpus) is not int or gpus < 0:
-            raise ValueError("Invalid GPUs per training host")
-        if gpus:
-            requests['accelerators'] = [{'type': 'gpu', 'count': gpus}]
+        requests = self._requests(request)
         executable = Path(options.get('python_executable', sys.executable))
         if not executable.is_absolute() or not executable.is_file():
             raise ValueError("Managed trainer requires its deployment Python executable")
         self._launch(request, request_key, requests, executable)
         return JobRef(binding.provider_scope, request_key)
+
+    def _requests(self, request, *, inspection=False):
+        """Admit the original sealed loader floor inside the requested job group."""
+        from demiflow.execution.seal.plan import load_sealed_dataflow, program_load_scratch_bytes
+        graph, _, pins = load_sealed_dataflow(self.sealed, action_id=self.action.action_id,
+            store=self.services.store, bounds=self.services.bounds)
+        job, = (job for job in graph.jobs if job.occurrence_id == self.occurrence)
+        pin = pins['programs'][job.occurrence_id]
+        if identity(pin) != request.semantics['trainer_digest']:
+            raise DataflowError('INVALID_CONTRACT', 'Training request differs from the original program pin')
+        required = program_load_scratch_bytes(job.program_ref, expected_pin=pin,
+            store=self.services.store, bounds=self.services.bounds)
+        if required <= 0:
+            raise DataflowError('INVALID_CONTRACT', 'Managed training needs a sealed payload')
+        options = self.binding.provider_options
+        requests = {key: options[key] for key in ('cpu_millis', 'memory_bytes')}
+        if 'scratch_bytes' in options and (type(options['scratch_bytes']) is not int
+                                           or not 0 <= options['scratch_bytes'] < 2**63):
+            raise ValueError('Managed trainer scratch_bytes must be an explicit finite nonnegative integer')
+        requested = options.get('scratch_bytes', required)
+        if requested < required:
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Managed trainer scratch request is below its sealed payload extent',
+                context={'required_bytes': required, 'requested_bytes': requested})
+        requests['scratch_bytes'] = requested
+        gpus = request.semantics['topology'].get('gpus_per_node', 0)
+        if type(gpus) is not int or gpus < 0:
+            raise ValueError("Invalid GPUs per training host")
+        if gpus and not inspection:
+            requests['accelerators'] = [{'type': 'gpu', 'count': gpus}]
+        return requests
 
     def _launch(self, request, request_key, resources, executable, *, inspect_source=None):
         key = self._inspection_key(request_key) if inspect_source else request_key
@@ -93,6 +118,7 @@ class ManagedFitHost:
         root = self._directory(key)
         location = root / 'launch.json'
         launch = dict(work_dir=str(root), action=self.action.action_id, occurrence=self.occurrence,
+                      loading_bytes=min(resources['memory_bytes'],self.services.bounds.max_resident_bytes),
                       request_key=request_key, request=request.to_dict(), binding=binding.to_dict(),
                       max_rss_bytes=self.run.limits['max_rss_bytes'], cancel_grace_s=self.run.limits['cancel_grace_s'],
                       bounds=asdict(self.services.bounds), store_root=str(self.services.store.root),
@@ -103,10 +129,12 @@ class ManagedFitHost:
             raw = read_metadata(location, 1024 * 1024)
             previous = json.loads(raw)
             launch['deadline_unix'] = previous['deadline_unix']
+            launch['loading_deadline'] = previous['loading_deadline']
             if launch != previous:
                 raise ValueError("Original managed launch changed")
         else:
             launch['deadline_unix'] = min(self.run.deadline, time.time() + self.services.bounds.timeout_ms / 1000)
+            launch['loading_deadline'] = time.monotonic() + max(0., launch['deadline_unix'] - time.time())
             raw = document(launch)
             atomic_bytes(location, raw)
         digest = hashlib.sha256(raw).hexdigest()
@@ -155,7 +183,7 @@ class ManagedFitHost:
             original = self._original_launch(key)
             request = FitRequest.from_dict(original['request'])
             options = self.binding.provider_options
-            resources = {name: options[name] for name in ('cpu_millis', 'memory_bytes')}
+            resources = self._requests(request, inspection=True)
             self._launch(request, key, resources, options.get('python_executable', sys.executable),
                          inspect_source={'key': key, 'launch_digest': self._authority(key)['launch_digest']})
         inspected = self._unit_status(inspection_key)
@@ -177,6 +205,17 @@ class ManagedFitHost:
         if hashlib.sha256(raw).hexdigest() != self._authority(key)['launch_digest']:
             raise ValueError("Original launch cannot be authenticated")
         return json.loads(raw)
+
+    def verify_original_launch(self, request, key):
+        """Authenticate the existing job payload; neither admit nor activate it."""
+        launch = self._original_launch(key)
+        expected = dict(action=self.action.action_id, occurrence=self.occurrence, request_key=key,
+                        request=request.to_dict(), binding=self.binding.to_dict(),
+                        work_dir=str(self._directory(key)),
+                        sealed=json.loads(encode_wire(self.sealed, type_name='SealedExecution',
+                                                     bounds=self.services.bounds)))
+        if any(launch.get(name) != value for name, value in expected.items()) or not self._allocation(key).accepted():
+            raise DataflowError('INCOMPATIBLE_HISTORY', 'Initial fit recovery differs from its admitted launch')
 
     def _unit_status(self, key):
         root = self._directory(key)

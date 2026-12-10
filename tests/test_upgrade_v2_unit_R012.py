@@ -19,21 +19,21 @@ async def batch_identity(rows):
     return [{**row, 'group': [r['id'] for r in rows]} for row in rows]
 
 
-def _recover(tmp_path, monkeypatch, build, *, kind, pending):
-    limits = {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
+def _recover(tmp_path, monkeypatch, build, *, kind, pending, limits=None):
+    limits = limits or {'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}
     holders = []
     with crash_with_remainder(monkeypatch, holders, kind=kind, pending=pending) as fired:
         with pytest.raises(RuntimeError, match='crash after publication'):
             with RunContext.start(tmp_path / 'run', limits=limits) as run:
                 holders.append(run)
                 ref = run.ref
-                build().materialize().take_all()
+                build().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     before = [f for f in RunJournal(tmp_path / 'run').execution_commits('action-1')
               if f['status'] == 'acked']
     with RunContext.resume(ref) as resumed:
         cut, snapshots = images_at(resumed, fired[0], kind)
         assert not cut['cut']['final'] and any(pending(item) for item in snapshots)
-        result = build().materialize().take_all()
+        result = build().materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         after = resumed.journal.execution_commits('action-1')
     assert_prefix_unchanged(before, after)
     return result, snapshots
@@ -56,8 +56,8 @@ def test_grouped_crash_recovers_pending_groups_exactly_once(tmp_path, monkeypatc
 def test_timed_batch_crash_recovers_pending_window_exactly_once(tmp_path, monkeypatch):
     items = [{'id': i} for i in range(12)]
     def build():
-        return data.from_items(items).batch_map(batch_identity, max_batch=3, flush_interval=10)
-    rows, images = _recover(tmp_path, monkeypatch, build, kind='BatchMapOp',
+        return data.from_items(items).map_batches(batch_identity, batch_size=3, flush_interval=10, batch_format='rows')
+    rows, images = _recover(tmp_path, monkeypatch, build, kind='MapBatchesOp',
         pending=lambda image: bool(image['batch']))
     assert any(image['batch'] and 0 <= image['batch_remaining_ms'] <= 10000 for image in images)
     assert sorted(row['id'] for row in rows) == list(range(12)) and len(rows) == 12
@@ -69,15 +69,15 @@ def test_prepend_crash_does_not_republish_emitted_prefix(tmp_path, monkeypatch):
     upstream = [{'id': i} for i in range(6)]
     prefix = [{'id': 'p0'}, {'id': 'p1'}]
     def build():
-        return data.from_items(upstream).prepend(data.from_items(prefix), max_rows=2).map_async(identity)
-    rows, images = _recover(tmp_path, monkeypatch, build, kind='StreamPrependOp',
-        pending=lambda image: image['ports']['prefix']['eoi'] and image['output_cursor'] >= 2)
-    assert any(image['ports']['prefix']['eoi'] for image in images)
+        return (data.from_items(prefix)).union(data.from_items(upstream), ordered=True).map(identity, concurrency=1, node_concurrency=1)
+    from test_checkpoint_automatic_capture import LIMITS
+    rows, images = _recover(tmp_path, monkeypatch, build, kind='union', limits=LIMITS,
+        pending=lambda image: image['ports']['0']['eoi'] and image['output_cursor'] >= 2)
+    assert any(image['ports']['0']['eoi'] for image in images)
     assert [row['id'] for row in rows] == ['p0', 'p1', 0, 1, 2, 3, 4, 5]
 
 
 def test_empty_source_prepend_materializes_prefix_under_checkpoints(tmp_path):
     with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2, 'checkpoint_interval_ms': 60000}):
-        rows = data.from_items([]).prepend(data.from_items([{'id': 'p0'}, {'id': 'p1'}]),
-            max_rows=2).materialize().take_all()
+        rows = (data.from_items([{'id': 'p0'}, {'id': 'p1'}])).union(data.from_items([]), ordered=True).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [row['id'] for row in rows] == ['p0', 'p1']

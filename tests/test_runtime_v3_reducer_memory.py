@@ -1,4 +1,6 @@
+from relational_consumer_fixtures import execution_memory
 """Known reducer initial/copy/encoding allocations share the admitted grant."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts.relational_region import reducer_contract, reducer_resident_bytes
 import json
 import sys
@@ -10,7 +12,7 @@ from demiflow.execution.contracts.relational_region import REDUCER_MEMORY_FIELD
 from demiflow import data
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.dataflow_errors import DataflowError
-from demiflow.execution.seal.sealed_plans import load_sealed_plan
+from demiflow.execution.seal.sealed_plans import load_execution_plan
 from demiflow.operators import reducer_memory
 from demiflow.operators import relational as reducer_compute
 
@@ -38,7 +40,7 @@ def test_large_initial_is_admitted_before_copy_on_general_and_region_paths(tmp_p
                     target.write(json.dumps({'known_live':sum(sys.getsizeof(x['pad']) for x in (initial,state,value)),
                         'ids':[id(x['pad']) for x in (initial,state,value)]})+'\n')
                 return value if row['i']==0 else {'k':1,'n':value['n']}
-            limits={'memory_bytes':memory,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
+            limits={'memory_bytes':memory if memory==1024*1024 else execution_memory(memory),'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
             launches=[]
             launch=DataflowExecution._prepare_launch
             def observed(execution,*args,**kwargs):
@@ -48,14 +50,14 @@ def test_large_initial_is_admitted_before_copy_on_general_and_region_paths(tmp_p
                 patch.setattr(DataflowExecution,'_prepare_launch',observed)
                 if memory==1024*1024:
                     with pytest.raises(DataflowError) as failure:
-                        with RunContext.start(directory/'run',limits=limits),data.local_execution(workers=2):
-                            _flow(reducer,initial,region=region).take_all()
+                        with RunContext.start(directory/'run',limits=limits),_local_execution(workers=2):
+                            _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)
                     assert failure.value.code in ('RESOURCE_INFEASIBLE','BUDGET_EXCEEDED')
                     assert launches==[] and not log.exists()
                 else:
-                    with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
-                        assert _flow(reducer,initial,region=region).take_all()==[{'k':1,'n':2}]
-                        bundle=load_sealed_plan(run.directory,'action-1',version='v3')
+                    with RunContext.start(directory/'run',limits=limits) as run,_local_execution(workers=2):
+                        assert _flow(reducer,initial,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
+                        bundle=load_execution_plan(run.directory,'action-1')
                         occurrence=next(n.occurrence_id for n in bundle['graph'].nodes if n.kernel.kind=='reduce')
                         stage=next(s for s in bundle['physical'].stages if occurrence in s.occurrences)
                         facts=[json.loads(x) for x in log.read_text().splitlines()]
@@ -77,16 +79,17 @@ def test_none_initial_reserves_replacement_state_without_charging_full_initial(t
             with log.open('a') as target:
                 target.write(json.dumps({'known_live':sum(sys.getsizeof(x['pad']) for x in (state,value) if x is not None)})+'\n')
             return value if row['i']==0 else {'k':1,'n':value['n']}
-        limits={'memory_bytes':1024*1024,'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
-        with RunContext.start(directory/'run',limits=limits) as run,data.local_execution(workers=2):
-            assert _flow(reducer,None,region=region).take_all()==[{'k':1,'n':2}]
-            bundle=load_sealed_plan(run.directory,'action-1',version='v3')
+        limits={'memory_bytes':execution_memory(1024*1024),'max_row_bytes':4096,'max_batch_bytes':4096,'max_state_bytes':state_bytes}
+        with RunContext.start(directory/'run',limits=limits) as run,_local_execution(workers=2):
+            assert _flow(reducer,None,region=region).take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'k':1,'n':2}]
+            bundle=load_execution_plan(run.directory,'action-1')
             node=next(n for n in bundle['graph'].nodes if n.kernel.kind=='reduce')
             declared=reducer_contract(node.kernel)
             assert declared['initial_bytes']==declared['initial_copy_bytes']==0
             stage=next(s for s in bundle['physical'].stages if node.occurrence_id in s.occurrences)
             known=max(json.loads(x)['known_live'] for x in log.read_text().splitlines())
-            assert 376832<known<=stage.resident_bytes<1024*1024
+            assert 376832 < known < 1024*1024 and known <= stage.resident_bytes
+            assert stage.resident_bytes == reducer_resident_bytes(declared, bundle['physical'].bounds)
             assert all(c['status']=='acked' for c in run.journal.execution_commits('action-1'))
 
 

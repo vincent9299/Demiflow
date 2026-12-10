@@ -120,12 +120,48 @@ def _run_frames(ref: ArtifactRef, services: RuntimeServices, window=None, *, bud
             budget.close(slot)
 
 
+def _spill_operation(spec, services, phase, ordinal):
+    """Stable write identity inside the actual work's original kernel scope.
+
+    Standalone algorithm callers can use the original unscoped store. Engine
+    work always supplies its original identity; neither body hashes nor random
+    retry ids can create another reservation after an unknown write.
+    """
+    scope = getattr(services, 'kernel_spill_scope', None)
+    if scope is None:
+        if getattr(services, 'work', None) is not None or getattr(services, 'assignment', None) is not None:
+            from demiflow.execution.contracts.dataflow import WorkerAssignment, PartitionWork
+            assignment, work = getattr(services, 'assignment', None), getattr(services, 'work', None)
+            stage = (next((value for value in assignment.stages if value.stage_id == work.stage_id), None)
+                     if type(assignment) is WorkerAssignment and type(work) is PartitionWork else None)
+            incoming = (() if stage is None else tuple(edge for edge in assignment.inputs
+                if work.partition_id in edge.consumer_partitions))
+            if (stage is None or stage.occurrences[:1] != (_occurrence(spec),)
+                    or work.partition_id not in stage.partitions
+                    or _occurrence(spec) in (stage.kernel_spill_bytes or {})
+                    or not incoming or any(edge.mode not in ('finite_sealed', 'durable_incremental')
+                                           for edge in incoming)):
+                raise _err('FENCED', 'Admitted sort has no original shared kernel spill scope')
+            # Ordinary reliable-input work uses its original action artifact
+            # reservation. A fused synchronous suffix does not change its
+            # first kernel's input owner: sealed stage order is topological.
+            # An interior kernel cannot borrow that entry's authority.
+            # A direct-memory candidate instead requires the
+            # independently sealed shared kernel scope above; it cannot take
+            # this path or invent that scope from max_spill_bytes.
+        return {}
+    from demiflow.execution.contracts.recovery_contract import identity
+    if scope['occurrence_id'] != _occurrence(spec):
+        raise _err('FENCED', 'Sort spill belongs to another original kernel')
+    return dict(operation_id=identity(['kernel-sort-write-v1', scope['scope_id'], phase, ordinal]))
+
+
 def _write_run(
-    frames: list[tuple], services: RuntimeServices
+    frames: list[tuple], services: RuntimeServices, *, operation
 ) -> ArtifactRef:
     return services.store.put(
         (frame[2] for frame in frames), max_bytes=sum(len(frame[2]) for frame in frames),
-        media_type=RECORD_MEDIA_TYPE
+        media_type=RECORD_MEDIA_TYPE, **operation
     )
 
 
@@ -157,15 +193,14 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
     from demiflow.execution.contracts.record_codec import _json_shape, _typed_shape, admit_workspace, decode_document, encode_document, raw_workspace, resident_limit
     from demiflow.execution.storage.streams import read_document
     from demiflow.execution.contracts.record_codec import is_arrow_record
-    from demiflow.execution.storage.objects import RunArtifactStore
 
     from demiflow.operators.ordering import wide_sort_body_reference, measured_merge_window
 
     bounds, store = services.bounds, services.store
     grant = resident_limit(bounds, stage_resident_bytes(getattr(services, 'assignment', None)))
     codec = OrderingServices(services, window.codec_bytes)
-    room = not isinstance(store, RunArtifactStore) or store.available_file_slots(maximum=bounds.max_open_files) >= (
-        store.SCRATCH_FILES + store.PUT_FILES + 2 * store.READ_FILES)
+    files = store.file_window(maximum=bounds.max_open_files)
+    room = files.available >= files.scratch_files + files.put_files + 2 * files.read_files
     extent = None
     largest = 0
 
@@ -213,7 +248,8 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
                     raise _err('BUDGET_EXCEEDED', 'wide sort bodies and runs exceed max_spill_bytes')
                 if extent is None:
                     extent = scope.enter_context(store.scratch(max_bytes=bounds.max_spill_bytes,
-                        max_io_bytes=codec.bounds.max_resident_bytes))
+                        max_io_bytes=codec.bounds.max_resident_bytes,
+                        **_spill_operation(spec, services, 'wide-bodies', 0)))
                 saved.update(offset=extent.append(raw), length=len(raw), sha256=hashlib.sha256(raw).digest())
             else:
                 saved['document'] = raw
@@ -260,15 +296,18 @@ def sort_with_body_references(records, *, spec, services, rows, window, retain, 
 
 
 def build_sort_runs(records, *, spec, services, window=None, key_for_record=None,
-                    sort_keys=None, frame_for_record=None, body_bytes=None):
+                    key_for_row=None, sort_keys=None, frame_for_record=None, body_bytes=None, operation_namespace='sort'):
     """Bind partition values/codecs/storage to the original run-sort algorithm."""
+    if window is None:
+        _, _, window = sort_windows(services)
     bounds = services.bounds
     def prepare_frame(record, ordinal, published):
         if sort_keys is not None:
             key, prov = sort_keys(record)
         elif key_for_record is None:
             row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
-            key = _record_sort_key(record, row, spec, services, ordinal=ordinal)
+            key = (_record_sort_key(record, row, spec, services, ordinal=ordinal)
+                   if key_for_row is None else key_for_row(row))
             del row
             prov = _provenance(record)
         else:
@@ -291,10 +330,18 @@ def build_sort_runs(records, *, spec, services, window=None, key_for_record=None
         return key,prov,encoded,saved_record
 
     from demiflow.operators.ordering import build_sort_runs as sort_runs
+    from demiflow.execution.contracts.record_codec import metadata_bytes
+    run_ordinal = 0
+    def write_run(frames):
+        nonlocal run_ordinal
+        ref = _write_run(frames, services, operation=_spill_operation(spec, services, [operation_namespace, 'run'], run_ordinal))
+        run_ordinal += 1  # Unknown replies keep the exact same operation.
+        return ref
     return sort_runs(records,bounds=bounds,window=window,input_size=_input_row_bytes,
         prepare_frame=prepare_frame,check_stop=services.check_stop,
-        write_run=lambda frames:_write_run(frames,services),
-        release_runs=lambda refs:_release_runs(refs,services),body_bytes=body_bytes)
+        write_run=write_run,
+        release_runs=lambda refs:_release_runs(refs,services),body_bytes=body_bytes,
+        metadata_usage=metadata_bytes)
 
 
 def _merge_into(
@@ -310,24 +357,22 @@ def _merge_into(
 
 def merge_sort_runs(
     runs: tuple[ArtifactRef, ...], *, spec: KernelSpec, services: RuntimeServices,
-    window: SortWindow | None = None, restore_record=None, body_bytes=0,
+    window: SortWindow | None = None, restore_record=None, body_bytes=0, operation_namespace='sort',
 ) -> Iterator[Record]:
     """K010: finite fan-in multi-pass merge; releases only owned intermediates."""
+    if window is None:
+        _, _, window = sort_windows(services)
     if window is not None:
         window.validate(services.bounds)
     if not runs:
         return
-    from demiflow.execution.storage.objects import RunArtifactStore
-    if isinstance(services.store, RunArtifactStore):
-        store = services.store
-        available = store.available_file_slots(maximum=services.bounds.max_open_files)
-        # Readers remain open across yield. The immediate downstream consumer
-        # may publish through this same store before requesting another row, so
-        # the final merge needs the same output window as intermediate spills.
-        final_fan_in = fan_in = min(_MERGE_FAN_IN,max(0,(available - store.PUT_FILES) // store.READ_FILES))
-    else:
-        # In-memory contract stores have no physical files or lease overhead.
-        final_fan_in = fan_in = min(_MERGE_FAN_IN,services.bounds.max_open_files)
+    files = services.store.file_window(maximum=services.bounds.max_open_files)
+    # Readers stay open across yield while the downstream consumer may put.
+    # The common store port reports both costs; backend identity grants nothing.
+    files.require(files.put_files)
+    reader_limit = ((files.available - files.put_files) // files.read_files
+                    if files.read_files else services.bounds.max_open_files)
+    final_fan_in = fan_in = min(_MERGE_FAN_IN, reader_limit)
     if window is not None:
         final_fan_in = fan_in = min(fan_in, window.merge_fan_in)
     def merge_frames(group, window):
@@ -341,15 +386,23 @@ def merge_sort_runs(
                     encode_payload=_encode_payload, typed_shape=_typed_shape)
 
     from demiflow.operators.ordering import merge_sort_runs as merge_runs
+    from demiflow.execution.contracts.record_codec import metadata_bytes
     owned: list[ArtifactRef] = []
+    merge_ordinal = 0
+    def put_frames(frames, remaining):
+        nonlocal merge_ordinal
+        ref = services.store.put(frames, max_bytes=remaining, media_type=RECORD_MEDIA_TYPE,
+            **_spill_operation(spec, services, [operation_namespace, 'merge'], merge_ordinal))
+        merge_ordinal += 1
+        return ref
     frames = merge_runs(runs, bounds=services.bounds, fan_in=fan_in,
         final_fan_in=final_fan_in, window=window, body_bytes=body_bytes,
         check_stop=services.check_stop, merge_frames=merge_frames,
-        put_frames=lambda frames, remaining: services.store.put(frames,
-            max_bytes=remaining, media_type=RECORD_MEDIA_TYPE),
+        put_frames=put_frames,
         release_run=lambda ref: services.store.release(ref, owner='kernel-sort'),
         owned=owned, ref_size=lambda ref: ref.size_bytes,
-        read_frames=lambda refs, window: _merge_into(refs, services, window))
+        read_frames=lambda refs, window: _merge_into(refs, services, window),
+        metadata_usage=metadata_bytes)
     try:
         with closing(frames) as source_frames:
             for key, prov, rec_bytes in source_frames:

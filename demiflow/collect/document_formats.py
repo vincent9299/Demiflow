@@ -3,7 +3,7 @@ import hashlib
 from .documents import DocumentError, canonical, parse_document
 
 
-def normalize_material(request, *, max_bytes):
+def normalize_material(request, *, max_bytes, memory_admission=None):
     if request.get('format') != 'text':
         raise DocumentError('unsupported_import_format; supply a normalized document_ref')
     source, text = request.get('source'), request.get('text')
@@ -11,6 +11,12 @@ def normalize_material(request, *, max_bytes):
         raise DocumentError('text_import_requires_bounded_text_and_source')
     if not all(isinstance(source.get(k), str) for k in ('url', 'final_url', 'title', 'retrieved_at')):
         raise DocumentError('invalid_import_source')
+    if memory_admission is not None:
+        # Original plain-text parsing keeps raw/text/split/stripped copies and
+        # one fixed paragraph dictionary per possible blank-line separator.
+        # Count separators before re.split allocates its result list.
+        paragraphs = text.count('\n') // 2 + 1
+        memory_admission(16 * len(text) + 1024 * paragraphs + 4096)
     raw = text.encode('utf-8')
     if len(raw) > max_bytes:
         raise DocumentError('raw_snapshot_too_large')

@@ -1,4 +1,5 @@
 from demiflow import data
+from demiflow.lance import LanceWriteSpec
 from operators.question_rules import (
     normalize_question,
     above_threshold,
@@ -29,9 +30,7 @@ def _select(*, candidates, scores, target, minimum):
         fn_kwargs={"minimum": minimum},
     )
     selected = marked.filter(keep_selected)
-    return selected.write_lance(
-        target["uri"], mode="create", return_receipt=True,
-    )
+    return selected.write(LanceWriteSpec(target["uri"], mode="create"), mode="create").run()
 
 
 def select_a(*, candidates, scores, target):

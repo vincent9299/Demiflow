@@ -1,4 +1,5 @@
 """Sync map, deferred factory construction, and worker cancellation are public semantics."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import asyncio
 import os
 
@@ -40,9 +41,9 @@ class ObservedSyncActor:
 @pytest.mark.parametrize('rows', [[], [{'i': 1}]])
 @pytest.mark.parametrize('scope', ['stage', 'worker'])
 def test_empty_and_filtered_class_never_constructs(tmp_path, rows, scope):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+    with RunContext.start(tmp_path / 'run') as run, _local_execution():
         actual = data.from_items(rows).filter(lambda row: False).map(NeverConstruct,
-            concurrency=3, callable_scope=scope, execution='thread').take_all()
+            concurrency=3, callable_scope=scope, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == []
         assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
@@ -50,15 +51,15 @@ def test_empty_and_filtered_class_never_constructs(tmp_path, rows, scope):
 @pytest.mark.parametrize('worker_mode', ['process', 'thread'])
 def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
     path = tmp_path / 'events'
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode=worker_mode):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode=worker_mode):
         actual = data.from_items([{'i': 1}]).map(ObservedSyncActor,
-            fn_constructor_args=[str(path)], callable_scope='worker', execution='thread', concurrency=3).take_all()
+            fn_constructor_args=[str(path)], callable_scope='worker', execution='thread', concurrency=3).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert actual == [{'i': 1, 'count': 1}]
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'call', 'stop', 'close']
     assert all((item['pid'] != os.getpid()) == (worker_mode == 'process') for item in observed)
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
-    sealed = load_sealed_plan(run.ref.directory, 'action-1')
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    sealed = load_execution_plan(run.ref.directory, 'action-1')
     assert sealed['physical'].policy.worker_mode == ('thread' if worker_mode == 'thread' else None)
     assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
 
@@ -66,8 +67,8 @@ def test_worker_factory_constructs_only_invoked_slot(tmp_path, worker_mode):
 def test_existing_instance_empty_action_still_starts_and_closes(tmp_path):
     path = tmp_path / 'events'
     actor = ObservedSyncActor(path)
-    with data.local_execution():
-        assert data.from_items([]).map(actor).take_all() == []
+    with _local_execution():
+        assert data.from_items([]).map(actor).take_all(max_rows=1_000_000, max_bytes=1024**3) == []
     observed = events(path)
     assert [item['event'] for item in observed] == ['construct', 'start', 'stop', 'close']
     assert observed[0]['pid'] == os.getpid()
@@ -76,7 +77,7 @@ def test_existing_instance_empty_action_still_starts_and_closes(tmp_path):
 
 @pytest.mark.parametrize('execution', [None, 'inline', 'thread'])
 @pytest.mark.parametrize('bound', [False, True])
-def test_sync_map_hidden_awaitable_is_rejected_without_running_it(tmp_path, execution, bound):
+def test_sync_map_hidden_awaitable_is_awaited_once_before_projection(tmp_path, execution, bound):
     path = tmp_path / 'async-called'
     async def hidden(value):
         emit(path, 'awaited')
@@ -84,10 +85,10 @@ def test_sync_map_hidden_awaitable_is_rejected_without_running_it(tmp_path, exec
     options = {} if execution is None else {'execution': execution}
     if bound:
         options.update(inputs={'value': 'i'}, output='answer')
-    with pytest.raises(TypeError, match='awaitable'):
-        with data.local_execution():
-            data.from_items([{'i': 1}]).map(lambda value: hidden(value), **options).take_all()
-    assert not path.exists()
+    with _local_execution():
+        actual = data.from_items([{'i': 1}]).map(lambda value: hidden(value), **options).take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert actual == ([{'i': 1, 'answer': 1}] if bound else [{'i': 1}])
+    assert [item['event'] for item in events(path)] == ['awaited']
 
 
 # execution='thread' runs a synchronous callable, so an asynchronous callback is only legal
@@ -107,30 +108,30 @@ def test_callback_cancel_preserves_exception_closes_actor_and_does_not_commit(tm
         async def aclose(self):
             emit(path, 'close')
     with pytest.raises(asyncio.CancelledError, match='callback cancelled'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
             ds = data.from_items([{'i': 1}])
             if async_callback:
-                ds.map_async(Cancel(), execution=execution, catch=(Exception,)).take_all()
+                ds.map(Cancel(), execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
             else:
-                ds.map(Cancel, execution=execution, catch=(Exception,)).take_all()
+                ds.map(Cancel, execution=execution, catch=(Exception,)).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [item['event'] for item in events(path)] == ['close']
     assert not run.journal.execution_commits('action-1')
 
 
-def test_thread_callback_returning_an_awaitable_is_rejected_closes_actor_and_does_not_commit(tmp_path):
+def test_thread_callback_returning_a_cancelled_awaitable_closes_actor_and_does_not_commit(tmp_path):
     path = tmp_path / 'events'
-    async def never_awaited():
+    async def cancel_async():
         emit(path, 'awaited')
         raise asyncio.CancelledError('callback cancelled')
     class Hidden:
         def __call__(self, row):
-            return never_awaited()
+            return cancel_async()
         async def aclose(self):
             emit(path, 'close')
-    with pytest.raises(TypeError, match='awaitable'):
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-            data.from_items([{'i': 1}]).map_async(Hidden(), execution='thread').take_all()
-    assert [item['event'] for item in events(path)] == ['close']
+    with pytest.raises(asyncio.CancelledError, match='callback cancelled'):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution():
+            data.from_items([{'i': 1}]).map(Hidden(), execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert [item['event'] for item in events(path)] == ['awaited', 'close']
     assert not run.journal.execution_commits('action-1')
 
 
@@ -141,7 +142,7 @@ def test_factory_checkpoint_restores_only_previously_constructed_slots(tmp_path,
     # double is confined to image bytes. Public worker/journal behavior is above.
     from test_runtime_v3_k import services, spec, program, InputPort, rec, rows_of
     from demiflow.data.plan import CallableSpec
-    from demiflow.execution.kernels.operator import OperatorKernel
+    from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE, OperatorKernel
     path = tmp_path / 'events'
     declaration = CallableSpec.create(ObservedSyncActor, fn_constructor_args=[str(path)])
     svc = services(programs={'fn': program(declaration)})
@@ -155,9 +156,11 @@ def test_factory_checkpoint_restores_only_previously_constructed_slots(tmp_path,
         rows = list(before.push('input', rec({'i': 1}))) + list(before.finish('input'))
         assert rows_of(rows) == [{'i': 1, 'count': 1}]
     image = before.snapshot()
+    ref = svc.store.put(iter((image,)), max_bytes=svc.bounds.max_state_bytes,
+                        media_type=IMAGE_MEDIA_TYPE)
     before.close()
     restored = OperatorKernel(policy, services=svc, partition_id='p0')
-    restored.restore(image)
+    restored.restore(ref)
     restored.start()
     assert sum(instance is not None for instance in restored._instances) == int(called)
     if called:

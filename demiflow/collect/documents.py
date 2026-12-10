@@ -18,19 +18,29 @@ class DocumentError(ValueError):
     pass
 
 
-def read_document(ref, *, max_bytes=8 * 1024 * 1024):
+def read_document(ref, *, max_bytes=8 * 1024 * 1024, memory_admission=None):
+    """Verify original object bytes and structure within the caller's grant.
+
+    ``memory_admission`` checks read/decode coexistence before allocation;
+    omitting it keeps the existing standalone read contract.
+    """
     reference = ObjectRef(**ref)
+    if memory_admission is not None:
+        memory_admission(max_bytes + 1)
     with open_object(reference.uri) as stream:
         payload = stream.read(max_bytes + 1)
     if len(payload) > max_bytes:
         raise DocumentError('normalized_document_too_large')
     if hashlib.sha256(payload).hexdigest() != reference.sha256:
         raise DocumentError('document_sha256_mismatch')
-    return decode_document(payload)
+    return decode_document(payload, memory_admission=memory_admission)
 
 
-def decode_document(payload):
+def decode_document(payload, *, memory_admission=None):
     """Decode the existing normalized document format without object I/O."""
+    if memory_admission is not None:
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        memory_admission(raw_workspace(payload, typed=False))
     try:
         doc = json.loads(payload)
         if doc.get('schema_version') != SCHEMA_VERSION:
@@ -53,9 +63,19 @@ def decode_document(payload):
 
 
 class DecodeDocument:
-    def __init__(self, **arguments):
+    """Bounded normalized-document row tool for ordinary Dataset.map.
+
+    Column contains verified document bytes; output receives source/blocks.
+    Max_bytes and max_blocks bound decoding. Null propagates without decoding;
+    errors stop the callback unless error_output names a separate result field.
+    """
+    def __init__(self, *, column, output, max_bytes=8 * 1024**2, max_blocks=16384,
+                 error_output=None, concurrency=1, queue_depth=None, label='decode_document'):
         from .flow_contract import normalize_document
-        self.arguments = normalize_document(arguments)
+        self.arguments = normalize_document(dict(
+            column=column, output=output, max_bytes=max_bytes,
+            max_blocks=max_blocks, error_output=error_output, concurrency=concurrency,
+            queue_depth=queue_depth, label=label))
 
     def snapshot_state(self):
         # Each row decodes its own verified bytes. Configuration is bound by

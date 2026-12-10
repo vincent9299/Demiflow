@@ -2,7 +2,6 @@
 import asyncio
 import inspect
 import math
-from .web import WebClient
 
 
 class WebSession:
@@ -13,6 +12,8 @@ class WebSession:
                  search_failure_scope="pool",
                  search_fallback=None, connection_policy=None,
                  proxy_policies=None, **options):
+        from .web import WebClient
+
         if proxy_policies is not None:
             if search_routes or search_session_pool:
                 raise ValueError('Choose proxy_policies or legacy proxy declarations')
@@ -136,6 +137,8 @@ class WebSession:
 
     def _client(self):
         if self.client is None:
+            from .web import WebClient
+
             self.client = WebClient(**self.options, _connection_manager=self._ensure_connections())
             if self.service is not None:
                 self.owner = self.service.bind()
@@ -152,6 +155,7 @@ class WebSession:
                 from .native_search import NativeSearchSession
                 self.native = NativeSearchSession(cache_path=self.options['cache_path'], config=self.search_config,
                     execution_admission=getattr(self,'_native_execution_admission',None),
+                    execution_control=getattr(self,'_native_execution_control',None),
                     control_bytes=getattr(self,'_native_control_bytes',None),max_hosts=getattr(self,'_native_max_hosts',None))
                 if self.search_routes or self.search_session_pool:
                     from .search_routes import SearchRoutePool

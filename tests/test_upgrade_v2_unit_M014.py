@@ -5,13 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from demiflow.execution.pipeline.run_context import RunContext
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from driver_operator_test_support import remote_embedding
 
 
 def _rec(run):
     actor = SimpleNamespace(_journal=None, options={'max_response_bytes': 4096})
     action = SimpleNamespace(context=run, action_id='act-1', object_sinks={})
-    return NativeEmbeddingRecovery(actor, action, 'node')
+    return remote_embedding(actor, action, 'node')
 
 
 def test_drain_empty_returns(tmp_path):

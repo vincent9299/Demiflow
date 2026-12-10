@@ -30,11 +30,11 @@ def test_real_driver_restart_rejects_actual_old_worker_event(recovery_fx):
 
 
 @pytest.mark.parametrize('window', ['before_send', 'after_send', 'after_confirm'])
-def test_native_three_model_families_recover_without_duplicate_http(recovery_fx, window):
+def test_native_three_model_families_preserve_ack_and_cumulative_request_cost(recovery_fx, window):
     from runtime_v3_recovery_scenarios import model_effect_recovery
     result = model_effect_recovery(recovery_fx, window)
     assert len(result['cases']) == 3
-    assert all(c['resumed']['native']['requests_consumed'] == 1 for c in result['cases'])
+    assert all(c['resumed']['native']['requests_consumed'] == len(c['observed_http']) for c in result['cases'])
 
 
 def test_real_worker_remote_journal_guards_and_lost_reply_idempotency(recovery_fx):

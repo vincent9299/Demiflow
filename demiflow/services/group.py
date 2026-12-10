@@ -38,11 +38,15 @@ class _GroupLease:
     def base_url(self):
         return self.owners[-1].base_url
 
+    @property
+    def request_capacity(self):
+        return getattr(self.owners[-1], 'request_capacity', 1)
+
     async def ensure_ready(self):
         if self._closed:
             raise ModelServiceError('Service group lease is closed')
         if self._startup is None:
-            self._startup = asyncio.create_task(self._start())
+            self._startup = (getattr(self, '_create_service_task', None) or asyncio.create_task)(self._start())
         await asyncio.shield(self._startup)
         # Owners check process health even after their initial startup.
         for owner in self.owners:
@@ -60,8 +64,8 @@ class _GroupLease:
 
     @asynccontextmanager
     async def request_slot(self):
-        async with service_request_slot(self.owners[-1]) as endpoint:
-            yield endpoint or self.base_url
+        async with service_request_slot(self.owners[-1]) as selection:
+            yield selection
 
     async def _release(self, rollback=False):
         errors = []

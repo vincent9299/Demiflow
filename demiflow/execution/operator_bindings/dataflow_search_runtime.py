@@ -1,234 +1,311 @@
-"""Driver-owned search effects and ordered native WebSession execution."""
+"""Bounded worker-local search tasks and the original resource-budget port."""
 import asyncio
-from contextlib import asynccontextmanager
+from functools import partial
+import time
 from contextvars import ContextVar
+import threading
 
 from demiflow.services.blocking_io import BlockingIOPool
-from demiflow.execution.checkpoint.commit import CommitCoordinator
-from demiflow.execution.native_queue.raw_budget import budget_delta, record_admission
-from demiflow.execution.contracts.recovery_contract import RecoveryContractError, SourcePosition, UnresolvedCommit, identity
-from demiflow.execution.worker.row_scope import RowScope, current_row_scope, set_row_scope
-from demiflow.execution.pipeline.run_context import RunAction, action_scope
+from demiflow.execution.contracts.dataflow import (
+    NativeJournalCommand, resource_budget_operation_id, resource_budget_scope,
+)
+from demiflow.execution.contracts.dataflow_errors import DataflowError
+from demiflow.execution.contracts.recovery_contract import document, identity
+from demiflow.execution.worker.row_scope import current_row_scope, set_row_scope
 
 
-# Shared WebSessions capture one HTTP admission callback. Each request task
-# inherits the actual row's exchange, including when two nodes share a session.
-_CURRENT_EXCHANGE = ContextVar('demiflow_native_search_exchange', default=None)
+_CURRENT_EXCHANGE = ContextVar('demiflow_search_row_exchange', default=None)
+
+
+async def _drain_result(result):
+    """A cancelled waiter still owns its input until its actual search exits."""
+    cancelled = None
+    while not result.done():
+        try:
+            await asyncio.shield(result)
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    value = result.result()
+    if cancelled is not None:
+        raise cancelled
+    return value
+
+
+class _HTTPAttempt:
+    """Control messages for one real HTTP exchange, without a storage grant."""
+
+    def __init__(self, effects, record):
+        self.effects, self.record = effects, record
+        self.scope = resource_budget_scope(effects.action, effects.occurrence, record,
+                                           effects.projection['declaration_digest'])
+        self.sequence = 0
+        self.selected = None
+        self.route_grant = None
+
+    def phase(self, step, **options):
+        effects = self.effects
+        sequence = self.sequence + 1
+        command = NativeJournalCommand(
+            resource_budget_operation_id(effects.action, effects.occurrence, self.scope, step, sequence),
+            'resource_budget', effects.action, effects.occurrence, self.scope, None, None, None,
+            {'step': step, 'scope_id': self.scope, 'sequence': sequence, **options})
+        reply = effects.send(command)
+        if reply.operation_id != command.operation_id:
+            raise DataflowError('UNKNOWN_EFFECT', 'Search received another resource-budget operation')
+        self.sequence = sequence
+        return reply.value
+
+    def admit(self):
+        self.effects.check_stop()
+        self.phase('open', record_id=self.record,
+                   declaration_digest=self.effects.projection['declaration_digest'])
+        started = self.phase('start', expected_attempt=1)
+        if started['storage_bytes'] != 0 or 'stage_id' in started:
+            raise DataflowError('FENCED', 'Search HTTP received an unexpected storage grant')
+        self.phase('extend', attempt=1, expected_grant=0,
+                   bytes=self.effects.projection['max_transfer_bytes'], requests=1)
 
 
 class SearchEffects:
-    """One search node bound by its execution owner, outside the sealed actor."""
+    """The bound operator uses narrow services; it never creates a run or commit."""
 
-    def __init__(self, parent, node_id, declaration, wire_bytes, producer_binding):
-        self._parent = parent
-        self._node_id = node_id
-        self._declaration = declaration
-        self._wire_bytes = wire_bytes
-        self._producer_binding = producer_binding
-        self._io = BlockingIOPool(1, name='demiflow-search-facts')
-        self.control_bytes = parent.context.limits['max_control_bytes']
+    def __init__(self, services, occurrence, projection, *, request_policy_ref=None, create_task=None):
+        self.create_task = create_task
+        self.action, self.occurrence = services.assignment.action_id, occurrence
+        self.send, self.check_stop = services.journal.native_request, services.check_stop
+        self.projection = dict(projection)
+        self.control_bytes = services.bounds.max_control_bytes
+        self.max_row_bytes = min(1024**2, services.bounds.max_row_bytes)
+        self.io = BlockingIOPool(1, name='demiflow-search-budget')
+        self.journal = services.journal
+        self.services = services
+        self.protocol_limit = services.bounds.max_batch_bytes
+        self._protocol_holds = {}
+        self._protocol_lock = threading.RLock()
+        self.request_bindings, self.request_control = services.request_bindings, services.request_control
+        self.run_id = services.assignment.run_id
+        self.request_policy_ref, self.route = request_policy_ref, None
 
-    @classmethod
-    def for_actor(cls, parent, actor, node_id, *, producer=None):
-        if parent is None:
-            raise RuntimeError('Search has no native action')
-        producer_binding = (producer, producer.search_nodes[actor]) if producer is not None else None
-        return cls(parent, node_id, actor.recovery_identity(), actor.session.search_config.max_bytes,
-                   producer_binding)
+    def process_control(self):
+        return self.services.processes.operator(self.occurrence)
 
-    def bind_node(self, run, node_id):
-        if run is not self._parent.context:
-            raise RecoveryContractError('Search node bound to another native action')
-        self._node_id = node_id
+    def _admit_protocol(self, owner, size):
+        from demiflow.execution.contracts.record_codec import admit_workspace
+        from demiflow.execution.contracts.dataflow import stage_resident_bytes
+        if owner not in self._protocol_holds and len(self._protocol_holds) >= 2 * self.services.bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Search IPC membership exceeds the original bound')
+        admit_workspace(size + sum(self._protocol_holds.values()), self.services.bounds,
+            resident_bytes=stage_resident_bytes(self.services.assignment))
 
-    def _action(self, occurrence):
-        if self._producer_binding is not None:
-            from demiflow.execution.native_queue.queue_commit import producer_action
-            producer, index = self._producer_binding
-            key = identity(['search', index, occurrence])
-            return producer_action(self._parent, producer.channel, producer.producer,
-                                   key, producer.contract, phase='source')
-        run = self._parent.context
-        declaration = dict(kind='native_search_response', node=self._node_id, occurrence=occurrence,
-                           contract=self._declaration)
-        key = identity([self._parent.action_id, self._node_id, occurrence, 'search'])
-        run.journal.bind_commit_scope(run.fence, key, self._parent.action_id, declaration)
-        return RunAction(run, key, declaration)
+    def admit_protocol_write(self, owner, message):
+        from demiflow.execution.contracts.record_codec import json_copy_workspace
+        size = json_copy_workspace(message)
+        with self._protocol_lock:
+            self._admit_protocol((owner, 'write'), size)
+            self._protocol_holds[owner, 'write'] = size
 
-    @asynccontextmanager
-    async def exchange(self):
+    def release_protocol_write(self, owner):
+        with self._protocol_lock:
+            self._protocol_holds.pop((owner, 'write'), None)
+
+    def admit_protocol_read(self, owner, raw):
+        from demiflow.execution.contracts.record_codec import raw_workspace
+        # 08 retains raw bytes. Our decoded/copied trees share the original
+        # business window with all other children, including queued notices.
+        size = max(0, raw_workspace(raw, typed=False) - len(raw))
+        with self._protocol_lock:
+            self._admit_protocol((owner, 'read'), size)
+            self._protocol_holds[owner, 'read'] = size
+
+    def retain_protocol_notices(self, owner, size):
+        with self._protocol_lock:
+            if size:
+                previous = self._protocol_holds.get((owner, 'notices'), 0)
+                if size > previous:
+                    self._admit_protocol((owner, 'notices'), size - previous)
+                self._protocol_holds[owner, 'notices'] = size
+            else:
+                self._protocol_holds.pop((owner, 'notices'), None)
+
+    def release_protocol(self, owner):
+        with self._protocol_lock:
+            self._protocol_holds.pop((owner, 'read'), None)
+            self.release_protocol_write(owner)
+
+    async def start(self):
+        if self.request_policy_ref is None:
+            return
+        from demiflow.services.sender_requests import SenderRequestAccess
+        from .http_request_route import HttpRequestRoute
+        reference = self.request_policy_ref
+        def check_active():
+            self.check_stop()
+            self.journal.check_request_share_work(self.occurrence, reference)
+        check_active()
+        from demiflow.execution.contracts.request_quota_keys import RequestQuotaKeys
+        keys = RequestQuotaKeys(self.run_id, self.request_bindings)
+        control = self.request_control
+        access = SenderRequestAccess(check_active, partial(self.journal.request_quota_shares, self.occurrence),
+                                     self.journal.return_quota_shares, lambda command: self.journal.cancel_quota_wait(command))
+        self.route = HttpRequestRoute(control, access, reference, keys=keys)
+
+    def child_policy(self):
+        if self.route is None:
+            return None
+        return {'credential_headers': list(self.route.credential_headers)}
+
+    def cache_identity(self):
+        if self.route is None:
+            return None
+        return [self.route.policy_ref, self.route.credentials, self.route.proxies,
+                {name: self.route.resources[name].origins for name in self.route.accounts},
+                {name: self.route.resources[name].endpoint for name in self.route.replicas}]
+
+    def secret_values(self):
+        if self.route is None:
+            return ()
+        return tuple(value for _, value in self.route.credentials.values()) + tuple(
+            value for value in self.route.proxies.values() if value is not None)
+
+    async def open_http(self, request):
+        exchange = _CURRENT_EXCHANGE.get()
+        if exchange is None or exchange['effects'] is not self:
+            raise DataflowError('FENCED', 'Search HTTP lacks its bound input invocation')
+        exchange['ordinal'] += 1
+        record = identity(['search-http-v1', exchange['scope'].occurrence, exchange['ordinal']])
+        attempt = _HTTPAttempt(self, record)
+        deadline = time.monotonic() + self.projection['total_timeout_s']
+        if self.route is not None:
+            self.route.access.check_active()
+            attempt.selected, attempt.route_grant = self.route.for_request(request)
+        # Necessary cumulative accounting can await the original authority;
+        # complete it before consuming a nonrefundable local start interval.
+        async with asyncio.timeout_at(deadline):
+            await self.io.run(attempt.admit)
+        return attempt
+
+    async def finish_http(self, attempt, receipt):
+        used = receipt.get('bytes')
+        if type(used) is not int or not 0 <= used <= self.projection['max_transfer_bytes']:
+            self.unknown_http(attempt)
+            raise DataflowError('UNKNOWN_EFFECT', 'Search HTTP has no bounded actual byte receipt')
+        await self.io.run(attempt.phase, 'finish', attempt=1, used_bytes=used)
+
+    def unknown_http(self, attempt):
+        # Physical termination proves exit, not how many bytes the HTTP used.
+        # Keep the original grant charged instead of inventing zero usage.
+        exchange = _CURRENT_EXCHANGE.get()
+        if exchange is not None:
+            exchange['unknown'] = True
+    async def apply(self, actor, row):
+        actor.validate_row(row)
         scope = current_row_scope()
         if scope is None:
-            raise RecoveryContractError('Search lost native source occurrence')
-        def begin():
-            producer = self._producer_binding[0] if self._producer_binding is not None else None
-            return _SearchExchange(self._action(scope.occurrence), self._io, self._wire_bytes, producer)
-        exchange = await self._io.run(begin)
+            raise DataflowError('FENCED', 'Search lacks an authenticated input invocation')
+        self.check_stop()
+        exchange = {'effects': self, 'scope': scope, 'ordinal': 0, 'unknown': False}
         token = _CURRENT_EXCHANGE.set(exchange)
         try:
-            yield exchange
+            result = await actor.search_row(row, self.max_row_bytes)
+            if exchange['unknown']:
+                raise DataflowError('UNKNOWN_EFFECT', 'Search HTTP ended without confirmed actual usage')
+            document(result, self.max_row_bytes)
+            return result
         finally:
             _CURRENT_EXCHANGE.reset(token)
 
-    @staticmethod
-    async def admit_http():
-        exchange = _CURRENT_EXCHANGE.get()
-        if exchange is None:
-            raise UnresolvedCommit('Prior search exchange has no fixed native response; inspect its original request facts')
-        await exchange.admit_http()
-
-    async def apply(self, actor, row, *, include_proof_reader=False):
-        actor.validate_row(row)
-        async with self.exchange() as exchange:
-            result = exchange.response
-            if result is None:
-                output = await actor.search_row(row, exchange.max_bytes)
-                result = await exchange.finish(output)
-            if include_proof_reader:
-                # The RPC reads this exact exchange after caller-side I/O release.
-                # A later call on the same actor cannot replace its receipt scope.
-                return result, exchange.proofs
-            return result
-
     async def close(self):
-        await self._io.aclose()
+        await self.io.aclose()
 
 
-class _SearchExchange:
-    """A single original source exchange. Network work runs outside the journal transaction."""
-
-    def __init__(self, action, io, wire_bytes, producer):
-        from demiflow.collect.search_contract import NativeSearchResultSink
-        self._io = io
-        self._wire_bytes = wire_bytes
-        self._producer = producer
-        self._action = action
-        self._sink = NativeSearchResultSink(action)
-        self._coordinator = CommitCoordinator(action)
-        self.max_bytes = self._sink.maximum
-        facts = self._coordinator.recover({'search': self._sink})
-        self.response = None
-        self._permitted = False
-        if facts and facts[0]['status'] != 'pending':
-            self.response = facts[0]['prepared']['sinks']['search']['row']
-            return
-        self._position = SourcePosition(action.semantic_id, 1)
-        run = action.context
-        run.journal.begin_commit(run.fence, action.action_id, 1,
-                                 dict(position=self._position.to_dict(), sinks=['search'], states=[], requires_ack=False))
-        runtime = getattr(run.journal, 'local_run', run)
-        owner = int(identity([run.fence, runtime.fence])[:15], 16)
-        with run.journal.execution_guard(run.fence) as db:
-            old = db.execute("SELECT amount FROM runtime_reservations WHERE name='search_exchange_owner' "
-                             "AND reservation_id=?", (action.action_id,)).fetchone()
-            if old is None:
-                channel = getattr(run.journal, 'channel', None)
-                record_admission(db, channel.config.limits.max_reservations if channel else 100000)
-                budget_delta(db, 'control_bytes', 128, run.limits['max_control_bytes'])
-                db.execute("INSERT INTO runtime_reservations VALUES ('search_exchange_owner',?,?)",
-                           (action.action_id, owner))
-            self._permitted = old is None or old[0] == owner
-
-    async def admit_http(self):
-        if not self._permitted:
-            raise UnresolvedCommit('Prior search exchange has no fixed native response; inspect its original request facts')
-        await self._io.run(self._charge_http)
-
-    def _charge_http(self):
-        run = self._action.context
-        limits = run.limits
-        with run.journal.execution_guard(run.fence) as db:
-            budget_delta(db, 'requests', 1, limits['max_requests'])
-            budget_delta(db, 'raw_wire_bytes', self._wire_bytes,
-                         limits['max_output_bytes'] * 8 + limits['max_requests'] * 4096)
-
-    async def proofs(self):
-        def read():
-            run = self._action.context
-            facts = run.journal.execution_commits(self._action.action_id)
-            # Confirm ownership before returning the immutable receipts. Keep the
-            # read outside the guard so a bounded DB pool needs only one connection.
-            with run.journal.execution_guard(run.fence):
-                return facts
-        return await self._io.run(read)
-
-    async def finish(self, output_row):
-        fact = await self._io.run(self._coordinator.commit, 1,
-                                  outputs={'search': (self._sink, output_row)}, position=self._position)
-        if self._producer is not None:
-            self._producer.window_commits += 1
-        return fact['prepared']['sinks']['search']['row']
+def _row_failure(error):
+    """Detach the still-live service frame, including from chained errors."""
+    from types import TracebackType
+    pending, seen = [error], set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        frames, node = [], current.__traceback__
+        while node is not None:
+            if node.tb_frame.f_code is not SearchRuntime._serve.__code__:
+                frames.append(node)
+            node = node.tb_next
+        rebuilt = None
+        for node in reversed(frames):
+            rebuilt = TracebackType(rebuilt, node.tb_frame, node.tb_lasti, node.tb_lineno)
+        current.__traceback__ = rebuilt
+        pending.extend(value for value in (current.__cause__, current.__context__)
+                       if value is not None)
+    return error
 
 
 class SearchRuntime:
-    def __init__(self, action, maximum, effects):
-        self.action = action
-        self.maximum = maximum
-        self._effects = effects
-        self.started = []
-        self.queue = None
+    """One bounded queue and actual service task under the original kernel owner."""
+
+    def __init__(self, actor, effects, *, maximum, create_task):
+        self.actor, self.effects = actor, effects
+        self.queue = asyncio.Queue(maxsize=maximum)
+        self.create_task = create_task
         self.task = None
+        self.closing = False
+        self.started = False
 
     async def start(self):
-        self.queue = asyncio.Queue(maxsize=self.maximum)
-        self.task = asyncio.create_task(self._serve(), name='demiflow-native-search-owner')
+        self.task = self.create_task(self._serve())
 
-    async def call(self, actor, command, row):
+    async def call(self, row):
+        if self.closing or self.task is None or self.task.done():
+            raise DataflowError('FENCED', 'Search runtime is not accepting work')
+        scope = current_row_scope()
+        if scope is None:
+            raise DataflowError('FENCED', 'Search lacks an authenticated input invocation')
         result = asyncio.get_running_loop().create_future()
-        await self.queue.put((actor, command, row, result))
-        return await asyncio.shield(result)
+        await self.queue.put((scope, row, result))
+        return await _drain_result(result)
 
     async def _serve(self):
-        with action_scope(self.action):
+        try:
             while True:
-                actor, command, row, reply = await self.queue.get()
-                if actor is None:
-                    errors = []
-                    for owner in reversed(self.started):
-                        try:
-                            await owner.aclose()
-                        except BaseException as exc:
-                            errors.append(exc)
-                    self.started.clear()
-                    if errors:
-                        reply.set_exception(errors[0])
-                    else:
-                        reply.set_result(None)
+                item = await self.queue.get()
+                if item is None:
                     return
-                set_row_scope(RowScope(command.record_id))
-                try:
-                    effects = self._effects[command.node_id]
-                    if actor not in self.started:
-                        self.started.append(actor)
-                        actor.bind_search_effects(effects)
-                        await actor.astart()
-                    reply.set_result(await effects.apply(actor, row, include_proof_reader=True))
-                except BaseException as exc:
-                    reply.set_exception(exc)
-                finally:
-                    set_row_scope(None)
+                scope, row, result = item
+                with set_row_scope(scope):
+                    try:
+                        if not self.started:
+                            self.actor.bind_search_effects(self.effects)
+                            await self.actor.astart()
+                            self.started = True
+                        value = await self.effects.apply(self.actor, row)
+                    except asyncio.CancelledError as exc:
+                        result.set_exception(_row_failure(exc))
+                        raise
+                    except BaseException as exc:
+                        # The original failure publisher clears completed traceback
+                        # frames. This service is still alive: never hand its frame
+                        # to another task as part of the row's failure ownership.
+                        result.set_exception(_row_failure(exc))
+                    else:
+                        result.set_result(value)
+        finally:
+            self.closing = True
+            while not self.queue.empty():
+                item = self.queue.get_nowait()
+                if item is not None:
+                    item[2].set_exception(DataflowError('CANCELLED', 'Search runtime has exited'))
+            # WebSession's original lease is task-local: start and close must
+            # execute in this same real service task, after every row has exited.
+            if self.started or self.actor.started:
+                await self.actor.aclose()
+            else:
+                await self.effects.close()
 
     async def close(self):
         if self.task is None:
             return
-        try:
-            await self.call(None, None, None)
-        finally:
-            await self.task
-            self.task = None
-
-
-def prepare_search_bindings(actors):
-    """Select actual search owners once; bind each at its original start boundary."""
-    from functools import partial
-    from demiflow.collect.search_contract import is_native_search_actor
-    from demiflow.execution.native_queue.queue_producer import QueueProducer
-    from demiflow.execution.pipeline.run_context import current_action
-    searches = {id(actor) for actor in actors if is_native_search_actor(actor)}
-    if not searches:
-        return {}
-    producer = next((actor for actor in actors if type(actor) is QueueProducer), None)
-    def bind(actor):
-        effects = SearchEffects.for_actor(current_action(), actor, actor.node_id, producer=producer)
-        actor.bind_search_effects(effects)
-    return {id(actor): partial(bind, actor) for actor in actors if id(actor) in searches}
+        if not self.closing and not self.task.done():
+            self.closing = True
+            await self.queue.put(None)
+        await _drain_result(self.task)

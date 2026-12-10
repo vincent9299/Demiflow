@@ -54,8 +54,9 @@ def _make_clean_project(root):
         'ROOT = Path(__file__).resolve().parent.parent\n'
         'def run(*, output_directory):\n'
         '    cfg = json.loads((ROOT / "configs" / "deployment.json").read_text())\n'
-        '    data.require(bool(cfg["prompt"]), "need prompt")\n'
-        '    return data.from_items([{"id": 1, "out": output_directory}]).map(ops.keep).count()\n'
+        '    if not bool(cfg["prompt"]):\n'
+        '        raise ValueError("need prompt")\n'
+        '    return data.from_items([{"id": 1, "out": output_directory}]).map(ops.keep).count().take(1)\n'
     )
     (root / 'configs' / 'demo.json').write_text(json.dumps({
         'output_directory': str(root / 'data' / 'demo'),
@@ -355,7 +356,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
     # Public SDK imports + stdlib + own-project imports must pass cleanly
     (root / 'operators' / 'clean_sdk.py').write_text(
         'from demiflow import data\n'
-        'from demiflow.execution import current_run\n'
+        'from demiflow.execution import ExecutionConfig\n'
         'from demiflow.objects import ObjectRef\n'
         '__demiflow_operators__ = ["ok"]\n'
         'def ok(row):\n'
@@ -364,7 +365,7 @@ def test_hygiene_flags_internal_demiflow_and_cross_project_imports(tmp_path):
         '        输入: {"id": 1}\n'
         '        输出: {"id": 1}\n'
         '    """\n'
-        '    return (data, current_run, ObjectRef, row)\n'
+        '    return (data, ExecutionConfig, ObjectRef, row)\n'
     )
     (root / 'tests' / 'test_own_pkg.py').write_text(
         'from pipelines.my_proj.operators import ops\n'
@@ -430,7 +431,7 @@ def test_single_entry_and_path_checks_enforce_df02_import_boundaries(tmp_path):
         'from demiflow import data\n'
         'from operators.bad_op import transform\n'
         'def run():\n'
-        '    return data.from_items([{"v": 1}]).map(transform).count()\n',
+        '    return data.from_items([{"v": 1}]).map(transform).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'configs' / 'main.json').write_text('{}\n', encoding='utf-8')
@@ -474,24 +475,33 @@ def test_incremental_paths_check_ignores_filtered_benign_diagnostics_on_unrelate
     (root / 'flows' / 'changed.py').write_text(
         'from demiflow import data\n'
         'def run():\n'
-        '    return data.from_items([{"v": 1}]).count()\n',
+        '    return data.from_items([{"v": 1}]).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'flows' / 'unrelated.py').write_text(
         'from demiflow import data\n'
         'def run(approved: bool = False):\n'
-        '    data.require(approved, "requires approval")\n'
-        '    return data.from_items([{"v": 2}]).count()\n',
+        '    if not approved:\n'
+        '        raise ValueError("requires approval")\n'
+        '    return data.from_items([{"v": 2}]).count().take(1)\n',
         encoding='utf-8',
     )
     (root / 'configs' / 'changed.json').write_text('{}\n', encoding='utf-8')
-    (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
+    (root / 'configs' / 'unrelated.json').write_text('{"approved": true}\n', encoding='utf-8')
     register_flow(root, 'flows/changed.py:run', params='configs/changed.json')
     register_flow(root, 'flows/unrelated.py:run', params='configs/unrelated.json')
 
+    # Registration now validates ordinary parameter guards. After valid
+    # registration, an unrelated invalid binding must still stay outside the
+    # selected incremental inspection; its own inspection must reject it.
+    (root / 'configs' / 'unrelated.json').write_text('{"approved": false}\n', encoding='utf-8')
     report = pipeline_check.check_project(root, paths=['flows/changed.py'], include_hygiene=True)
     assert report['status'] == 'passed', report
     assert not any(d['rule'] == 'FL-10' and d['path'] == 'flows/unrelated.py' for d in report['diagnostics'])
+    unrelated = pipeline_check.check_project(root, paths=['flows/unrelated.py'], include_hygiene=True)
+    assert unrelated['status'] == 'failed', unrelated
+    assert any(d['rule'] == 'FL-06' and 'requires approval' in d['detail']
+               for d in unrelated['diagnostics']), unrelated
 
 
 def test_quick_check_file_catches_syntax_private_imports_cross_project_and_toml_yaml(tmp_path):
@@ -586,7 +596,7 @@ def test_forge_input_table_and_register_cli(tmp_path):
     assert 'id' in doc['schema'] and 'text' in doc['schema']
 
     (root / 'flows' / 'extra_flow.py').write_text(
-        'from demiflow import data\ndef entry():\n    return data.from_items([{"id": 1}]).count()\n',
+        'from demiflow import data\ndef entry():\n    return data.from_items([{"id": 1}]).count().take(1)\n',
         encoding='utf-8',
     )
     res_reg = subprocess.run(

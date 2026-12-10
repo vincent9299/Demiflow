@@ -28,6 +28,36 @@ def capacity_domain(value=None):
     return root
 
 
+def capacity_scratch_bytes(value):
+    """Validate optional trusted host capacity; absence grants no scratch."""
+    if value is not None and (type(value) is not int or not 0 < value < 2**63):
+        raise ForgeError('Deployment scratch capacity must be a finite positive integer')
+    return value
+
+
+def trusted_capacity():
+    """Capture the host's declared capacity, independently of project/run requests."""
+    from demiflow.execution.host.control import local_capacity
+    root, capacity = local_capacity()
+    result = {'capacity_domain': capacity_domain(str(root))}
+    scratch = capacity_scratch_bytes(capacity.get('scratch_bytes'))
+    if scratch is not None:
+        result['capacity_scratch_bytes'] = scratch
+    return result
+
+
+def validate_capacity(manifest):
+    """Check the original optional host fact without creating an allocation."""
+    scratch = capacity_scratch_bytes(manifest.get('capacity_scratch_bytes'))
+    if 'capacity_scratch_bytes' in manifest and scratch is None:
+        raise ForgeError('An explicit deployment scratch capacity cannot be null')
+    if scratch is not None:
+        if manifest.get('capacity_domain') is None:
+            raise ForgeError('Deployment scratch capacity needs its original capacity domain')
+        capacity_domain(manifest['capacity_domain'])
+    return scratch
+
+
 def environment_names(value):
     """Names only; credential values never enter the run manifest or report."""
     import re
@@ -137,8 +167,8 @@ def select(report, deployment, *, workspace, training_deployment=None):
     requested = any((n.get('capability_fact', {}).get('resource_declaration') or {}).get('gpu', 0)
                     for n in report['nodes'])
     if training_deployment and training_deployment['hosting'] == 'EngineManaged':
-        requested |= any(node.get('analysis', {}).get('topology', {}).get('gpus_per_node', 0) > 0
-                         for node in report['nodes'] if node.get('kind') == 'fit')
+        from .sequence_permissions import training_topologies
+        requested |= any(topology.get('gpus_per_node', 0) > 0 for topology in training_topologies(report))
     if not requested:
         return None
     if deployment is None:

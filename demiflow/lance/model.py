@@ -24,6 +24,7 @@ _MAX_FRAGMENT_TOKEN_BYTES = 1024 * 1024
 
 @dataclass(frozen=True)
 class LanceScanSpec:
+    """不可变的表扫描声明：uri/version 指定表版本，columns 或 projection 选择字段，filter/limit 与分批参数约束读取；构造不打开表。"""
     uri: str
     version: int | None = None
     columns: tuple[str, ...] = ()
@@ -66,6 +67,7 @@ class LanceScanSpec:
             object.__setattr__(self, name, _optional_positive_int(getattr(self, name), name))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回包含版本、投影、过滤和显式分批参数的扫描声明字典；不读取数据或解析当前版本。"""
         return {
             "kind": "scan", "uri": self.uri, "version": self.version,
             "columns": list(self.columns), "filter": self.filter,
@@ -81,7 +83,34 @@ class LanceScanSpec:
 
 
 @dataclass(frozen=True)
+class LanceVectorSource:
+    """Cold vector-search connector; queries and top-k belong to the map node.
+
+    Columns select candidate fields; None retains the table's full projection.
+    The engine records uri/version in the sealed search_spec, while a lazy head
+    pin is retained by the original kernel state. No table is opened here.
+    """
+    uri: str
+    vector_column: str
+    columns: tuple[str, ...] | None = None
+    version: int | None = None
+    storage_options: StorageOptions = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, 'uri', normalize_lance_uri(self.uri))
+        object.__setattr__(self, 'vector_column', _normalized_text(self.vector_column, 'vector_column'))
+        object.__setattr__(self, 'version', _optional_positive_int(self.version, 'version'))
+        if self.columns is not None:
+            columns = normalize_columns(self.columns)
+            if not columns or '_distance' in columns:
+                raise InvalidLanceRequest('Vector source requires nonempty columns without reserved _distance')
+            object.__setattr__(self, 'columns', columns)
+        object.__setattr__(self, 'storage_options', normalize_storage_options(self.storage_options))
+
+
+@dataclass(frozen=True)
 class LanceVectorSearchSpec:
+    """不可变向量查询声明：vector_column、vector、top_k 指定搜索，version/columns/filter/metric 固定读取条件；构造仅校验参数。"""
     uri: str
     vector: tuple[float, ...]
     vector_column: str
@@ -105,6 +134,7 @@ class LanceVectorSearchSpec:
         object.__setattr__(self, "storage_options", normalize_storage_options(self.storage_options))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回向量查询的全部规范化参数字典，保留指定版本、度量和存储选项。"""
         return {
             "kind": "vector_search", "uri": self.uri,
             "vector": list(self.vector), "vector_column": self.vector_column,
@@ -123,6 +153,7 @@ LanceQuerySpec: TypeAlias = LanceScanSpec | LanceVectorSearchSpec
 
 @dataclass(frozen=True)
 class LanceWriteSpec:
+    """不可变写目标声明：uri、mode、expected_version 约束发布，schema 支持空输入，merge 的 on/update_columns/when_not_matched 定义匹配行为；构造不写表。"""
     uri: str
     expected_version: int | None = None
     storage_options: StorageOptions = ()
@@ -131,8 +162,11 @@ class LanceWriteSpec:
     on: tuple[str, ...] = ()
     update_columns: tuple[str, ...] | None = None
     when_not_matched: str | None = None
+    commit_scope: Literal["whole", "batch"] = "whole"
 
     def __post_init__(self) -> None:
+        if self.commit_scope not in {"whole", "batch"} or (self.mode == "merge" and self.commit_scope != "whole"):
+            raise InvalidLanceRequest("Lance merge requires whole scope; other writes declare whole or batch")
         if self.mode not in ("create", "append", "overwrite", "merge"):
             raise InvalidLanceRequest("Lance write mode must be create, append, overwrite or merge")
         if self.mode == "create" and self.expected_version is not None:
@@ -161,11 +195,14 @@ class LanceWriteSpec:
         object.__setattr__(self, "storage_options", normalize_storage_options(self.storage_options))
 
     def to_dict(self) -> dict[str, Any]:
+        """返回规范化写目标与版本条件；显式 Arrow schema 投影为 schema_hash，merge 参数保留，不执行发布。"""
         result = {
             "kind": self.mode, "uri": self.uri,
             "expected_version": self.expected_version,
             "storage_options": dict(self.storage_options),
         }
+        if self.commit_scope != "whole":
+            result["commit_scope"] = self.commit_scope
         if self.schema is not None:
             from .storage import schema_hash
             result["schema_hash"] = schema_hash(self.schema)
@@ -181,6 +218,7 @@ class LanceWriteSpec:
 
 @dataclass(frozen=True)
 class LanceInspection:
+    """一次真实表检查的固定结果，含 requested_version、resolved_version、Arrow schema、向量字段和 inspection_hash；不授予写权限。"""
     uri: str
     requested_version: int | None
     resolved_version: int
@@ -189,6 +227,7 @@ class LanceInspection:
     inspection_hash: str
 
     def to_dict(self) -> dict[str, Any]:
+        """返回可序列化检查结果，schema 转为字段名称、类型与可空性；保留实际版本和检查摘要。"""
         return {
             "uri": self.uri, "requested_version": self.requested_version,
             "resolved_version": self.resolved_version,
@@ -205,6 +244,7 @@ class LanceInspection:
 
 @dataclass(frozen=True)
 class LanceWriteReceipt:
+    """原生写入回执：request_hash 绑定请求，版本和行数描述结果；committed 须有完整成功事实，indeterminate 保留错误且不宣称写入行数。"""
     request_hash: str
     uri: str
     expected_version: int | None
@@ -215,6 +255,9 @@ class LanceWriteReceipt:
     status: WriteStatus
     error: Mapping[str, Any] | None = None
     merge_stats: Mapping[str, int] | None = None
+    input_schema_hash: str | None = None
+    target_rows_after: int | None = None
+    effect: Literal["none", "publish"] | None = None
 
     def __post_init__(self) -> None:
         _normalized_text(self.request_hash, "request_hash")
@@ -231,6 +274,15 @@ class LanceWriteReceipt:
         if self.written_rows is not None:
             _nonnegative_int(self.written_rows, "written_rows")
         _normalized_text(self.schema_hash, "schema_hash")
+        if self.effect is not None:
+            if self.effect not in {"none", "publish"} or self.input_schema_hash is None or self.target_rows_after is None:
+                raise InvalidLanceRequest("Current Lance receipt requires complete target and input facts")
+            _normalized_text(self.input_schema_hash, "input_schema_hash")
+            _nonnegative_int(self.target_rows_after, "target_rows_after")
+            if self.status != "committed" or (self.effect == "none" and self.written_rows != 0):
+                raise InvalidLanceRequest("Lance effect differs from its actual committed result")
+        elif self.input_schema_hash is not None or self.target_rows_after is not None:
+            raise InvalidLanceRequest("Partial current Lance receipt facts are unsupported")
         if self.status not in {"committed", "indeterminate"}:
             raise InvalidLanceRequest(f"unsupported Lance write status: {self.status!r}")
         if self.status == "committed":
@@ -254,6 +306,7 @@ class LanceWriteReceipt:
             object.__setattr__(self, "error", validate_error(self.error))
 
     def to_dict(self) -> dict[str, Any]:
+        """按原 v1 或含 merge_stats 的 v2 格式序列化回执，保留 committed/indeterminate 状态。"""
         result = {
             "schema_version": "demiflow_lance_write_receipt_v2" if self.merge_stats is not None else "demiflow_lance_write_receipt_v1",
             "request_hash": self.request_hash, "uri": self.uri,
@@ -265,20 +318,27 @@ class LanceWriteReceipt:
         }
         if self.merge_stats is not None:
             result['merge_stats'] = dict(self.merge_stats)
+        if self.effect is not None:
+            result.update(schema_version="demiflow_lance_write_receipt_v3",
+                input_schema_hash=self.input_schema_hash, target_rows_after=self.target_rows_after,
+                effect=self.effect, merge_stats=dict(self.merge_stats) if self.merge_stats is not None else None)
         return result
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> "LanceWriteReceipt":
+        """从字段闭合的 v1/v2 回执字典重建并校验版本、行数、状态与合并统计；未知字段或不一致结果报错。"""
         fields = {
             "schema_version", "request_hash", "uri", "expected_version",
             "committed_version", "input_rows", "written_rows", "schema_hash",
             "status", "error",
         }
-        if isinstance(value, Mapping) and value.get('schema_version') == 'demiflow_lance_write_receipt_v2':
+        if isinstance(value, Mapping) and value.get('schema_version') in {'demiflow_lance_write_receipt_v2', 'demiflow_lance_write_receipt_v3'}:
             fields.add('merge_stats')
+        if isinstance(value, Mapping) and value.get('schema_version') == 'demiflow_lance_write_receipt_v3':
+            fields.update({'input_schema_hash', 'target_rows_after', 'effect'})
         if not isinstance(value, Mapping) or set(value) != fields:
             raise InvalidLanceRequest("Lance write receipt fields are unsupported")
-        if value.get("schema_version") not in {"demiflow_lance_write_receipt_v1", "demiflow_lance_write_receipt_v2"}:
+        if value.get("schema_version") not in {"demiflow_lance_write_receipt_v1", "demiflow_lance_write_receipt_v2", "demiflow_lance_write_receipt_v3"}:
             raise InvalidLanceRequest("unsupported Lance write receipt schema")
         return cls(
             request_hash=value["request_hash"], uri=value["uri"],
@@ -288,6 +348,8 @@ class LanceWriteReceipt:
             schema_hash=value["schema_hash"], status=value["status"],
             error=value["error"],
             merge_stats=value.get('merge_stats'),
+            input_schema_hash=value.get('input_schema_hash'), target_rows_after=value.get('target_rows_after'),
+            effect=value.get('effect'),
         )
 
 
@@ -461,5 +523,8 @@ def _nonnegative_int(value: Any, label: str) -> int:
 
 __all__ = [
     "LanceInspection", "LanceQuerySpec", "LanceScanSpec",
-    "LanceVectorSearchSpec", "LanceWriteReceipt", "LanceWriteSpec",
+    "LanceVectorSearchSpec", "LanceVectorSource", "LanceWriteReceipt", "LanceWriteSpec",
 ]
+
+from .flow_contract import declare_write_spec as _declare_write_spec
+_declare_write_spec(LanceWriteSpec)

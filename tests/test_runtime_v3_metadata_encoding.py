@@ -65,7 +65,96 @@ def test_cycles_and_node_limit_are_still_bounded_before_encoding():
         document([[None] * 16384 for _ in range(5)])
 
 
-def test_unpaired_surrogate_keeps_original_encoding_failure():
-    for encode in (original_bytes, document):
-        with pytest.raises(UnicodeEncodeError):
-            encode({'value': '\ud800'})
+def test_unpaired_surrogate_is_rejected_before_allocating_the_encoding(monkeypatch):
+    with pytest.raises(UnicodeEncodeError):
+        original_bytes({'value': '\ud800'})
+    def forbidden(*args, **kwargs):
+        pytest.fail('Invalid Unicode reached the allocating encoder')
+    monkeypatch.setattr(json, 'dumps', forbidden)
+    with pytest.raises(RecoveryContractError, match='invalid Unicode'):
+        document({'value': '\ud800'})
+
+
+def test_private_wire_projection_preserves_complete_frame_bytes_and_admission():
+    from dataclasses import replace
+    from demiflow.execution.contracts import dataflow_codec as wire
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_runtime_v3_c import make, bounds
+
+    def previous(value, name, budget):
+        payload = wire._project_payload(value, name, bounds=budget)
+        frame = dict(schema=wire._frame_schema(name, payload), type=name, payload=payload)
+        return frame, wire._measure_document(frame, budget)
+
+    def outcome(function, *args):
+        try:
+            return function(*args)
+        except DataflowError as error:
+            return error.code
+
+    budget = bounds()
+    values = [(name, make(name)) for name in wire._WIRE_TYPES]
+    values.extend(('SourceCursor', make('SourceCursor', offset={'value': value})) for value in (
+        '中🙂é\"\\\n' * 10, '\x00' * 30, 10**300, [False, None, -0.0],
+        [{'a': {'b': {'c': []}}}], {str(i): [i, i + .5] for i in range(100)}))
+    for name, value in values:
+        original = previous(value, name, budget)
+        assert original == wire._project_frame(value, name, bounds=budget)
+        assert len(original_bytes(original[0])) == original[1]
+        for maximum in (1, 100, original[1] - 1, original[1], original[1] + 1):
+            limit = replace(budget, max_control_bytes=maximum)
+            assert outcome(previous, value, name, limit) == outcome(
+                lambda item, kind, b: wire._project_frame(item, kind, bounds=b), value, name, limit)
+        for depth in (1, 2, 3, 4, 5, 8):
+            limit = replace(budget, max_depth=depth)
+            assert outcome(previous, value, name, limit) == outcome(
+                lambda item, kind, b: wire._project_frame(item, kind, bounds=b), value, name, limit)
+
+
+def test_wire_projection_counts_the_detached_pass_after_caller_growth(monkeypatch):
+    from types import MappingProxyType
+    from demiflow.execution.contracts import dataflow_codec as wire
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from test_runtime_v3_c import make, bounds
+    value = make('SourceCursor', offset={'value': 'small'})
+    original = wire._Projection.payload
+    def growing(self, *args, **kwargs):
+        if self.emit:
+            object.__setattr__(value, 'offset', MappingProxyType({'value': 'x' * 4096}))
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(wire._Projection, 'payload', growing)
+    with pytest.raises(DataflowError) as failure:
+        wire.encode_wire(value, type_name='SourceCursor', bounds=bounds(max_control_bytes=1024))
+    assert failure.value.code == 'BUDGET_EXCEEDED'
+
+
+@pytest.mark.parametrize('kind', ['record', 'format', 'control', 'wire'])
+def test_completed_metadata_measurements_release_workspace_without_cyclic_gc(kind):
+    import gc
+    import tracemalloc
+    from demiflow.execution.contracts import record_codec, control_memory, dataflow_codec
+    from test_runtime_v3_c import bounds
+    value = {str(index): [index, 'value-' + str(index)] for index in range(32)}
+    budget = bounds()
+    measure = {
+        'record': lambda: record_codec.metadata_bytes(value),
+        'format': lambda: record_codec.metadata_structure_bound(value),
+        'control': lambda: control_memory.json_memory(value, maximum=budget.max_control_bytes),
+        'wire': lambda: dataflow_codec._measure_document(
+            {'schema': 'schema', 'type': 'type', 'payload': value}, budget),
+    }[kind]
+    expected = measure()  # Warm imports before measuring retained workspace.
+    enabled = gc.isenabled()
+    gc.collect()
+    gc.disable()
+    tracemalloc.start()
+    try:
+        before, _ = tracemalloc.get_traced_memory()
+        for _ in range(512):
+            assert measure() == expected
+        after, _ = tracemalloc.get_traced_memory()
+        assert after - before < 65536
+    finally:
+        tracemalloc.stop()
+        if enabled:
+            gc.enable()

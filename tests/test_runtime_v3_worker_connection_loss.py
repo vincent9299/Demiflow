@@ -1,10 +1,12 @@
 """Actual local transport loss keeps unknown effects distinct from bad frames."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from collections import deque
 from contextlib import contextmanager
 import json
 import socket
 import struct
 import threading
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,12 +20,13 @@ from demiflow.execution.hosts.worker_bootstrap import ControlFrameReader, recv_m
 def _endpoint(sock):
     value = LocalHostEndpoint.__new__(LocalHostEndpoint)
     value._sock = sock
+    value._frame_admission = None  # Socket-only framing test, no admitted run control scope.
     value._events = deque()
     value._business_batch = None
     value._business_bytes = 0
     value._services = NS(bounds=NS(max_pending_events=4), policy=NS(control_timeout_ms=1000))
     value._control_reader = ControlFrameReader(sock, timeout_s=1)
-    value._deliver_pending_journal_replies = lambda: None
+    value.deliver_pending_journal_replies = lambda: None
     value._k3_envelope = lambda kind, payload: {'operation_id':'original-op', 'kind':kind, 'payload':payload}
     return value
 
@@ -96,7 +99,7 @@ def test_actual_broken_protocol_is_not_relabelled_as_worker_loss(raw, expected, 
             if operation == 'registration':
                 endpoint._allocation_id = 'allocation-before-register'
                 endpoint._boot_id = 'original-boot'
-                endpoint._receive_registration()
+                endpoint._receive_registration(deadline=time.monotonic() + 1)
             else:
                 endpoint.poll(max_events=4, deadline_ms=1000)
     finally:
@@ -116,7 +119,7 @@ def test_registration_transport_loss_is_unknown_and_does_not_activate(reset):
             worker.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         worker.close()
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'UNKNOWN_EFFECT'
         assert dict(error.value.context) == {
             'allocation_id': 'allocation-before-register', 'boot_id': 'original-boot'}
@@ -138,7 +141,7 @@ def test_pre_registration_process_death_retains_its_actual_exit_code():
         endpoint._activated = False
         endpoint._provider = NS(_spawned={endpoint._allocation_id: process})
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'UNKNOWN_EFFECT'
         assert error.value.context['worker_exit_code'] == 79
         assert not endpoint._activated and not endpoint._events
@@ -159,7 +162,7 @@ def test_registration_rejects_wrong_frames_without_hiding_protocol_failure(messa
         endpoint._boot_id = 'original-boot'
         send_message(worker, message)
         with pytest.raises(DataflowError) as error:
-            endpoint._receive_registration()
+            endpoint._receive_registration(deadline=time.monotonic() + 1)
         assert error.value.code == 'INTERNAL_PROTOCOL'
     finally:
         driver.close()
@@ -180,7 +183,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
         return {'n': row['n'] * 2}
 
     def execute():
-        return data.from_items([{'n': i} for i in range(4)]).map(double).take_all()
+        return data.from_items([{'n': i} for i in range(4)]).map(double).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
     # Keep real separate stages so a later bootstrap can fail after a real
     # acknowledged phase, without manufacturing a recoverable journal record.
@@ -205,16 +208,16 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
             # cannot register before the kill, independent of host scheduling.
             endpoint._argv = (sys.executable, '-I', '-c', paused)
 
-    def die_before_register(endpoint, assignment):
+    def die_before_register(endpoint, assignment, *, deadline_ms):
         if endpoint._argv[-1] == paused:
             process = endpoint._provider._spawned[endpoint._allocation_id]
             process.kill()
             deaths.append(process.wait(timeout=5))
             actions.append(endpoint._services.action.action_id)
-        activate(endpoint, assignment)
+        activate(endpoint, assignment, deadline_ms=deadline_ms)
 
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run') as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path / 'run') as run, _local_execution(workers=1):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(LocalHostEndpoint, '__init__', paused_bootstrap)
@@ -227,7 +230,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
     acks = capture_acks(run, actions[0])
     assert bool(acks) == after_ack
     if after_ack:
-        with RunContext.resume(reference) as resumed, data.local_execution(workers=1):
+        with RunContext.resume(reference) as resumed, _local_execution(workers=1):
             assert resumed.attempt == 2
             assert execute() == [{'n': i * 2} for i in range(4)]
             assert_acks_retained(resumed, actions[0], acks)
@@ -235,7 +238,7 @@ def test_owned_worker_loss_before_registration_preserves_recovery_admission(tmp_
     else:
         # Merely having sealed files is never authority to replay an action.
         with pytest.raises(DataflowError) as replay_error:
-            with RunContext.resume(reference), data.local_execution(workers=1):
+            with RunContext.resume(reference), _local_execution(workers=1):
                 execute()
         assert replay_error.value.code == 'INCOMPATIBLE_HISTORY'
         assert process_records(tmp_path / 'run') == originals
@@ -246,15 +249,16 @@ def test_registration_timeout_is_distinct_from_eof(monkeypatch):
     from demiflow.execution.hosts import worker_bootstrap as bootstrap
     endpoint = LocalHostEndpoint.__new__(LocalHostEndpoint)
     endpoint._sock = object()
+    endpoint._frame_admission = None
     endpoint._allocation_id = 'allocation-before-register'
     endpoint._boot_id = 'original-boot'
 
-    def expired(sock):
+    def expired(sock, *, deadline):
         raise TimeoutError('socket deadline')
 
     monkeypatch.setattr(bootstrap, 'recv_message', expired)
     with pytest.raises(DataflowError) as error:
-        endpoint._receive_registration()
+        endpoint._receive_registration(deadline=time.monotonic() + 1)
     assert error.value.code == 'DEADLINE_EXCEEDED'
     assert isinstance(error.value.__cause__, TimeoutError)
     assert 'worker_exit_code' not in error.value.context

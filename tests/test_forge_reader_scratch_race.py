@@ -106,6 +106,31 @@ def test_disappearing_entries_still_charge_entry_budget(fixed_table,monkeypatch)
     finally:reader.close()
 
 
+
+def test_disappearing_native_temp_directory_keeps_same_read(fixed_table, monkeypatch):
+    reader = Reader()
+    try:
+        assert response_rows(reader.call(read_request(fixed_table))) == 4
+        identity = reader.identity
+        temporary = Path(reader.scratch.name) / 'temporary-directory'
+        temporary.mkdir()
+        (temporary / 'already-released').write_bytes(b'temporary')
+        original = os.scandir
+        removed = []
+        def scan(path):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == temporary:
+                shutil.rmtree(temporary)
+                removed.append(str(temporary))
+            return original(path)
+        with monkeypatch.context() as patch:
+            patch.setattr(workspace_reader.os, 'scandir', scan)
+            assert response_rows(reader.call(read_request(fixed_table))) == 4
+        assert removed == [str(temporary)]
+        assert reader.identity == identity and process_identity(identity['pid']) == identity
+        assert response_rows(reader.call(read_request(fixed_table))) == 4
+    finally:
+        reader.close()
+
 def test_missing_scratch_root_is_not_ignored(fixed_table):
     reader=Reader()
     try:
@@ -121,9 +146,11 @@ def test_missing_scratch_root_is_not_ignored(fixed_table):
 
 @contextmanager
 def callback(tmp_path):
-    key='w'+'d'*32
-    project=tmp_path/'project';project.mkdir()
-    (project/'workspace.json').write_text(json.dumps(dict(id=key)))
+    from demiflow.forge.project import initialize_project
+    from demiflow.workbench.projects import workspace
+    project=tmp_path/'project'
+    initialize_project(project, name='reader_callback')
+    key=workspace.workspace_id(project, workspace.load_workspace_control(project)[1])
     flags={name:True for name in console.PERMISSIONS|console.CAPABILITIES}
     inventory=dict(projects={key:dict(root=str(project),permissions=flags)})
     service=WebService.__new__(WebService)

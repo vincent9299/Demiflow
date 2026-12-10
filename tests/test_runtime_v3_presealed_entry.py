@@ -1,4 +1,5 @@
 """First-attempt sealed submission uses the same authenticated engine path."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -24,16 +25,15 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
     mode='thread' if thread else 'process'
     class PreparedOnly(Exception):pass
     try:
-        with RunContext.start(tmp_path/'run') as run,data.local_execution(workers=3,worker_mode=mode):
+        with RunContext.start(tmp_path/'run') as run,_local_execution(workers=3,worker_mode=mode):
             ds=data.from_items([{'i':0},{'i':1}]).map(live,execution='thread') if thread else data.from_items([{'i':0},{'i':1}]).map(_plain)
-            request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'limit':None})
+            request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
             policy,bounds=resolve_runtime_policy({'worker_mode':mode},run.limits,provider='local')
             services=make_driver_services(request.action,policy=policy,bounds=bounds)
             second=DataflowExecution(request,services=services)
             from demiflow.planning.dataflow_compile import lower_action
             from demiflow.execution.seal.plan import stage_dataflow_programs,resolve_execution_constants,seal_dataflow
             from demiflow.execution.sources.snapshots import snapshot_source, plan_source_splits
-            from demiflow.execution.seal.runtime_bundle import stage_runtime_bundle
             from demiflow.planning.dataflow_place import compile_physical_dataflow
             try:
                 compiled=lower_action(request,bounds=bounds)
@@ -58,11 +58,10 @@ def _prepared(tmp_path,*,thread=False,wrong_program_pin=False):
                         bounds=bounds,source_id=declaration.occurrence_id)
                     snapshots.append(snapshot)
                     splits.extend(plan_source_splits(snapshot,declaration.source_spec,target_partitions=policy.default_partitions,bounds=bounds))
-                constants=resolve_execution_constants(graph,action=request.action,store=services.store,policy=policy)
+                constants=resolve_execution_constants(graph,action=request.action,store=services.store,bounds=bounds,policy=policy)
                 physical=compile_physical_dataflow(graph,tuple(snapshots),tuple(splits),policy=policy,
                     hosts=services.hosts,bounds=bounds,constants_ref=constants)
                 sealed=seal_dataflow(request.action,graph,physical,store=services.store)
-                stage_runtime_bundle(sealed,store=services.store,bounds=bounds)
                 yield run,ds,{'graph':graph,'physical':physical,'sealed':sealed,'services':services},second,shared
             finally:second.close()
 
@@ -112,7 +111,7 @@ def test_first_sealed_plan_for_another_action_is_rejected(tmp_path):
     from demiflow.execution.executors.dataflow_api import make_action_request
     from demiflow.execution.action_driver.services import make_driver_services
     with _prepared(tmp_path) as (run,ds,first,unused,_):
-        request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'limit':None})
+        request=make_action_request(ds._executor,ds._source,ds._plan,kind='take_all',arguments={'max_rows': 1_000_000, 'max_bytes': 1024**3})
         assert request.action.action_id!='action-1'
         facts=run.journal.source_binding('action-1-dataflow-sealed')
         run.journal.bind_source(run.fence,request.action.action_id+'-dataflow-sealed',facts)
@@ -131,8 +130,8 @@ def test_prepared_files_without_original_cut_still_cannot_resume(tmp_path):
             assert not run.journal.execution_commits('action-1')
             raise PreparedOnly()
     with pytest.raises(DataflowError,match='No committed cut with journal proof'):
-        with RunContext.resume(reference),data.local_execution(worker_mode='process'):
-            data.from_items([{'i':0},{'i':1}]).map(_plain).take_all()
+        with RunContext.resume(reference),_local_execution(worker_mode='process'):
+            data.from_items([{'i':0},{'i':1}]).map(_plain).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_first_sealed_checksum_correct_wrong_program_pin_fails_recomputation(tmp_path):

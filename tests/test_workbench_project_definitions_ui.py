@@ -32,7 +32,7 @@ from operators.clean import clean
 
 def run(*, limit: int = {default}, label: str = "demo", note: str | None = "default"):
     """{name}"""
-    return data.from_items([{{"item":label}}]).map(clean).limit(limit).take_all()
+    return data.from_items([{{"item":label}}]).map(clean).limit(limit).take_all(max_rows=128, max_bytes=65536)
 ''')
     parameters=project/'settings/select.json'
     value=json.loads(parameters.read_text());value['arguments']['note']=None

@@ -146,7 +146,7 @@ def _resume_after_ack(fx, name, build, *, eligible=None, workers=4, fusion=True,
             with RunContext.start(directory, limits=scope_limits) as run:
                 reference, first_fence, first_attempt = run.ref, run.fence, run.attempt
                 with patch.object(DataflowCheckpointCoordinator, 'commit', observe):
-                    build().take_all()
+                    build().take_all(max_rows=1_000_000, max_bytes=1024**3)
         except InterruptedAfterOriginalAck:
             pass
         else:
@@ -161,7 +161,7 @@ def _resume_after_ack(fx, name, build, *, eligible=None, workers=4, fusion=True,
         with RunContext.resume(reference) as resumed:
             assert resumed.attempt == first_attempt+1 and resumed.fence != first_fence
             with patch.object(DataflowCheckpointCoordinator, 'commit', final_observe):
-                rows = build().take_all()
+                rows = build().take_all(max_rows=1_000_000, max_bytes=1024**3)
             after = resumed.journal.execution_commits('action-1')
             assert after[:len(before)] == before and after[-1]['status'] == 'acked'
             assert cuts[-1]['final']
@@ -188,7 +188,7 @@ def multiworker_barrier(fx, fault=None):
         raise ValueError('multiworker_barrier uses the original nonfinal ACK boundary')
     from demiflow import data
     def build():
-        left = data.from_items([{'seed':0}]).flat_map(_expand).batch_map(_batch,max_batch=4)
+        left = data.from_items([{'seed':0}]).flat_map(_expand).map_batches(_batch,batch_size=4, batch_format='rows')
         empty = data.from_items([{'k':0,'i':99}]).filter(_empty)
         right = data.from_items([{'k':0,'j':j} for j in range(3)])
         return left.union(empty).join(right,on='k')
@@ -339,10 +339,10 @@ def actor_state_lifecycle(fx,fault=None):
             error = None
             try:
                 with RunContext.start(fx.journal_dir/('lifecycle-'+phase),limits={'timeout_s':60}):
-                    pipeline = data.from_items([{'i':0}]).map_async(Actor,concurrency=1)
+                    pipeline = data.from_items([{'i':0}]).map(Actor,concurrency=1)
                     if phase=='close_failure':
-                        pipeline = pipeline.map_async(SecondActor,concurrency=1)
-                    pipeline.take_all()
+                        pipeline = pipeline.map(SecondActor,concurrency=1)
+                    pipeline.take_all(max_rows=1_000_000, max_bytes=1024**3)
             except BaseException as exc:
                 error = exc
             if phase=='success':
@@ -371,7 +371,7 @@ def actor_state_lifecycle(fx,fault=None):
         try:
             with RunContext.start(fx.journal_dir/'shared-rejected'):
                 data.from_items([{'i':0}]).map(Accumulator,fn_constructor_args=[shared_path],
-                    execution='thread',concurrency=3,callable_scope='stage').take_all()
+                    execution='thread',concurrency=3,callable_scope='stage').take_all(max_rows=1_000_000, max_bytes=1024**3)
         except DataflowError as exc:
             assert 'auto_json state requires concurrency 1' in str(exc)
             result['shared_rejected'] = {'code':exc.code,'message':str(exc),'events':_events(shared_path)}
@@ -380,7 +380,7 @@ def actor_state_lifecycle(fx,fault=None):
             raise AssertionError('shared mutable state was run without an explicit concurrent adapter')
         with RunContext.start(fx.journal_dir/'pure-partial'):
             partial_rows = data.from_items([{'i':i} for i in range(3)]).map(
-                functools.partial(_plus,delta=2)).take_all()
+                functools.partial(_plus,delta=2)).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert [(r['i'],r['plus']) for r in partial_rows]==[(i,i+2) for i in range(3)]
         assert all(r['worker_pid']!=os.getpid() for r in partial_rows)
         result['partial_rows'] = partial_rows
@@ -427,10 +427,13 @@ def _channel_recovery(fx):
             expected_state=channels.open_channels((spec,),services=services)
             expected=[routed(expected_state,r) for r in records]
             state=channels.open_channels((spec,),services=services)
+            # This original history already recorded four fixed producer rows.
+            state.restore_channel(spec.channel_id, {**state.snapshot_document(spec.channel_id),
+                'sequence_next': 4})
             prefix=[]
             for record in records[:4]:
                 prefix.append(routed(state,record))
-                state.enqueue(spec.channel_id,state.issue_sequence(spec.channel_id),
+                state.enqueue(spec.channel_id,record.sequence,
                               channels.encode_record(record,bounds=port._bounds))
             lease=state.reserve(spec.channel_id,'a',rows=1,size_bytes=17,operation_id=identity('credit'))
             slow=state.reserve(spec.channel_id,'a',rows=15,size_bytes=17,operation_id=identity('slow-reader'))

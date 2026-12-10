@@ -2,7 +2,9 @@
 
 All HTTP is bounded loopback synthetic PNG/JSON. No provider or GPU is used.
 """
+from _local_fetch_fixture import VALUE_PROJECTION_SOURCE
 from demiflow.forge.project import initialize_project
+from demiflow.forge.platform import SDK_MODULES
 from _forge_project_fixtures import declare_existing_flow
 import base64
 import contextlib
@@ -94,11 +96,11 @@ def joint_http():
 @pytest.fixture(scope='module')
 def image_workspace_base(tmp_path_factory):
     root = tmp_path_factory.mktemp('joint-base')/'workspace'
-    initialize_project(root)
+    initialize_project(root, modules=(*SDK_MODULES, 'demiflow.collect'))
     for name in ('flows','operators','tables','data'):(root/name).mkdir()
-    control = ws.read_control(root/'workspace.json');expected = ws.content_digest(control)
+    _, control, _ = ws.load_workspace(root);expected = ws.content_digest(control)
     control['locations']['local'] = dict(root='data',writable=True)
-    ws.write_control(root/'workspace.json',control,expected=expected)
+    ws.save_workspace_control(root,control,expected=expected)
     _, workspace, _ = ws.load_workspace(root)
     ws.bind_platform(root,expected=workspace['platform']['digest'],extras=['llm','images'])
     return root
@@ -109,11 +111,15 @@ def budgets(root, run_id):
         return dict(db.execute('SELECT name,consumed FROM runtime_budgets'))
 
 
-def make_run(root, server, *, count=2, chain=False, materialize=False, limits=None, max_requests=None):
+def make_run(root, server, *, count=2, chain=False, materialize=False, limits=None, max_requests=None,
+             response_reuse=False):
     pack = definition(server['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s'] = 5
     options = dict(object_store=str(root/'data'),image_encoding='preserve',io_workers=2,prepare_workers=2,response_workers=2,
         limits=dict(max_images=2,max_image_bytes=4096,max_text_bytes=1024,max_pixels=64,max_total_pixels=128,max_request_bytes=8192,max_response_bytes=8192))
+    if response_reuse:
+        options['response_records'] = dict(reuse=True, max_record_bytes=16384,
+            buffer_bytes=256*1024, max_pending=2, max_records=count, storage_bytes=1024**2)
     items = [dict(instruction='paint-'+str(i)) for i in range(count)]
     concurrency = 1 if max_requests is not None else 2
     fixed_input = count>128
@@ -121,7 +127,7 @@ def make_run(root, server, *, count=2, chain=False, materialize=False, limits=No
         schema=pa.schema([pa.field('instruction',pa.string(),nullable=False)])
         lance.write_dataset(pa.Table.from_pylist(items,schema=schema),str(root/'data/input.lance'))
         project_ops.attach_table(root,'input',relative_uri='input.lance',version=1,dataset_id='input',schema_name='input',schema_version='1')
-    code = 'from demiflow import data\n'
+    code = 'from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom demiflow.collect import FetchPolicy, LocalSource\n' + VALUE_PROJECTION_SOURCE + '\n'
     if chain:
         score = json_definition(server['base'])['prompts']['answer'];score['template'] = 'Score {{ pixels | image }}'
         pack['prompts']['score'] = score
@@ -152,17 +158,17 @@ def bundle(row: Input) -> Output:
         code += 'from operators.bundle import bundle\n'
     code += 'def run(*, '+('source, ' if fixed_input else '')+'target):\n'
     source = "data.read_lance(source['uri'],version=source['version'],columns=['instruction'])" if fixed_input else 'data.from_items('+repr(items)+')'
-    code += '    result = '+source+".map_prompt_async('generate',config='flows/image.json',inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests="+repr(max_requests or count)+',concurrency='+str(concurrency)+',queue_depth=2,options='+repr(options)+')'
-    code += ".read_object(reference='image',output='pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
+    code += '    result = '+source+".map_prompt('generate',config='flows/image.json',inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests="+repr(max_requests or count)+',concurrency='+str(concurrency)+',queue_depth=2,options='+repr(options)+')'
+    code += ".map_fetch(request='image', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_value, inputs={'value': '__local_fetch'}, output='pixels').drop_columns('__local_fetch')"
     columns = ['instruction','image','pixels','error']
     if chain:
         score_options = dict(trust_env=False,timeout_s=2,max_request_bytes=8192,max_response_bytes=8192,max_event_bytes=8192,model_revision='fixture-r1',input_limits=dict(max_images=1,max_image_bytes=4096,max_total_image_bytes=4096))
-        code += ".map_prompt_async('score',config='flows/image.json',inputs={'pixels':'pixels'},output='score',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(score_options)+')'
-        code += ".map(bundle).map_prompt_async('edit',config='flows/image.json',inputs={'instruction':'instruction','refs':'refs'},output='edited',call_output='edit_call',error_output='edit_error',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(options)+')'
-        code += ".read_object(reference='edited',output='edited_pixels',root="+repr(str(root/'data'))+",layout='sha256_prefix2',max_bytes=4096)"
+        code += ".map_prompt('score',config='flows/image.json',inputs={'pixels':'pixels'},output='score',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(score_options)+')'
+        code += ".map(bundle).map_prompt('edit',config='flows/image.json',inputs={'instruction':'instruction','refs':'refs'},output='edited',call_output='edit_call',error_output='edit_error',max_requests="+str(count)+',concurrency=2,queue_depth=2,options='+repr(options)+')'
+        code += ".map_fetch(request='edited', output='__local_fetch', policy=FetchPolicy(local=LocalSource("+repr(str(root/'data'))+", path_layout='sha256_prefix2')), layout='bytes', max_bytes=4096, concurrency=1).map(fetched_value, inputs={'value': '__local_fetch'}, output='edited_pixels').drop_columns('__local_fetch')"
         columns = ['instruction','original','score','edited','edited_pixels']
     if materialize:code += '.materialize()'
-    code += '\n    return result.select_columns('+repr(columns)+").write_lance(target['uri'],mode='create',return_receipt=True)\n"
+    code += '\n    return result.select_columns('+repr(columns)+").write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()\n"
     (root/'flows/image.py').write_text(code)
     (root/'flows/image.json').write_text(json.dumps(pack))
     params = dict(format='demiflow_forge_flow_parameters_v1',arguments=dict(target=dict(kind='output',location_id='local',relative_uri='joint.lance')))
@@ -170,7 +176,7 @@ def bundle(row: Input) -> Output:
     (root/'flows/params.json').write_text(json.dumps(params))
     declare_existing_flow(root,'flows/image.py:run',params='flows/params.json')
     report = project_ops.inspect_flow(root,'flows/image.py:run',params='flows/params.json')
-    assert report['status'] == 'checked',report['diagnostics']
+    assert report['status'] == 'checked', report['diagnostics']
     limit = dict(timeout_s=480,memory_bytes=160*1024**2,max_scratch_bytes=32*1024**2,max_output_bytes=2*1024**2,
         max_evidence_bytes=8*1024**2,max_row_bytes=65536,max_batch_bytes=262144,batch_rows=16,log_bytes=1024**2)
     limit.update(limits or {})
@@ -203,9 +209,11 @@ def launch_observed(root, value, window, monkeypatch, *, resume=False):
         image_checkpoint_fixture=(root/'flows/image.py').is_file())))
     driver = str(Path(__file__).with_name('joint_forge_fault_driver.py'))
     original = subprocess.Popen
-    target = str(runs.directory(root,value['run_id'])/'runtime/demiflow/workbench/runs/worker.py')
+    target = str(runs.directory(root,value['run_id'])/'runtime/demiflow/forge/runs/worker.py')
+    launches = []
     def launch(command,*args,**kwargs):
         if isinstance(command,list) and len(command)>4 and command[3]==target and command[4]=='supervise':
+            launches.append(command[3])
             command = command[:3]+[driver,target]+command[4:]
         return original(command,*args,**kwargs)
     with monkeypatch.context() as scope:
@@ -214,6 +222,7 @@ def launch_observed(root, value, window, monkeypatch, *, resume=False):
             runs.resume(root,value['run_id'],expected=value['digest'],expected_attempt=1)
         else:
             runs.start(root,value['run_id'],expected=value['digest'])
+    assert launches == [target], 'The real sealed supervisor must receive the fault observer'
 
 
 def start_fault(root, value, window, monkeypatch):
@@ -255,12 +264,14 @@ def test_actual_forge_generate_read_score_edit_direct_sink(image_workspace_base,
 def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_path,joint_http,monkeypatch,window):
     root = tmp_path/'workspace';shutil.copytree(image_workspace_base,root)
     logical = root/'data';(logical/'foreign.bin').write_bytes(b'foreign-history')
-    value = make_run(root,joint_http,count=130,materialize=True)
+    # Exact paid-tail reuse is an explicit bounded policy. Default recording
+    # remains absent in the unknown-effect and budget rejection cases below.
+    value = make_run(root,joint_http,count=130,materialize=True,response_reuse=True)
     ready = start_fault(root,value,window,monkeypatch)
     assert ready['fact']['status']==('prepared' if window=='after_prepared' else 'acked')
     assert 128 <= len(joint_http['requests']) <= 130
-    assert sum(source['next_sequence'] for source in ready['cut']['dataflow.sources.v3']) == 128
-    assert not ready['cut']['cut']['final']
+    assert sum(source['next_sequence'] for source in ready['cut']['source_vector']) == 128
+    assert not ready['cut']['final']
     runs.cancel(root,value['run_id']);previous = stop(root,value['run_id'])
     assert previous['status']=='cancelled' and previous['state']['usage_complete'] is True
     original_limits = runs.journal(root,value['run_id']).recovery_identity()['limits']
@@ -284,9 +295,18 @@ def test_actual_forge_multibatch_cancel_resume_prefix(image_workspace_base,tmp_p
     from types import SimpleNamespace
     from demiflow.execution.storage.state_artifacts import StateArtifacts
     states = StateArtifacts(SimpleNamespace(directory=runs.directory(root, value['run_id']), limits=original_limits))
-    cuts = [states.read(f['prepared']['state']['dataflow-cut-v3']) for f in outputs]
-    assert [sum(source['next_sequence'] for source in cut['dataflow.sources.v3']) for cut in cuts] == [128,130]
-    assert [cut['cut']['final'] for cut in cuts] == [False, True]
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    bounds = load_execution_plan(runs.directory(root, value['run_id']), ready['fact']['action_id'])['physical'].bounds
+    assert len(outputs) == 2 and outputs[0]['commit_id'] == ready['fact']['commit_id']
+    # The fault observer read the actual prefix image before cancellation.
+    # Once the final generation is acknowledged, its obsolete predecessor
+    # may be reclaimed; historical commit facts are not a second retention root.
+    final_cut = decode_wire_document(states.read(outputs[-1]['prepared']['state']['dataflow-cut-v3'])['image'],
+                                     type_name='RecoveryImage', bounds=bounds)
+    assert [sum(source['next_sequence'] for source in ready['cut']['source_vector']),
+            sum(source.next_sequence for source in final_cut.source_vector)] == [128,130]
+    assert [ready['cut']['final'], final_cut.cut.final] == [False, True]
     assert all(f['status']=='acked' for f in outputs) and joint_http['peak']<=2
     assert len({r['body']['prompt'] for r in joint_http['requests']})==130
     save_facts(root,value,result,joint_http,prefix_window=window,prefix_fact=ready['fact'],before_budgets=before_budgets)
@@ -309,7 +329,7 @@ def test_actual_forge_final_image_sink_resume_never_republishes(image_workspace_
     if window == 'after_acked': assert published_before_resume
     if published_before_resume: assert lance.dataset(uri).version == 1
     if damage:
-        item=ready['fact']['prepared']['sinks']['write_lance']['objects']['objects'][0]
+        item=ready['fact']['prepared']['sinks']['lance']['objects']['objects'][0]
         path=next((root/'data/.demiflow-objects').rglob(item['sha256']))
         path.write_bytes(b'x'*path.stat().st_size)
         with pytest.raises(ValueError,match='checksum differs'):
@@ -340,6 +360,7 @@ def test_actual_forge_unknown_or_corrupt_images_block_regeneration(image_workspa
     runs.cancel(root,value['run_id']);previous = stop(root,value['run_id'])
     assert previous['status']=='cancelled' and previous['state']['usage_complete'] is True
     before = len(joint_http['requests'])
+    assert before > 0
     if corrupt:
         fact = ready['fact']['prepared']['sinks']['materialize']['objects']['objects'][0]
         path = next((root/'data/.demiflow-objects').rglob(fact['sha256']))
@@ -348,7 +369,11 @@ def test_actual_forge_unknown_or_corrupt_images_block_regeneration(image_workspa
     result = stop(root,value['run_id'])
     assert result['status']=='failed',(result,runs.logs(root,value['run_id']))
     text = runs.logs(root,value['run_id'])['text']
-    assert ('checksum differs' if corrupt else 'automatic regeneration is forbidden') in text,text
+    # Before the first acknowledged cut, native recovery rejects at its
+    # original history boundary, before any paid operator can be recreated.
+    refusal = ('checksum differs' if corrupt else
+               'INCOMPATIBLE_HISTORY: No committed cut with journal proof')
+    assert refusal in text,text
     assert len(joint_http['requests'])==before and not result['outputs'][0]['result']
     assert not Path(result['outputs'][0]['uri']).exists()
     save_facts(root,value,result,joint_http,expected_blocked=True,blocking_window=window)
@@ -391,23 +416,30 @@ def test_native_run_request_ceiling_fails_before_second_http_and_cannot_reset(tm
     pack=definition(joint_http['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=5
     def dataset():
-        return data.from_items([{'instruction':'global-0'},{'instruction':'global-1'}]).map_prompt_async('generate',
+        return data.from_items([{'instruction':'global-0'},{'instruction':'global-1'}]).map_prompt('generate',
             config=parse_prompt_pack(json.dumps(pack)),inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=2,
             concurrency=1,queue_depth=1,options={'object_store':str(tmp_path/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
             'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})
-    with pytest.raises(RecoveryContractError,match='budget.*exhausted'):
+    from demiflow.lance.model import LanceWriteSpec
+    from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    target = str(tmp_path/'out.lance')
+    with pytest.raises(ExecutionBudgetExceeded, match='image-requests-'):
         with RunContext.start(tmp_path/'run',limits={'max_requests':1,'memory_bytes':160*1024**2,'max_row_bytes':65536,'max_batch_bytes':262144}) as run:
             reference=run.ref
-            dataset().write_lance(str(tmp_path/'out.lance'),mode='create')
-    assert len(joint_http['requests'])==1 and not (tmp_path/'out.lance').exists()
+            dataset().write(LanceWriteSpec(target,mode='create'),mode='create').run()
+    assert len(joint_http['requests'])==1 and not Path(target).exists()
     with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
         assert db.execute("SELECT consumed,ceiling FROM runtime_budgets WHERE name='requests'").fetchone()==(1,1)
-        assert db.execute('SELECT count(*) FROM calls WHERE response_json IS NOT NULL').fetchone()[0] == 1
-    # The first response is now durable even before the output cut. Resume may
-    # reuse it, but cannot replenish the exhausted budget for the second row.
-    with pytest.raises(RecoveryContractError,match='budget.*exhausted'):
-        with RunContext.resume(reference):dataset().write_lance(str(tmp_path/'out.lance'),mode='create')
-    assert len(joint_http['requests'])==1 and not (tmp_path/'out.lance').exists()
+        assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
+    # A paid answer outside a confirmed cut is not a replay guarantee. This
+    # failed action has no cut; recovery must neither invent one nor reset cost.
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
+        with RunContext.resume(reference):
+            dataset().write(LanceWriteSpec(target,mode='create'),mode='create').run()
+    assert len(joint_http['requests'])==1 and not Path(target).exists()
+    with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
+        assert db.execute("SELECT consumed,ceiling FROM runtime_budgets WHERE name='requests'").fetchone()==(1,1)
 
 
 def test_native_image_delivery_remains_explicitly_nonresumable(tmp_path,joint_http):
@@ -418,7 +450,7 @@ def test_native_image_delivery_remains_explicitly_nonresumable(tmp_path,joint_ht
     pack = definition(joint_http['base'],template='{{ instruction }}')
     pack['prompts']['generate']['model']['timeout_s']=2
     def dataset():
-        return data.from_items([{'instruction':'delivery'}]).map_prompt_async('generate',config=parse_prompt_pack(json.dumps(pack)),
+        return data.from_items([{'instruction':'delivery'}]).map_prompt('generate',config=parse_prompt_pack(json.dumps(pack)),
             inputs={'instruction':'instruction'},output='image',call_output='call',error_output='error',max_requests=1,
             options={'object_store':str(tmp_path/'assets'),'image_encoding':'preserve','io_workers':1,'prepare_workers':1,'response_workers':1,
                 'limits':{'max_images':2,'max_image_bytes':4096,'max_text_bytes':1024,'max_pixels':64,'max_total_pixels':128,'max_request_bytes':8192,'max_response_bytes':8192}})

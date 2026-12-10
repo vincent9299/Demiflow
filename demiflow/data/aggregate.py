@@ -161,6 +161,18 @@ class Count(AggregateFnV2[int, int]):
         return current_accumulator + new
 
 
+def is_builtin_count(aggregate) -> bool:
+    """Whether this exact declaration has the original scalar Count behavior."""
+    return (type(aggregate) is Count and aggregate._zero_factory is _zero_int
+            and not any(hasattr(Count, name) for name in vars(aggregate)))
+
+
+def is_builtin_row_count(aggregate) -> bool:
+    """Report the exact built-in count behavior used by static flow analysis."""
+    return (is_builtin_count(aggregate) and aggregate.get_target_column() is None
+            and not aggregate.ignore_nulls)
+
+
 class _ColumnAggregate(AggregateFnV2[Accumulator, Output], ABC):
     def __init__(self, name: str, zero_factory: Callable[[], Accumulator], *, on: Optional[str], ignore_nulls: bool) -> None:
         if on is None:

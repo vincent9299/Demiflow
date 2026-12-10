@@ -7,13 +7,13 @@ import pytest
 from demiflow import data
 from demiflow.agent import AgentConfig
 from demiflow.collect.documents import store_document
-from demiflow.collect.reading import PromptContext, read_documents
+from demiflow.collect.reading import PromptContext, ReadDocuments, read_documents
 from demiflow.data.plan import AgentMapOp
 from demiflow.environment import OperatorEnvironment
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.operator_llm.tokens import CharacterBudget
 from test_map_prompt_async import PACK, server
-from _agent_runtime_fixtures import collect_before_commit, resume_collect, call_metrics, collect_actor_component
+from _agent_runtime_fixtures import collect_after_ack, resume_collect, call_attempts, collect_actor_component
 
 
 @pytest.fixture
@@ -32,7 +32,7 @@ def api_call(document=None, **overrides):
 
 
 def collect(stream):
-    return stream.take_all()
+    return stream.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def configured_agent(pack, environment, options=None, max_requests=1000):
@@ -50,7 +50,7 @@ def agent(rows, environment=None, *, pack=PACK, agent_config=None, **kwargs):
     options = dict(kwargs.pop('options', {}) or {})
     storage = {key: options.pop(key) for key in tuple(options)
                if key in ('sqlite_journal', 'journal_dir', 'offline_store', 'offline_dir')}
-    return data.from_items(rows).agentmap_async('enrich', config=configured_agent(pack, environment, options),
+    return data.from_items(rows).map_agent('enrich', config=configured_agent(pack, environment, options),
         inputs={'payload': 'item'}, output='answer', call_output='call', error_output='error',
         options=storage, **kwargs)
 
@@ -174,15 +174,16 @@ def test_two_turn_native_read_and_replay(server, resource, tmp_path, monkeypatch
     server['respond'] = respond
     stream = agent([{'item': 'question', 'resources': {'D1': resource}}], max_requests=2)
     assert len(stream._plan.operations) == 1 and isinstance(stream._plan.operations[0], AgentMapOp)
-    first, reference = collect_before_commit(stream, tmp_path / 'run', monkeypatch)
+    first, reference = collect_after_ack(stream, tmp_path / 'run', monkeypatch)
     for replay, rows in ((False, first), (True, resume_collect(stream, reference))):
         row = rows[0]
         assert 'error' not in row, row.get('error')
         assert row['answer'] == 'based on full context'
-        assert row['call']['reused'] is replay
-        metrics = call_metrics(row)
-        assert metrics['call_records'] == 2 and metrics['reused'] == (2 if replay else 0)
-        assert metrics['input_tokens'] == (0 if replay else 20)
+        assert row['call']['reused'] is False
+        attempts = call_attempts(row)
+        assert len(attempts) == 2 and all(item['reused'] is False for item in attempts)
+        # Saved provider usage remains true on replay; no new charge is inferred.
+        assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
         trace = row['call']['environment']
         assert len(trace['turns']) == 2 and len(trace['observations']) == 1
         assert any(m['text'] == 'Full qualifying context.' for m in trace['observations'][0]['result']['materials'])
@@ -198,9 +199,9 @@ def test_dataset_and_direct_read_share_contract(resource, reuse_workers, max_tas
     context = PromptContext(prompt, CharacterBudget(60000), lambda row, reading: {'payload': reading})
     request = api_call(resource)['arguments']['request']
     direct = asyncio.run(read_documents(request, context=context))
-    outer = collect(data.from_items([{'request': request}]).read_documents(
+    outer = collect(data.from_items([{'request': request}]).map(ReadDocuments(
         request='request', output='reading', context=context, reuse_workers=reuse_workers,
-        reuse_worker_max_tasks=max_tasks))[0]['reading']
+        reuse_worker_max_tasks=max_tasks), concurrency=4))[0]['reading']
     assert outer == direct
     assert direct['status'] == 'ok' and direct['material_chars'] > 0 and direct['prompt_chars'] > 0
     tiny = asyncio.run(read_documents({**request, 'new_chars': 1, 'total_chars': 1}, context=context))
@@ -368,18 +369,20 @@ def test_invalid_response_repair_uses_turn_budget_and_replays(server, tmp_path, 
     stream = agent([{'item': 'question', 'resources': {}}],
         pack=PACK.replace('schema_retries: 0', 'schema_retries: 1'),
         environment=OperatorEnvironment(resources='resources', max_turns=2), max_requests=2)
-    first, reference = collect_before_commit(stream, tmp_path / 'run', monkeypatch)
+    first, reference = collect_after_ack(stream, tmp_path / 'run', monkeypatch)
     for replay, rows in ((False, first), (True, resume_collect(stream, reference))):
         row = rows[0]
         assert row['answer'] == 'repaired', row
         trace = row['call']['environment']
         assert len(trace['turns']) == 2 and len(trace['observations']) == 1
         assert trace['observations'][0]['result']['code'] == code
-        assert row['call']['reused'] is replay
-        metrics = call_metrics(row)
-        assert metrics['call_records'] == 2
-        assert metrics['input_tokens'] == (0 if replay else 20)
+        assert row['call']['reused'] is False
+        attempts = call_attempts(row)
+        assert len(attempts) == 2 and all(item['reused'] is False for item in attempts)
+        assert [item['usage']['prompt_tokens'] for item in attempts] == [10, 10]
     assert len(server['requests']) == 2
+    from demiflow.execution.journal.run_journal import RunJournal
+    assert RunJournal(reference.directory).budget_consumed('requests') == 2
 
 
 @pytest.mark.parametrize('invalid', [
@@ -475,12 +478,18 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
     picture = 'data:image/png;base64,aGVsbG8='
     pack = PACK.replace('{{ payload | json }}', '{{ payload | json }}\n      {{ pictures | numbered_image }}')
     ctx = DataAPI()
+    from demiflow.execution.pipeline.run_context import RunContext
+    attempts = []
     def run():
-        return collect(ctx.from_items([{'item': 'question', 'resources': {'D1': resource}, 'pixels': [picture]}])
-            .agentmap_async('enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources')),
+        with RunContext.start(tmp_path / ('offline-run-' + str(len(attempts)))) as context:
+            attempts.append(context)
+            result = collect(ctx.from_items([{'item': 'question', 'resources': {'D1': resource}, 'pixels': [picture]}])
+            .map_agent('enrich', config=configured_agent(pack, OperatorEnvironment(resources='resources')),
                 inputs={'payload': 'item', 'pictures': 'pixels'}, outputs={'result': 'verdict'},
                 call_output='call', error_output='error', max_requests=0,
                 options={'offline_store': {'path': str(tmp_path / 'calls.sqlite')}}))[0]
+        assert context.journal.budget_consumed('requests') == 0
+        return result
     responses = [malformed, {'api_calls': [api_call(resource)], 'response': None},
                  {'api_calls': [], 'response': {'result': 'verified'}}]
     for index, response in enumerate(responses):
@@ -501,7 +510,7 @@ def test_offline_repair_read_final_with_images_and_output_mapping(server, resour
         row = run()
         assert row['verdict'] == 'verified' and 'error' not in row
         assert len(row['call']['environment']['turns']) == 3
-    assert not server['requests'] and ctx.prompt_usage()['provider_requests_started'] == 0
+    assert not server['requests'] and len(attempts) == 5
 
 
 

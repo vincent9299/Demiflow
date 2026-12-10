@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.contracts import record_codec
 from demiflow.execution.storage.streams import read_document
 """Payload limits do not charge provenance and JSON escaping as business data."""
@@ -15,6 +16,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import identity, document
 from demiflow.execution.contracts import record_codec as frames
 from test_runtime_v3_c import bounds
+from record_consumer_fixtures import record_limits, compiled_kernel
 
 
 def _record(row, position=None):
@@ -29,12 +31,10 @@ def _rows():
 def test_real_small_budget_typed_rows_keep_payload_bound(tmp_path):
     rows = _rows()
     assert all(3000 < len(_encode_payload(row, max_bytes=4096)) < 4096 for row in rows)
-    limits = {'memory_bytes': 1024 * 1024, 'max_row_bytes': 4096,
-              'max_batch_bytes': 8192, 'max_state_bytes': 32768,
-              'checkpoint_rows': 1, 'checkpoint_interval_ms': 60000}
+    limits = record_limits(rows)
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
-        with data.local_execution(workers=2):
-            actual = data.from_items(rows).map(lambda row: row).take_all()
+        with _local_execution(workers=2):
+            actual = data.from_items(rows).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == rows
         assert all(isinstance(row['value'], tuple) and math.copysign(1, row['value'][2]) == -1 for row in actual)
         cuts = run.journal.execution_commits('action-1')
@@ -94,9 +94,44 @@ def test_decoder_separates_document_and_actual_payload_and_admits_before_parse(m
         frames.decode_document(raw, record_id=rec.record_id, sequence=0, bounds=replace(b, max_resident_bytes=len(raw)+1))
 
 
+@pytest.mark.parametrize('sidecar', [False, True])
+def test_external_record_keeps_original_row_limit_above_document_workspace(monkeypatch, sidecar):
+    from demiflow.execution.contracts.dataflow import ArtifactRef
+    payload = ArtifactRef('b'*64, 32768, 'local', 'original-payload', 'application/octet-stream')
+    material = ArtifactRef('c'*64, 128, 'local', 'c'*64, 'application/octet-stream')
+    rec = Record('a'*64, {'offset': 4}, payload, None, payload.size_bytes, 0,
+                 material_refs=(material,) if sidecar else ())
+    b = bounds(max_row_bytes=65536, max_control_bytes=4096, max_resident_bytes=16384)
+    raw = frames.encode_document(rec, b)
+    assert len(raw) < 4096 < b.max_resident_bytes < rec.encoded_bytes < b.max_row_bytes
+    monkeypatch.setattr(record_codec, '_decode_value',
+                        lambda *a, **k: pytest.fail('reference envelope decoded external business data'))
+    # The original full-record entry admits only its small envelope. A later
+    # payload reader still owns the external object's original data grant.
+    assert frames.decode_document(raw, record_id=rec.record_id, sequence=0, bounds=b) == rec
+    assert record_codec._decode_record_document(raw, record_id=rec.record_id, sequence=0,
+        max_bytes=4096, payload_max_bytes=b.max_row_bytes, metadata_max_bytes=b.max_control_bytes) == rec
+    # The legacy omitted optional parameter keeps its original reference path.
+    assert record_codec._decode_record_document(raw, record_id=rec.record_id,
+        sequence=0, max_bytes=len(raw)) == rec
+    with pytest.raises(DataflowError, match='max_row_bytes'):
+        frames.decode_document(raw, record_id=rec.record_id, sequence=0,
+                               bounds=replace(b, max_row_bytes=rec.encoded_bytes-1))
+    with pytest.raises(DataflowError, match='document exceeds'):
+        record_codec._decode_record_document(raw, record_id=rec.record_id, sequence=0,
+            max_bytes=len(raw)-1, payload_max_bytes=b.max_row_bytes)
+    monkeypatch.setattr(record_codec, '_codec_loads',
+                        lambda *a, **k: pytest.fail('reference envelope parsed before admission'))
+    with pytest.raises(DataflowError, match='workspace'):
+        frames.decode_document(raw, record_id=rec.record_id, sequence=0,
+                               bounds=replace(b, max_resident_bytes=1024))
+
+
 def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.execution.storage.state_artifacts import StateArtifacts
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    from demiflow.execution.contracts.dataflow_codec import decode_wire_document
     import json
     import time
     rows = [{**_rows()[0], 'k':i} for i in range(4)]
@@ -104,13 +139,12 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
         time.sleep(.02)
         return row
     def flow(): return data.from_items(rows).map(business)
-    limits = {'memory_bytes':1024*1024, 'max_row_bytes':4096, 'max_batch_bytes':8192,
-              'max_state_bytes':32768, 'checkpoint_rows':1, 'checkpoint_interval_ms':60000}
+    limits = record_limits(rows)
     original = DataflowCheckpointCoordinator.commit
     prefixes = []
     class Interrupted(Exception): pass
-    def stop(coordinator, cut_id, *, sinks, native_queue_state=None):
-        image = original(coordinator, cut_id, sinks=sinks, native_queue_state=native_queue_state)
+    def stop(coordinator, cut_id, *, sinks, model_bindings=None, **options):
+        image = original(coordinator, cut_id, sinks=sinks, model_bindings=model_bindings, **options)
         counts = [json.loads(b''.join(coordinator._store.read(ref, max_bytes=ref.size_bytes)))['manifest']['total_rows']
                   for ref in image.confirmed_sinks.values()]
         count = sum(counts)
@@ -119,23 +153,29 @@ def test_real_nonfinal_ack_resume_and_stored_handle_keep_wide_typed_rows(tmp_pat
             raise Interrupted('real acknowledged prefix')
         return image
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run', limits=limits) as run, data.local_execution(workers=2):
+        with RunContext.start(tmp_path/'run', limits=limits) as run, _local_execution(workers=2):
             reference = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                flow().take_all()
+                flow().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(prefixes) == 1 and 0 < prefixes[0] < len(rows)
-    with RunContext.resume(reference) as run, data.local_execution(workers=2):
+    with RunContext.resume(reference) as run, _local_execution(workers=2):
         before = run.journal.execution_commits('action-1')
         assert before and all(c['status']=='acked' for c in before)
-        assert not StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
-        assert flow().take_all() == rows
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
+        def image(fact):
+            carrier = StateArtifacts(run).read(fact['prepared']['state']['dataflow-cut-v3'])
+            saved = decode_wire_document(carrier['image'], type_name='RecoveryImage', bounds=physical.bounds)
+            assert saved.commit_id == fact['commit_id']
+            return saved
+        assert not image(before[-1]).cut.final
+        assert flow().take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         after = run.journal.execution_commits('action-1')
         assert after[:len(before)] == before
-        assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
-    with RunContext.start(tmp_path/'stored', limits=limits), data.local_execution(workers=2):
+        assert image(after[-1]).cut.final
+    with RunContext.start(tmp_path/'stored', limits=limits), _local_execution(workers=2):
         saved = data.from_items(rows).materialize()
-        try: assert saved.take_all() == rows
+        try: assert saved.take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
         finally: saved.release()
 
 
@@ -145,24 +185,46 @@ def test_codec_credit_retry_does_not_advance_route_or_identity():
     from test_runtime_v3_finite_borrow import fixture
     service, spec = fixture(None, routing='rebalance')
     record = _record({'value':'x'*256})
-    counters = RoutingCounters(values={}, route_epoch=spec.route_epoch)
+    counters = RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch)
     with pytest.raises(DataflowError, match='workspace'):
         _route_record_document(record, spec=spec, state=counters, bounds=service.bounds,
                                retained=service.bounds.max_resident_bytes)
-    assert counters.values() == {}
+    assert counters.values() == {spec.channel_id: 0}
     actual, _ = _route_record_document(record, spec=spec, state=counters, bounds=service.bounds)
     expected, _ = _route_record_document(record, spec=spec,
-        state=RoutingCounters(values={}, route_epoch=spec.route_epoch), bounds=service.bounds)
+        state=RoutingCounters(values={spec.channel_id: 0}, route_epoch=spec.route_epoch), bounds=service.bounds)
     assert actual == expected and counters.values() == {spec.channel_id:1}
+
+
+def test_original_one_mib_control_refusal_precedes_worker_start(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    started = []
+    def forbidden(execution):
+        started.append(execution)
+        pytest.fail('insufficient original control grant started workers')
+    monkeypatch.setattr(DataflowExecution, 'start', forbidden)
+    with pytest.raises(DataflowError, match='Original control reservation') as error:
+        with RunContext.start(tmp_path/'rejected', limits={'memory_bytes':1024*1024,
+                'max_row_bytes':4096, 'max_batch_bytes':8192, 'max_state_bytes':32768}), _local_execution(workers=2):
+            data.from_items(_rows()).map(lambda row: row).take_all(max_rows=3, max_bytes=16384)
+    assert error.value.code == 'RESOURCE_INFEASIBLE' and started == []
 
 
 def test_real_near_row_limit_scalar_uses_bounded_old_frame(tmp_path):
     row = {'value':'"\\' * 1000}
     encoded = _encode_payload(row, max_bytes=4096)
     assert 4000 <= len(encoded) <= 4096
-    with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
-            'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}), data.local_execution(workers=2):
-        assert data.from_items([row]).size_bytes() == len(encoded)
+    with RunContext.start(tmp_path/'run', limits=record_limits([row])) as run, _local_execution(workers=2):
+        saved = data.from_items([row]).materialize()
+        try:
+            # Public collection owns decoded rows AND the live read workspace.
+            # max_row_bytes remains4096; this is the separate finite collector.
+            window = record_codec.raw_workspace(encoded) + 4 * len(encoded)
+            actual = saved.take_all(max_rows=1, max_bytes=window)
+            assert actual == [row] and _encode_payload(actual[0], max_bytes=4096) == encoded
+            assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
+        finally:
+            saved.release()
 
 
 def test_source_pending_keeps_old_bytes_and_restores_actual_near_limit_payload(tmp_path):
@@ -200,7 +262,7 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
     from demiflow.data.api import DataAPI
     from demiflow.execution.executors.ray import RayDatasetExecutor
     from runtime_v3_support import _RayDataBlocker
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     assert Path(ray.__file__).is_file() and not ray.is_initialized()
     executor = RayDatasetExecutor(workers=2, resource_root=tmp_path)
     rows = _rows()
@@ -208,10 +270,9 @@ def test_real_ray_core_near_limit_frame_preserves_original_ack_and_no_ray_data(t
         try:
             ray.init(address='local', num_cpus=2, num_gpus=0, include_dashboard=False,
                      object_store_memory=128*1024**2, _temp_dir=scratch)
-            with RunContext.start(tmp_path/'run', limits={'memory_bytes':1024*1024,
-                    'max_row_bytes':4096,'max_batch_bytes':8192,'max_state_bytes':32768}) as run:
-                assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all() == rows
-                assert load_sealed_plan(run.directory,'action-1',version='v3')['physical'].policy.provider == 'ray_core'
+            with RunContext.start(tmp_path/'run', limits=record_limits(rows, provider='ray_core')) as run:
+                assert DataAPI(executor).from_items(rows).map(lambda row:row).take_all(max_rows=1_000_000, max_bytes=1024**3) == rows
+                assert load_execution_plan(run.directory,'action-1')['physical'].policy.provider == 'ray_core'
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
             assert not blocked.attempts
         finally:
@@ -257,20 +318,66 @@ def test_binary_codec_workspace_covers_decode_and_canonical_copies(monkeypatch):
                 frames.decode_document(raw, record_id=record.record_id, sequence=0,bounds=b)
 
 
-def test_kernel_retained_credit_cannot_be_waited_away():
+def test_kernel_retained_credit_cannot_be_waited_away(tmp_path):
     import threading
     from types import SimpleNamespace
     from demiflow.execution.worker.dataflow_graph_runner import WorkerGraphRunner
-    runner = SimpleNamespace(bounds=bounds(timeout_ms=1), services=SimpleNamespace(check_stop=lambda:None),
-        _condition=threading.Condition(), _wake_generation=0, _peer=SimpleNamespace(_bytes=100),
-        e=SimpleNamespace(_kernels={'one':SimpleNamespace(retained_resident_bytes=200)}))
-    observed=[]
-    def blocked(*,resident_bytes,retained):
-        observed.append(retained)
-        frames._admit(retained+100,250)
-    with pytest.raises(DataflowError, match='workspace'):
-        WorkerGraphRunner._frame_call(runner, blocked)
-    assert observed == [300]  # Even all 100 peer bytes freed leaves 300 > 250.
+    from demiflow.execution.worker.frame_workspace import FrameWorkspace
+    from demiflow.execution.exchange.dataflow_transport import read_peer
+    from test_d11_transports import pair
+    dataset = data.from_items([]).map_batches(lambda rows: rows, batch_size=2)
+    with compiled_kernel(tmp_path, dataset) as (kernel, runtime, node):
+        row = _record({'value':'held batch row'})
+        assert list(kernel.push('main', row)) == []
+        kernel_bytes = kernel.retained_resident_bytes
+        assert kernel_bytes > 0
+        peer, receiver = pair(runtime.bounds, shared=True)
+        locator = peer.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                           carriers=('local_channel',), deadline_ms=1000)
+        released = []
+        borrowed = read_peer(locator, bounds=runtime.bounds, receiver=receiver.endpoint, transport=receiver,
+                             deadline_ms=1000, on_released=lambda:released.append(True))
+        held = peer.retained_bytes
+        assert held > 0
+        # Peer construction can compact Python's shared Record dictionary
+        # keys. Fix the one-byte-short limit after all owners actually exist.
+        kernel_bytes = kernel.retained_resident_bytes
+        assert kernel_bytes > 0
+        # Even after every peer byte really exits, the actual kernel batch
+        # plus this 100-byte codec cannot fit. Waiting may not erase the batch.
+        limit = kernel_bytes + 99
+        runner = SimpleNamespace(bounds=replace(runtime.bounds, timeout_ms=1, max_resident_bytes=limit),
+            services=SimpleNamespace(check_stop=lambda:None, assignment=None),
+            _condition=threading.Condition(), _wake_generation=0, _peer=peer, _queue=(),
+            _checkpoint_window=None, _checkpoint_metadata_bytes=0,
+            e=SimpleNamespace(_kernels={'one':kernel}, _frame_workspace=FrameWorkspace(limit, lambda reason:None)))
+        observed=[]
+        def blocked(*, resident_bytes, retained):
+            observed.append(retained)
+            frames.admit_workspace(100, runner.bounds, resident_bytes=resident_bytes, retained=retained)
+        try:
+            with pytest.raises(DataflowError, match='workspace'):
+                WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed == [held + kernel_bytes]
+            assert peer.retained_bytes == held and kernel.retained_resident_bytes == kernel_bytes
+            assert not peer.try_release(locator['key'])
+            assert peer.retained_bytes == held and borrowed.body[0] == row
+            assert released == []
+            borrowed.close()
+            assert receiver.drain_releases() == 1 and released == [True]
+            assert peer.try_release(locator['key']) and peer.retained_bytes == 0
+            with pytest.raises(DataflowError, match='workspace'):
+                WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed[-1] == kernel_bytes
+            list(kernel.finish('main'))
+            assert kernel.retained_resident_bytes == 0
+            WorkerGraphRunner._frame_call(runner, blocked)
+            assert observed[-1] == 0
+        finally:
+            borrowed.close()
+            receiver.drain_releases()
+            peer.release(locator['key'])
+            receiver.close(); peer.close()
 
 
 def test_binary_preparse_charge_survives_noncanonical_field_order_and_tag_escapes():

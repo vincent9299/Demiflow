@@ -197,10 +197,10 @@ def test_private_tag_colocation_keeps_reader_and_resource_boundaries(tmp_path, v
         spec['targets'][0]['plan'] = LogicalPlan((MapOp(CallableSpec.create(lambda row: row),
             stream_options=MapStreamOptions(concurrency=2)),))
     elif variant == 'async':
-        from demiflow.data.plan import AsyncMapOp
+        from demiflow.data.plan import MapOp, MapStreamOptions
         async def callback(row):
             raise AssertionError('capture must not invoke async business code')
-        spec['targets'][0]['plan'] = LogicalPlan((AsyncMapOp(CallableSpec.create(callback)),))
+        spec['targets'][0]['plan'] = LogicalPlan((MapOp(CallableSpec.create(callback), stream_options=MapStreamOptions()),))
     elif variant == 'actor':
         class Actor:
             def __call__(self, row):

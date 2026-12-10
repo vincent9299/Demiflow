@@ -25,7 +25,9 @@ class RoutedPromptActor:
     async def astart(self):
         self.gates = {key: asyncio.Semaphore(n) for key, n in self.limits.items()}
         for actor in self.actors.values():
-            await actor.astart()
+            start = getattr(actor, 'astart', None)
+            if start is not None:
+                await start()
 
     async def aclose(self):
         # Each child owns its clients/coordinator. Drain every route even when

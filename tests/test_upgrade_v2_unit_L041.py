@@ -11,6 +11,7 @@ module/value budgets plus an unresolvable business module still fail closed.
 Real public producers (``reduce_by_key`` / ``from_iter``) and real importable
 business modules — no stand-in module type, no stub classifier.
 """
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import importlib.util
 import os
 import sys
@@ -28,7 +29,7 @@ from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 @pytest.fixture(autouse=True)
 def local_executor():
     """Real public local-execution scope; declaration only, no action is run."""
-    with data.local_execution(workers=1, worker_mode="thread", partitions=1):
+    with _local_execution(workers=1, worker_mode="thread", partitions=1):
         yield
 
 

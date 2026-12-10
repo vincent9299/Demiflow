@@ -19,11 +19,27 @@ def resolve(value, completed, *, depth=0):
         return value
     if set(value) == {'runtime_value'}:
         ref = value['runtime_value']
-        if type(ref) is not dict or set(ref) not in ({'node'}, {'node', 'field'}) or ref['node'] not in completed:
+        if type(ref) is dict and set(ref) == {'node', 'write_ref', 'field'}:
+            producer = completed.get(ref['node'])
+            if (type(producer) is not dict or set(producer) != {'write_receipts'}
+                    or type(ref['write_ref']) is not str or type(ref['field']) is not str
+                    or ref['field'] not in {'committed_version', 'written_rows', 'input_rows'}):
+                raise ValueError('Receipt value is not from an original completed write')
+            receipt = producer['write_receipts'].get(ref['write_ref'])
+            if type(receipt) is not dict or ref['field'] not in receipt:
+                raise ValueError('Original ACK has no requested receipt value')
+            return receipt[ref['field']]
+        if (type(ref) is not dict or set(ref) not in (
+                {'node'}, {'node', 'field'}, {'node', 'index'}, {'node', 'index', 'field'})
+                or type(ref['node']) is not str or ref['node'] not in completed):
             raise ValueError('Native value is not from a completed action')
         result = completed[ref['node']]
+        if 'index' in ref:
+            if type(ref['index']) is not int or ref['index'] != 0 or type(result) is not list or len(result) != 1:
+                raise ValueError('Native value projection requires a completed single-row collection')
+            result = result[0]
         if 'field' in ref:
-            if type(result) is not dict or ref['field'] not in result:
+            if type(ref['field']) is not str or type(result) is not dict or ref['field'] not in result:
                 raise ValueError('Native completion fact has no requested field')
             result = result[ref['field']]
         return result

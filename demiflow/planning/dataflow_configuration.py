@@ -23,8 +23,9 @@ A key reaches a node from exactly one of these writers, in the order they run:
 
 ``configuration_findings`` and ``report_configuration`` remain report-only
 diagnostic APIs. New compilation also rejects the explicitly qualified rules
-below, through the same scan. Other findings still warn. Budget probes and the
-two historical declaration rechecks only report; sealed graphs are not checked
+below, through the same scan. Static schema compilation enforces these same
+structural rules. Other findings still warn. The two historical declaration
+rechecks only report; sealed graphs are not checked
 retroactively. Purpose is an internal call-site token, never a DTO/config field.
 
 The key names owned by other modules (``publication_workspace``,
@@ -50,32 +51,57 @@ STAGES = ('capture', 'graph', 'budget', 'final')
 # Qualified by fixed compiler corpus and seven read-only real pipeline entry
 # captures. These are specific rules, not a default rejection of every present
 # or future 'invariant' category. The shape predicates remain in COMPILER_KEYS.
-_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind'})
-_REJECT_SHAPES = frozenset({'actor_binding_version', 'occurrence_id', 'program',
-    'publication_workspace', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
+_REJECT_BINDINGS = frozenset({'occurrence_binding', 'program_binding', 'terminal_kind',
+                              'external_content_binding', 'publication_range'})
+_REJECT_SHAPES = frozenset({'process_lifecycle', 'browser_network', 'actor_binding_version', 'occurrence_id', 'program',
+    'fixed_dataset_source', 'local_read_roots', 'external_content_stores', 'publication_workspace',
+    'publication_min_bytes', 'driver_workspace_bytes', 'row_result', 'task_batch_rows', 'task_group', 'task_origin', 'terminal_memory'})
 _NEW = object()
 _HISTORY_REVALIDATION = object()
+_SCHEMA_ONLY = object()
 
 
 def _check_purpose(purpose):
-    if not any(purpose is allowed for allowed in (_NEW, _HISTORY_REVALIDATION)):
+    if not any(purpose is allowed for allowed in (_NEW, _HISTORY_REVALIDATION, _SCHEMA_ONLY)):
         from ..execution.contracts.dataflow_errors import DataflowError
         raise DataflowError('INVALID_CONTRACT', 'Unknown internal configuration inspection purpose')
 
 # Operation fields the generic lowering does not copy into the configuration.
 NOT_COPIED = frozenset({'runtime_contract', 'label', 'node_id', 'source_dataset',
-                        'callable', 'native_options', 'stream_options'})
+                        'callable', 'native_options', 'stream_options', 'cache', '_execution_token'})
 TASK_KINDS = kinds_with('task')
 # Column projections never start a task group; they stay in the one they follow.
 TASK_FOLLOWERS = frozenset({'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'})
 TASK_KEYS = ('task_batch_rows', 'task_group', 'task_origin')
-NATIVE_OPERATIONS = frozenset({'acquire', 'finalize', 'producer', 'search'})
+
+
+def task_scope_eligible(kind, configuration):
+    """Serial logical input batches and overlapping stage calls are distinct.
+
+    Explicit concurrency uses the original stage-owned ConcurrentCalls path.
+    It cannot join a serial task group or rotate an owner with live calls.
+    Capture and its configuration check use this same eligibility rule.
+    """
+    concurrency = configuration.get('concurrency', 1)
+    return (kind in TASK_KINDS and not configuration.get('streaming_map')
+            and type(concurrency) is int and concurrency == 1)
+
+
 PUBLICATION_SCHEMAS = frozenset({'demiflow.native_publication_workspace.v1',
                                  'demiflow.native_publication_workspace.v2'})
 
 
 def _mapping(value) -> bool:
     return isinstance(value, Mapping)
+
+
+def _process_lifecycle(value):
+    # 10 owns the inventory and its Bounds-aware query; 04 checks the sealed
+    # field's closed shape without constructing a child/controller.
+    return value is None or (isinstance(value, (tuple, list)) and all(
+        isinstance(item, Mapping) and set(item) == {'count', 'ipc_limit', 'inherited_files'}
+        and all(type(v) is int and 0 <= v < 2**63 for v in item.values())
+        and item['count'] > 0 and item['ipc_limit'] > 0 for item in value))
 
 
 def _sequence(value) -> bool:
@@ -98,6 +124,15 @@ def _true(value) -> bool:
     return value is True
 
 
+def fixed_dataset_source(value) -> bool:
+    """The closed passive reference shape admitted by source capture."""
+    return (isinstance(value, Mapping) and len(value) == 2
+            and set(value) == {'schema', 'reference_kind'}
+            and type(value['schema']) is str and type(value['reference_kind']) is str
+            and value['schema'] == 'demiflow.fixed_dataset_source.v1'
+            and value['reference_kind'] == 'lance')
+
+
 def _terminal_memory(value) -> bool:
     if not _mapping(value):
         return False
@@ -111,9 +146,13 @@ def _terminal_memory(value) -> bool:
 
 
 def _publication(value) -> bool:
-    return (_mapping(value) and set(value) == {'schema', 'resident_bytes'}
-            and _text(value['schema']) and value['schema'] in PUBLICATION_SCHEMAS
-            and _count(value['resident_bytes']))
+    from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        workspace_bytes({'publication_workspace': value})
+    except DataflowError:
+        return False
+    return True
 
 
 def _shared_actor(value) -> bool:
@@ -143,33 +182,123 @@ PREDICTION_KEYS = {key.name: key for key in (
     _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
     _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
     _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
+    _key('prediction_cache', 'lowering', _mapping, 'owner-normalized raw fixed batch cache; callbacks stay in the predictor program'),
 )}
 
+def _policy_refs(value):
+    from demiflow.execution.contracts.request_shares import request_policy_ref_set
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        return type(value) in (list, tuple) and bool(request_policy_ref_set(value))
+    except DataflowError:
+        return False
+
+
+def _local_read_roots(value):
+    from demiflow.execution.contracts.filesystem_access import local_read_roots
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    try:
+        return bool(local_read_roots(value))
+    except DataflowError:
+        return False
+
+
+def _explicit_request_resources(value):
+    return (_mapping(value) and value.keys() == {'policy_refs', 'count'}
+            and _policy_refs(value['policy_refs']) and type(value['count']) is int
+            and len(value['policy_refs']) <= value['count'] <= 32)
+
+
+def _external_content_stores(value):
+    # The first actual native adapter owns exactly one closed local store.
+    # Its provider validates identity; paths alone confer no material authority.
+    from demiflow.objects import validate_external_content_declaration
+    if type(value) not in (list, tuple) or len(value) != 1:
+        return False
+    try:
+        validate_external_content_declaration(value[0])
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _write_native_options(value):
+    """Check the original closed resource declaration projected by WriteOp."""
+    if value is None:
+        return True
+    from ..data.native_options import NativeOptions, resource_only_options
+    if not _mapping(value) or set(value) != {field.name for field in fields(NativeOptions)}:
+        return False
+    try:
+        resource_only_options(NativeOptions(**value), family='sink')
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
+    _key('fixed_dataset_source', 'capture', fixed_dataset_source,
+         'passive complete source reference capability; snapshot/version proof is separate'),
+    _key('control_declaration_id', 'shared', _text, 'canonical shared execution declaration bound after graph adaptation'),
+    _key('node_concurrency', 'capture', lambda value: value is None or _count(value), 'run-wide node call limit'),
+    _key('concurrency_group', 'capture', lambda value: value is None or _text(value), 'reference to the frozen run execution group'),
     *PREDICTION_KEYS.values(),
+    _key('process_lifecycle', 'lowering', _process_lifecycle, 'original operator child/IPC/FD inventory; None is unknown'),
+    _key('resource_budget', 'lowering', _mapping, 'sealed cumulative sender admission'),
+    _key('request_policy_ref', 'lowering', _text, 'declared request policy of the authenticated sender occurrence'),
+    _key('request_policy_refs', 'lowering', _policy_refs, 'canonical bounded policies of one authenticated sender occurrence'),
+    _key('explicit_request_resources', 'lowering', _explicit_request_resources,
+         'passive original callable HTTP resource declarations, copied and bound per instance'),
+    _key('material_output', 'lowering', _true, 'trusted adapter emits the common material sidecar'),
+    _key('external_content_stores', 'lowering', _external_content_stores,
+         'original native reader store declarations; live domain and retention proof is separate'),
     _key('occurrence_id', 'capture', _text, 'the occurrence this kernel was captured as; equals the node identity'),
+    _key('execution_contract', 'lowering', _mapping, 'sealed operator execution capabilities'),
+    _key('ordered_output', 'lowering', _flag, 'original output ordering commitment'),
+    _key('ordered', 'capture', _flag, 'declared union input concatenation order'),
+    _key('binding_adapter', 'lowering', _mapping, 'trusted operator adapter identity and version'),
     _key('program', 'capture', _text, 'the occurrence whose sealed program this transform runs; equals the node identity'),
     _key('reducer_program', 'capture', _text, 'the occurrence whose sealed reducer a reduce node folds with'),
     _key('bulk_key_hydration', 'capture', _true, 'hydrate ordered surviving Lance row IDs in bounded batches'),
     _key('lance_key_source', 'capture', _text, 'the key-only source occurrence an exclude_keys node reads its left side from'),
     _key('payload_columns', 'capture', _sequence, 'the columns the excluded side originally selected'),
     _key('default_batch_size', 'capture', _count, 'map_batches batch size taken from the executor when none is declared; rows'),
+    _key('batch_size', 'capture', _count, 'fixed write batch size taken from the executor; rows'),
+    _key('browser_network', 'lowering', lambda value: value == 'isolated_http_v1', 'original isolated HTTP browser capability required before process startup'),
+    _key('local_read_roots', 'lowering', _local_read_roots, 'sealed local filesystem reads requiring actual deployment access proof'),
+    _key('request_budgets', 'lowering', _sequence, 'sealed passive model quota alternatives; no request bodies or runtime clients'),
+    _key('driver_workspace_bytes', 'lowering', lambda value: type(value) is int and 0 <= value < 2**63, 'serial driver operation peak reserved beside workers and publication'),
+    _key('instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'proven fixed instance bytes within the original worker memory grant'),
+    _key('shared_instance_resident_bytes', 'lowering', lambda value: type(value) is int and value >= 0, 'the part of instance_resident_bytes held once by a genuinely shared actor instance'),
     _key('task_load_bytes', 'seal', _count, 'peak input buffer bytes for private task program loading'),
     _key('task_batch_rows', 'capture', _count, 'rows per task of a task-scoped kernel; from the executor, else 8192'),
     _key('task_group', 'capture', _text, 'the task group a kernel runs in; a kernel either starts one or joins its producer'),
     _key('task_origin', 'capture', _flag, 'whether this kernel started its task group'),
     _key('shuffle_order_version', 'lowering', _text, 'shuffle formula of a newly compiled random_shuffle; absent in older sealed plans'),
     _key('streaming_map', 'lowering', _true, 'the map declared stream options and runs as a streaming actor'),
+    _key('row_result', 'lowering', lambda value: value == 'mapping', 'a standard map returns a single row mapping'),
     _key('callable_scope', 'lowering', _text, 'stream option: one callable per stage or per worker'),
-    _key('native_operation', 'lowering', lambda v: _text(v) and v in NATIVE_OPERATIONS, 'the service a recognised declaration performs'),
-    _key('native_key', 'lowering', _text, 'declaration key of an acquire or search service'),
     _key('fixed_worker_min_bytes', 'budget', _count, 'mandatory task working set within its declared worker grant; bytes'),
     _key('codec_min_bytes', 'budget', _count, 'smallest supported kernel workspace; bytes'),
     _key('call_input_min_bytes', 'budget', _count, 'in-flight input the kernel minimum reserves for concurrent per-record calls; bytes'),
     _key('call_output_min_bytes', 'budget', _count, 'output each admitted concurrent per-record call reserves in its byte window; bytes'),
     _key('publication_min_bytes', 'budget', _count, 'smallest supported native publication workspace; bytes'),
+    _key('native_input_min_bytes', 'budget', _count, 'kernel floor admitted only when every input is a sealed same_host_shared native view; bytes'),
+    _key('aggregate_names', 'lowering', _sequence, 'output column names of the sealed aggregate declaration'),
     _key('integer_aggregate_blocks', 'budget', _flag, 'allow the sealed builtin reducer to combine exact integer rows'),
+    _key('aggregate_batch_rows', 'capture', _count, 'largest integer fold block permitted by the captured input batch ceilings'),
     _key('terminal_memory', 'budget', _terminal_memory, 'terminal index and payload windows, or one bounded workspace; bytes'),
+    _key('completion_barrier', 'lowering', lambda value: value in ('authenticated_finite_input', 'ordered_fixed_write'),
+         'the effect requires an authenticated complete finite input'),
+    _key('target_kind', 'lowering', _text, 'the passive native target carrier'),
+    _key('commit_scope', 'lowering', lambda value: value in ('whole', 'batch'),
+         'publication scope supplied by the original target capability'),
+    _key('native_options', 'lowering', _write_native_options,
+         'closed native resource declaration explicitly projected for WriteOp'),
+    _key('fixed_input_batch_rows', 'lowering', _count, 'approved target membership; run batching cannot regroup it'),
+    _key('reference_kind', 'lowering', lambda value: value in (None, 'material', 'lance'),
+         'approved confirmed reference shape, or None when the target has no output reference'),
+    _key('write_selection', 'lowering', _flag, 'the sealed write predicate uses its ordinary semantic state owner'),
     _key('publication_workspace', 'budget', _publication, 'resident window of a native publication; bytes'),
     _key('input_carrier', 'budget', _text, 'the terminal consumes stored row references from its producer'),
     _key('wide_body_refs', 'capture', _true, 'sort may retain wide record bodies once across merge passes'),
@@ -184,15 +313,18 @@ COMPILER_KEYS: Mapping[str, ConfigurationKey] = {key.name: key for key in (
     _key('graph_result', 'graph', _mapping, 'ancestor, router and target occurrences, on the terminal'),
     _key('actor_binding_version', 'shared', _count, 'this node runs an actor instance whose ownership is declared'),
     _key('actor_recovery_rows', 'shared', _true, 'the actor declares recovery rows'),
+    _key('shared_auxiliary_state', 'shared', _true, 'independent adapter state is retained alongside the semantic owner'),
     _key('shared_actor', 'shared', _shared_actor, 'owner, members and state owner of one shared actor instance'),
 )}
 
 # Stream options are copied onto a map that declares them; on the operations that
 # declare the same names as fields they are ordinary declaration keys.
-STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch'})
-VARIANT_KEYS = frozenset({'native_operation', 'native_key'})
+STREAM_KEYS = frozenset({'streaming_map', 'concurrency', 'callable_scope', 'execution', 'queue_depth', 'catch',
+                         'row_result', 'hard_timeout', 'node_concurrency', 'concurrency_group'})
+CONTROL_KEYS = frozenset({'concurrency', 'node_concurrency', 'concurrency_group', 'control_declaration_id'})
+VARIANT_KEYS = frozenset({'process_lifecycle', 'resource_budget', 'request_policy_ref', 'request_policy_refs', 'explicit_request_resources'})
 GRAPH_MARKS = frozenset({'graph_route', 'graph_reader', 'graph_observe', 'graph_private_tag', 'graph_literal_prefix'})
-SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor'})
+SHARED_KEYS = frozenset({'actor_binding_version', 'actor_recovery_rows', 'shared_actor', 'shared_auxiliary_state'})
 
 _KEYED = frozenset({'kind', 'op', 'on', 'right_on', 'how', 'suffix', 'chunk_bytes', 'max_rows', 'output'})
 SOURCE_KEYS: Mapping[str, frozenset] = {
@@ -201,17 +333,15 @@ SOURCE_KEYS: Mapping[str, frozenset] = {
     'file': frozenset({'kind', 'format', 'paths', 'options'}),
     'sql': frozenset({'kind', 'sql', 'options', 'connection_factory'}),
     'lance': frozenset({'kind', 'query', 'key_only'}),
-    'materialized': frozenset({'kind', 'row_count', 'reference'}),
+    'materialized': frozenset({'kind', 'row_count', 'reference', 'record_material_refs_max'}),
     'iterable': frozenset({'kind', 'factory'}),
     'datasource': frozenset({'kind', 'datasource'}),
-    'queue': frozenset({'kind', 'datasource'}),
-    'queue_history': frozenset({'kind', 'datasource'}),
     'literal_empty': frozenset({'kind'}),
     'join': _KEYED | {'output_carrier', 'small_right_index'},
     'exclude_keys': _KEYED | {'lance_key_source', 'payload_columns', 'bulk_key_hydration'},
     'reduce': _KEYED | {'reducer_program', 'reducer_memory_v1'},
     'groups': _KEYED,
-    'union': frozenset({'kind', 'inputs'}),
+    'union': frozenset({'kind', 'inputs', 'ordered'}),
 }
 _JOURNAL = frozenset({'private_journal', 'collect_journal_totals'})
 MODEL_KEYS: Mapping[str, frozenset] = {
@@ -219,8 +349,8 @@ MODEL_KEYS: Mapping[str, frozenset] = {
                          'model', 'content_hash', 'node_id', 'concurrency', 'catch', 'managed_http_service_digest',
                          'managed_http_devices', 'route', 'routes', 'route_limits', 'isolate_route_failures'}) | _JOURNAL,
     'embedding': frozenset({'inputs', 'output', 'max_batch', 'flush_interval', 'concurrency', 'model_contract',
-                            'managed_http_devices', 'max_requests', 'node_id'}) | _JOURNAL,
-    'agent': frozenset({'concurrency', 'queue_depth', 'label', 'runtime', 'resources', 'node_id', 'catch'}),
+                            'managed_http_devices', 'max_requests', 'node_id', 'options'}) | _JOURNAL,
+    'agent': frozenset({'concurrency', 'queue_depth', 'label', 'runtime', 'resources', 'node_id', 'catch', 'options'}),
     'fetch': frozenset({'output', 'concurrency', 'requests', 'checkpoint', 'checkpoint_operator', 'query',
                         'search_spec', 'node_id'}),
     'document': frozenset({'request', 'output', 'node_id'}),
@@ -245,17 +375,9 @@ HISTORICAL_KEYS: Mapping[str, str] = {
     'initial_program': 'program holding the initial accumulator of a reduce sealed in the earlier form',
     'reducer_kwargs': 'inline reducer keyword arguments of a reduce sealed in the earlier form',
 }
-# The declaration of a kernel that exists and has unit tests, but that no compile
-# stage produces. No compiled plan can reach these kernels:
-# - the kernel-level aggregate (kernels/aggregate.py): the aggregate terminal of a
-#   compiled plan is computed in the worker terminal from its action program;
-# - the cached-map kernel (dataflow_models.bind_cached_map): map_cached is lowered
-#   as a cache declaration on an ordinary kernel.
-UNPRODUCED_KEYS: Mapping[str, str] = {
-    'aggregates': 'aggregate declarations of the kernel-level aggregate',
-    'cache': 'cache declaration of the cached-map kernel',
-    'cache_namespace': 'what makes the kernel factory choose the cached-map kernel',
-}
+# The retired kernel-level aggregate has no execution reader. AggregateOp's
+# callable tuple belongs to its sealed program, never an inline configuration.
+UNPRODUCED_KEYS: Mapping[str, str] = {}
 # A newly compiled graph that carried one of either group would be reported.
 READ_WITHOUT_WRITER: Mapping[str, str] = {**HISTORICAL_KEYS, **UNPRODUCED_KEYS}
 
@@ -267,7 +389,10 @@ def declared_fields(kind: str):
     operation = getattr(plan, kind, None)
     if not (isinstance(operation, type) and is_dataclass(operation)):
         return None
-    return frozenset(field.name for field in fields(operation)) - NOT_COPIED
+    keys = frozenset(field.name for field in fields(operation)) - NOT_COPIED
+    # The callable tuple is sealed as a program. Only aggregate_names is
+    # emitted by the lowering; an inline callable tuple is never admitted.
+    return keys - {'aggregates'} if kind == 'AggregateOp' else keys
 
 
 @lru_cache(maxsize=None)
@@ -282,12 +407,17 @@ def _admitted(node) -> frozenset | None:
     kind = node.kernel.kind
     if node.kind == 'terminal':
         return TERMINAL_KEYS | {'occurrence_id', 'codec_min_bytes', 'publication_min_bytes'} | ({'sink_id'} if kind == 'fixed_dataset' else set())
+    contract = {'execution_contract', 'ordered_output', 'binding_adapter', 'instance_resident_bytes', 'shared_instance_resident_bytes', 'local_read_roots', 'request_budgets', 'driver_workspace_bytes', 'browser_network', 'process_lifecycle'}
     if node.kind in ('source', 'relational'):
         keys = SOURCE_KEYS.get(kind)
-        return None if keys is None else keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
-    common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
+        return None if keys is None else (keys | {'occurrence_id', SCHEMA_KEY, 'graph_observe', 'codec_min_bytes'}
+                                         | ({'fixed_dataset_source'} if node.kind == 'source' else set())
+                                         | (contract if node.kind == 'relational' else set()))
+    common = {'occurrence_id', 'program', 'codec_min_bytes', 'call_input_min_bytes', 'call_output_min_bytes',
+              'native_input_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
+    common |= contract
     if kind in MODEL_KEYS:
-        return MODEL_KEYS[kind] | common
+        return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'}
     declared = declared_fields(kind)
     if declared is None:
         return None
@@ -296,10 +426,20 @@ def _admitted(node) -> frozenset | None:
         keys |= STREAM_KEYS
     if _has_field(kind, 'callable'):
         keys |= VARIANT_KEYS
+    if _has_field(kind, '_execution_token'):
+        keys |= CONTROL_KEYS
+    if kind == 'MapOp' and node.kernel.configuration.get('material_output') is True:
+        keys |= {'resource_budget', 'material_output', 'request_policy_ref', 'external_content_stores'}
     if kind == 'MapBatchesOp':
         keys |= {'default_batch_size', *PREDICTION_KEYS}
     if kind == 'SortOp':
         keys |= {'wide_body_refs'}
+    if kind == 'AggregateOp':
+        keys |= {'aggregate_names', 'integer_aggregate_blocks', 'aggregate_batch_rows'}
+    if kind == 'WriteOp':
+        # The same bounded Arrow codec carries the producer's passive input
+        # structure here. It is not the write's output_ref-enriched schema.
+        keys |= {SCHEMA_KEY, 'completion_barrier', 'target_kind', 'publication_workspace', 'publication_min_bytes', 'batch_size', 'write_selection', 'fixed_input_batch_rows', 'reference_kind', 'input_carrier', 'output_carrier', 'commit_scope', 'native_options'}
     if kind == 'RandomShuffleOp':
         keys |= {'shuffle_order_version'}
     if kind in TASK_KINDS:
@@ -384,6 +524,15 @@ def _node_findings(node, by_occurrence, *, stage='final'):
         if not described.shape(value):
             invalid.add(name)
             yield finding('compiler_key_shape', 'key ' + name + ' does not have the shape its writer gives it', key=name)
+    if ('publication_workspace' in configuration or 'publication_min_bytes' in configuration) and not (
+            {'publication_workspace', 'publication_min_bytes'} & invalid):
+        from demiflow.execution.scheduler.dataflow_publication_budget import workspace_bytes
+        from demiflow.execution.contracts.dataflow_errors import DataflowError
+        try:
+            workspace_bytes(configuration)
+        except DataflowError:
+            yield finding('publication_range', 'publication minimum and target must share the original owner contract',
+                          key='publication_workspace')
     if 'occurrence_id' not in invalid and configuration.get('occurrence_id') != node.occurrence_id:
         yield finding('occurrence_binding', 'occurrence_id does not name this node', key='occurrence_id')
     for name, code in (('program', 'program_binding'), ('reducer_program', 'reducer_binding')):
@@ -391,6 +540,13 @@ def _node_findings(node, by_occurrence, *, stage='final'):
             yield finding(code, name + ' does not name this node', key=name)
     if node.kind == 'terminal' and configuration.get('kind') != kind:
         yield finding('terminal_kind', 'terminal kind differs from its kernel kind', key='kind')
+    if 'external_content_stores' in configuration:
+        from ..execution.contracts.dataflow_kinds import binding_adapter_for
+        if (node.kind != 'transform' or kind != 'MapOp'
+                or configuration.get('material_output') is not True
+                or configuration.get('binding_adapter') != binding_adapter_for('MapOp', 'material_output')):
+            yield finding('external_content_binding', 'external stores require the original material reader binding',
+                          key='external_content_stores')
     if node.kind != 'transform':
         reference = configuration.get('lance_key_source')
         # Hashability is insufficient: [] freezes to a hashable tuple, [{}] to
@@ -403,7 +559,7 @@ def _node_findings(node, by_occurrence, *, stage='final'):
         return
     present = [name for name in TASK_KEYS if name in configuration]
     if 'streaming_map' not in invalid:
-        if kind in TASK_KINDS and not configuration.get('streaming_map'):
+        if task_scope_eligible(kind, configuration):
             if len(present) != len(TASK_KEYS):
                 yield finding('task_complete', 'a task-scoped kernel needs task_batch_rows, task_group and task_origin together')
         elif kind in TASK_FOLLOWERS:
@@ -411,9 +567,6 @@ def _node_findings(node, by_occurrence, *, stage='final'):
                 yield finding('task_follower', 'a projection may only join a task group')
         elif present:
             yield finding('task_outside_scope', 'task keys on a kernel that is not task-scoped')
-    if ('native_key' in configuration and not invalid.intersection(('native_key', 'native_operation'))
-            and configuration.get('native_operation') not in ('acquire', 'search')):
-        yield finding('native_key_owner', 'native_key without an acquire or search declaration', key='native_key')
     if ('default_batch_size' in configuration and 'default_batch_size' not in invalid
             and configuration.get('batch_size')):
         yield finding('batch_default_conflict', 'default_batch_size beside a declared batch_size', key='default_batch_size')
@@ -534,8 +687,9 @@ def report_configuration_stage(nodes, connections, *, action_id, stage, edge_cou
 
     Connections are occurrence pairs, including at stages with private integer
     edge indices. No intermediate public graph, digest or configuration copy is
-    needed. Probes and historical declaration rechecks retain warning semantics.
+    needed. Only historical declaration rechecks retain warning semantics.
     """
     _check_purpose(_purpose)
     _report(_scan(nodes, connections, stage=stage), action_id=action_id, stage=stage,
-            node_count=len(nodes), edge_count=edge_count, collect_all=False, _reject=_purpose is _NEW)
+            node_count=len(nodes), edge_count=edge_count, collect_all=False,
+            _reject=_purpose is _NEW or _purpose is _SCHEMA_ONLY)

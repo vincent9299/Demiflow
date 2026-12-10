@@ -63,11 +63,15 @@ Flow 不读取参数文件，也不直接处理数据。平台先把参数文件
 
 编排节点用 `$from` 引用的上游产物，同样以解析后的表引用传入。
 
-**解析阶段**：解析执行计划时（工作台“解析执行计划”、准备运行、`demiflow forge check` 的执行计划检查），平台在项目根目录的只读沙箱中执行一次 `run()`：Dataset 上的读表、转换、模型节点和写表只被记录为计划步骤，不处理数据；`run()` 中的其他 Python 代码按解析后的入参执行。此阶段不能写文件、联网或启动进程；接线代码可以读取 `configs/` 等项目源码文件，不得读取 `data/`、`runs/`、`logs/` 等数据目录以及 `notebooks/`、`data_tools/`；运行时的值不能用来改变接线拓扑（`FL-07`）。接线层只支持公开 `demiflow` API 和对参数、配置的纯 Python 处理（`if`/`raise`、`and`/`or`、`in`/`not in`、算术、静态推导式、纯内置函数及 `dict`/`str` 只读方法）。只拒绝非法参数时直接 `if ...: raise`；需要在静态构图检查中保留、到运行时再判断的闸门用 `demiflow.data.require(condition, message)`。
+**解析阶段**：解析执行计划时（工作台“解析执行计划”、准备运行、`demiflow forge check` 的执行计划检查），平台在项目根目录的只读沙箱中执行一次 `run()`：Dataset 上的读表、转换、模型节点和写表只被记录为计划步骤，不处理数据；`run()` 中的其他 Python 代码按解析后的入参执行。此阶段不能写文件、联网或启动进程；接线代码可以读取 `configs/` 等项目源码文件，不得读取 `data/`、`runs/`、`logs/` 等数据目录以及 `notebooks/`、`data_tools/`；运行时的值不能用来改变接线拓扑（`FL-07`）。接线层只支持公开 `demiflow` API 和对参数、配置的纯 Python 处理（`if`/`raise`、`and`/`or`、`in`/`not in`、算术、静态推导式、纯内置函数及 `dict`/`str` 只读方法）。条件校验使用普通 Python `if ...: raise ValueError("原因")`。参数条件在解析时验证；已确认动作结果上的布尔条件只允许终止运行，另一分支须为空或 `pass`，不能改变接线拓扑。异常类型使用内置异常，消息使用有界常量或已绑定配置字符串，异常构造参数不能执行新动作。`data.require` 专用入口已退出。
 
 **写表与声明对应**：准备运行时，平台把计划中的写表步骤与参数文件声明的输出逐一核对，每个声明的输出必须恰好有一个写表步骤写到它的 `uri`；受管运行写 Lance 表须给出显式 `schema`。
 
 **运行阶段**：引擎按计划执行，算子运行时的当前目录不保证是项目根目录，普通字符串里的相对路径在解析阶段和运行阶段可能指向不同位置。需要平台负责位置、版本或权限的读写，一律用上表的写法声明。
+
+**Dataset 运行入口**：显式新建／继续运行使用 `Dataset.run()`；`execution` 声明配置，`directory` 选择新运行的保存目录，`resume` 选择原运行结果、引用或目录，后两者互斥。`take / take_all / materialize / iter_rows / iter_batches` 仍可直接消费，无需先调用 `run`。Flow 的 `run(...)` 和 `PipelineProgram.run(ctx)` 是平台调用的业务回调；业务不构造 `Pipeline`、`PipelineBackend` 或 `RunContext`，这些装配与生命周期能力仅供平台内部使用。
+
+**运行记录查询**：在业务 Flow 外通过 `demiflow.execution.report_run(原结果／RunRef／运行目录)` 只读查询；`attempt`、`action_ids`、`detail` 选择已有证据。查询不创建运行、不获取执行租约、不恢复计算；历史缺失、抽样不完整或分页截断按原事实表达。
 
 编写要求：
 - 直接把收到的 `uri`、`version` 交给 `data.read_lance` / `write_lance`，不要拼接、改写或转换为相对路径，也不要用 `__file__` 或当前目录拼接数据路径。
@@ -78,7 +82,7 @@ Flow 不读取参数文件，也不直接处理数据。平台先把参数文件
 
 ### 建议与示例
 
-最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count()`。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（带回调的接口会自动附带相关契约），禁止全盘盲搜平台源码。
+最小接线示例：从 `demiflow.data` 导入 `from_items`，在 Flow 入口返回 `from_items([{'id': 1}]).count().take_all(max_rows=1, max_bytes=65536)`（`count()` 只声明聚合，结果由 `take_all` 等消费动作取回）。需要筛选时把业务判断写成普通谓词，在 Flow 中用 Dataset.filter 接入。具体签名与关联回调公开契约取自 `demiflow forge context --root . --api SYM1 --api SYM2` 查询（带回调的接口会自动附带相关契约），禁止全盘盲搜平台源码。
 
 现有项目先核对入口职责、参数、实际输入输出（可用 `demiflow forge input --table <表路径> --root .` 查看输入表 Schema 与有界样本）及相关测试。改动公开契约时同步维护已有说明。需求与平台约束冲突时说明冲突点。遇到当前 SDK 缺失的能力，记录所缺能力及证据，切勿导入 `demiflow.execution.*` 等内部模块绕过。平台工程契约的 FE-01 至 FE-07 给出编排、职责、资源与交付依据。
 

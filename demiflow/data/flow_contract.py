@@ -26,10 +26,13 @@ KINDS = {
     "materialize",
     "flat_map",
     "batch_map",
+    "map_batches",
     "run_stream",
+    "run",
     "count",
     "reduce",
-    "collect_summary",
+    "take_all",
+    "take", "iter_rows", "iter_batches", "write",
     "from_items",
     "require_columns",
     "sort", "repartition", "shuffle", "block_order", "sample",
@@ -45,13 +48,46 @@ def handler_identity(function):
             "arguments": [], "keywords": {}}
 
 
+def _validated_callable_ports(ports):
+    """Copy bounded explicit leaf paths; absence retains the original shape."""
+    if type(ports) not in (list, tuple) or len(ports) > 16:
+        raise ValueError('Invalid native callable ports')
+    result, paths = [], []
+    for port in ports:
+        if (type(port) is not dict or set(port) not in (
+                {'name', 'role', 'optional'}, {'name', 'role', 'optional', 'path'})
+                or type(port['name']) is not str or not port['name']
+                or type(port['role']) is not str
+                or port['role'] not in {'transform', 'predicate'}
+                or type(port['optional']) is not bool):
+            raise ValueError('Invalid native callable ports')
+        path = port.get('path', (port['name'],))
+        # JSON catalogues encode tuples as arrays. Both representations must
+        # validate to the same immutable path before a host compares metadata.
+        if (type(path) not in (tuple, list) or not 1 <= len(path) <= 16
+                or any(type(part) is not str or not part for part in path)
+                or path[0] != port['name']):
+            raise ValueError('Invalid native callable port path')
+        path = tuple(path)
+        if len(path) > 1 and (port['role'] != 'predicate' or not port['optional']):
+            raise ValueError('Nested native callable ports require optional predicates')
+        if any(path[:len(old)] == old or old[:len(path)] == path for old in paths):
+            raise ValueError('Duplicate or overlapping native callable port paths')
+        paths.append(path)
+        result.append({**port, **({'path': path} if 'path' in port else {})})
+    if sum(port['role'] == 'transform' for port in result) > 1:
+        raise ValueError('Duplicate or ambiguous native callable ports')
+    return result
+
+
 def flow_api(kind, *, datasets=(), callable=None, effects=(), execution="lazy",
              contract_id=None, role=None, normalize=None, resource_references=None,
              analyze=None, callable_ports=(), version=1):
     if callable is not None and callable_ports:
         raise ValueError('Declare callable ports once')
-    ports = ([{'name': callable, 'role': 'transform', 'optional': False}]
-             if callable is not None else [dict(p) for p in callable_ports])
+    ports = _validated_callable_ports(
+        [{'name': callable, 'role': 'transform', 'optional': False}]
+        if callable is not None else callable_ports)
     handlers = {
         "normalize": normalize or partial(normalize_arguments, kind, execution),
         "resource_references": resource_references or no_resources,
@@ -83,6 +119,8 @@ def flow_api(kind, *, datasets=(), callable=None, effects=(), execution="lazy",
 def validate_semantics(value, parameters, *, historical=False):
     if value == {"status": "unknown"}:
         return value
+    if not historical and type(value) is dict and value.get('kind') in {'batch_map', 'async_map'}:
+        raise ValueError('Retired callable declaration; use map or map_batches')
     legacy = historical and type(value) is dict and value.get("format") == "demiflow_api_flow_v1"
     keys = {
         "format",
@@ -106,11 +144,9 @@ def validate_semantics(value, parameters, *, historical=False):
         raise ValueError("Invalid native flow ports/effects")
     names = {p["name"] for p in parameters}
     ports = ([{'name': value['callable'], 'role': 'transform', 'optional': False}] if value.get('callable') else []) if legacy else value['callable_ports']
-    if (type(ports) is not list or len(ports) > 16 or any(type(p) is not dict or set(p) != {'name', 'role', 'optional'}
-            or type(p['name']) is not str or p['role'] not in {'transform', 'predicate'} or type(p['optional']) is not bool for p in ports)):
+    if type(ports) is not list:
         raise ValueError('Invalid native callable ports')
-    if len({p['name'] for p in ports}) != len(ports) or sum(p['role'] == 'transform' for p in ports) > 1:
-        raise ValueError('Duplicate or ambiguous native callable ports')
+    ports = _validated_callable_ports(ports)
     if set(value["datasets"]) - names or {p['name'] for p in ports} - names:
         raise ValueError("Native flow declaration references absent parameters")
     if value["execution"] not in {"lazy", "stream", "action", "bridge"}:
@@ -138,14 +174,14 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError(
                 "Native flow dataset port arity conflicts with its semantics"
             )
-        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "reduce"}):
+        if bool(ports) != (kind in {"map", "filter", "flat_map", "batch_map", "map_batches", "reduce", "write"}):
             raise ValueError("Native callable port conflicts with its semantics")
         modes = (
             {"lazy", "stream"}
             if kind == "map"
             else (
                 {"action"}
-                if kind in {"write_table", "run_stream", "count", "collect_summary", 'require_columns'}
+                if kind in {"write_table", "run_stream", "run", "take_all", "take", "iter_rows", "iter_batches", 'require_columns'}
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
@@ -153,27 +189,13 @@ def validate_semantics(value, parameters, *, historical=False):
             raise ValueError("Native execution mode conflicts with its semantics")
     if len(json.dumps(value)) > 16384:
         raise ValueError("Native flow declaration exceeds budget")
-    return copy.deepcopy(value)
+    result = copy.deepcopy(value)
+    result['callable_ports'] = ports
+    return result
 
 
 def no_resources(arguments):
     return []
-
-
-def normalize_guard(arguments):
-    values = dict(arguments)
-    condition, message = values['condition'], values['message']
-    if type(condition) is not bool and not (type(condition) is dict and
-            set(condition) in ({'runtime_value'}, {'value_expression', 'arguments'})):
-        raise ValueError('Guard requires a boolean native value')
-    if type(message) is not str or not 1 <= len(message.encode('utf-8')) <= 2048:
-        raise ValueError('Guard message must contain 1..2048 UTF-8 bytes')
-    return values
-
-
-def analyze_guard(arguments, *, inputs, callables, resources):
-    return {'fields': {}, 'driver': 'pull', 'value_type': scalar('none'),
-            'cardinality': 'none', 'order': 'preserved'}
 
 
 def normalize_stream_parameters(arguments, *, batch=False, effective=True):
@@ -197,11 +219,90 @@ def normalize_stream_parameters(arguments, *, batch=False, effective=True):
     return result
 
 
+def map_output_arguments(arguments):
+    """How a map binds its result. These rules never depend on the input row."""
+    output, outputs = arguments.get("output"), arguments.get("outputs")
+    if arguments.get("inputs") is None:
+        if output is not None or outputs is not None:
+            raise ValueError("Whole-row map cannot bind output(s) without inputs")
+        return
+    if output is not None and outputs is not None:
+        raise ValueError("map accepts either output or outputs, not both")
+    if output is not None and (type(output) is not str or not output):
+        raise ValueError("output must be a nonempty field")
+    if outputs is not None:
+        if not isinstance(outputs, dict) or not outputs:
+            raise ValueError("outputs requires a declared record and a nonempty mapping")
+        if any(type(target) is not str or not target for target in outputs.values()):
+            raise ValueError("outputs destination must be a nonempty field")
+
+
+def join_arguments(arguments):
+    """Join options and key arity, before any field of either side is consulted."""
+    if (
+        type(arguments.get("chunk_bytes", 1)) is not int
+        or arguments.get("chunk_bytes", 1) < 1
+    ):
+        raise ValueError(
+            "join chunk_bytes must be positive; it is not a native RSS budget"
+        )
+    if type(arguments.get("suffix", "_right")) is not str:
+        raise ValueError("join suffix must be a string")
+    left = arguments["on"]
+    right = arguments.get("right_on") or left
+    left, right = [left] if isinstance(left, str) else left, (
+        [right] if isinstance(right, str) else right
+    )
+    how = arguments.get("how", "inner")
+    if (
+        how not in {"inner", "left", "semi", "anti"}
+        or len(left) != len(right)
+        or not left
+        or any(type(key) is not str or not key for key in (*left, *right))
+    ):
+        raise ValueError("Invalid join type or key arity")
+    return left, right, how
+
+
 def normalize_arguments(kind, execution, arguments):
     """Pure native normalization; managed resource admission is separate."""
     result = dict(arguments)
+    if kind in {'map', 'flat_map', 'filter'}:
+        from .batch_options import validate_request_policy
+        validate_request_policy(result.get('request_policy'))
+        from .plan import MapStreamOptions, _validate_execution_limits
+        if kind == 'map':
+            # Source inspection must not repair a value rejected by the SDK.
+            # Catch entries here are source descriptors, checked by the callable
+            # inspector; all scalar policy fields use the original SDK checker.
+            MapStreamOptions(**{name: result[name] for name in (
+                'concurrency', 'queue_depth', 'execution', 'callable_scope',
+                'hard_timeout', 'label', 'node_concurrency', 'concurrency_group',
+                'request_policy') if result.get(name) is not None})
+        else:
+            _validate_execution_limits(result.get('concurrency', 1),
+                result.get('node_concurrency'), result.get('concurrency_group'))
+    if kind == 'write':
+        from ..lance.flow_contract import normalize_dataset_write
+        return normalize_dataset_write(result)
+    if kind == 'take':
+        from .execution_contract import validate_take
+        validate_take(result['n'], result['format'])
+    if kind == 'iter_batches':
+        from .execution_contract import IterBatches, normalize_batch_format
+        size = result['batch_size']
+        result['normalized_format'] = normalize_batch_format(result['batch_format'])
+        IterBatches(None, None, result['prefetch_batches'], size,
+                    result['batch_format'], result['normalized_format'], result['drop_last'])
+    if kind == 'map_batches':
+        from .batch_options import batch_options
+        result = batch_options(result, described_catch=True)
+        result['queue_depth'] = result.get('queue_depth') or result.get('concurrency', 1)
+        return result
     if kind == 'range' and (type(result['n']) is not int or result['n'] < 0):
         raise ValueError('range requires a non-negative integer row count')
+    if kind == 'limit' and (type(result['limit']) is not int or result['limit'] < 0):
+        raise ValueError('Dataset.limit requires a non-negative limit')
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
         from .flow_ordering import normalize_ordering
         return normalize_ordering(kind, result)
@@ -212,15 +313,24 @@ def normalize_arguments(kind, execution, arguments):
                 or len(set(names)) != len(names) or type(result['exact']) is not bool):
             raise ValueError('Column prerequisite requires bounded unique names and an exact flag')
         result['columns'] = list(names)
-    if kind == 'collect_summary':
-        if type(result['max_rows']) is not int or not 1 <= result['max_rows'] <= 128:
-            raise ValueError('Summary row bound must be 1..128')
-        if type(result['max_bytes']) is not int or not 1 <= result['max_bytes'] <= 256 * 1024:
-            raise ValueError('Summary byte bound must be 1..256 KiB')
-    if kind == 'run_stream':
+    if kind == 'union':
+        result.setdefault('ordered', False)
+        if type(result['ordered']) is not bool:
+            raise TypeError('union ordered must be a bool')
+    if kind == 'take_all':
+        from .execution_contract import validate_take_all
+        validate_take_all(result['max_rows'], result['max_bytes'])
+        if result['max_rows'] > 128 or result['max_bytes'] > 256 * 1024:
+            raise ValueError('Forge value collection is limited to 128 rows and 256 KiB')
+    if kind in {'run', 'run_stream'}:
         for key in ('on_progress', 'on_drain', 'cancellation', 'queue_factory', 'stop_file'):
             if result.get(key) is not None:
                 raise ValueError(key + ' requires a declared native resource/callback contract')
+    if kind == 'run':
+        # Same scalar validation as the SDK request; no action or owner is made.
+        from .execution_contract import Run
+        Run(None, None, None, None, result.get('log_every', 0), None,
+            result.get('stall_timeout'), None)
     if kind == "read_table":
         result["columns"] = list(result.get("columns") or ())
         result["projection"] = dict(result.get("projection") or {})
@@ -231,11 +341,15 @@ def normalize_arguments(kind, execution, arguments):
         for name in ("on", "right_on"):
             keys = result.get(name) or result["on"]
             result[name] = [keys] if isinstance(keys, str) else list(keys)
+        join_arguments(result)
+    if kind == "map":
+        map_output_arguments(result)
     if kind == 'reduce':
         result['fn_kwargs'] = dict(result.get('fn_kwargs') or {})
         keys = result['on']
         result['on'] = [keys] if isinstance(keys, str) else list(keys)
-        if not result['on'] or len(result['on']) != len(set(result['on'])):
+        if (not result['on'] or any(type(key) is not str or not key for key in result['on'])
+                or len(result['on']) != len(set(result['on']))):
             raise ValueError('Reduction requires unique nonempty keys')
         if type(result['chunk_bytes']) is not int or result['chunk_bytes'] < 1:
             raise ValueError('Reduction chunk_bytes must be a positive integer')
@@ -243,7 +357,8 @@ def normalize_arguments(kind, execution, arguments):
         if execution == "stream":
             result = normalize_stream_parameters(result, batch=kind == 'batch_map')
             result['execution'] = result.get('execution') or 'inline'
-        elif any(result.get(key) is not None for key in ("concurrency", "queue_depth", "execution", "catch", "label", "callable_scope")):
+        elif kind == 'map':
+            result['row_result'] = 'mapping'
             result["concurrency"] = result.get("concurrency") or 1
             result["queue_depth"] = result.get("queue_depth") or result["concurrency"]
             result["execution"] = result.get("execution") or "inline"
@@ -285,6 +400,13 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
     if kind not in KINDS:
         raise ValueError("No native analyzer for this contract")
     schema = inputs[0] if inputs else {}
+    if kind in {'write', 'iter_rows', 'iter_batches'}:
+        return {'fields': schema, 'kind': 'WriteOp' if kind == 'write' else kind,
+                'driver': 'pull', 'input_driver': 'either',
+                'cardinality': 'one', 'order': 'preserved'}
+    if kind == 'take' and arguments['format'] not in {'rows', 'default'}:
+        return {'fields': {}, 'value_type': scalar('native_batch'), 'driver': 'pull',
+                'input_driver': 'either', 'cardinality': 'bounded', 'order': 'preserved'}
     if kind in {'sort', 'repartition', 'shuffle', 'block_order', 'sample'}:
         from .flow_ordering import analyze_ordering
         return analyze_ordering(kind, arguments, inputs=inputs)
@@ -295,9 +417,25 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         return {'fields': {}, 'driver': 'pull', 'input_driver': 'pull', 'value_type': scalar('none'),
                 'cardinality': 'none', 'order': 'preserved'}
     if kind == 'count':
-        return {'fields': {}, 'value_type': scalar('int'), 'driver': 'pull',
-                'input_driver': 'pull', 'cardinality': 'scalar', 'order': 'preserved'}
-    if kind == 'collect_summary':
+        return {'fields': {'count': field(scalar('int'))}, 'driver': 'pull', 'kind': 'aggregate',
+                'stream_arguments': {'names': ['count'], 'row_count': True},
+                'cardinality': 'one', 'exact_rows': 1, 'order': 'preserved'}
+    if kind == 'map_batches':
+        returns = callables[0]['returns']
+        if returns.get('kind') in ('list', 'tuple', 'iterator') or returns.get('kind') == 'union':
+            outputs = row_fields(returns, expansion=True, nullable=True, iterator=True)
+        elif returns.get('kind') == 'record':
+            outputs = {}
+            for name, column in returns['fields'].items():
+                if column['type']['kind'] not in ('list', 'tuple'):
+                    raise ValueError('A declared column batch must contain array/list columns')
+                outputs[name] = {**column, 'type': column['type']['item']}
+        else:
+            raise ValueError('map_batches requires a declared row sequence or column batch schema')
+        return {'fields': outputs, 'driver': 'stream', 'input_driver': 'either',
+                'cardinality': 'zero_or_more', 'order': 'unspecified',
+                'callable_form': 'awaitable' if callables[0].get('async') else 'sync'}
+    if kind in {'take_all', 'take'}:
         def json_type(value):
             kind = value['kind']
             if kind in {'str', 'int', 'float', 'bool', 'none', 'never'}:
@@ -310,9 +448,9 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
                 return all(json_type(v) for v in value['options'])
             return False
         if not all(json_type(f['type']) for f in schema.values()):
-            raise ValueError('Bounded summaries require JSON scalar/list/record fields')
+            raise ValueError('Forge value collection requires JSON scalar/list/record fields')
         return {'fields': {}, 'value_type': {**scalar('list'), 'item': {**scalar('record'), 'fields': schema}},
-                'driver': 'pull', 'input_driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
+                'driver': 'pull', 'input_driver': 'either', 'cardinality': 'bounded', 'order': 'preserved'}
     if kind == 'range':
         return {'fields': {'id': field(scalar('int'))}, 'driver': 'pull',
                 'cardinality': 'bounded', 'order': 'preserved'}
@@ -322,7 +460,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
             raise ValueError('Managed from_items requires a bounded row list')
         return {'fields': row_fields(declared['item']), 'driver': 'pull', 'cardinality': 'bounded', 'order': 'preserved'}
     returns = callables[0]["returns"] if callables else None
-    stream = execution == "stream" or kind == "map" and arguments.get("execution") is not None
+    stream = execution == "stream" or kind == "map"
     if kind == "read_table":
         schema = resources["fields"]
         if arguments.get("columns"):
@@ -339,7 +477,7 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
     elif kind == "union":
         for other in inputs[1:]:
             schema = transfer_fields(kind, schema, arguments, other=other)
-    elif kind != "run_stream":
+    elif kind not in {"run", "run_stream"}:
         schema = transfer_fields(kind, schema, arguments, returns=returns,
                                  other=inputs[1] if len(inputs) > 1 else None)
     if kind == 'write_table' and arguments.get('schema') is not None:
@@ -349,7 +487,8 @@ def analyze_fields(kind, execution, arguments, *, inputs, callables, resources):
         "fields": schema,
         "cardinality": ("zero_or_more" if kind in {"join", "flat_map", "batch_map"} or kind == "map" and execution == "stream"
                         else "zero_or_one_per_group" if kind == 'reduce' else "zero_or_one" if kind in {"filter", "limit"} else "one"),
-        "order": "unspecified" if stream or kind in {"join", "union", "reduce"} else "preserved",
+        "order": ("preserved" if kind == "union" and arguments.get("ordered") else
+                  "unspecified" if stream or kind in {"join", "union", "reduce"} else "preserved"),
         "driver": "stream" if stream else "pull",
         "input_driver": 'stream' if kind == 'run_stream' else 'either',
         "callable_form": "awaitable" if callables and callables[0].get("async") else "sync" if callables else None,
@@ -507,29 +646,16 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
     """Apply native field semantics to declarations, never to candidate rows."""
     result = copy.deepcopy(schema)
     if kind == "map":
+        map_output_arguments(arguments)
         if arguments.get("inputs") is None:
-            if (
-                arguments.get("output") is not None
-                or arguments.get("outputs") is not None
-            ):
-                raise ValueError("Whole-row map cannot bind output(s) without inputs")
             if returns is None or returns["kind"] != "record":
                 raise ValueError("Whole-row map requires a declared record return")
             return copy.deepcopy(returns["fields"])
         output, outputs = arguments.get("output"), arguments.get("outputs")
-        if output is not None and outputs is not None:
-            raise ValueError("map accepts either output or outputs, not both")
         if output is not None:
-            if type(output) is not str or not output:
-                raise ValueError("output must be a nonempty field")
             result[output] = field(returns)
         elif outputs is not None:
-            if (
-                returns is None
-                or returns["kind"] != "record"
-                or not isinstance(outputs, dict)
-                or not outputs
-            ):
+            if returns is None or returns["kind"] != "record":
                 raise ValueError(
                     "outputs requires a declared record and a nonempty mapping"
                 )
@@ -537,38 +663,18 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
                 actual = returns["fields"].get(key)
                 if not actual or not actual["required"]:
                     raise ValueError(f"Result key {key!r} must exist")
-                if type(target) is not str or not target:
-                    raise ValueError("outputs destination must be a nonempty field")
                 result[target] = copy.deepcopy(actual)
-        elif returns != scalar("none"):
-            raise ValueError("Field-bound map without output(s) must return None")
+        else:
+            if returns is None or returns['kind'] != 'record':
+                raise ValueError('Field-bound map without output(s) requires a declared record return')
+            return copy.deepcopy(returns['fields'])
     elif kind == "filter":
         if returns != scalar("bool"):
             raise ValueError("filter must declare a non-null bool return")
     elif kind == "join":
-        if (
-            type(arguments.get("chunk_bytes", 1)) is not int
-            or arguments.get("chunk_bytes", 1) < 1
-        ):
-            raise ValueError(
-                "join chunk_bytes must be positive; it is not a native RSS budget"
-            )
-        if type(arguments.get("suffix", "_right")) is not str:
-            raise ValueError("join suffix must be a string")
-        left = arguments["on"]
-        right = arguments.get("right_on") or left
-        left, right = [left] if isinstance(left, str) else left, (
-            [right] if isinstance(right, str) else right
-        )
+        left, right, how = join_arguments(arguments)
         require_fields(schema, left)
         require_fields(other, right)
-        how = arguments.get("how", "inner")
-        if (
-            how not in {"inner", "left", "semi", "anti"}
-            or len(left) != len(right)
-            or not left
-        ):
-            raise ValueError("Invalid join type or key arity")
         for a, b in zip(left, right):
             ta, tb = dict(schema[a]["type"], nullable=False), dict(
                 other[b]["type"], nullable=False
@@ -610,6 +716,9 @@ def transfer_fields(kind, schema, arguments, *, returns=None, other=None):
         mapping = arguments["names"]
         if not mapping:
             raise ValueError("Renamed fields must be nonempty")
+        from collections.abc import Mapping
+        if not isinstance(mapping, (Mapping, list, tuple)):
+            raise TypeError("Renamed fields require a mapping or a list of names")
         if isinstance(mapping, (list, tuple)):
             if len(mapping) != len(schema):
                 raise ValueError("Renamed column count differs")

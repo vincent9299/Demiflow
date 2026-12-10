@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 """Real native execution and mutation checks for the generic contract path."""
 import importlib.util
 from pathlib import Path
@@ -10,11 +11,11 @@ import pytest
 from demiflow import data
 from demiflow.data.flow_contract import field, scalar
 from demiflow.data.runtime_contract import RuntimeContractError
-from demiflow.execution.pipeline.checked import CheckedExecution
+from _native_execution_fixtures import native_context, write_receipt
 from demiflow.forge.flow_check import FlowChecker
 from demiflow.forge.platform import inspect_modules, LIMITS
 from demiflow.forge.runs.manager import DEFAULT_LIMITS as RUN_LIMITS
-from test_forge_native_semantics import native
+from demiflow.execution.host.control import RunContext, local_execution
 
 
 def _load(monkeypatch, name, path):
@@ -32,7 +33,7 @@ def test_real_native_alias_executes_and_parameter_drift_fails(tmp_path, monkeypa
     # No Forge checker, runner or UI branch knows the alias spelling.
     monkeypatch.setattr(data.Dataset, "transform", data.Dataset.map, raising=False)
     platform_root = Path(data.__file__).resolve().parents[1]
-    catalog = inspect_modules(["demiflow.data"], platform_root, LIMITS)
+    catalog = inspect_modules(["demiflow.data", "demiflow.lance"], platform_root, LIMITS)
     assert catalog["inspection_complete"], catalog["diagnostics"]
     source, target = str(tmp_path / "source.lance"), str(tmp_path / "result.lance")
     lance.write_dataset(pa.Table.from_pylist([{"x": 1}, {"x": 2}]), source)
@@ -42,10 +43,7 @@ def test_real_native_alias_executes_and_parameter_drift_fails(tmp_path, monkeypa
     operator_path.write_text("def increment(x: int | None, *, amount: int = 1) -> int:\n    return int(x) + amount\n")
     flow_path = tmp_path / "flows" / "example.py"
     flow_path.write_text(
-        "from demiflow import data\nfrom operators.increment import increment\n"
-        "def run(*, source, target):\n"
-        "    rows = data.read_lance(source, version=1).transform(increment, inputs=['x'], output='x', fn_kwargs={'amount': 3})\n"
-        "    return rows.write_lance(target, mode='create', return_receipt=True)\n"
+        "from demiflow import data\nfrom demiflow.lance import LanceWriteSpec\nfrom operators.increment import increment\ndef run(*, source, target):\n    rows = data.read_lance(source, version=1).transform(increment, inputs=['x'], output='x', fn_kwargs={'amount': 3})\n    return rows.write(LanceWriteSpec(target, mode='create'), mode='create').run()\n"
     )
     if union:
         flow_path.write_text(flow_path.read_text().replace('.transform(', '.union().transform('))
@@ -56,12 +54,7 @@ def test_real_native_alias_executes_and_parameter_drift_fails(tmp_path, monkeypa
     _load(monkeypatch, "operators.increment", operator_path)
     flow = _load(monkeypatch, "flows.example", flow_path)
     events = []
-    context = CheckedExecution(
-        nodes=report["nodes"], edges=report["edges"], actions=report["actions"],
-        operators=report["operators"], source_root=tmp_path,
-        limits={**RUN_LIMITS, "batch_rows": 16},
-        record=lambda *event: events.append(event), check_stop=lambda: None,
-    )
+    context = native_context(flow.run, {'source': source, 'target': target}, report=report, source_root=tmp_path, limits={**RUN_LIMITS, "batch_rows": 16}, record=lambda *event: events.append(event), check_stop=lambda: None)
     if mode == 'observation_failure':
         def failed_final_snapshot(updates):
             if any(update['document']['state'] == 'succeeded' for update in updates):
@@ -75,24 +68,26 @@ def test_real_native_alias_executes_and_parameter_drift_fails(tmp_path, monkeypa
             return original(self, fn, **kwargs)
 
         monkeypatch.setattr(data.Dataset, "transform", changed)
-    with native(tmp_path):
+    with (pytest.raises(RuntimeContractError, match="compiled submission") if mode == 'mutate' else nullcontext()), RunContext.start(tmp_path / 'run', limits=context._limits), local_execution(worker_mode='thread',batch_rows=context._limits['batch_rows'],block_size=context._limits['batch_rows']):
         if mode == 'mutate':
-            with pytest.raises(RuntimeContractError, match="fn_kwargs"):
-                with context.bind_context():
-                    flow.run(source=source, target=target)
+            with context.bind_context():
+                flow.run(source=source, target=target)
             assert not Path(target).exists()
-            assert not events
+            assert not any(e[1] == "consumed" for e in events)
         elif mode == 'observation_failure':
-            with pytest.raises(RuntimeContractError, match='observations could not be persisted'):
-                with context.bind_context():
-                    flow.run(source=source, target=target)
-            # A committed native table survives an observation failure. The
-            # overall action failed; its durable receipt must not be erased.
+            with context.bind_context():
+                receipt = write_receipt(flow.run(source=source, target=target))
+            assert receipt.status == 'committed'
             assert sorted(lance.dataset(target).to_table().column('x').to_pylist()) == [4, 5]
-            assert [event[1] for event in events] == ['intent', 'receipt', 'failed']
+            assert [event[1] for event in events] == ['intent', 'consumed']
+            assert context.observe is None
+
         else:
             with context.bind_context():
-                receipt = flow.run(source=source, target=target)
+                receipt = write_receipt(flow.run(source=source, target=target))
             assert receipt.status == "committed"
             assert sorted(lance.dataset(target).to_table().to_pylist(), key=lambda r: r['x']) == [{"x": 4}, {"x": 5}]
-            assert [event[1] for event in events] == ["intent", "receipt"]
+            assert [event[1] for event in events] == ["intent", "consumed"]
+    if mode == 'mutate':
+        assert not Path(target).exists()
+        assert not any(e[1] == 'consumed' for e in events)

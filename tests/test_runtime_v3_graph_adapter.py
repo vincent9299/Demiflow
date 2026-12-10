@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import pytest
+from runtime_v3_graph_programs import _observe, _Counter, _slow, _expand_pair
 
 from demiflow.data.plan import CallableSpec, LogicalPlan, MapOp, MapStreamOptions
 from demiflow.data.sources import ItemsSource
@@ -10,13 +11,6 @@ from demiflow.execution.executors.local import LocalDatasetExecutor
 from demiflow.execution.pipeline.run_context import RunContext
 
 
-def _observe(row, *, directory, name, increment):
-    import os
-    from pathlib import Path
-    value = {**row, 'x': row['x'] + increment}
-    with (Path(directory) / (name + '.jsonl')).open('a') as output:
-        output.write(__import__('json').dumps({**value, 'pid': os.getpid()}) + '\n')
-    return value
 
 
 def _plan(directory, name, increment):
@@ -36,6 +30,25 @@ def _spec(directory):
             'routing': 'broadcast'}
 
 
+def test_partial_graph_observations_do_not_report_a_total():
+    from types import SimpleNamespace
+    from demiflow.execution.outputs.terminals import graph_result
+
+    config = {'ancestor': 'ancestor', 'targets': {
+        'reader': {'occurrence_id': 'target', 'partition_id': 'left'},
+    }}
+    graph = SimpleNamespace(dag_id='graph', nodes=(SimpleNamespace(
+        kernel=SimpleNamespace(configuration={'graph_result': config})),))
+    physical = SimpleNamespace(plan_id='plan', stages=(
+        SimpleNamespace(occurrences=('ancestor',), partitions=('left', 'right')),
+        SimpleNamespace(occurrences=('target',), partitions=('left',)),
+    ))
+    counts = {('ancestor', 'left'): {'rows_output': 4}, ('target', 'left'): {'rows_output': 0}}
+    result = graph_result(graph, physical, counts, {}, (), None, workers=2)
+    assert result['egress_rows'] is None
+    assert result['target_rows'] == {'reader': 0}
+
+
 def test_graph_legacy_location_cannot_override_executor_domain(graph_environment, monkeypatch):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     executor = LocalDatasetExecutor(resource_root=graph_environment)
@@ -47,29 +60,10 @@ def test_graph_legacy_location_cannot_override_executor_domain(graph_environment
         executor.materialize_graph({}, resource_root=graph_environment)
 
 
-class _Counter:
-    def __init__(self):
-        self.count = 0
-
-    def __call__(self, row):
-        self.count += 1
-        return {**row, 'count': self.count, 'typed': (b'\x00', -0.0)}
-
-    def snapshot_state(self):
-        return {'count': self.count}
-
-    def restore_state(self, state):
-        self.count = state['count']
 
 
-def _slow(row):
-    import time
-    time.sleep(.1)
-    return row
 
 
-def _expand_pair(row):
-    return [row, dict(row)]
 
 
 @pytest.fixture
@@ -155,7 +149,7 @@ def test_real_graph_preserves_caller_and_run_bounds(graph_environment, monkeypat
 def test_actual_graph_routes_reach_distinct_programs(graph_environment, monkeypatch, routing):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.outputs.terminals import materialized_handle
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     directory = graph_environment
     spec = _spec(directory)
     spec['source'] = ItemsSource(tuple({'x': i, 'group': 'a' if i % 2 == 0 else 'b'} for i in range(6)))
@@ -181,7 +175,7 @@ def test_actual_graph_routes_reach_distinct_programs(graph_environment, monkeypa
             result = LocalDatasetExecutor(workers=3).materialize_graph(spec)
             assert result['egress_rows'] == 6
             action.complete({'kind': 'graph-materialized'})
-        sealed = load_sealed_plan(run.directory, action.action_id, version='v3')
+        sealed = load_execution_plan(run.directory, action.action_id)
         router = next(node.occurrence_id for node in sealed['graph'].nodes if 'graph_route' in node.kernel.configuration)
         incoming = next(edge for edge in sealed['graph'].edges if edge.consumer == router)
         exchange = next(edge for edge in sealed['physical'].exchanges if edge.edge_id == incoming.edge_id)
@@ -229,7 +223,8 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
         return terminal
     monkeypatch.setattr(DataflowExecution, 'finish', observe)
     class GraphAction:
-        def take_all(self):
+        def take_all(self, *, max_rows, max_bytes):
+            assert max_rows >= 16 and max_bytes > 0
             spec = _spec(directory)
             spec['source'] = ItemsSource(tuple({'x': i, 'group': 'a' if i % 2 == 0 else 'b'} for i in range(8)))
             spec.update(routing=routing, key_fields=['group'], target_field='group',
@@ -237,7 +232,9 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
             with current_run().action({'kind': 'materialize', 'source': {'fixture': 'graph-native-recovery', 'route': routing}}) as action:
                 summary = _current_executor.get().materialize_graph(spec)
                 summaries.append(summary)
-                action.complete({'kind': 'graph-materialized', 'rows': sum(summary['target_rows'].values())})
+                # Restored execution cannot invent prior-attempt diagnostic
+                # counters. Count the real confirmed result collected above.
+                action.complete({'kind': 'graph-materialized', 'rows': len(published)})
             return list(published)
     prepared = {}
     prepare = DataflowExecution.prepare
@@ -256,7 +253,8 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
         return active and any(entry['state']['channel_id'] == prepared['channel']
                               and entry['state']['routing_ordinal'] > 0 for entry in facts['channels'])
     result = _recover(fx, 'graph-adapter-' + routing, GraphAction, workers=3, eligible=eligible, parked=True)
-    assert len(summaries) == 1 and summaries[0]['egress_rows'] == 8
+    assert len(summaries) == 1
+    assert summaries[0]['egress_rows'] in (None, 8)
     rows = result['rows']
     by_reader = {reader: [item['row']['x'] - (110 if reader == 'left' else 210)
                          for item in rows if item['reader_id'] == reader] for reader in ('left', 'right')}
@@ -267,13 +265,15 @@ def test_actual_graph_recovers_native_routes_and_target_identities(runtime_v3_fi
         if routing in ('rebalance', 'target'):
             assert sorted(by_reader['left']) == [0, 2, 4, 6]
             assert sorted(by_reader['right']) == [1, 3, 5, 7]
-    assert summaries[0]['target_rows'] == {reader: len(values) for reader, values in by_reader.items()}
+    assert set(summaries[0]['target_rows']) == set(by_reader)
+    for reader, values in by_reader.items():
+        assert summaries[0]['target_rows'][reader] in (None, len(values))
     assert result['physical']['dag_id'] == summaries[0]['dag_id']
     assert result['physical']['plan_id'] == summaries[0]['plan_id']
     assert result['verified_suffix']
     assert result['duplicate_delivery'][0]['source'] == 'native durable entries'
     owner_attempt = {entry['payload']['worker_process_id']: entry['attempt']
-                     for entry in result['events'] if entry['kind'] == 'ready'}
+                     for entry in result['events'] if entry['kind'] in ('ready', 'work_started')}
     seen = [json.loads(line) for line in (directory / 'ancestor.jsonl').read_text().splitlines()]
     from collections import Counter
     # Reprocessing an uncommitted suffix across attempts is legal. Sharing
@@ -338,7 +338,8 @@ def test_reused_target_actor_is_independent_and_final_replay_starts_no_worker(gr
             action.complete({'kind': 'graph-materialized'})
         assert resumed.journal.execution_commits(action.action_id) == commits
     assert results[1] == results[0]
-    assert replayed['target_rows'] == summary['target_rows']
+    assert replayed['egress_rows'] is None
+    assert replayed['target_rows'] == {reader: None for reader in summary['target_rows']}
     assert replayed['dag_id'] == summary['dag_id'] and replayed['plan_id'] == summary['plan_id']
     assert replayed['workers'] == 0 and executions[-1]._endpoints == {}
     assert all(value is None for value in replayed['final_arrival'].values())
@@ -351,7 +352,7 @@ def test_reused_target_actor_is_independent_and_final_replay_starts_no_worker(gr
 def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(graph_environment, monkeypatch, expand):
     from demiflow.data.plan import FlatMapOp
     from demiflow.execution.contracts.dataflow_errors import DataflowError
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     commits = []
     commit = DataflowCheckpointCoordinator.commit
@@ -363,26 +364,49 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
     directory = graph_environment
     spec = _spec(directory)
     if expand:
+        from dataclasses import replace
+        from demiflow.execution.scheduler import native_limits
+        from demiflow.planning.dataflow_graph_adapter import _identity
+        resolve = native_limits.resolve_runtime_policy
+        def unfused(*args, **kwargs):
+            policy, bounds = resolve(*args, **kwargs)
+            return replace(policy, fusion=False), bounds
+        monkeypatch.setattr(native_limits, 'resolve_runtime_policy', unfused)
         spec['prefetch_slots'] = 1
+        # Three slots now legally co-locate FlatMap, its private tag and the
+        # terminal. Keep the original three slots, rows and byte windows;
+        # one explicit identity stage restores this negative case's actual
+        # parked-consumer precondition under the existing unfused policy.
+        spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),
+            MapOp(CallableSpec.create(_identity), stream_options=MapStreamOptions(concurrency=1))))
     else:
         # The source's one-row memory peer genuinely holds credit while this
         # slow ancestor works. The absent graph egress retains its original
         # larger durable grant, so this is legal backpressure, not expansion.
         spec['ancestor']['plan'] = LogicalPlan((MapOp(CallableSpec.create(_slow),
             stream_options=MapStreamOptions(concurrency=1)),))
-    spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),)) if expand else LogicalPlan((
-        MapOp(CallableSpec.create(_slow), stream_options=MapStreamOptions(concurrency=1)),))
+        spec['targets'][0]['plan'] = LogicalPlan((
+            MapOp(CallableSpec.create(_slow), stream_options=MapStreamOptions(concurrency=1)),))
+    prepared = {}
     def execute():
         with RunContext.start(directory/'run', limits={'memory_bytes':128*1024**2,
                 'max_row_bytes':4096,'max_batch_bytes':16384,'max_state_bytes':2*1024**2,
                 'timeout_s':60,'checkpoint_interval_ms':60000}) as run:
             with run.action({'kind':'materialize','source':{'fixture':'mixed-graph-residency'}}) as action:
+                prepared['action_id'] = action.action_id
                 result=LocalDatasetExecutor(workers=3).materialize_graph(spec)
                 action.complete({'kind':'graph-materialized'})
-            return result, load_sealed_plan(run.directory,action.action_id,version='v3')
+            return result, load_execution_plan(run.directory,action.action_id)
     if expand:
         with pytest.raises(DataflowError, match='one operator invocation exceeds the parked durable credit window'):
             execute()
+        bundle = load_execution_plan(directory/'run', prepared['action_id'])
+        physical, graph = bundle['physical'], bundle['graph']
+        assert not physical.policy.fusion and physical.policy.max_active_workers == 3
+        expanding = {node.occurrence_id for node in graph.nodes if node.kernel.kind == 'FlatMapOp'}
+        outgoing = {edge.edge_id for edge in graph.edges if edge.producer in expanding}
+        assert any(edge.edge_id in outgoing and edge.mode == 'durable_incremental'
+                   and edge.credit_rows == 1 for edge in physical.exchanges)
     else:
         result, bundle = execute()
         assert result['target_rows']=={'left':3,'right':3}
@@ -392,9 +416,33 @@ def test_mixed_residency_waits_for_memory_peer_but_rejects_durable_expansion(gra
         assert commits[0].source_vector[0].end_of_input
 
 
+def test_co_resident_expansion_uses_the_original_single_row_credit(graph_environment):
+    from demiflow.data.plan import FlatMapOp
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
+    directory = graph_environment
+    spec = _spec(directory)
+    spec['prefetch_slots'] = 1
+    spec['targets'][0]['plan'] = LogicalPlan((FlatMapOp(CallableSpec.create(_expand_pair)),))
+    with RunContext.start(directory/'run', limits={'memory_bytes':128*1024**2,
+            'max_row_bytes':4096,'max_batch_bytes':16384,'max_state_bytes':2*1024**2,
+            'timeout_s':60,'checkpoint_interval_ms':60000}) as run:
+        with run.action({'kind':'materialize','source':{'fixture':'co-resident-graph-expansion'}}) as action:
+            result = LocalDatasetExecutor(workers=3).materialize_graph(spec)
+            action.complete({'kind':'graph-materialized'})
+        bundle = load_execution_plan(run.directory, action.action_id)
+        assert run.journal.execution_commits(action.action_id)[-1]['status'] == 'acked'
+    assert result['egress_rows'] == 3 and result['target_rows'] == {'left':6, 'right':3}
+    physical, graph = bundle['physical'], bundle['graph']
+    expanding = {node.occurrence_id for node in graph.nodes if node.kernel.kind == 'FlatMapOp'}
+    outgoing = {edge.edge_id for edge in graph.edges if edge.producer in expanding}
+    edges = [edge for edge in physical.exchanges if edge.edge_id in outgoing]
+    assert edges and all(edge.mode == 'memory_incremental' and edge.credit_rows == 1 for edge in edges)
+    assert physical.policy.max_active_workers == 3
+
+
 def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_environment, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     directory = graph_environment
     spec = _spec(directory)
     spec['prefetch_slots'] = 1
@@ -408,8 +456,9 @@ def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_env
         durable = execution._durable_residency
         if (durable is not None and sources - execution._done
                 and sources <= execution._idle | execution._done):
-            pending = [key for key, (producer, consumer, _) in execution._exchange._inflight.items()
-                       if producer is not None and consumer is not None and key not in execution._exchange._parked]
+            pending = [key for key, entry in execution._exchange._inflight.items()
+                       if entry.producer is not None and entry.receiver is not None
+                       and key not in execution._exchange._parked]
             if pending:
                 observations.append({'source_owners': sorted(sources), 'pending_memory': pending})
         return request(execution)
@@ -420,7 +469,7 @@ def test_source_credit_pause_drains_pending_memory_before_original_cut(graph_env
         with run.action({'kind':'materialize','source':{'fixture':'source-idle-pending-memory'}}) as action:
             result=LocalDatasetExecutor(workers=3).materialize_graph(spec)
             action.complete({'kind':'graph-materialized'})
-        bundle=load_sealed_plan(run.directory,action.action_id,version='v3')
+        bundle=load_execution_plan(run.directory,action.action_id)
         commits=run.journal.execution_commits(action.action_id)
     assert observations, 'must exercise real in-flight memory when the source admission window stops'
     assert result['egress_rows']==3 and result['target_rows']=={'left':3,'right':3}

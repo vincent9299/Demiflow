@@ -416,22 +416,21 @@ DataflowError = ERRORS.DataflowError
 # --- production symbols under test (imported AFTER doubles are installed) ----
 from demiflow.execution.operator_bindings import dataflow_models as models
 from demiflow.planning import dataflow_models as model_plan
-from demiflow.execution.kernels import model_state
 from demiflow.execution.operator_bindings import dataflow_model_journal as journal
 from demiflow.execution.contracts.recovery_contract import identity, RecoveryContractError
 from demiflow.operator_llm.journal import RequestRecord, request_key, canonical
 from demiflow.operator_llm.stream_recovery import CALL_RESERVATION, native_request_budget
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativePromptRecovery, _BorrowedJournal
-from demiflow.execution.operator_bindings.dataflow_model_journal import NativeEmbeddingRecovery
+from demiflow.execution.operator_bindings.dataflow_model_journal import _BorrowedJournal
 from demiflow.operator_llm.runtime import (
     PromptActor, InProcessOperatorLLMCoordinator, AsyncOperatorLLMRuntime,
 )
 from demiflow.operator_llm.client import AsyncOperatorLLMClient, create_async_operator_llm_client
 from demiflow.operator_llm.parser import parse_prompt_pack
 from demiflow.data.plan import (
-    OperatorLLMMapOp, EmbeddingMapOp, AgentMapOp, SearchWebOp, VectorSearchOp,
-    ReadDocumentsOp, MapOp, CallableSpec,
+    EmbeddingMapOp, AgentMapOp, SearchWebOp, VectorSearchOp,
+    MapOp, CallableSpec, MapStreamOptions,
 )
+from demiflow.operator_llm.declaration import PromptCallSpec
 from demiflow.embeddings import EmbeddingModel
 from demiflow.embeddings.runtime import EmbeddingActor
 from demiflow.services.blocking_io import BlockingIOPool
@@ -576,18 +575,14 @@ class FakeDriverJournal:
         if op == 'reserve_http_retry':
             if command.reservation is None:
                 raise DataflowError('INVALID_CONTRACT', 'HTTP retry requires a budget')
-            entry = self.requests.get(key)
-            opts = command.options
-            # a complete saved HTTP error response (not an uncertain call) is retryable
-            if (entry is None or entry['status'] != 'confirmed'
-                    or entry['response'] is None
-                    or entry['response'].get('status_code') != opts['expected_status']
-                    or entry['attempt'] != opts['expected_attempt']):
-                raise DataflowError('UNKNOWN_EFFECT', 'HTTP retry no longer matches the saved complete error')
-            if entry['attempt'] >= opts['max_attempts']:
-                raise DataflowError('BUDGET_EXCEEDED', 'per-request HTTP attempt limit exhausted')
-            entry['attempt'] += 1
-            entry.update(status='reserved', response=None, error=None)
+            rid, charges = command.reservation
+            if rid not in self.reservations:
+                for name, (amount, ceiling) in charges.items():
+                    if self.budgets.get(name, 0) + amount > ceiling:
+                        raise DataflowError('BUDGET_EXCEEDED', 'request budget exhausted: ' + name)
+                for name, (amount, ceiling) in charges.items():
+                    self.budgets[name] = self.budgets.get(name, 0) + amount
+                self.reservations[rid] = charges
             return NativeJournalReply(command.operation_id, True, None)
         if op == 'response':
             record = self._read(command.value_ref)
@@ -666,6 +661,7 @@ def make_services(*, limits=None, programs=None, action_id='action-1', fence='fe
     port = FakeDriverJournal(store, limits=limits)
     services = RuntimeServices(
         store=store, journal=port, bounds=make_bounds(),
+        host_source_domains=(), host_store_domains=('test-store',),
         assignment=make_contract("WorkerAssignment", action_id=action_id, fence=fence, bounds=make_bounds()),
         clock_ms=lambda: 0, check_stop=lambda: None, constants={},
         programs=programs or {})
@@ -755,7 +751,7 @@ def prompt_server(monkeypatch):
 
 def make_prompt_actor(options=None, *, max_requests=None):
     pack = parse_prompt_pack(PACK)
-    operation = OperatorLLMMapOp(prompt_name='enrich', config=pack,
+    operation = PromptCallSpec(prompt_name='enrich', config=pack,
                                  inputs={'payload': 'item'}, output='answer')
     coordinator = InProcessOperatorLLMCoordinator(max_requests=max_requests)
     actor = PromptActor(operation, pack, coordinator, options)
@@ -768,7 +764,7 @@ def test_m001():
     bounds = services.bounds
     program_ref = store.put(iter([b'code']), max_bytes=1024, media_type='application/octet-stream')
     pack = parse_prompt_pack(PACK)
-    prompt_op = OperatorLLMMapOp(prompt_name='enrich', config=pack,
+    prompt_op = PromptCallSpec(prompt_name='enrich', config=pack,
                                  inputs={'payload': 'item'}, output='answer')
     # driver model construction count must stay zero while freezing config
     constructed = []
@@ -796,24 +792,29 @@ def test_m001():
     assert spec.configuration['model']['name'] == 'mock-model'
     assert spec.configuration['content_hash'] == pack.content_hash
 
-    emb_op = EmbeddingMapOp(callable=CallableSpec.create(lambda rows: rows),
-                            inputs={'text': 'text'}, model_contract={'name': 'm'})
+    from demiflow.embeddings.flow_contract import freeze_declaration
+    emb_model = EmbeddingModel('fixture', 'rev-1', 3, 'http://127.0.0.1:1/v1')
+    emb_actor = EmbeddingActor(model=emb_model, inputs={'text': 'text'}, output='embedding',
+        call_output=None, error_output=None, concurrency=1, label=None,
+        options={}, max_requests=None, service=None, request_gate=None)
+    freeze_declaration(emb_actor)
+    emb_op = EmbeddingMapOp(callable=CallableSpec.create(emb_actor.__call__),
+        inputs={'text': 'text'}, output='embedding', model_contract=emb_model.contract())
     assert model_plan.build_model_factory(emb_op, program_ref=None, bounds=bounds).kind == 'embedding'
     agent_op = AgentMapOp(callable=CallableSpec.create(lambda row: row),
-                          environment=OperatorEnvironment(runtime='codex', operators=()))
+                          environment=OperatorEnvironment(runtime='codex', operators=()),
+                          stream_options=MapStreamOptions(concurrency=1))
     agent_spec = model_plan.build_model_factory(agent_op, program_ref=None, bounds=bounds)
     assert agent_spec.kind == 'agent' and agent_spec.effect == 'unknown_replay_forbidden'
     assert agent_spec.state == 'nonrecoverable'
-    search_op = SearchWebOp(callable=CallableSpec.create(lambda row: row), output='hits')
+    search_op = SearchWebOp(callable=CallableSpec.create(lambda row: row), output='hits', stream_options=MapStreamOptions(concurrency=1))
     assert model_plan.build_model_factory(search_op, program_ref=None, bounds=bounds).kind == 'fetch'
-    doc_op = ReadDocumentsOp(callable=CallableSpec.create(lambda row: row), request='docs', output='out')
-    assert model_plan.build_model_factory(doc_op, program_ref=None, bounds=bounds).kind == 'document'
 
     with pytest.raises(DataflowError) as unsupported:
         model_plan.build_model_factory(MapOp(callable=CallableSpec.create(lambda row: row)),
                                    program_ref=None, bounds=bounds)
     assert unsupported.value.code == 'UNSUPPORTED_CAPABILITY'
-    live_op = OperatorLLMMapOp(prompt_name='enrich', config=pack, inputs={'payload': 'item'},
+    live_op = PromptCallSpec(prompt_name='enrich', config=pack, inputs={'payload': 'item'},
                                output='answer', options={'live': object()})
     with pytest.raises(DataflowError) as invalid:
         model_plan.build_model_factory(live_op, program_ref=None, bounds=bounds)
@@ -852,7 +853,8 @@ def test_m002():
 # --- M003 make_effect_transport ---------------------------------------------
 def test_m003():
     services, store, port = make_services()
-    transport = models.make_effect_transport(port, actor_id='node-1', bounds=services.bounds)
+    transport = models.make_effect_transport(port, actor_id='node-1', bounds=services.bounds,
+                                             check_active=services.check_stop)
     digest = identity(['request', 'a'])
     eid = 'effect-1'
     assert transport.lookup(effect_command('lookup', eid, digest)).status == 'absent'
@@ -880,141 +882,47 @@ def test_m003():
         transport.lookup(bad)
 
 
-# --- M004 restore_actor_state -----------------------------------------------
-class StatefulActor:
-    def __init__(self):
-        self.total = 0
-        self._lock = threading.Lock()
-        self._task = None
+# M004/M005 independent model snapshots retired with their unused production path.
 
-    def snapshot_state(self):
-        return {'total': self.total}
-
-    def restore_state(self, state):
-        self.total = state['total']
-
-
-def test_m004():
-    services, store, port = make_services()
-    actor = StatefulActor()
-    actor.total = 7
-    actor._task = 'astart-task-handle'
-    ref = model_state.snapshot_actor_state(actor, services=services)
-    fresh = StatefulActor()
-    fresh._lock = threading.Lock()
-    model_state.restore_actor_state(fresh, ref=ref, services=services)
-    assert fresh.total == 7  # business accumulator restored
-    assert hasattr(fresh._lock, 'acquire') and hasattr(fresh._lock, 'release')  # resource rebuilt, not erased
-    # None ref is a no-op
-    before = fresh.total
-    model_state.restore_actor_state(fresh, ref=None, services=services)
-    assert fresh.total == before
-    # half a hook pair is rejected
-    class HalfHook:
-        def snapshot_state(self):
-            return {}
-    with pytest.raises(DataflowError) as half:
-        model_state.restore_actor_state(HalfHook(), ref=ref, services=services)
-    assert half.value.code == 'INVALID_CONTRACT'
-    # auto_json fallback restores public business attrs; empty vars are not stateful
-    class Plain:
-        def __init__(self):
-            self.count = 3
-            self._private = 'resource'
-    plain = Plain()
-    pref = model_state.snapshot_actor_state(plain, services=services)
-    restored = Plain()
-    restored.count = 0
-    model_state.restore_actor_state(restored, ref=pref, services=services)
-    assert restored.count == 3 and restored._private == 'resource'
-    class Empty:
-        pass
-    eref = model_state.snapshot_actor_state(Empty(), services=services)
-    assert json.loads(b''.join(store.read(eref, max_bytes=1024))) == {}
-
-
-# --- M005 snapshot_actor_state ----------------------------------------------
-def test_m005():
-    services, store, port = make_services()
-    actor = StatefulActor()
-    actor.total = 42
-    ref = model_state.snapshot_actor_state(actor, services=services)
-    assert isinstance(ref, ArtifactRef)
-    assert json.loads(b''.join(store.read(ref, max_bytes=services.bounds.max_state_bytes))) == {'total': 42}
-    # opaque public state cannot be honestly reported as stateless then upgraded
-    class Opaque:
-        def __init__(self):
-            self.handle = object()
-    with pytest.raises(DataflowError) as opaque:
-        model_state.snapshot_actor_state(Opaque(), services=services)
-    assert opaque.value.code == 'INVALID_CONTRACT'
-    # size is bounded up front
-    small = make_services()
-    small_services = small[0]
-    object.__setattr__(small_services.bounds, 'max_state_bytes', 8) if False else None
-    tight = RuntimeServices(store=small[1], journal=small[2],
-                            bounds=make_bounds(max_state_bytes=8),
-                            assignment=small_services.assignment, clock_ms=lambda: 0,
-                            check_stop=lambda: None, constants={}, programs={})
-    big = StatefulActor()
-    big.total = 10**9
-    with pytest.raises(DataflowError) as budget:
-        model_state.snapshot_actor_state(big, services=tight)
-    assert budget.value.code == 'BUDGET_EXCEEDED'
-
-
-# --- M006 bind_cached_map ----------------------------------------------------
+# --- M006 retired bypass / original CacheFactory -----------------------------
 def test_m006(tmp_path):
+    import asyncio
+    from demiflow.data.plan import CallableSpec
+    from demiflow.execution.operator_bindings.dataflow_model_factory import CacheFactory
+    from demiflow.execution.kernels.dataflow import make_kernel
+    def _bind(actor):
+        from demiflow.execution.kernels.task_scope import snapshot_resident_function, restore_resident_function
+        from demiflow.execution.kernels.operator_state import snapshot_auto_state, restore_auto_state
+        actor.bind_checkpoint_cache('b' * 64, program_digest='a' * 64,
+            snapshot_function=snapshot_resident_function, restore_function=restore_resident_function,
+            snapshot_instance=snapshot_auto_state, restore_instance=restore_auto_state)
+        return actor
     calls = []
-
     def compute(n):
         calls.append(n)
         return None if n == 0 else [n, n * 2]
-
-    services, store, port = make_services(programs={
-        'node-cache': LoadedProgram(kind='callable', value=compute, digest=identity(['compute']))})
-    spec = KernelSpec(kind='transform', implementation_ref=None,
-                      configuration={'node_id': 'node-cache',
-                                     'cache': {'cache_dir': str(tmp_path / 'cache'), 'version': 'v1',
-                                               'inputs': {'n': 'n'}, 'output': 'answer'}},
-                      inputs=(), state='none', effect='pure', resource_role='cpu',
-                      profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
-                      output_bound_bytes=1024, mergeable=False)
-    kernel = model_state.bind_cached_map(spec, services=services)
-    kernel.start()
-    record = Record(record_id=identity(['record', 0]), source_position={}, payload_ref=None,
-                    inline={'n': 1}, encoded_bytes=8, sequence=0)
-    out = list(kernel.push('in', record))
-    assert thaw_record_value(out[0].inline) == {'n': 1, 'answer': [1, 2]}  # list result fidelity
-    # second read reuses the shared result without recomputation
-    out2 = list(kernel.push('in', Record(record_id=identity(['record', 1]), source_position={}, payload_ref=None,
-                                         inline={'n': 1}, encoded_bytes=8, sequence=1)))
-    assert thaw_record_value(out2[0].inline) == {'n': 1, 'answer': [1, 2]}
-    assert calls == [1]
-    none_out = list(kernel.push('in', Record(record_id=identity(['record', 2]), source_position={}, payload_ref=None,
-                                             inline={'n': 0}, encoded_bytes=8, sequence=2)))
-    assert none_out[0].inline == {'n': 0, 'answer': None}  # None result fidelity
-    # cache Path/lock are coordination resources, not business state
-    assert kernel.snapshot() is None
-    assert kernel.restore(None) is None
-    kernel.close()
-
-    # bytes payload fidelity: inline preserves the exact object, no JSON corruption
+    actor = _bind(CacheFactory(CallableSpec.create(compute), tmp_path / 'cache', 'v1',
+        {'inputs': {'n': 'n'}, 'output': 'answer'}, False))
+    assert asyncio.run(actor({'n': 1})) == {'n': 1, 'answer': [1, 2]}
+    assert asyncio.run(actor({'n': 1})) == {'n': 1, 'answer': [1, 2]}
+    assert asyncio.run(actor({'n': 0})) == {'n': 0, 'answer': None}
+    image = asyncio.run(actor.snapshot_state())
+    assert image['fn']['mode'] == 'function_slots_v1'
+    assert image['fn']['value']['cell:calls'] == [1, 0]
+    assert calls == []  # admitted function data is owned by the worker instance
     def bytes_compute(n):
         return b'\x00\x01binary'
-    from demiflow.data.result_cache import CachedSyncMap
-    cached = CachedSyncMap(bytes_compute, str(tmp_path / 'bytes2'), 'v1',
-                           inputs={'n': 'n'}, output='answer', cache_when=lambda value: False)
-    result = cached({'n': 1})
-    assert result['answer'] == b'\x00\x01binary'
-
-    with pytest.raises(DataflowError) as missing:
-        model_state.bind_cached_map(KernelSpec(kind='transform', implementation_ref=None,
-                                          configuration={'node_id': 'x'}, inputs=(), state='none',
-                                          effect='pure', resource_role='cpu',
-                                          profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
-                                          output_bound_bytes=1, mergeable=False), services=services)
-    assert missing.value.code == 'INVALID_CONTRACT'
+    cached = _bind(CacheFactory(CallableSpec.create(bytes_compute), tmp_path / 'bytes', 'v1',
+        {'inputs': {'n': 'n'}, 'output': 'answer', 'cache_when': lambda value: False}, False))
+    assert asyncio.run(cached({'n': 1}))['answer'] == b'\x00\x01binary'
+    services, _store, _port = make_services()
+    for configuration in ({'cache': {}}, {'cache_namespace': 'old'}):
+        spec = KernelSpec(kind='MapOp', implementation_ref=None, configuration=configuration,
+            inputs=(), state='none', effect='pure', resource_role='cpu',
+            profile=ResourceProfile(requests={'cpu_millis': 1, 'memory_bytes': 1}),
+            output_bound_bytes=1024, mergeable=False)
+        with pytest.raises(DataflowError, match='Retired cache kernel'):
+            make_kernel(spec, services=services, partition_id='p0')
 
 
 # --- M007 embedding_cache_key -----------------------------------------------
@@ -1064,20 +972,14 @@ def test_m009():
     services, store, port = make_services()
     remote, action = make_journal(services)
     request = req()
-    assert remote.lookup(request) is None  # absent
+    assert remote.lookup(request) is None
     with native_request_budget(action.context, node_id='node-1', max_requests=None):
         assert remote.reserve(request) is True
-    # pending (reserved, no response) must NOT be treated as a cache miss
-    with pytest.raises(DataflowError) as pending:
-        remote.lookup(request)
-    assert pending.value.code == 'UNKNOWN_EFFECT'
-    record = {'status_code': 200, 'body': {'choices': [{'message': {'content': 'x'}}]}, 'elapsed_s': 0.1}
-    remote.response(request, record)
-    assert remote.lookup(request) == record  # confirmed result reused
-    saved, refs = remote.lookup_with_references(request)
-    assert saved == record and refs['response_ref']['kind'] == 'response'
-    # the original request_key travels to the driver unchanged
+    assert remote.lookup(request) is None
+    assert remote.lookup_with_references(request) == (None, None)
+    assert [c.operation for c in port.commands] == ['reserve']
     assert port.commands[0].request_key == request.request_key
+    assert port.commands[0].request_ref is None
 
 
 # --- M010 RemotePromptJournal.reserve ---------------------------------------
@@ -1130,81 +1032,38 @@ def test_m011():
         assert remote.reserve_http_retry(request, expected_attempt=1, expected_status=500,
                                          max_attempts=3) is True
     assert port.commands[-1].operation == 'reserve_http_retry'
-    # an uncertain (timeout) call is never retryable
-    uncertain = req({'x': 5})
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(uncertain)
-    timeout = TimeoutError('read timed out')
-    timeout.call = {'http_status': None}
-    remote.failed(uncertain, timeout, 0.3)
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        with pytest.raises(DataflowError) as not_retryable:
-            remote.reserve_http_retry(uncertain, expected_attempt=1, expected_status=500, max_attempts=3)
-    assert not_retryable.value.code == 'UNKNOWN_EFFECT'
+    # Retry eligibility is the sender's live complete-error proof, tested with
+    # real HTTP in test_native_budget_without_records; no response log is read.
+    assert 'response' not in [command.operation for command in port.commands]
 
 
 # --- M012 RemotePromptJournal.response --------------------------------------
 def test_m012():
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    record = {'status_code': 200, 'body': {'choices': [{'message': {'content': 'saved'}}]},
-              'elapsed_s': 0.1, 'image': {'uri': 'file:///img', 'sha256': identity(['img'])}}
-    refs = remote.response(request, record)
-    assert refs['response_ref']['kind'] == 'response'
-    # the bounded result was staged to an artifact before the response commit
-    response_cmd = [c for c in port.commands if c.operation == 'response'][-1]
-    assert response_cmd.value_ref is not None
-    assert json.loads(b''.join(store.read(response_cmd.value_ref, max_bytes=16 * 1024**2))) == record
-    # after saving, a disconnect reuses the same key without a second network request
-    assert remote.lookup(request) == record
-    assert port.requests[request.request_key]['status'] == 'confirmed'
+    before = dict(store._data)
+    assert remote.response(req(), {'status_code':200,'body':'known'}) is None
+    assert port.commands == [] and store._data == before
+    assert remote.lookup(req()) is None
 
 
-# --- M013 RemotePromptJournal.failed ----------------------------------------
-def test_m013():
+@pytest.mark.parametrize('elapsed', [0.5, None])
+def test_m013(elapsed):
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    for bad_elapsed in (-1.0, float('inf'), float('nan'), '0.1'):
-        with pytest.raises(DataflowError) as invalid:
-            remote.failed(request, RuntimeError('x'), bad_elapsed)
-        assert invalid.value.code == 'INVALID_CONTRACT'
-    # a timeout is NOT automatically definite-unsent
+    before = dict(store._data)
     timeout = TimeoutError('read timed out')
-    timeout.call = {'http_status': None, 'timeout_phase': 'read_idle'}
-    remote.failed(request, timeout, 0.5)
-    assert port.requests[request.request_key]['status'] == 'unknown'
-    # only the existing error contract travels (type/detail/elapsed/call), no pickle
-    failed_cmd = [c for c in port.commands if c.operation == 'failed'][-1]
-    payload = json.loads(b''.join(store.read(failed_cmd.value_ref, max_bytes=16 * 1024**2)))
-    assert payload['type'] == 'TimeoutError' and payload['elapsed_s'] == 0.5
-    assert payload['call']['timeout_phase'] == 'read_idle'
-    # definite-unsent evidence is preserved
-    unsent = RuntimeError('cancelled before dispatch')
-    unsent.call = {'request_sent': False, 'batch_cancelled_before_dispatch': True}
-    remote.failed(req({'x': 9}), unsent, 0.1)
-    assert port.requests[request_key(req({'x': 9}))]['status'] == 'unsent'
+    timeout.call = {'http_status':None, 'timeout_phase':'read_idle'}
+    remote.failed(req(), timeout, elapsed)
+    assert port.commands == [] and store._data == before
+    assert timeout.call == {'http_status':None, 'timeout_phase':'read_idle'}
 
 
-# --- M014 RemotePromptJournal.references ------------------------------------
 def test_m014():
     services, store, port = make_services()
     remote, action = make_journal(services)
-    request = req()
-    with native_request_budget(action.context, node_id='node-1', max_requests=None):
-        remote.reserve(request)
-    remote.response(request, {'status_code': 200, 'body': {}, 'elapsed_s': 0.1})
-    refs = remote.references(request)
-    assert refs['request_id'] == request.request_key
-    assert refs['response_ref']['kind'] == 'response'
-    # references are opaque driver tokens, not worker-readable local absolute paths
-    assert refs['journal_path'] == 'driver-native-journal'
-    assert not Path(refs['journal_path']).is_absolute()
+    assert remote.references(req()) == {}
+    assert not port.commands
     assert not hasattr(remote, 'read_reference') and not hasattr(remote, 'paths')
 
 
@@ -1241,10 +1100,11 @@ def test_m016():
     # one actor ending does not affect another node's confirming request
     record = {'status_code': 200, 'body': {}, 'elapsed_s': 0.1}
     second.response(req({'x': 1}), record)
-    assert second.lookup(req({'x': 1})) == record
+    assert second.lookup(req({'x': 1})) is None
     assert port.closed is False
     with pytest.raises(DataflowError) as closed:
-        first.lookup(req())
+        with native_request_budget(action2.context, node_id='node-1', max_requests=None):
+            first.reserve(req())
     assert closed.value.code == 'CANCELLED'
 
 
@@ -1259,19 +1119,15 @@ def test_m017(prompt_server):
     actor._runtime.native_recovery = recovery
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
-    set_row_scope(RowScope(occurrence='occ-1'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-1')):
         row = asyncio.run(actor({'item': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 1
     ops = [c.operation for c in port.commands]
-    assert 'reserve' in ops and 'response' in ops
+    assert 'reserve' in ops and 'response' not in ops
     # the original record/prepare semantics produced the native request_key
     reserved = [c for c in port.commands if c.operation == 'reserve'][0]
-    assert reserved.request_key == request_key(
-        RequestRecord({**json.loads(b''.join(store.read(reserved.request_ref, max_bytes=16 * 1024**2)))}))
+    assert reserved.request_ref is None and len(reserved.request_key) == 64
     asyncio.run(actor.aclose())
 
 
@@ -1307,11 +1163,8 @@ def test_m019():
                            options={}, max_requests=None, service=None, request_gate=None)
     action = journal.make_native_action_view(services, node_id='node-emb')
     recovery = RemoteEmbeddingRecovery(actor, action, 'node-emb', services=services)
-    set_row_scope(RowScope(occurrence='occ-batch'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-batch')):
         request = recovery.scope_request(req({'input': ['a', 'b']}))
-    finally:
-        set_row_scope(None)
     recovery.verify_request_membership(request)
     command = port.commands[-1]
     assert command.operation == 'bind_membership'
@@ -1319,11 +1172,8 @@ def test_m019():
     assert command.options['membership_key'] == identity(
         ['embedding-request-membership', request['native_occurrence']])
     # the same occurrence with different batch membership is rejected
-    set_row_scope(RowScope(occurrence='occ-batch'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-batch')):
         other = recovery.scope_request(req({'input': ['a', 'c']}))
-    finally:
-        set_row_scope(None)
     with pytest.raises(DataflowError) as changed:
         recovery.verify_request_membership(other)
     assert changed.value.code == 'INCOMPATIBLE_HISTORY'
@@ -1341,8 +1191,8 @@ def test_m020():
     assert isinstance(recovery, RemotePromptRecovery)
     coordinator = actor._runtime.coordinator
     assert coordinator._native_group_journal is True
-    # request_gate rebuilt from the declarative policy
-    assert isinstance(actor._runtime.request_gate, AdaptiveRequestGate)
+    # Actual named sender admission binds separately after passive model binding.
+    assert actor._runtime.request_gate is None
     # CALL_RESERVATION survives a real BlockingIOPool thread hop
     reservation = coordinator.reserve()
     seen = {}
@@ -1402,20 +1252,19 @@ def test_m021():
         assert not hasattr(actor, 'coordinator')  # no Prompt coordinator needed
 
         async def drive():
+            from demiflow.execution.operator_bindings.work import bind_tasks
+            bind_tasks(actor, create_task=asyncio.create_task)
             await actor.astart()
             assert isinstance(actor._journal, _BorrowedJournal)
-            set_row_scope(RowScope(occurrence='occ-emb'))
-            try:
+            with set_row_scope(RowScope(occurrence='occ-emb')):
                 rows = await actor([{'text': 'a'}, {'text': 'b'}])
-            finally:
-                set_row_scope(None)
             await actor.aclose()
             return rows
 
         rows = asyncio.run(drive())
         assert len(rows) == 2 and all('embedding' in r for r in rows)
         ops = [c.operation for c in port.commands]
-        assert 'bind_membership' in ops and 'reserve' in ops and 'response' in ops
+        assert 'bind_membership' in ops and 'reserve' in ops and 'response' not in ops
         # run budget and node budget are charged in the same reserve RPC
         reserve_cmd = [c for c in port.commands if c.operation == 'reserve'][0]
         charges = reserve_cmd.reservation[1]
@@ -1527,15 +1376,12 @@ def test_m025(prompt_server):
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
     prompt_server['fail_first'] = 1
-    set_row_scope(RowScope(occurrence='occ-retry'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-retry')):
         row = asyncio.run(actor({'item': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert row['answer'] == 'ok'
     assert len(prompt_server['requests']) == 2  # one 500, one retried 200
     ops = [c.operation for c in port.commands]
-    assert 'reserve_http_retry' in ops and 'response' in ops
+    assert 'reserve_http_retry' in ops and 'response' not in ops
     # an unknown effect is never made retryable by the injection
     assert ERRORS.DataflowError('UNKNOWN_EFFECT', 'x').retryable is False
     with pytest.raises(ValueError):
@@ -1588,11 +1434,8 @@ def test_m027(prompt_server):
     actor._runtime.coordinator.bind_execution(action.context, 'node-1')
     actor._runtime.coordinator._native_group_journal = True
     prompt_server['fail_first'] = 1
-    set_row_scope(RowScope(occurrence='occ-trace'))
-    try:
+    with set_row_scope(RowScope(occurrence='occ-trace')):
         result, trace = asyncio.run(actor._runtime.call_with_trace('enrich', {'payload': {'n': 1}}))
-    finally:
-        set_row_scope(None)
     assert result == {'result': 'ok'}
     # the recovery journal was passed to the factory before bind_client
     client = actor._runtime._clients[pack.prompt_definitions['enrich'].model]
@@ -1600,7 +1443,7 @@ def test_m027(prompt_server):
     assert client.journal.journal is recovery.journal
     assert len(prompt_server['requests']) == 2
     ops = [c.operation for c in port.commands]
-    assert 'reserve' in ops and 'reserve_http_retry' in ops and 'response' in ops
+    assert 'reserve' in ops and 'reserve_http_retry' in ops and 'response' not in ops
     # request_policy is not bypassed: a declared gate still governs admission
     assert trace['attempts']
     asyncio.run(actor.aclose())

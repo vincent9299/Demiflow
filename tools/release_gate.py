@@ -14,6 +14,7 @@ from uuid import uuid4
 # An installation in the shared Git hooks directory carries the same receipt reader.
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'tests')]
 import engine_known_state as known_state
+import operator_gate
 
 
 def git(repo, *args):
@@ -175,7 +176,7 @@ def check_lanes(base, publication, known, head, tested):
     return covered_tests
 
 
-def check(repo, records, revision, tag=None):
+def check(repo, records, revision, tag=None, *, operator_policy=None):
     head = commit(repo, revision)
     tree = git(repo, 'rev-parse', head + '^{tree}')
     check_reviews(repo, records, head, tree)
@@ -191,6 +192,9 @@ def check(repo, records, revision, tag=None):
     require(pub['release_commit'] == head and pub['main_tag'] == base.name, 'Release identity mismatch')
     tested, previous = pub['tested_commit'], pub['previous_commit']
     require(previous != head and ancestor(repo, previous, tested) and ancestor(repo, tested, head), 'Invalid release history')
+    if operator_policy is not None:
+        operator_gate.verify_receipt(policy_dir=operator_policy, base_tree=git(repo, 'rev-parse', previous + '^{tree}'),
+                                     candidate_tree=tree)
     require(pub['scope'].get('reason') and pub['scope'].get('out_of_scope') is not None, 'Missing test scope decision')
     review = pub['review']
     require(review['commit'] == head and all(review.get(k) == 'passed' for k in ('architecture', 'quality'))
@@ -219,7 +223,13 @@ def check(repo, records, revision, tag=None):
     return head
 
 
-def protected(repo, records, target, oid, old):
+def protected(repo, records, target, oid, old, *, operator_policy=None):
+    if target == 'refs/heads/integration' and operator_policy is not None:
+        require(oid.strip('0'), 'Protected integration must not be deleted')
+        if old.strip('0'):
+            require(ancestor(repo, old, oid), 'Integration may only fast-forward')
+        _check_operator_tree(repo, operator_policy, git(repo, 'rev-parse', oid + '^{tree}'))
+        return
     if target != 'refs/heads/main' and not target.startswith('refs/tags/main-'):
         return
     require(oid.strip('0'), 'Published refs cannot be deleted')
@@ -229,22 +239,42 @@ def protected(repo, records, target, oid, old):
         require(git(repo, 'cat-file', '-t', oid) == 'tag', 'Main release tag must be annotated')
     elif old.strip('0'):
         require(ancestor(repo, old, oid), 'Main may only fast-forward')
-    check(repo, records, oid, tag)
+    check(repo, records, oid, tag, operator_policy=operator_policy)
 
 
-def install(repo, records):
+def _check_operator_tree(repo, operator_policy, tree):
+    require(operator_policy is not None, 'A protected D15 policy directory is required')
+    base_tree = git(repo, 'rev-parse', 'refs/heads/main^{tree}')
+    return operator_gate.verify_receipt(policy_dir=operator_policy, base_tree=base_tree, candidate_tree=tree)
+
+
+def check_staged(repo, operator_policy):
+    diff = subprocess.run(['git', '-C', str(repo), 'diff-files', '--quiet', '--'])
+    untracked = git(repo, 'ls-files', '--others', '--exclude-standard')
+    require(diff.returncode == 0 and not untracked, 'D15 requires the exact staged candidate')
+    return _check_operator_tree(repo, operator_policy, git(repo, 'write-tree'))
+
+
+def install(repo, records, *, operator_policy=None):
     hooks = Path(git(repo, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks'))
     hooks.mkdir(exist_ok=True)
     program = hooks / 'demiflow-release' / 'release_gate.py'
     commands = ('reference-transaction', 'pre-push')
     scripts = {}
+    options = [sys.executable, '-B', str(program), '--repo', str(repo), '--records', str(records)]
+    if operator_policy is not None:
+        policy = Path(operator_policy).resolve(strict=True)
+        root = Path(git(repo, 'rev-parse', '--show-toplevel')).resolve()
+        require(not policy.is_relative_to(root), 'D15 policy must be outside the candidate checkout')
+        options.extend(['--operator-policy', str(policy)])
     for name in commands:
         hook = hooks / name
         body = ('#!/bin/sh\n# DemiFlow release gate\nexec ' + shlex.join(
-            [sys.executable, '-B', str(program), '--repo', str(repo), '--records', str(records), name]) + ' "$@"\n').encode()
+            [*options, name]) + ' "$@"\n').encode()
         require(not hook.exists() or hook.read_bytes() == body, f'Existing hook must be preserved: {hook}')
         scripts[hook] = body
     write_file(program.with_name('engine_known_state.py'), Path(known_state.__file__).read_bytes())
+    write_file(program.with_name('operator_gate.py'), Path(operator_gate.__file__).read_bytes())
     write_file(program, Path(__file__).read_bytes())
     for hook, body in scripts.items():
         write_file(hook, body, 0o755)
@@ -254,8 +284,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path.cwd())
     parser.add_argument('--records', type=Path, required=True)
+    parser.add_argument('--operator-policy', type=Path)
     sub = parser.add_subparsers(dest='action', required=True)
     sub.add_parser('install')
+    sub.add_parser('check-staged')
     promote = sub.add_parser('check')
     promote.add_argument('revision')
     promote.add_argument('--tag')
@@ -272,21 +304,23 @@ def main():
     args = parser.parse_args()
     repo, records = args.repo.resolve(), args.records.resolve()
     if args.action == 'install':
-        install(repo, records)
+        install(repo, records, operator_policy=args.operator_policy)
+    elif args.action == 'check-staged':
+        print(check_staged(repo, args.operator_policy))
     elif args.action == 'review':
         print(record_review(repo, records, args.revision, args.evidence, args.reviewer, args.resolve))
     elif args.action == 'check':
-        print(check(repo, records, args.revision, args.tag))
+        print(check(repo, records, args.revision, args.tag, operator_policy=args.operator_policy))
     elif args.action == 'pre-push':
         for line in sys.stdin:
             _, oid, target, old = line.split()
             if old != oid:
-                protected(repo, records, target, oid, old)
+                protected(repo, records, target, oid, old, operator_policy=args.operator_policy)
     elif args.phase == 'prepared':
         for line in sys.stdin:
             old, oid, target = line.split()
             if old != oid:
-                protected(repo, records, target, oid, old)
+                protected(repo, records, target, oid, old, operator_policy=args.operator_policy)
 
 
 if __name__ == '__main__':

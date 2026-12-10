@@ -147,9 +147,18 @@ class Reader:
         for pid,item in values.items():
             if pid!=self.process.pid:self.children[pid]=dict(pid=pid,start=item['start'],boot=self.identity['boot'])
         if rss>self.rss_bytes:raise ForgeError('Native reader tree exceeds its RSS reservation',code='resource_limit')
-        pending=[Path(self.scratch.name)];entries=size=0
+        root=Path(self.scratch.name)
+        pending=[root];entries=size=0
         while pending:
-            with os.scandir(pending.pop()) as names:
+            directory=pending.pop()
+            try:names=os.scandir(directory)
+            except FileNotFoundError:
+                # Already counted in its parent; native cleanup can remove a
+                # temporary directory before traversal reaches it. The owned
+                # root must still exist, and all other I/O errors remain errors.
+                if directory==root:raise
+                continue
+            with names:
                 for item in names:
                     entries+=1
                     if entries>256:raise ForgeError('Native reader scratch entry budget exceeded',code='resource_limit')
@@ -158,8 +167,8 @@ class Reader:
                         # Native libraries may unlink a temporary leaf after
                         # scandir yielded it. Charge the listed entry above,
                         # but do not retire a valid reader for a vanished file.
-                        # Missing directories and every other I/O error still
-                        # fail; no request or source proof is replayed.
+                        # Every other I/O error still fails; no request or
+                        # source proof is replayed.
                         continue
                     if stat.S_ISDIR(info.st_mode):pending.append(Path(item.path))
                     elif stat.S_ISREG(info.st_mode):size+=info.st_size

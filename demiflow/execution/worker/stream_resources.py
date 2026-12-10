@@ -20,8 +20,6 @@ class StreamResources:
 
     async def prepare(self):
         with self.clients.active():
-            from demiflow.execution.operator_bindings.dataflow_search_runtime import prepare_search_bindings
-            bindings = prepare_search_bindings(self.actors)
             gates={id(gate):gate for actor in self.actors
                    if (gate:=getattr(getattr(actor,'_runtime',None),'request_gate',None)) is not None}
             for gate in gates.values():
@@ -30,18 +28,7 @@ class StreamResources:
             for actor in self.actors:
                 begin = getattr(actor, 'astart', None)
                 if begin is not None:
-                    from demiflow.execution.pipeline.checked import current
-                    checked = current()
-                    completed = False
-                    try:
-                        binding = bindings.get(id(actor))
-                        if binding is not None:
-                            binding()
-                        await begin()
-                        completed = True
-                    finally:
-                        if checked is not None:
-                            checked.actor_lifecycle(actor, 'started', completed)
+                    await begin()
 
     async def close(self):
         errors = []
@@ -49,18 +36,11 @@ class StreamResources:
         for resource in reversed(owned):
             close = getattr(resource, 'aclose', None)
             if close is not None:
-                from demiflow.execution.pipeline.checked import current
-                checked = current()
-                completed = False
                 try:
                     with self.clients.active():
                         result = close()
                         if inspect.isawaitable(result): await result
-                    completed = True
                 except BaseException as exc: errors.append(exc)
-                finally:
-                    if checked is not None:
-                        checked.actor_lifecycle(resource, 'closed', completed)
         try:
             await self.clients.close()
         except BaseException as exc:

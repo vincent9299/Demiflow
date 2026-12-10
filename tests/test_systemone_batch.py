@@ -70,7 +70,7 @@ async def test_batch_keeps_row_journal_identity_and_takes_one_slot_per_http(serv
     try:
         results=await asyncio.gather(*(client.execute(request(i)) for i in range(16)))
         assert len(results)==16 and len(adapter.batches)<16
-        assert slots==len(adapter.batches)
+        assert slots==len(adapter.batches)+1  # first selection releases before capability GET
         assert sum(map(len,adapter.batches))==16 and not adapter.singles
         plain=AsyncOperatorLLMClient(model,{k:v for k,v in options.items() if k!='systemone_batch'})
         try:
@@ -207,8 +207,8 @@ async def test_batch_row_http_error_retries_only_that_row_and_accounts_each_atte
                 'responses':[{'error':{'status':429,'detail':'busy'}} if row['state'].strip()=='0' else good
                              for row in payload['requests']]})
         return httpx.Response(200,json=good)
-    def create(model,options):
-        client=AsyncOperatorLLMClient(model,options)
+    def create(model,options,**kwargs):
+        client=AsyncOperatorLLMClient(model,options,**kwargs)
         client.client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
         client.configure_capacity=lambda _:None
         return client
@@ -244,14 +244,14 @@ async def test_malformed_batch_response_is_uncertain_and_never_automatically_res
     client.client=httpx.AsyncClient(transport=httpx.MockTransport(handle))
     # Synchronize after journal/encoding work; disk latency must not decide
     # whether this error-isolation test actually forms a two-row batch.
-    transport=client._batch_transport=BatchTransport(client.options['systemone_batch'],client._send_batch)
+    transport=client._batch_transport=BatchTransport(client.options['systemone_batch'],client._send_batch, controlled_send=True)
     original=transport.submit; arrived=0; ready=asyncio.Event()
-    async def together(payload):
+    async def together(payload, **kwargs):
         nonlocal arrived
         arrived+=1
         if arrived==2: ready.set()
         await asyncio.wait_for(ready.wait(),5)
-        return await original(payload)
+        return await original(payload, **kwargs)
     transport.submit=together
     try:
         result=await asyncio.gather(*(client.execute(request(i)) for i in range(2)),return_exceptions=True)

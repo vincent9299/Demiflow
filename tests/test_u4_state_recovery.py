@@ -1,5 +1,7 @@
 """State adapters: the caller-side precheck and the native adapters' snapshot/restore round trip."""
 import sys
+import asyncio
+import inspect
 
 import pytest
 
@@ -71,12 +73,12 @@ def test_precheck_plan_accepts_adapter_actor_stream(tmp_path):
     from demiflow import data
     with RunContext.start(tmp_path / "run", limits={"checkpoint_rows": 2,
                                                    "checkpoint_interval_ms": 60000}):
-        result = data.from_items([{"id": i} for i in range(6)]).map_async(
-            _AdapterActor(), concurrency=1).materialize().take_all()
+        result = data.from_items([{"id": i} for i in range(6)]).map(
+            _AdapterActor(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(result, key=lambda r: r["id"]) == [{"id": i} for i in range(6)]
 
 
-# --- Native {} adapter round-trips (no resource handle serialized as state) -----
+# --- Stateless adapters. Search mutable predicates use test_search_predicate_state. ---
 
 def _bare(cls, **attrs):
     instance = object.__new__(cls)
@@ -90,22 +92,21 @@ def _bare(cls, **attrs):
     lambda: _bare(__import__("demiflow.collect.wiki_syntax", fromlist=["ParseWikitext"]).ParseWikitext),
     lambda: _bare(__import__("demiflow.collect.documents", fromlist=["DecodeDocument"]).DecodeDocument),
     lambda: _bare(__import__("demiflow.collect.image_resize", fromlist=["EncodeImage"]).EncodeImage),
-    lambda: _bare(__import__("demiflow.collect.operators", fromlist=["SearchWeb"]).SearchWeb),
-    lambda: _bare(__import__('demiflow.execution.native_queue.raw_fetch', fromlist=["RawFetch"]).RawFetch),
-    lambda: _bare(__import__('demiflow.execution.native_queue.queue_producer', fromlist=["QueueProducer"]).QueueProducer),
-    lambda: _bare(__import__("demiflow.operator_llm.runtime", fromlist=["PromptActor"]).PromptActor),
+    lambda: _bare(__import__("demiflow.operator_llm.runtime", fromlist=["PromptActor"]).PromptActor, when=None),
     lambda: _bare(__import__("demiflow.embeddings.runtime", fromlist=["EmbeddingActor"]).EmbeddingActor),
     lambda: _bare(__import__('demiflow.operators.lookup', fromlist=["LanceLookup"]).LanceLookup,
-                  cache=__import__("collections").OrderedDict(), cache_bytes=0),
+                  cache=__import__("collections").OrderedDict(), cache_bytes=0, when=None),
 ])
 def test_native_adapter_snapshot_restore_round_trip(factory):
+    def resolve(value):
+        return asyncio.run(value) if inspect.isawaitable(value) else value
     actor = factory()
-    snapshot = actor.snapshot_state()
+    snapshot = resolve(actor.snapshot_state())
     assert snapshot == {}
-    actor.restore_state(snapshot)
-    actor.restore_state({})
+    resolve(actor.restore_state(snapshot))
+    resolve(actor.restore_state({}))
     with pytest.raises((ValueError, RecoveryContractError)):
-        actor.restore_state({"semantic": "state"})
+        resolve(actor.restore_state({"semantic": "state"}))
 
 
 def test_embedding_adapter_declares_empty_semantic_state():

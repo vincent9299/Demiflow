@@ -89,7 +89,7 @@ def test_real_block_switch_does_not_hold_extra_wire_during_old_tail_flush(tmp_pa
     limits = {'max_row_bytes': 8192, 'max_batch_bytes': 8192, 'timeout_s': 60}
     with RunContext.start(tmp_path / 'run', limits=limits) as run:
         actual = data.from_items(expected).repartition(2).map(observe).filter(
-            lambda row: True).map(lambda row: row).take_all()
+            lambda row: True).map(lambda row: row).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert actual == expected
         commits = run.journal.execution_commits('action-1')
         assert commits and all(item['status'] == 'acked' for item in commits)

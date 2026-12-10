@@ -13,7 +13,11 @@ class StepPredictor:
 
     def __call__(self, batch):
         values = batch[self.column].to_pylist()
-        return pa.table({'x': values, 'step': [self.step] * len(values)})
+        result = pa.table({'x': values, 'step': [self.step] * len(values)})
+        from demiflow.data.training_schema import PREDICTION_ROW_ID
+        if PREDICTION_ROW_ID in batch.column_names:
+            result = result.append_column(PREDICTION_ROW_ID, batch[PREDICTION_ROW_ID])
+        return result
 
 
 def managed_trainer(request, context):
@@ -190,3 +194,32 @@ def public_final_step_outside_save_steps_trainer(request, context):
     w3 = context.model_dir / 'w3.txt'
     w3.write_text('step-3-final', encoding='utf-8')
     return {3: {'weights': w3}}
+
+
+class AuditedPredictor:
+    """A nondeterministic model call with an explicit restorable counter."""
+
+    def __init__(self, *, model, inputs, parameters):
+        self.manifest = model['manifest_digest']
+        self.audit = parameters['audit']
+        self.calls = 0
+
+    def snapshot_state(self):
+        return dict(manifest=self.manifest, calls=self.calls)
+
+    def restore_state(self, state):
+        if state['manifest'] != self.manifest:
+            raise ValueError('Recovery changed the original model')
+        self.calls = state['calls']
+
+    def __call__(self, batch):
+        import json
+        import uuid
+        import pyarrow as pa
+        self.calls += 1
+        value, = batch['x'].to_pylist()
+        row = dict(x=value, ordinal=self.calls, answer=uuid.uuid4().hex, model=self.manifest)
+        with open(self.audit, 'a') as stream:
+            stream.write(json.dumps(row) + '\n')
+        return batch.append_column('ordinal', pa.array([row['ordinal']])).append_column(
+            'answer', pa.array([row['answer']])).append_column('model', pa.array([row['model']]))

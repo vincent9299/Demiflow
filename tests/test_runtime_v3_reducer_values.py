@@ -1,4 +1,5 @@
 """Reducer values keep their original types through the one real dataflow path."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import hashlib
 import json
 import math
@@ -18,51 +19,8 @@ LIMITS = {'memory_bytes': 32 * 1024**2, 'max_row_bytes': 4096,
           'max_scratch_bytes': 64 * 1024**2, 'timeout_s': 90}
 
 
-def _check_tree(expected_tree):
-    import demiflow
-    assert Path(demiflow.__file__).resolve().is_relative_to(expected_tree)
-
-
-def _fold_list(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return state + [row['v']]
-
-
-def _fold_scalar(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return state * 10 + row['v']
-
-
-def _fold_dict(state, row, *, expected_tree):
-    _check_tree(expected_tree)
-    return {'k': row['k'], 'values': state['values'] + [row['v']]}
-
-
-def _box(value, *, expected_tree):
-    _check_tree(expected_tree)
-    return {'type': type(value).__name__, 'value': value}
-
-
-def _fold_typed(state, row, *, calls):
-    with Path(calls).open('a') as target:
-        target.write(str(row['v']) + '\n')
-    return state + [(row['v'], b'\x00\xff', -0.0)]
-
-
-def _slow_keep(value):
-    import time
-    # A module callback must have identical bytecode in pytest and the worker;
-    # pytest rewrites bare asserts only in the driver import.
-    if type(value) is not list or type(value[0]) is not tuple:
-        raise AssertionError('materialized reducer value changed type')
-    time.sleep(.02)
-    return True
-
-
-def _oversized_value(state, row, *, calls, width):
-    with Path(calls).open('a') as target:
-        target.write('called\n')
-    return ['x' * width]
+from reducer_value_callbacks import (_fold_list, _fold_scalar, _fold_dict, _box,
+                                     _fold_typed, _slow_keep, _oversized_value)
 
 
 def _assert_rows(actual, expected):
@@ -119,9 +77,21 @@ def value_executor(request):
 
 
 @pytest.fixture
-def provider(value_executor):
+def provider(value_executor, monkeypatch):
     from demiflow.data.api import _use_executor
     name, executor = value_executor
+    if name == 'ray_core':
+        from relational_consumer_fixtures import execution_memory
+        from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+        from demiflow.execution.scheduler.driver_control import bind_run_control
+        raw_window = 2 * MAX_DOCUMENT_BYTES
+        # The old 32 MiB run total cannot fund three copies of Ray's original
+        # indivisible mailbox pull in its one-eighth control reservation.
+        with pytest.raises(DataflowError, match='Original control reservation'):
+            bind_run_control(None, capacity_bytes=LIMITS['memory_bytes'] // 8,
+                             raw_window_bytes=raw_window)
+        monkeypatch.setitem(LIMITS, 'memory_bytes', execution_memory(
+            LIMITS['memory_bytes'], raw_window_bytes=raw_window))
     with _use_executor(executor):
         yield name
 
@@ -137,7 +107,7 @@ def _typed_flow(calls, count=3):
 
 
 def test_original_list_scalar_dict_outputs_and_map_inputs(provider, tmp_path):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     cases = [('list', _fold_list, [], [[3, 5], [7]]),
              ('scalar', _fold_scalar, 0, [35, 7]),
              ('dict', _fold_dict, {'values': []},
@@ -149,8 +119,8 @@ def test_original_list_scalar_dict_outputs_and_map_inputs(provider, tmp_path):
                 if mapped:
                     flow = flow.map(_box, fn_kwargs={'expected_tree': str(ROOT)})
                 want = ([{'type': type(v).__name__, 'value': v} for v in expected] if mapped else expected)
-                _assert_rows(flow.take_all(), want)
-                assert load_sealed_plan(run.directory, 'action-1')['physical'].policy.provider == provider
+                _assert_rows(flow.take_all(max_rows=1_000_000, max_bytes=1024**3), want)
+                assert load_execution_plan(run.directory, 'action-1')['physical'].policy.provider == provider
                 assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
         assert initial == ({'values': []} if name == 'dict' else [] if name == 'list' else 0)
 
@@ -161,11 +131,11 @@ def test_typed_values_materialize_read_and_map_without_aliases(provider, tmp_pat
     with RunContext.start(tmp_path / 'run', limits=LIMITS):
         saved = _typed_flow(calls).materialize()
         try:
-            first = saved.take_all()
+            first = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
             _assert_rows(first, expected)
             first[0].append('caller mutation')
-            _assert_rows(saved.take_all(), expected)
-            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(),
+            _assert_rows(saved.take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
+            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3),
                           [{'type': 'list', 'value': v} for v in expected])
         finally:
             saved.release()
@@ -176,7 +146,7 @@ def test_false_zero_empty_values_are_outputs_and_only_none_drops(provider, tmp_p
     values = [False, 0, [], {}, (), b'', '', None]
     with RunContext.start(tmp_path / 'run', limits=LIMITS):
         flow = data.from_items([{'k': i, 'value': value} for i, value in enumerate(values)])
-        _assert_rows(flow.reduce_by_key('k', lambda state, row: row['value']).take_all(), values[:-1])
+        _assert_rows(flow.reduce_by_key('k', lambda state, row: row['value']).take_all(max_rows=1_000_000, max_bytes=1024**3), values[:-1])
 
 
 @pytest.mark.parametrize('reverse', [False, True])
@@ -190,29 +160,27 @@ def test_mixed_values_do_not_invent_table_columns(provider, tmp_path, reverse):
     try:
         assert saved._source.handle._schema is None
         assert saved._source.handle.declared_schema is None
-        assert saved.schema(fetch_if_missing=False) is None
-        assert saved.columns(fetch_if_missing=False) is None
+        assert saved.schema() is None
         with RunContext.start(tmp_path / 'read', limits=LIMITS):
-            _assert_rows(saved.take_all(), values)
-            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(),
+            _assert_rows(saved.take_all(max_rows=1_000_000, max_bytes=1024**3), values)
+            _assert_rows(saved.map(_box, fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3),
                          [{'type': type(v).__name__, 'value': v} for v in values])
-        for kind in ('schema', 'columns'):
-            with pytest.raises(DataflowError, match='requires mapping rows'):
-                with RunContext.start(tmp_path / kind, limits=LIMITS):
-                    getattr(saved, kind)()
+        with RunContext.start(tmp_path / 'schema', limits=LIMITS) as run:
+            assert saved.schema() is None
+            assert run.position == 0
     finally:
         saved.release()
 
 
 def test_relational_region_keeps_nonmapping_reducer_result(provider, tmp_path):
-    from demiflow.execution.seal.sealed_plans import load_sealed_plan
+    from demiflow.execution.seal.sealed_plans import load_execution_plan
     with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
         left = data.from_items([{'k': 1, 'v': 3}, {'k': 1, 'v': 5}])
         joined = left.join(data.from_items([{'k': 1, 'r': 2}]), on='k').join(
             data.from_items([{'k': 1, 'z': 4}]), on='k')
         _assert_rows(joined.reduce_by_key('k', _fold_list, initial=[],
-            fn_kwargs={'expected_tree': str(ROOT)}).take_all(), [[3, 5]])
-        physical = load_sealed_plan(run.directory, 'action-1')['physical']
+            fn_kwargs={'expected_tree': str(ROOT)}).take_all(max_rows=1_000_000, max_bytes=1024**3), [[3, 5]])
+        physical = load_execution_plan(run.directory, 'action-1')['physical']
         assert any(stage.stage_id.startswith('relational-v1-') for stage in physical.stages)
 
 
@@ -227,7 +195,7 @@ def test_final_original_ack_replays_values_without_workers_or_reducer(provider, 
     with pytest.raises(InterruptedAfterAck):
         with RunContext.start(tmp_path / 'run', limits=LIMITS) as run:
             reference = run.ref
-            _assert_rows(_typed_flow(calls).take_all(), expected)
+            _assert_rows(_typed_flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
             original = run.journal.execution_commits('action-1')
             call_log = calls.read_bytes()
             assert original and all(fact['status'] == 'acked' for fact in original)
@@ -236,7 +204,7 @@ def test_final_original_ack_replays_values_without_workers_or_reducer(provider, 
         raise AssertionError('final ACK replay must not launch a worker')
     monkeypatch.setattr(DataflowExecution, '_prepare_launch', forbidden)
     with RunContext.resume(reference) as run:
-        _assert_rows(_typed_flow(calls).take_all(), expected)
+        _assert_rows(_typed_flow(calls).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
         assert run.journal.execution_commits('action-1') == original
     assert calls.read_bytes() == call_log
 
@@ -251,8 +219,8 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
     call_log = calls.read_bytes()
     commit = DataflowCheckpointCoordinator.commit
     prefixes = []
-    def interrupted(coordinator, cut_id, *, sinks, native_queue_state=None):
-        image = commit(coordinator, cut_id, sinks=sinks, native_queue_state=native_queue_state)
+    def interrupted(coordinator, cut_id, *, sinks, **options):
+        image = commit(coordinator, cut_id, sinks=sinks, **options)
         for contribution in image.contributions:
             for ref in contribution.sinks.values():
                 manifest = json.loads(b''.join(coordinator._store.read(ref,
@@ -272,19 +240,20 @@ def test_materialized_reducer_values_resume_original_nonfinal_ack(provider, tmp_
                 reference = run.ref
                 with monkeypatch.context() as patch:
                     patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                    saved.filter(_slow_keep).take_all()
+                    saved.filter(_slow_keep).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(prefixes) == 1 and 0 < prefixes[0] < len(expected)
         with RunContext.resume(reference) as run:
             before = run.journal.execution_commits('action-1')
             assert before and all(fact['status'] == 'acked' for fact in before)
-            original = StateArtifacts(run).read(before[-1]['prepared']['state']['dataflow-cut-v3'])
-            assert not original['cut']['final']
+            from relational_consumer_fixtures import read_recovery_image
+            original = read_recovery_image(run, before[-1])
+            assert not original.cut.final
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', interrupted)
-                _assert_rows(saved.filter(_slow_keep).take_all(), expected)
+                _assert_rows(saved.filter(_slow_keep).take_all(max_rows=1_000_000, max_bytes=1024**3), expected)
             after = run.journal.execution_commits('action-1')
             assert after[:len(before)] == before
-            assert StateArtifacts(run).read(after[-1]['prepared']['state']['dataflow-cut-v3'])['cut']['final']
+            assert read_recovery_image(run, after[-1]).cut.final
         assert calls.read_bytes() == call_log
     finally:
         saved.release()
@@ -296,10 +265,10 @@ def test_reducer_value_limits_reject_without_committed_output(tmp_path, bound):
               'max_row_bytes': 32768 if bound == 'state' else 4096,
               'max_batch_bytes': 65536 if bound == 'state' else 8192}
     with pytest.raises(DataflowError) as failure:
-        with RunContext.start(tmp_path / 'run', limits=limits) as run, data.local_execution(workers=1):
+        with RunContext.start(tmp_path / 'run', limits=limits) as run, _local_execution(workers=1):
             data.from_items([{'k': 1}]).reduce_by_key('k', _oversized_value,
                 fn_kwargs={'calls': str(tmp_path / 'calls'),
-                           'width': 16000 if bound == 'state' else 6000}).take_all()
+                           'width': 16000 if bound == 'state' else 6000}).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert failure.value.code == 'BUDGET_EXCEEDED'
     assert any(message in str(failure.value) for message in (
         ('reducer state', 'Reducer retained objects') if bound == 'state' else

@@ -759,7 +759,7 @@ def render_context(result):
         else:
             names = [item['id'] for item in sdk.get('apis') or ()]
             rows.append('\n## SDK 索引（完整契约、训练与预测等原生流程见 `--topic sdk`；'
-                        '可用 `--api Dataset.fit --api ModelSelection.predict` 一次查询多个符号及其关联回调公开契约）')
+                        '可用 `--api Dataset.fit --api Dataset.map_batches` 一次查询多个符号及其关联回调公开契约）')
             if names:
                 rows.append('、'.join(names))
         rows.append(f"SDK 版本依据 {sdk['sdk_revision']} · API 目录 {sdk['catalog_id']}")

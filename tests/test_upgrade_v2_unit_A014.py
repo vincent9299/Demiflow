@@ -1,4 +1,5 @@
 """The Dataset execution port owns iteration, bounded take and early close."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from contextlib import closing
 
 import pytest
@@ -8,7 +9,7 @@ from demiflow.execution.pipeline.run_context import RunContext, current_action
 
 
 def test_public_take_records_one_action_and_rejects_negative_limit_before_work(tmp_path):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
         ds = data.from_items([{'id':i} for i in range(6)])
         with pytest.raises(ValueError, match='non-negative'):
             ds.take(-1)
@@ -19,7 +20,7 @@ def test_public_take_records_one_action_and_rejects_negative_limit_before_work(t
 
 @pytest.mark.parametrize('format', ['rows', 'pyarrow'])
 def test_public_delivery_closes_original_action_and_releases_workers(tmp_path, format):
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution(worker_mode='thread'):
+    with RunContext.start(tmp_path / 'run') as run, _local_execution(worker_mode='thread'):
         ds = data.range(32)
         results = ds.iter_rows() if format == 'rows' else ds.iter_batches(batch_format=format, batch_size=2)
         assert run.position == 0

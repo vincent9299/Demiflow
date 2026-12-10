@@ -1,4 +1,5 @@
 """Real same-process worker hosting, resource context and cleanup evidence."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import os
 from dataclasses import replace
 
@@ -47,8 +48,8 @@ def test_real_dataset_pid_and_original_allocation_envelope(tmp_path, mode):
     import threading
     from demiflow.resources.capacity import inherited_envelope
     before = inherited_envelope()
-    with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode=mode, workers=1):
-        rows = data.from_items([{'n': n} for n in range(5)]).map(_pid).take_all()
+    with RunContext.start(tmp_path/'run'), _local_execution(worker_mode=mode, workers=1):
+        rows = data.from_items([{'n': n} for n in range(5)]).map(_pid).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == list(range(5))
     assert all((r['pid'] == os.getpid()) == (mode == 'thread') for r in rows)
     assert all(r['tid'] != threading.get_native_id() and r['memory'] > 0 for r in rows)
@@ -76,8 +77,8 @@ def test_thread_host_rejects_retired_launch_before_allocation(tmp_path, monkeypa
 
     monkeypatch.setattr(DataflowThreadConnector, 'stage', inject_retired_launch)
     with pytest.raises(ProtocolError) as refused:
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(worker_mode='thread', workers=1):
-            data.range(1).map(write_marker).take_all()
+        with RunContext.start(tmp_path/'run') as run, _local_execution(worker_mode='thread', workers=1):
+            data.range(1).map(write_marker).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert refused.value.code == 'INVALID_SPEC'
     assert not marker.exists()
     with run.journal._connection() as db:
@@ -90,8 +91,8 @@ async def _async_pid(row):
 
 
 def test_real_async_and_default_pool_inherit_same_grant(tmp_path):
-    with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread', workers=3):
-        rows = data.from_items([{'n': n} for n in range(4)]).map_async(_async_pid).take_all()
+    with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread', workers=3):
+        rows = data.from_items([{'n': n} for n in range(4)]).map(_async_pid).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == list(range(4))
     assert {r['pid'] for r in rows} == {os.getpid()}
     assert len({r['allocation'] for r in rows}) == 1
@@ -178,8 +179,8 @@ def test_live_streaming_scope_is_attempt_only_and_releases_registry(tmp_path, mo
     def transform(row):
         shared.append(row['n'])
         return row
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2):
-        assert data.from_items([{'n': 1}]).map(transform, execution='thread').take_all() == [{'n': 1}]
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2):
+        assert data.from_items([{'n': 1}]).map(transform, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1}]
     assert shared == [1]
     assert seen and all(token not in live._VALUES for token in seen)
 
@@ -191,8 +192,8 @@ def test_explicit_process_does_not_silently_adopt_live_thread_program(tmp_path):
         with lock:
             return row
     with pytest.raises(DataflowError, match='live handle'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, worker_mode='process'):
-            data.from_items([{'n': 1}]).map(transform, execution='thread').take_all()
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=2, worker_mode='process'):
+            data.from_items([{'n': 1}]).map(transform, execution='thread').take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_plain_task_nonpickleable_program_does_not_become_shared(tmp_path):
@@ -202,8 +203,8 @@ def test_plain_task_nonpickleable_program_does_not_become_shared(tmp_path):
         with lock:
             return row
     with pytest.raises(DataflowError, match='task/process scope'):
-        with RunContext.start(tmp_path/'run'), data.local_execution(worker_mode='thread', workers=2):
-            data.from_items([{'n': 1}]).map(transform).take_all()
+        with RunContext.start(tmp_path/'run'), _local_execution(worker_mode='thread', workers=2):
+            data.from_items([{'n': 1}]).map(transform).take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_registry_rejects_other_attempt_and_missing_entry():
@@ -238,15 +239,15 @@ def test_recovery_uses_original_sealed_thread_mode(tmp_path, monkeypatch):
         raise Interrupted()
     with pytest.raises(Interrupted):
         with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2,
-                'checkpoint_interval_ms':60000}) as run, data.local_execution(workers=2, worker_mode='thread'):
+                'checkpoint_interval_ms':60000}) as run, _local_execution(workers=2, worker_mode='thread'):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', stop)
-                _recovery_rows().take_all()
+                _recovery_rows().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert seen[0].policy.worker_mode == 'thread'
     # Caller default must not replace the original sealed host strategy.
-    with RunContext.resume(ref), data.local_execution(workers=2):
-        rows = _recovery_rows().take_all()
+    with RunContext.resume(ref), _local_execution(workers=2):
+        rows = _recovery_rows().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [r['n'] for r in rows] == list(range(6))
     assert {r['pid'] for r in rows} == {os.getpid()}
 
@@ -343,11 +344,20 @@ def _finite_iterator():
 
 
 @pytest.mark.parametrize('terminal', ['take', 'count', 'write_lance'])
-def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, terminal):
+def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, terminal, monkeypatch):
     import pyarrow as pa
     import lance
     from demiflow.data.api import DataAPI
     from demiflow.execution.executors.local import LocalDatasetExecutor
+    from demiflow.resources.capacity import LocalCapacityPool
+    from demiflow.lance.model import LanceWriteSpec
+    original_bind = LocalCapacityPool.bind_identity
+    active = []
+    def observe_binding(pool, *args, **kwargs):
+        result = original_bind(pool, *args, **kwargs)
+        active.append(len(pool.snapshot()['active']))
+        return result
+    monkeypatch.setattr(LocalCapacityPool, 'bind_identity', observe_binding)
     executor = LocalDatasetExecutor(workers=2)
     api = DataAPI(executor)
     try:
@@ -356,13 +366,13 @@ def test_explicit_inline_iterator_stream_fits_two_original_workers(tmp_path, ter
             if terminal == 'take':
                 assert plan.take(2) == [{'n':0}, {'n':1}]
             elif terminal == 'count':
-                assert plan.count() == 3
+                assert plan.count().take_all(max_rows=1, max_bytes=65536) == [{'count': 3}]
             else:
                 target = tmp_path/'rows.lance'
-                plan.write_lance(str(target), schema=pa.schema([('n', pa.int64())]))
+                plan.write(LanceWriteSpec(uri=str(target), mode='create',
+                    schema=pa.schema([('n', pa.int64())])), mode='create').run()
                 assert lance.dataset(str(target)).to_table().to_pylist() == [{'n':n} for n in range(3)]
-            facts = plan.execution_metadata().diagnostics
-            assert facts['peak_active_workers'] <= 2
+            assert active and max(active) <= 2
     finally:
         executor.close()
 
@@ -373,8 +383,8 @@ async def _raise_group(row):
 
 def test_business_failure_group_crosses_real_worker_event(tmp_path):
     with pytest.raises(ExceptionGroup) as captured:
-        with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, worker_mode='thread'):
-            data.from_items([{'n':1}]).map_async(_raise_group).take_all()
+        with RunContext.start(tmp_path/'run'), _local_execution(workers=2, worker_mode='thread'):
+            data.from_items([{'n':1}]).map(_raise_group).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert [type(e) for e in captured.value.exceptions] == [ValueError, RuntimeError]
 
 
@@ -385,10 +395,10 @@ def test_live_thread_callable_instance_keeps_per_action_copy_contract(tmp_path):
             self.count += 1
             return {**row, 'count': self.count}
     actor = Counter()
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, worker_mode='thread'):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, worker_mode='thread'):
         plan = data.from_items([{'n': 1}]).map(actor, execution='thread')
-        assert plan.take_all() == [{'n': 1, 'count': 1}]
-        assert plan.take_all() == [{'n': 1, 'count': 1}]
+        assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1, 'count': 1}]
+        assert plan.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': 1, 'count': 1}]
     assert actor.count == 0
 
 

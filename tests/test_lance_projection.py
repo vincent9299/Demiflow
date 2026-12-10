@@ -1,3 +1,4 @@
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import lance
 import pyarrow as pa
 import pytest
@@ -16,7 +17,7 @@ def test_projection_preserves_null_empty_and_pinned_version(tmp_path):
     ], schema=schema), uri)
     lance.write_dataset(pa.Table.from_pylist([{'id': 4, 'items': ['c']}], schema=schema), uri, mode='append')
     projection = {'id': 'id', 'n': 'array_length(items)'}
-    rows = data.read_lance(uri, version=1, projection=projection, batch_size=1).take_all()
+    rows = data.read_lance(uri, version=1, projection=projection, batch_size=1).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert rows == [{'id': 1, 'n': None}, {'id': 2, 'n': 0}, {'id': 3, 'n': 2}]
     query = LanceScanSpec(uri, version=1, projection=projection)
     parts = plan_lance_scan_partitions(query, target_partitions=2)
@@ -24,8 +25,8 @@ def test_projection_preserves_null_empty_and_pinned_version(tmp_path):
     assert sorted(actual, key=lambda r: r['id']) == rows
     assert query.to_dict()['projection'] == projection
     assert query.content_hash != LanceScanSpec(uri, version=1, projection={'n': '1'}).content_hash
-    with data.local_execution(workers=2, worker_mode='thread', partitions=2):
-        assert sorted(data.read_lance(uri, version=1, projection=projection).take_all(), key=lambda r:r['id']) == rows
+    with _local_execution(workers=2, worker_mode='thread', partitions=2):
+        assert sorted(data.read_lance(uri, version=1, projection=projection).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r:r['id']) == rows
 
 
 @pytest.mark.parametrize('kwargs', [
@@ -43,4 +44,4 @@ def test_bad_expression_does_not_become_empty_result(tmp_path):
     uri = str(tmp_path / 'rows.lance')
     lance.write_dataset(pa.table({'id': [1]}), uri)
     with pytest.raises(ValueError, match='missing_column'):
-        data.read_lance(uri, version=1, projection={'n': 'missing_column + 1'}).take_all()
+        data.read_lance(uri, version=1, projection={'n': 'missing_column + 1'}).take_all(max_rows=1_000_000, max_bytes=1024**3)

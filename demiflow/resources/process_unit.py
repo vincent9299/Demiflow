@@ -15,7 +15,7 @@ import signal
 import subprocess
 import time
 
-from .capacity import ENVELOPE_ENV, write_envelope
+from .capacity import ENVELOPE_ENV, write_envelope, _check_deadline
 from .contracts import ResourceError, document, identifier
 from .process_observation import (
     UNIT_ENV, _pidfd, _read, _signal_fd, descendants, require_pidfds,
@@ -112,11 +112,21 @@ class ManagedProcessUnit:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.root.mkdir(parents=True, exist_ok=True)
+        self._pending_spawns = {}
 
     def directory(self, scope_id, allocation_id):
         identifier(scope_id)
         identifier(allocation_id)
         return self.root / scope_id / allocation_id
+
+    def persist_provider_binding(self, value, *, scope_id=None, allocation_id=None):
+        """Save host ownership coordinates beside the original process evidence."""
+        if scope_id is None and allocation_id is None:
+            path = self.root / "controller.json"
+        else:
+            path = self.directory(scope_id, allocation_id) / "remote-binding.json"
+        document(value, 8192)
+        _save(path, value)
 
     def evidence_ref(self, scope_id, allocation_id, record):
         from .evidence import evidence_reference
@@ -127,14 +137,9 @@ class ManagedProcessUnit:
         return resolve_evidence(self.root, scope_id, allocation_id, reference)
 
     def _read_record(self, path):
-        try:
-            with open(path, "rb") as stream:
-                raw = stream.read(8193)
-        except FileNotFoundError:
-            return None
-        if len(raw) > 8192:
-            raise ResourceError("INVALID_SPEC", "process unit record exceeds byte budget")
-        return json.loads(raw)
+        from .evidence import read_evidence_file
+        raw = read_evidence_file(Path(path))
+        return None if raw is None else json.loads(raw)
 
     def prepare(self, scope_id, allocation_id, spec_hash):
         """Durable allocation identity before any spawn: recovery can find it."""
@@ -151,13 +156,48 @@ class ManagedProcessUnit:
             raise ResourceError("INVALID_SPEC", "persistent allocation spec differs", allocation_id=allocation_id)
         return directory
 
+    def acquire_unit(self, scope_id, allocation_id, spec_hash, *, deadline=None):
+        """Hold the original allocation inode before any physical child exists.
+
+        The caller owns the returned descriptor until it transfers it to the
+        original process or thread unit. This does not reserve another slice.
+        """
+        _check_deadline(deadline)
+        directory = self.prepare(scope_id, allocation_id, spec_hash)
+        lock_path = directory / 'unit.lock'
+        original = self._read_record(directory / 'identity.json')
+        if lock_path.exists() and original.get('unit') is None:
+            raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock identity is unavailable', allocation_id=allocation_id)
+        unit_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(unit_fd)
+            unit_identity = {'device': info.st_dev, 'inode': info.st_ino}
+            if original.get('unit') not in (None, unit_identity):
+                raise ResourceError('OUTCOME_UNKNOWN', 'Original unit lock was replaced', allocation_id=allocation_id)
+            try:
+                fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ResourceError('OUTCOME_UNKNOWN', 'unit lock is still owned; discover before creating',
+                                    allocation_id=allocation_id) from None
+            os.fsync(unit_fd)
+            if original.get('unit') is None:
+                _save(directory / 'identity.json', {**original, 'unit': unit_identity})
+            _check_deadline(deadline)
+            return unit_fd, unit_identity
+        except BaseException:
+            os.close(unit_fd)
+            raise
+
     def spawn(self, scope_id, allocation_id, spec_hash, argv, *, env=None,
               envelope=None, bootstrap_timeout_s=30, log_path=None,
-              extra_env=None, extra_pass_fds=()):
+              extra_env=None, extra_pass_fds=(), deadline=None):
         if type(argv) not in (tuple, list) or not argv or any(type(a) is not str for a in argv):
             raise ResourceError("INVALID_SPEC", "argv must be a nonempty string list")
         if not 0 < bootstrap_timeout_s <= MAX_BOOTSTRAP_S:
             raise ResourceError("INVALID_SPEC", "bootstrap timeout exceeds budget")
+        deadline = (time.monotonic() + bootstrap_timeout_s if deadline is None
+                    else min(deadline, time.monotonic() + bootstrap_timeout_s))
+        _check_deadline(deadline)
         if type(extra_pass_fds) not in (tuple, list) or any(type(fd) is not int for fd in extra_pass_fds):
             raise ResourceError("INVALID_SPEC", "extra_pass_fds must be integer descriptors")
         if extra_env is not None and (type(extra_env) is not dict
@@ -171,16 +211,13 @@ class ManagedProcessUnit:
             raise ResourceError("OUTCOME_UNKNOWN", "allocation already has a spawn record; inspect first",
                                 allocation_id=allocation_id)
         lock_path = directory / "unit.lock"
-        unit_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        unit_fd, unit_identity = self.acquire_unit(scope_id, allocation_id, spec_hash, deadline=deadline)
         process = None
         try:
-            info = os.fstat(unit_fd)
-            try:
-                fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise ResourceError("OUTCOME_UNKNOWN", "unit lock is still owned; discover before creating",
-                                    allocation_id=allocation_id) from None
-            os.fsync(unit_fd)
+            if deadline is not None:
+                bootstrap_timeout_s = min(bootstrap_timeout_s, deadline - time.monotonic())
+                if bootstrap_timeout_s <= 0:
+                    raise ResourceError("LAUNCH_FAILED", "Managed process launch deadline elapsed before spawn")
             child_env = dict(os.environ if env is None else env)
             child_env[UNIT_ENV] = str(unit_fd)
             child_env[OWNER_ENV] = str(os.getpid())
@@ -196,6 +233,8 @@ class ManagedProcessUnit:
             if log_path is not None:
                 stdout = open(log_path, "ab")
             try:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise ResourceError("LAUNCH_FAILED", "Managed process launch deadline elapsed before spawn")
                 process = subprocess.Popen(
                     list(argv), env=child_env, stdin=subprocess.DEVNULL,
                     stdout=stdout, stderr=subprocess.STDOUT,
@@ -208,30 +247,60 @@ class ManagedProcessUnit:
             if start is None:
                 raise ResourceError("OUTCOME_UNKNOWN", "spawned process vanished before identity binding",
                                     allocation_id=allocation_id)
-            identity = {"pid": process.pid, "start": start,
-                        "unit": {"device": info.st_dev, "inode": info.st_ino}}
+            identity = {"pid": process.pid, "start": start, "unit": unit_identity}
             _save(directory / "process.json", {
                 "identity": identity, "spec_hash": spec_hash,
                 "argv_digest": hashlib.sha256(document(list(argv))).hexdigest(),
                 "spawned_ms": int(time.time() * 1000),
             })
             return {"identity": identity, "directory": str(directory), "process": process}
-        except BaseException:
+        except BaseException as error:
+            if process is not None:
+                self._pending_spawns[(scope_id, allocation_id)] = process
             if process is not None and process.poll() is None:
                 start = birth_start(process.pid)
-                if start is not None:
+                if start is not None and time.monotonic() < deadline:
                     _signal_birth(process.pid, start, signal.SIGKILL)
-                process.wait(timeout=5)
+                try:
+                    process.wait(timeout=max(0, deadline - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise ResourceError('OUTCOME_UNKNOWN', 'Original spawned process has no exit proof',
+                                        allocation_id=allocation_id) from error
+            if process is not None:
+                os.close(unit_fd)
+                unit_fd = None
+                if unit_lock_status(lock_path, unit_identity) != 'released':
+                    raise ResourceError('OUTCOME_UNKNOWN', 'Original spawned unit still has possible live holders',
+                                        allocation_id=allocation_id) from error
+                self._pending_spawns.pop((scope_id, allocation_id), None)
             raise
         finally:
-            os.close(unit_fd)
+            if unit_fd is not None:
+                os.close(unit_fd)
 
     def inspect(self, scope_id, allocation_id, *, process=None):
+        pending = self._pending_spawns.get((scope_id, allocation_id))
+        if process is None:
+            process = pending
         if process is not None:
             process.poll()
         directory = self.directory(scope_id, allocation_id)
         record = self._read_record(directory / "process.json")
         if record is None:
+            # A failed identity write can leave a real child holding the unit
+            # lock. Missing metadata alone never proves that no spawn occurred.
+            original = self._read_record(directory / 'identity.json')
+            lock = directory / 'unit.lock'
+            if (lock.exists() or original is not None and original.get('unit') is not None):
+                expected = None if original is None else original.get('unit')
+                if expected is None or unit_lock_status(lock, expected) != 'released':
+                    return {'phase': 'STARTING', 'observation': 'STALE_UNKNOWN', 'identity': None,
+                            'evidence_ref': self.evidence_ref(scope_id, allocation_id, 'identity.json')}
+            if pending is not None:
+                if pending.poll() is None:
+                    return {'phase': 'STARTING', 'observation': 'STALE_UNKNOWN', 'identity': None,
+                            'evidence_ref': self.evidence_ref(scope_id, allocation_id, 'identity.json')}
+                self._pending_spawns.pop((scope_id, allocation_id), None)
             return {"phase": "REQUESTED", "observation": "FRESH", "identity": None,
                     "evidence_ref": self.evidence_ref(scope_id, allocation_id, 'identity.json')}
         identity = record["identity"]
@@ -248,33 +317,37 @@ class ManagedProcessUnit:
         return {"phase": "RUNNING", "observation": "STALE_UNKNOWN", "identity": identity,
                 "evidence_ref": self.evidence_ref(scope_id, allocation_id, 'process.json')}
 
-    def stop(self, scope_id, allocation_id, *, terminate_deadline_ms, process=None):
+    def stop(self, scope_id, allocation_id, *, terminate_deadline_ms, process=None, strict_deadline=False):
+        if type(terminate_deadline_ms) is not int or terminate_deadline_ms <= 0:
+            raise ResourceError('INVALID_SPEC', 'Termination needs a positive remaining duration')
+        deadline = time.monotonic() + terminate_deadline_ms / 1000
+        graceful_deadline = time.monotonic() + terminate_deadline_ms / 2000
         directory = self.directory(scope_id, allocation_id)
         record = self._read_record(directory / "process.json")
         if record is None:
             raise ResourceError("INVALID_SPEC", "stop needs a recorded spawn", allocation_id=allocation_id)
         identity = record["identity"]
         pid, start = identity["pid"], identity["start"]
-        deadline = time.monotonic() + max(0, terminate_deadline_ms) / 1000.0
-        if _live(pid, start):
+        if _live(pid, start) and time.monotonic() < deadline:
             _signal_birth(pid, start, signal.SIGTERM)
             signal_owned(pid, signal.SIGTERM)
-            while time.monotonic() < deadline and _live(pid, start):
+            while time.monotonic() < graceful_deadline and _live(pid, start):
                 if process is not None:
                     process.poll()
-                time.sleep(0.02)
-            if _live(pid, start):
+                time.sleep(min(.02, max(0, graceful_deadline - time.monotonic())))
+            if _live(pid, start) and time.monotonic() < deadline:
                 _signal_birth(pid, start, signal.SIGKILL)
                 signal_owned(pid, signal.SIGKILL)
                 while time.monotonic() < deadline and _live(pid, start):
                     if process is not None:
                         process.poll()
-                    time.sleep(0.02)
+                    time.sleep(min(.02, max(0, deadline - time.monotonic())))
         if process is not None:
             # Reap our own child after signalling; a zombie with a matching birth
             # identity is not a live host, but leaving it unreaped leaks a PID.
             try:
-                process.wait(timeout=2)
+                wait = max(0, deadline - time.monotonic())
+                process.wait(timeout=wait)
             except subprocess.TimeoutExpired:
                 pass
         stopped = unit_stopped(directory / "unit.lock", identity["unit"])

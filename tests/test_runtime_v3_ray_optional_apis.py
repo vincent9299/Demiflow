@@ -77,7 +77,7 @@ def test_real_ray_source_identity_and_bounded_overflow(ray_executor, tmp_path):
         yield {'directory': run.ref.directory, 'run_id': run.ref.run_id, 'pid': os.getpid()}
 
     with RunContext.start(tmp_path / 'identity') as run:
-        result = data.from_iter(identity_rows).take_all()
+        result = data.from_iter(identity_rows).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(result) == 1 and result[0]['directory'] == run.ref.directory
         assert result[0]['run_id'] == run.ref.run_id and result[0]['pid'] != os.getpid()
         assert current_run() is run
@@ -95,7 +95,7 @@ def test_real_ray_source_identity_and_bounded_overflow(ray_executor, tmp_path):
 
     with pytest.raises(ValueError, match='more than the take_all limit'):
         with RunContext.start(tmp_path / 'overflow'):
-            data.from_iter(rows).take_all(limit=2)
+            data.from_iter(rows).take_all(max_rows=2, max_bytes=1024**3)
     observed = [json.loads(line) for line in evidence.read_text().splitlines()]
     assert [item['index'] for item in observed] == [0, 1, 2]
     assert all(item['pid'] != os.getpid() for item in observed)

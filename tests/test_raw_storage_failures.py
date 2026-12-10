@@ -1,52 +1,55 @@
-"""A short file write cannot become an apparently complete prepared object."""
+"""Ordinary fetch cannot publish a short or failed scratch write as content."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import errno
-from pathlib import Path
+import hashlib
+import os
 import sqlite3
 
 import pytest
 from demiflow import data
 from demiflow.collect import FetchPolicy, HttpSource
-from demiflow.objects import LocalObjectStore
-from demiflow.execution.native_queue.raw_objects import RawWriter
+from demiflow.execution.storage.scratch import KernelScratch
 from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.objects import ObjectRef
 from test_raw_fetch import origin_server, BODY
-
-
-class ShortFile:
-    def __init__(self, file, failure):
-        self.file,self.failure,self.calls=file,failure,0
-
-    def __getattr__(self, name):
-        return getattr(self.file,name)
-
-    def write(self, value):
-        self.calls+=1
-        if self.calls==2 and self.failure=='zero':return 0
-        if self.calls==2 and self.failure=='full':raise OSError(errno.ENOSPC,'fixture full')
-        return self.file.write(value[:min(4096,len(value))])
 
 
 @pytest.mark.parametrize('failure',[None,'zero','full'])
 def test_partial_writes_complete_or_fail_before_prepare(tmp_path,monkeypatch,failure):
-    original=RawWriter.__init__
-    def initialize(self,*args,**kwargs):
-        original(self,*args,**kwargs)
-        self.file=ShortFile(self.file,failure)
-    monkeypatch.setattr(RawWriter,'__init__',initialize)
+    original_open,original_write=KernelScratch._open,os.pwrite
+    downloads=set()
+    writes={}
+    def opened(self):
+        value=original_open(self)
+        # Observe the actual original scratch FD, not a parallel domain writer.
+        downloads.add(self.fd)
+        writes[self.fd]=0
+        return value
+    def short_write(fd,body,offset):
+        if fd not in downloads:
+            return original_write(fd,body,offset)
+        writes[fd]+=1
+        if writes[fd]==2 and failure=='zero':return 0
+        if writes[fd]==2 and failure=='full':raise OSError(errno.ENOSPC,'fixture full')
+        return original_write(fd,body[:min(4096,len(body))],offset)
+    monkeypatch.setattr(KernelScratch,'_open',opened)
+    monkeypatch.setattr(os,'pwrite',short_write)
     with origin_server() as (url,calls):
         try:
-            with RunContext.start(tmp_path/'run'):
-                result=data.from_items([{'request':{'uri':url+'/file'}}]).fetch(
-                    store=LocalObjectStore(tmp_path/'objects'),concurrency=1,
-                    policy=FetchPolicy(max_object_bytes=128*1024,http=HttpSource(allow_private=True))).materialize()
+            with RunContext.start(tmp_path/'run'), _local_execution(
+                    workers=1,partitions=1,worker_mode='thread'):
+                rows=data.from_items([{'request':{'uri':url+'/file'}}]).map_fetch(
+                    concurrency=1,policy=FetchPolicy(max_object_bytes=128*1024,
+                        http=HttpSource(allow_private=True))).take_all(max_rows=1,max_bytes=1024**2)
         except OSError as exc:
-            assert failure is not None and exc.errno==(errno.EIO if failure=='zero' else errno.ENOSPC)
-            assert not list((tmp_path/'objects').glob('**/.pending/*'))
+            assert failure is not None
+            assert ('Scratch write made no progress' if failure=='zero' else 'fixture full') in str(exc)
+            assert not list((tmp_path/'run').glob('.dataflow-store/*/staging/*.data'))
             with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
                 assert db.execute("SELECT count(*) FROM runtime_commits WHERE status='prepared'").fetchone()[0]==0
+                assert db.execute("SELECT count(*) FROM runtime_dataflow_settlements WHERE digest=?",
+                    (hashlib.sha256(BODY).hexdigest(),)).fetchone()[0]==0
         else:
-            assert failure is None
-            row,=result.take_all()
-            from urllib.parse import urlsplit
-            assert Path(urlsplit(row['result']['raw_ref']['uri']).path).read_bytes()==BODY
-        assert calls['/file']==1
+            assert failure is None and len(rows)==1
+            assert ObjectRef(**rows[0]['result']['raw_ref']).read(max_bytes=len(BODY))==BODY
+        assert calls['/file']==1 and max(writes.values())>1

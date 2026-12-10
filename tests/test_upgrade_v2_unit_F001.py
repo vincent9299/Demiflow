@@ -55,13 +55,13 @@ def test_kind_table_preserved():
         (ops.FilterOp(_spec()), "filter"),
         (ops.FlatMapOp(_spec()), "flat_map"),
         (ops.MapBatchesOp(_spec()), "map_batches"),
-        (ops.AsyncMapOp(_spec()), "async_map"),
-        (ops.BatchMapOp(_spec()), "batch_map"),
+        (ops.MapOp(_spec(), stream_options=ops.MapStreamOptions()), "map"),
+        (ops.MapBatchesOp(_spec()), "map_batches"),
         (ops.LimitOp(3), "limit"),
         (ops.SelectColumnsOp(("a",)), "project"),
         (ops.DropColumnsOp(("a",)), "drop"),
         (ops.RenameColumnsOp({"a": "b"}), "rename"),
-        (ops.AddColumnOp("c", _spec()), "add_column"),
+        (ops.MapBatchesOp(_spec(), batch_format="pandas"), "map_batches"),
         (ops.RandomSampleOp(0.5), "sample"),
     ]
     for operation, kind in cases:
@@ -69,17 +69,17 @@ def test_kind_table_preserved():
 
 
 def test_native_specializations_preserved():
-    # Real data.plan subclasses of AsyncMapOp/BatchMapOp keep their stream kind.
-    assert operation_capability(ops.EmbeddingMapOp(_spec()))["kind"] == "batch_map"
-    assert operation_capability(ops.DeduplicateOp(_spec()))["kind"] == "async_map"
-    assert operation_capability(ops.StreamGroupBatchesOp(_spec()))["kind"] == "batch_map"
+    # Trusted domain declarations keep their common row/batch capability.
+    assert operation_capability(ops.EmbeddingMapOp(_spec()))["kind"] == "map_batches"
+    assert operation_capability(ops.DeduplicateOp(_spec()))["kind"] == "map"
+    assert operation_capability(ops.StreamGroupBatchesOp(_spec()))["kind"] == "map_batches"
 
 
 def test_third_party_subclass_rejected():
-    class ForeignAsync(ops.AsyncMapOp):
+    class ForeignAsync(ops.MapOp):
         pass
 
-    class ForeignBatch(ops.BatchMapOp):
+    class ForeignBatch(ops.MapBatchesOp):
         pass
 
     assert operation_capability(ForeignAsync(_spec()))["kind"] == "unknown"
@@ -115,8 +115,8 @@ def test_bound_flag():
 
 
 def test_async_and_batch_driver_is_stream():
-    assert operation_capability(ops.AsyncMapOp(_spec()))["driver"] == "stream"
-    assert operation_capability(ops.BatchMapOp(_spec()))["driver"] == "stream"
+    assert operation_capability(ops.MapOp(_spec(), stream_options=ops.MapStreamOptions()))["driver"] == "stream"
+    assert operation_capability(ops.MapBatchesOp(_spec()))["driver"] == "stream"
     assert operation_capability(ops.EmbeddingMapOp(_spec()))["driver"] == "stream"
     assert operation_capability(ops.LimitOp(1))["driver"] == "pull"
 
@@ -141,5 +141,5 @@ prompts:
     ds = data.from_items([{"entity": {"n": 1}}]).map_prompt(
         "enrich", config=pack, inputs=["entity"], outputs={"summary": "summary"})
     fact = operation_capability(ds._plan.operations[-1])
-    assert fact["kind"] == "model_map"
+    assert fact["kind"] == "map"
     assert set(fact) == _C02_KEYS

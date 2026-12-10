@@ -28,18 +28,18 @@ def test_cancel_resume_reuses_owned_commit_and_retains_attempt_history(root):
     previous = stopped(root, first['run_id'])
     assert previous['state']['usage_complete'] is True
     committed = next(o for o in previous['outputs'] if o['result'])
-    version = committed['receipt']['committed_version']
+    version = committed['result']['ref']['lance_version']
     try:
         resumed = runs.resume(root, first['run_id'], expected=first['digest'], expected_attempt=1)
         assert resumed['attempt'] == 2
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             resumed = runs.show(root, first['run_id'])
-            if resumed['actions'].get(committed['action_id'], {}).get('receipt'):
+            if resumed['actions'].get(committed['action_id'], {}).get('result'):
                 break
             assert resumed['status'] not in runs.TERMINAL, (resumed, runs.logs(root, first['run_id']))
             time.sleep(.1)
-        assert resumed['actions'][committed['action_id']]['intent']['reused_from_attempt'] == 1
+        assert resumed['actions'][committed['action_id']]['result'] == committed['result']
         assert lance.dataset(committed['uri']).version == version
         assert runs.show(root, first['run_id'], attempt=1) == previous
         with pytest.raises(ValueError, match='attempt changed|owns this workspace'):
@@ -54,7 +54,7 @@ def test_cancel_resume_reuses_owned_commit_and_retains_attempt_history(root):
     assert runs.show(root, first['run_id'], attempt=1) == previous
 
 
-@pytest.mark.parametrize('failure,needle', [('unknown', 'accounting'), ('exhausted', 'exhausted'), ('changed', 'stale')])
+@pytest.mark.parametrize('failure,needle', [('unknown', 'accounting'), ('exhausted', 'exhausted'), ('changed', 'Native prepared source changed')])
 def test_resume_never_grants_unknown_reset_or_changed_binding(root, failure, needle):
     value = execute(root, prepared(root))
     assert value['status'] == 'succeeded', value
@@ -78,15 +78,35 @@ def test_resume_never_grants_unknown_reset_or_changed_binding(root, failure, nee
     assert runs.show(root, value['run_id'])['attempt'] == 1
 
 
-def test_failed_business_guard_is_not_a_technical_retry(root):
-    value = custom(root, '''
-def run(*, source, target):
-    rows = data.read_lance(source['uri'], version=source['version'])
-    data.require(rows.count() > 100, 'business coverage incomplete')
-    return rows.write_lance(target['uri'], mode='create', return_receipt=True)
-''')
+def test_failed_business_guard_is_not_a_technical_retry(tmp_path, monkeypatch):
+    import json
+    from _forge_project_fixtures import declare_existing_flow
+    from demiflow.forge.project import initialize_project
+    from demiflow.workbench.projects import workspace as ws
+    monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
+    root = tmp_path / 'workspace'
+    initialize_project(root, name='business-validation')
+    for name in ('flows', 'data'):
+        (root / name).mkdir()
+    ws.add_location(root, 'local', root / 'data', writable=True)
+    (root / 'flows/validate.py').write_text('from demiflow import data\n'
+        'from demiflow.lance import LanceWriteSpec\n'
+        'def run(*, target):\n'
+        '    rows = data.range(3)\n'
+        '    total = rows.count().take_all(max_rows=1, max_bytes=65536)[0]["count"]\n'
+        '    if total < 100:\n'
+        '        raise ValueError("business coverage incomplete")\n'
+        '    return rows.write(LanceWriteSpec(target["uri"], mode="create"), mode="create").run()\n')
+    params = {'format': 'demiflow_forge_flow_parameters_v2', 'arguments': {
+        'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'complete.lance',
+                   'mode': 'create', 'expected_version': None}}}
+    (root / 'flows/validate.json').write_text(json.dumps(params))
+    declare_existing_flow(root, 'flows/validate.py:run', params='flows/validate.json')
+    value = runs.prepare(root, 'flows/validate.py:run', params='flows/validate.json')
     result = execute(root, value)
     assert result['status'] == 'failed'
+    assert result['actions']['action-1']['consumed'] == {'rows': 1}
+    assert not (root / 'data/complete.lance').exists()
     stopped(root, value['run_id'])
     with pytest.raises(ValueError, match='technical failures'):
         runs.resume(root, value['run_id'], expected=value['digest'], expected_attempt=1)

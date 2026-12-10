@@ -1,5 +1,4 @@
 import asyncio
-import json
 import pytest
 from demiflow.services.adaptive_requests import AdaptiveRequestGate, request_admission_policy
 from demiflow.services.request_limits import ServiceStopped
@@ -9,7 +8,7 @@ def test_grow_shrink_drain_and_fatal_state(tmp_path,monkeypatch):
     now=[100.]
     monkeypatch.setattr('demiflow.services.adaptive_requests.time.monotonic',lambda:now[0])
     gate=AdaptiveRequestGate(dict(initial_concurrency=2,max_concurrency=4,increase_step=1,
-        window_s=10,min_samples=2,recovery_s=20),state_path=tmp_path/'gate.json')
+        window_s=10,min_samples=2,recovery_s=20))
     gate.begin_action()
     gate.result(success=True,elapsed_s=2);now[0]=110
     gate.result(success=True,elapsed_s=2)
@@ -20,10 +19,10 @@ def test_grow_shrink_drain_and_fatal_state(tmp_path,monkeypatch):
     assert gate.capacity==1
     now[0]=132;gate.result(success=True,elapsed_s=2);gate.result(success=True,elapsed_s=2)
     assert gate.capacity==2
-    assert json.loads((tmp_path/'gate.json').read_text())['capacity']==2
-    assert len((tmp_path/'gate.events.jsonl').read_text().splitlines())==3
+    assert gate.snapshot()['capacity']==2
+    assert not list(tmp_path.iterdir())
     with pytest.raises(ServiceStopped):gate.result(fatal='quota exhausted')
-    assert json.loads((tmp_path/'gate.json').read_text())['stopped']=='quota exhausted'
+    assert gate.snapshot()['stopped']=='quota exhausted'
 
 
 def test_latency_bound_and_no_growth_without_elapsed():
@@ -67,7 +66,7 @@ def test_old_inflight_failures_do_not_repeat_shrink_or_delay_recovery(tmp_path,m
     now=[100.]
     monkeypatch.setattr('demiflow.services.adaptive_requests.time.monotonic',lambda:now[0])
     gate=AdaptiveRequestGate(dict(initial_concurrency=32,max_concurrency=40,
-        recovery_s=20,coalesce_inflight_failures=True),state_path=tmp_path/'gate.json')
+        recovery_s=20,coalesce_inflight_failures=True))
     now[0]=101;gate.result(transient=True,elapsed_s=10)
     assert gate.capacity==16 and gate.recover_at==121
     now[0]=102;gate.result(transient=True,elapsed_s=10)
@@ -78,7 +77,7 @@ def test_old_inflight_failures_do_not_repeat_shrink_or_delay_recovery(tmp_path,m
     # A newly dispatched request failing under the lower limit is new pressure.
     now[0]=110;gate.result(transient=True,elapsed_s=2)
     assert gate.capacity==8 and gate.recover_at==130 and gate.adjustments==2
-    assert json.loads((tmp_path/'gate.json').read_text())['coalesced_transient_failures']==2
+    assert gate.snapshot()['coalesced_transient_failures']==2
     gate.begin_action()
     assert gate.capacity==32 and gate.last_decrease_at is None and gate.coalesced_transient_failures==0
 
@@ -202,3 +201,9 @@ def test_explicit_backpressure_bypasses_noise_window_and_preserves_inflight_coal
     assert gate.capacity==16 and gate.coalesced_transient_failures==1
     now[0]=105;gate.result(backpressure=True,elapsed_s=1)
     assert gate.capacity==8 and gate.adjustments==2
+
+
+def test_retired_state_path_rejects_before_any_files_are_created(tmp_path):
+    with pytest.raises(ValueError, match='state_path is retired'):
+        AdaptiveRequestGate({}, state_path=tmp_path / 'gate.json')
+    assert not list(tmp_path.iterdir())

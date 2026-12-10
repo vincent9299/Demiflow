@@ -34,6 +34,56 @@ def bounded_view(store,port,maximum):
                             bounds=replace(port._bounds,max_open_files=maximum))
 
 
+def test_passive_file_window_tracks_original_shared_holds_without_granting(tmp_path):
+    with store_fixture(tmp_path) as (_, original, port):
+        store = bounded_view(original, port, 6)
+        try:
+            ref = put(store, b'original')
+            facts = store.file_window(maximum=6)
+            assert (facts.available, facts.read_files, facts.put_files, facts.scratch_files) == (5, 2, 5, 3)
+            facts.require(facts.put_files)
+            assert store.open_file_slots == 1
+            with store.scratch(max_bytes=100, max_io_bytes=100):
+                assert store.file_window(maximum=5).available == 1
+                assert facts.available == 5  # Old observations confer no capacity.
+                with pytest.raises(DataflowError, match='open file budget'):
+                    put(store, b'cannot use the stale observation')
+                assert b''.join(store.read(ref, max_bytes=100)) == b'original'
+            assert store.file_window(maximum=6).available == 5
+        finally:
+            store.close()
+
+
+def test_work_authority_view_borrows_writer_and_keeps_original_scratch_owner(tmp_path):
+    with store_fixture(tmp_path) as (run, store, port):
+        commands = []
+        class WorkAuthority:
+            def artifact(self, command):
+                commands.append(command.kind)
+                return port.artifact(command)
+        with store.scratch(max_bytes=100, max_io_bytes=100) as original:
+            original.append(b'program')
+            slots, fds = store.open_file_slots, descriptors(store)
+            view = store.with_journal(WorkAuthority())
+            assert view.open_file_slots == slots and descriptors(view) == fds
+            with pytest.raises(DataflowError, match='ownership chains'):
+                view.with_journal(port)
+            ref = put(view, b'work result')
+            assert commands == ['begin_staging', 'prepare_staging', 'settle_staging']
+            view.close()
+            assert store.open_file_slots == slots and descriptors(store) == fds
+            with pytest.raises(DataflowError, match='scope is closed'):
+                put(view, b'late work')
+            assert original.read_at(0, 7) == b'program'
+            assert b''.join(store.read(ref, max_bytes=100)) == b'work result'
+        second = store.with_journal(WorkAuthority())
+        store.close()
+        with pytest.raises(DataflowError, match='scope is closed'):
+            second.scratch(max_bytes=100, max_io_bytes=100)
+        second.close()
+        assert store.open_file_slots == 0 and descriptors(store) == 0
+
+
 def test_low_budget_rejects_read_write_scratch_before_any_new_data_file(tmp_path):
     with store_fixture(tmp_path) as (run,original,port):
         ref=put(original,b'preserve')

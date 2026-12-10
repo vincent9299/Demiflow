@@ -1,4 +1,8 @@
 """R5/R6: native built-ins and fixed batches on the one commit protocol."""
+from _local_fetch_fixture import fetched_body, PROJECTION_SOURCE
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
 
 import asyncio
 import hashlib
@@ -13,7 +17,9 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.execution import RunContext, RecoveryContractError
+from demiflow.collect import FetchPolicy, LocalSource
+from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution import RecoveryContractError
 from demiflow.execution.contracts.recovery_contract import RunRef
 from demiflow.execution.journal.run_journal import RunJournal
 from test_collect_flow_contract import document, picture
@@ -30,26 +36,14 @@ def scope(directory, limits):
 
 def collect_graph(root, family):
     if family == "wiki":
-        return data.from_items(
-            [
-                {"id": i, "text": None if i == 3 else "[[A|label]] {{lang|en|word}}"}
-                for i in range(5)
-            ]
-        ).parse_wikitext(
-            column="text",
-            output="syntax",
-            max_chars=4096,
-            max_bytes=65536,
-            concurrency=1,
-            queue_depth=1,
-        )
+        return data.from_items([{'id': i, 'text': None if i == 3 else '[[A|label]] {{lang|en|word}}'} for i in range(5)]).map(ParseWikitext(column='text', output='syntax', max_chars=4096, max_bytes=65536, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
     if family == "lookup":
         return data.from_items(
             [
                 {"id": key, "occurrence": i}
                 for i, key in enumerate(["a", "a", "b", "missing", "a"])
             ]
-        ).lookup_lance(
+        ).map_lookup(
             {"uri": str(root / "table"), "version": 1},
             on="id",
             columns=["value"],
@@ -58,33 +52,10 @@ def collect_graph(root, family):
         )
     raw = (root / "object").read_bytes()
     ref = {"uri": (root / "object").as_uri(), "sha256": hashlib.sha256(raw).hexdigest()}
-    graph = data.from_items([{"id": i, "ref": ref} for i in range(5)]).read_object(
-        reference="ref",
-        output="raw",
-        root=str(root),
-        max_bytes=65536,
-        concurrency=1,
-        queue_depth=1,
-    )
+    graph = data.from_items([{"id": i, "ref": ref} for i in range(5)]).map_fetch(request="ref", output='__local_fetch', policy=FetchPolicy(local=LocalSource(str(root))), layout='bytes', concurrency=1, max_bytes=65536, queue_depth=1).map(fetched_body, fn_kwargs={'output': "raw"})
     if family == "document":
-        return graph.decode_document(
-            column="raw",
-            output="document",
-            max_bytes=65536,
-            concurrency=1,
-            queue_depth=1,
-        )
-    return graph.encode_image(
-        column="raw",
-        output="image",
-        max_side=17,
-        profile="oriented_white_bicubic_v1",
-        max_bytes=65536,
-        memory_bytes=268435456,
-        timeout_s=5,
-        concurrency=1,
-        queue_depth=1,
-    )
+        return graph.map(DecodeDocument(column='raw', output='document', max_bytes=65536, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
+    return graph.map(EncodeImage(column='raw', output='image', max_side=17, profile='oriented_white_bicubic_v1', max_bytes=65536, memory_bytes=268435456, timeout_s=5, concurrency=1, queue_depth=1), execution='thread', concurrency=1, queue_depth=1)
 
 
 def run_collect(root, family, window=None):
@@ -112,7 +83,7 @@ def run_collect(root, family, window=None):
                 "max_batch_bytes": 2 * 1024**2,
             },
         ) as run:
-            result = collect_graph(root, family).materialize().take_all()
+            result = collect_graph(root, family).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
             return result, run.ref
     finally:
         protocol.fault_point = original
@@ -289,7 +260,7 @@ def batch_graph():
     return (
         data.from_items(rows)
         .flat_map(expand)
-        .batch_map(fixed_batch, max_batch=7, concurrency=1, queue_depth=1)
+        .map_batches(fixed_batch, batch_size=7, concurrency=1, queue_depth=1, batch_format='rows')
         .materialize()
     )
 
@@ -310,7 +281,7 @@ def run_batch(root, window=None):
     protocol.fault_point = fault
     try:
         with scope(directory, {"max_row_bytes": 4096, "max_batch_bytes": 8192}) as run:
-            result = batch_graph().take_all()
+            result = batch_graph().take_all(max_rows=1_000_000, max_bytes=1024**3)
             return result, run.ref
     finally:
         protocol.fault_point = original
@@ -348,7 +319,7 @@ def test_fixed_batches_keep_original_groups_across_native_checkpoints_on_resume(
 
 
 async def cancel_batch(rows):
-    from demiflow.execution import current_run
+    from demiflow.execution.pipeline.run_context import current_run
 
     RunContext.cancel(current_run().ref)
     return rows
@@ -359,9 +330,9 @@ def test_fixed_batch_cancel_does_not_confirm_source_or_publish_partial_output(tm
         with RunContext.start(
             tmp_path / "run", limits={"max_row_bytes": 4096, "max_batch_bytes": 8192}
         ):
-            data.from_items([{"id": i} for i in range(7)]).batch_map(
-                cancel_batch, max_batch=2, concurrency=1
-            ).materialize()
+            data.from_items([{"id": i} for i in range(7)]).map_batches(
+                cancel_batch, batch_size=2, concurrency=1
+            , batch_format='rows').materialize()
     journal = RunJournal(tmp_path / "run")
     assert journal.execution_status()["status"] == "cancelled"
     assert journal.execution_commits("action-1") == []
@@ -386,9 +357,9 @@ def test_fixed_batch_empty_and_short_eof_commit_exact_source(tmp_path, count):
     ):
         result = (
             data.from_items([{"id": i} for i in range(count)])
-            .batch_map(fixed_batch, max_batch=7, concurrency=1)
+            .map_batches(fixed_batch, batch_size=7, concurrency=1, batch_format='rows')
             .materialize()
-            .take_all()
+            .take_all(max_rows=1_000_000, max_bytes=1024**3)
         )
     assert result == ([{"id": 0, "group_start": 0, "group_size": 1}] if count else [])
     facts = RunJournal(tmp_path / "run").execution_commits("action-1")
@@ -411,6 +382,6 @@ def test_fixed_batch_native_aggregate_byte_limit_precedes_callback(tmp_path):
         ):
             data.from_items(
                 [{"id": i, "text": "x" * 2200} for i in range(4)]
-            ).batch_map(callback, max_batch=4, concurrency=1).materialize()
+            ).map_batches(callback, batch_size=4, concurrency=1, batch_format='rows').materialize()
     assert not Path(trace).exists()
     assert RunJournal(tmp_path / "run").execution_commits("action-1") == []

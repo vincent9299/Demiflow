@@ -11,7 +11,6 @@ from urllib.parse import urlsplit
 import pytest
 from demiflow import data
 from demiflow.collect import FetchPolicy,HttpSource
-from demiflow.objects import LocalObjectStore
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError
 from test_raw_fetch import origin_server
@@ -21,8 +20,8 @@ def test_host_rejection_does_not_charge_an_http_request_that_cannot_start(tmp_pa
     with origin_server() as (url,calls):
         with pytest.raises(RecoveryContractError,match='host resource'):
             with RunContext.start(tmp_path/'run'):
-                data.from_items([{'request':{'uri':uri}} for uri in (url+'/file',url.replace('127.0.0.1','localhost')+'/file')]).fetch(
-                    store=LocalObjectStore(tmp_path/'objects'),concurrency=1,
+                data.from_items([{'request':{'uri':uri}} for uri in (url+'/file',url.replace('127.0.0.1','localhost')+'/file')]).map_fetch(
+                    concurrency=1,
                     policy=FetchPolicy(max_object_bytes=128*1024,max_hosts=1,http=HttpSource(allow_private=True))).materialize()
         assert calls['/file']==1
         with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
@@ -42,9 +41,9 @@ def test_server_content_encoding_does_not_decode_the_raw_representation(tmp_path
     thread=threading.Thread(target=server.serve_forever);thread.start()
     try:
         row,=data.from_items([{'request':{'uri':'http://127.0.0.1:'+str(server.server_port),
-            'expected_size':len(encoded),'expected_sha256':hashlib.sha256(encoded).hexdigest()}}]).fetch(
-                store=LocalObjectStore(tmp_path/'objects'),concurrency=1,
-                policy=FetchPolicy(max_object_bytes=65536,http=HttpSource(allow_private=True))).take_all()
+            'expected_size':len(encoded),'expected_sha256':hashlib.sha256(encoded).hexdigest()}}]).map_fetch(
+                concurrency=1,
+                policy=FetchPolicy(max_object_bytes=65536,http=HttpSource(allow_private=True))).take_all(max_rows=1_000_000, max_bytes=1024**3)
         result=row['result']
         assert headers==['identity'] and result['status']=='ok' and result['size_bytes']==len(encoded)
         assert result['source']['content_encoding']=='gzip'

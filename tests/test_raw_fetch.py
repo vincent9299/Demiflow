@@ -1,4 +1,7 @@
-"""Public Dataset.fetch against real local HTTP sockets and native commits."""
+"""Ordinary map_fetch preserves the original HTTP and content guarantees."""
+from contextlib import nullcontext
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import current_run
 from collections import Counter
 from contextlib import contextmanager
 import hashlib
@@ -15,6 +18,7 @@ from demiflow.collect import FetchPolicy, HttpSource
 from demiflow.objects import LocalObjectStore, ObjectRef
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, UnresolvedCommit
+from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 BODY = bytes(range(256))*257
 
@@ -65,9 +69,12 @@ def policy(**kwargs):
 
 def fetch(root, requests, p=None, concurrency=1, durable=False):
     rows=[{'key':n,'request':r} for n,r in enumerate(requests)]
-    result=data.from_items(rows).fetch(store=LocalObjectStore(root),policy=p or policy(),concurrency=concurrency)
-    if durable:result=result.materialize()
-    return result.take_all()
+    # The run owns transient material; destination belongs to a downstream writer.
+    with (nullcontext() if current_run() is not None else RunContext.start(
+            execution=ExecutionConfig(workers=1, partitions=1, worker_mode="thread"))):
+        result=data.from_items(rows).map_fetch(policy=p or policy(),concurrency=concurrency)
+        if durable:result=result.materialize()
+        return result.take_all(max_rows=1_000_000, max_bytes=1024**3)
 
 
 def test_raw_preserves_row_and_commits_verified_object(tmp_path):
@@ -77,8 +84,9 @@ def test_raw_preserves_row_and_commits_verified_object(tmp_path):
         rows=fetch(tmp_path/'objects',[request])
         receipt=rows[0]['result']
         assert rows[0]['request']==request and rows[0]['key']==0
-        assert receipt['status']=='ok' and receipt['terminal'] is True
-        assert receipt['checks']['size_verified'] and receipt['checks']['sha256_verified']
+        assert receipt['status']=='ok' and receipt['size_bytes']==len(BODY)
+        assert receipt['raw_ref']['sha256']==request['expected_sha256']
+        assert receipt['source']['source_version']==request['source_version']
         assert ObjectRef(**receipt['raw_ref']).read(max_bytes=len(BODY))==BODY
         assert receipt['attempts']==receipt['http_requests']==1
         assert calls['/file']==1
@@ -87,7 +95,7 @@ def test_raw_preserves_row_and_commits_verified_object(tmp_path):
             assert db.execute('SELECT count(*) FROM runtime_raw_attempts').fetchone()[0]==1
             grants,wire,used,done=db.execute('SELECT grant_no,granted,used,finalized FROM runtime_raw_attempts').fetchone()
             assert grants<=2 and used==len(BODY) and done==1
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='object_bytes'").fetchone()[0]==len(BODY)
+            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='raw_wire_bytes'").fetchone()[0]==len(BODY)
             assert db.execute("SELECT count(*) FROM runtime_commits WHERE status!='acked'").fetchone()[0]==0
 
 
@@ -99,13 +107,13 @@ def test_known_remote_failures_are_rows(tmp_path,path,reason,attempts):
         receipt=rows[0]['result']
         assert receipt['reason']==reason and receipt['raw_ref'] is None
         assert receipt['attempts']==attempts and calls[path]==attempts
-        assert receipt['status']==('retryable' if path=='/retry' else 'failed')
+        assert receipt['status']=='error'
         assert rows[1]['result']['status']=='ok' and rows[1]['result']['size_bytes']==0
 
 
 @pytest.mark.parametrize('size',[0,1,20000])
 def test_expected_size_is_write_ceiling_without_content_length(tmp_path,size,monkeypatch):
-    from demiflow.execution.native_queue.raw_objects import RawWriter
+    from demiflow.execution.operator_bindings.dataflow_fetch import _Writer as RawWriter
     sizes=[]
     original=RawWriter.write
     def observe(self,chunk):
@@ -132,7 +140,7 @@ def test_expected_oversize_rejects_before_network(tmp_path):
 def test_constraints_cannot_accept_other_object(tmp_path,extra,reason):
     with origin_server() as (url,calls):
         receipt=fetch(tmp_path/'objects',[{'uri':url+'/file',**extra}])[0]['result']
-        assert receipt['reason']==reason and receipt['status']=='failed'
+        assert receipt['reason']==reason and receipt['status']=='error'
 
 
 def test_redirect_locator_not_in_rows_or_control_store(tmp_path,caplog):
@@ -167,7 +175,7 @@ def test_resume_checks_raw_bytes_without_http(tmp_path):
         from urllib.parse import urlsplit
         target=Path(urlsplit(rows[0]['result']['raw_ref']['uri']).path)
         target.write_bytes(b'corrupt')
-        with pytest.raises((RecoveryContractError,UnresolvedCommit)):
+        with pytest.raises((RecoveryContractError,UnresolvedCommit,DataflowError)):
             with RunContext.resume(reference):
                 fetch(tmp_path/'objects',[{'uri':url+'/file'}],durable=True)
         assert calls['/file']==1
@@ -194,7 +202,7 @@ def test_declarations_are_lazy_and_legacy_secret_is_same(tmp_path):
     from demiflow.collect.native_search.config import Secret as OldSecret
     assert Secret is OldSecret
     store=LocalObjectStore(tmp_path/'objects')
-    data.from_items([]).fetch(store=store)
+    data.from_items([]).map_fetch()
     assert not store.directory.exists()
     with pytest.raises(ValueError):
         LocalObjectStore(tmp_path/'shared',read_domain='shared')
@@ -204,16 +212,16 @@ def test_declarations_are_lazy_and_legacy_secret_is_same(tmp_path):
 
 def test_default_fetch_four_small_objects_needs_no_internal_budget_configuration(tmp_path):
     with origin_server() as (url,calls):
-        rows=data.from_items([{'request':{'uri':url+'/file'}} for _ in range(4)]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=FetchPolicy(http=HttpSource(allow_private=True))).take_all()
+        rows=data.from_items([{'request':{'uri':url+'/file'}} for _ in range(4)]).map_fetch(
+            policy=FetchPolicy(http=HttpSource(allow_private=True))).take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert len(rows)==4 and all(row['result']['status']=='ok' for row in rows)
         assert calls['/file']==4
 
 
 def test_default_fetch_bounded_take_uses_same_payload_admission(tmp_path):
     with origin_server() as (url,calls):
-        rows=data.from_items([{'request':{'uri':url+'/file'}} for _ in range(4)]).fetch(
-            store=LocalObjectStore(tmp_path/'objects'),policy=FetchPolicy(http=HttpSource(allow_private=True))).take(4)
+        rows=data.from_items([{'request':{'uri':url+'/file'}} for _ in range(4)]).map_fetch(
+            policy=FetchPolicy(http=HttpSource(allow_private=True))).take(4)
         assert len(rows)==4 and all(row['result']['status']=='ok' for row in rows)
 
 
@@ -275,42 +283,7 @@ def test_secret_header_origin_ownership_survives_redirects(tmp_path,monkeypatch)
         for t in threads:t.join()
 
 
-@pytest.mark.parametrize('window',['after_acked','settlement_response_lost'])
-def test_native_recovery_closes_raw_settlement_once(tmp_path,window,monkeypatch):
-    from demiflow.execution.checkpoint import commit
-    from demiflow.execution.native_queue.raw_budget import RawBudget
-    original_fault=commit.fault_point
-    original_settle=RawBudget.settle_disk
-    active=[None];injected=[False]
-    def fault(name,commit_id):
-        if name=='after_acked' and window=='after_acked' and not injected[0]:
-            fact=active[0].journal.execution_commit(commit_id)
-            if fact['intent']['sinks']==['raw']:
-                injected[0]=True
-                raise RuntimeError('raw fault fixture')
-    def settle(self,retained,**kwargs):
-        original_settle(self,retained,**kwargs)
-        if window=='settlement_response_lost' and not injected[0]:
-            injected[0]=True
-            raise RuntimeError('raw fault fixture')
-    monkeypatch.setattr(commit,'fault_point',fault)
-    monkeypatch.setattr(RawBudget,'settle_disk',settle)
-    with origin_server() as (url,calls):
-        with pytest.raises(RuntimeError,match='raw fault fixture'):
-            with RunContext.start(tmp_path/'run') as run:
-                active[0]=run;ref=run.ref
-                fetch(tmp_path/'objects',[{'uri':url+'/file'}],durable=True)
-        monkeypatch.setattr(commit,'fault_point',original_fault)
-        monkeypatch.setattr(RawBudget,'settle_disk',original_settle)
-        for _ in range(2):
-            with pytest.raises(RuntimeError,match='repeat recovery fixture'):
-                with RunContext.resume(ref):
-                    rows=fetch(tmp_path/'objects',[{'uri':url+'/file'}],durable=True)
-                    assert rows[0]['result']['status']=='ok'
-                    raise RuntimeError('repeat recovery fixture')
-        assert calls['/file']==1
-        with sqlite3.connect(tmp_path/'run/run.sqlite') as db:
-            assert db.execute('SELECT disk,settled FROM runtime_raw_scopes').fetchall()==[(len(BODY),1)]
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='object_bytes'").fetchone()[0]==len(BODY)
-            assert db.execute("SELECT consumed FROM runtime_budgets WHERE name='raw_disk_bytes'").fetchone()[0]==len(BODY)
-        assert not list((tmp_path/'objects').rglob('.pending/*'))
+# D15 retires the per-row raw-sink commit windows. Replacement assertions live in
+# test_map_fetch_native_material::test_acked_download_reopens_from_publication_without_resending,
+# test_runtime_v3_artifact_accounting::test_settlement_is_idempotent_and_unknown_publication_keeps_budget,
+# and test_resource_budget_native_request::test_control_closure_replay_and_sender_birth_cannot_be_replaced.

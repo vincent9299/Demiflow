@@ -1,4 +1,5 @@
 """Real payload budgets across native joins, model effects, sinks and recovery."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from pathlib import Path
 
 import lance
@@ -7,7 +8,8 @@ import pytest
 
 from demiflow import data
 from demiflow.data.runtime_contract import RuntimeContractError
-from demiflow.execution import RunContext, RecoveryContractError, current_run
+from demiflow.execution.pipeline.run_context import RunContext, current_run
+from demiflow.execution import RecoveryContractError
 from demiflow.planning.dataflow_policy import execution_limits
 from demiflow.execution.contracts.dataflow import BATCH_TARGET_BYTES
 from demiflow.planning.dataflow_policy import run_row_limit
@@ -16,7 +18,7 @@ from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.outputs.lance_sink import LanceSink
 from demiflow.execution.checkpoint.commit import CommitCoordinator
 from demiflow.execution.contracts.recovery_contract import SourcePosition
-from demiflow.lance.model import LanceWriteSpec
+from demiflow.lance.model import LanceWriteReceipt, LanceWriteSpec
 from demiflow.operator_llm.parser import parse_prompt_pack
 from test_map_prompt_async import PACK, server
 from test_forge_runs import base, root
@@ -76,7 +78,7 @@ def test_borrowed_arrow_offset_counts_parent_against_memory_not_logical_batch(tm
 def test_small_row_budget_rejects_before_http_and_cannot_be_raised_on_resume(tmp_path, server):
     def graph():
         return (data.from_items([{'payload': 'x' * 4096}])
-                .map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs=['payload'],
+                .map_prompt('enrich', config=parse_prompt_pack(PACK), inputs=['payload'],
                                   output='answer', concurrency=1, queue_depth=1, max_requests=1).materialize())
     small = dict(max_row_bytes=1024, max_batch_bytes=2048)
     from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -93,17 +95,20 @@ def test_small_row_budget_rejects_before_http_and_cannot_be_raised_on_resume(tmp
             graph()
     assert not server['requests']
     with RunContext.start(tmp_path / 'admitted', limits={'max_row_bytes': 8192, 'max_batch_bytes': 16384}):
-        assert graph().take_all()[0]['answer'] == 'ok'
+        assert graph().take_all(max_rows=1_000_000, max_bytes=1024**3)[0]['answer'] == 'ok'
     assert len(server['requests']) == 1
 
 
 def wide_graph(directory):
     payload = b'wide\x00original' * 750000
     result = (data.from_items([{'id': 1, 'payload': payload}])
-              .map_prompt_async('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'},
+              .map_prompt('enrich', config=parse_prompt_pack(PACK), inputs={'payload': 'id'},
                                 output='answer', concurrency=1, queue_depth=1, max_requests=1).materialize())
-    return result.write_lance(str(directory / 'wide.lance'), mode='create', return_receipt=True,
+    spec = LanceWriteSpec(str(directory / 'wide.lance'), mode='create',
         schema=pa.schema([('id', pa.int64()), ('payload', pa.large_binary()), ('answer', pa.string())]))
+    completed = result.write(spec, mode='create').run()
+    receipt, = completed.write_receipts.values()
+    return LanceWriteReceipt.from_dict(receipt['data'])
 
 
 @pytest.mark.parametrize('window', ['prepared_failure', 'cancel_after_prepared', 'native_return_loss'])
@@ -264,7 +269,7 @@ def test_stream_effective_allocation_is_finite_scoped_and_identical_on_resume(tm
         with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1024**3}) as run:
             reference = run.ref
             ceiling = dict(run.limits)
-            result = graph().take_all()
+            result = graph().take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert sorted(result, key=lambda row: row['id']) == [{'id': 0}, {'id': 1}, {'id': 2}]
             assert run.limits == ceiling
             raise RuntimeError('after-materialized')
@@ -279,7 +284,7 @@ def test_stream_effective_allocation_is_finite_scoped_and_identical_on_resume(tm
     assert admitted['max_row_bytes'] + admitted['max_batch_bytes'] <= admitted['memory_bytes']
     assert all(0 < value <= ceiling[name] for name, value in admitted.items())
     with RunContext.resume(reference):
-        assert graph().take_all() == result
+        assert graph().take_all(max_rows=1_000_000, max_bytes=1024**3) == result
     assert observed() == scopes  # Prepared output is authoritative; no callback replay.
 
 
@@ -297,27 +302,29 @@ def test_resume_preserves_explicit_limit_semantics_even_when_numbers_match(tmp_p
 
 @pytest.mark.parametrize('payload_bytes', [512, 2048])
 def test_native_worker_honors_positive_row_cap_below_batch_target(tmp_path, payload_bytes):
-    from demiflow.execution.hosts.datafusion import DataFusionSession, DataFusionQueryError
-    from test_datafusion_execution import options
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.data.datasink import FileWriteTarget
     schema = pa.schema([('payload', pa.large_binary())])
-    def transform(batch):
-        return pa.RecordBatch.from_arrays([pa.array([b'x' * payload_bytes], type=pa.large_binary())], schema=schema)
-    with DataFusionSession(resource_directory=tmp_path / 'resources', options=options(max_row_bytes=1024)) as session:
-        if payload_bytes > 1024:
-            with pytest.raises(DataFusionQueryError) as caught:
-                session.query('SELECT 1 AS input', sources={}, schema=schema, batch_transform=transform)
-            assert '1024' in caught.value.report['worker']['message']
-            assert not caught.value.report['success']
-        else:
-            result = session.query('SELECT 1 AS input', sources={}, schema=schema, batch_transform=transform)
-            assert result.report['worker']['writer_batch_bytes'] == 1024
-            assert result.dataset().take_all() == [{'payload': b'x' * payload_bytes}]
+    table = pa.table({'payload': [b'x' * payload_bytes]}, schema=schema)
+    target = tmp_path / 'output'
+    def execute():
+        with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 1024, 'max_batch_bytes': 8192}):
+            return data.from_arrow(table).write(FileWriteTarget('parquet', str(target)), mode='create').run()
+    if payload_bytes > 1024:
+        with pytest.raises((DataflowError, RecoveryContractError), match='1024|row|Row'):
+            execute()
+        assert not target.exists()
+    else:
+        result = execute()
+        assert result.committed_output_rows == 1
+        import pyarrow.parquet as pq
+        assert pq.read_table(target).to_pylist() == [{'payload': b'x' * payload_bytes}]
 
 
 def test_explicit_native_row_allowance_is_not_replaced_by_a_default_estimate(tmp_path):
     payload = b'full-original\x00' * 750000
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16 * 2**20, 'max_batch_bytes': 32 * 2**20}):
-        with data.local_execution(workers=1, worker_mode='thread', native_resources={
+        with _local_execution(workers=1, worker_mode='thread', native_resources={
                 'memory_bytes': 128 * 2**20, 'max_rss_bytes': 2 * 2**30,
                 'max_row_bytes': 16 * 2**20}) as session:
             session._executor.resource_root = tmp_path
@@ -349,7 +356,7 @@ def test_native_default_row_floor_remains_compatible_when_pool_supports_it(tmp_p
     assert native_row_limit(2 * 2**20, 2 * 2**30) <= 2 * 2**20
     payload = b'full-original\x00' * 450000
     with RunContext.start(tmp_path / 'run', limits={'max_row_bytes': 16 * 2**20, 'max_batch_bytes': 32 * 2**20}):
-        with data.local_execution(workers=1, worker_mode='thread', native_resources={
+        with _local_execution(workers=1, worker_mode='thread', native_resources={
                 'memory_bytes': 64 * 2**20, 'max_rss_bytes': 2 * 2**30}) as session:
             session._executor.resource_root = tmp_path
             rows = data.from_items([{'k': 1, 'payload': payload}]).join(data.from_items([{'k': 1}]), on='k')
@@ -359,7 +366,7 @@ def test_native_default_row_floor_remains_compatible_when_pool_supports_it(tmp_p
 
 
 def test_peak_scope_keeps_durable_cumulative_ceiling_across_resume(tmp_path):
-    from demiflow.execution.pipeline.checked import CheckedExecution
+    from demiflow.execution.pipeline.checked import _ExecutionObservations
     from demiflow.execution.pipeline.run_context import payload_scope
     with pytest.raises(RuntimeError, match='interrupt'):
         with RunContext.start(tmp_path / 'run', limits={'max_output_bytes': 10}) as run:
@@ -368,7 +375,7 @@ def test_peak_scope_keeps_durable_cumulative_ceiling_across_resume(tmp_path):
             raise RuntimeError('interrupt')
     with RunContext.resume(reference) as run:
         remaining = {**run.limits, 'max_output_bytes': 4, 'max_row_bytes': 1024, 'max_batch_bytes': 2048}
-        checked = CheckedExecution(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
+        checked = _ExecutionObservations(nodes=[], edges=[], actions=[], operators=[], source_root=tmp_path,
             limits=remaining, record=lambda *args: None, check_stop=lambda: None)
         with payload_scope(run, None, owner_limits=remaining):
             assert run.reserve('output_bytes', 4, reservation_id='second', ceiling=run.limits['max_output_bytes']) == 10

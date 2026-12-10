@@ -7,6 +7,11 @@ import logging
 from pathlib import Path
 import sys
 import warnings
+import threading
+
+_CHILD_REQUESTS = None
+_SEND_LOCK = threading.Lock()
+_IPC_LIMIT = None
 
 # stdout is protocol only, including while untrusted third-party code prints.
 WIRE = sys.stdout
@@ -22,14 +27,24 @@ LEGACY_RESULT_MODULES = ('searx.result_types',)
 
 
 def send(value):
-    WIRE.write(json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n')
-    WIRE.flush()
+    raw = json.dumps(value, ensure_ascii=False, separators=(',', ':')) + '\n'
+    if _IPC_LIMIT is not None and len(raw.encode()) > _IPC_LIMIT:
+        raise ValueError('Search IPC frame exceeds original bound')
+    with _SEND_LOCK:
+        WIRE.write(raw)
+        WIRE.flush()
 
 
 def receive():
-    line = sys.stdin.readline()
+    return _raw_receive() if _CHILD_REQUESTS is None else _CHILD_REQUESTS.receive()
+
+
+def _raw_receive():
+    line = sys.stdin.readline(-1 if _IPC_LIMIT is None else _IPC_LIMIT + 1)
     if not line:
         raise EOFError()
+    if _IPC_LIMIT is not None and (len(line.encode()) > _IPC_LIMIT or not line.endswith("\n")):
+        raise ValueError("Search IPC frame exceeds original bound")
     return json.loads(line)
 
 
@@ -330,12 +345,17 @@ def inspect(loaded, errors):
 
 def main():
     from . import worker_network
+    global _IPC_LIMIT
     config = receive()
+    _IPC_LIMIT = config.get('execution_ipc_limit')
     loaded, errors = bootstrap(config)
     initialized = set()
-    send({'event': 'ready'})
-    while True:
-        message = receive()
+    ready = {'event': 'ready'}
+    if config.get('execution_session') is not None:
+        import os
+        ready.update(session=config['execution_session'], pid=os.getpid())
+    send(ready)
+    def execute(message):
         if message['op'] == 'search':
             result = run_search(message, loaded, errors, initialized, config)
         elif message['op'] == 'merge':
@@ -348,6 +368,30 @@ def main():
         if len(encoded.encode()) > worker_network.output_limit():
             result = {'status': 'response_too_large', 'reason': 'Worker output limit', 'results': []}
         send({'event': 'result', 'value': result})
+
+    if config.get('execution_sender') is None:
+        while True:
+            execute(receive())
+    else:
+        import asyncio
+        from .worker_requests import ChildRequests
+        async def serve():
+            global _CHILD_REQUESTS
+            _CHILD_REQUESTS = child = ChildRequests(config['execution_sender'], send, _raw_receive)
+            worker_network.bind_child_requests(child)
+            pump = asyncio.create_task(child.pump())
+            try:
+                while True:
+                    message = await child.commands.get()
+                    if isinstance(message, BaseException):
+                        raise message
+                    await asyncio.to_thread(execute, message)
+            finally:
+                # EOF ends the sole reader. Physical cancellation/parent loss
+                # remains the original guardian's whole-tree responsibility.
+                pump.cancel()
+                await asyncio.gather(pump, return_exceptions=True)
+        asyncio.run(serve())
 
 
 if __name__ == '__main__':

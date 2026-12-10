@@ -36,12 +36,18 @@ class _RoutedPromptJournal(RemotePromptJournal):
                 operation_id=identity(['routed-offline-input-v1', command.operation_id, self._route]))
         return command
 
+    def _optional_command(self, operation, request, *, record=None, references=False):
+        command = super()._optional_command(operation, request, record=record, references=references)
+        return replace(command, options={**dict(command.options),
+            'arguments': {**dict(command.options['arguments']), 'route': self._route}},
+            operation_id=identity(['routed-response-record-v1', command.operation_id, self._route]))
+
 
 def routed_declaration(actor, target):
     from demiflow.operator_llm.routed import RoutedPromptActor
     from demiflow.operator_llm.native_actor import is_native_prompt_actor
     from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration, RoutedPromptFactory
-    if (getattr(target, '__func__', None) is not RoutedPromptActor.__call__
+    if (target is not actor and getattr(target, '__func__', None) is not RoutedPromptActor.__call__
             or type(actor.actors) is not dict or not 1 <= len(actor.actors) <= 32
             or type(actor.limits) is not dict or set(actor.actors) != set(actor.limits)
             or not isinstance(actor.route, str) or not actor.route
@@ -63,7 +69,7 @@ def routed_declaration(actor, target):
 
 
 def bind_routed_prompt(actor, *, services, node_id, configuration):
-    from demiflow.execution.operator_bindings.dataflow_model_journal import make_native_action_view, RemotePromptRecovery, _rebuild_request_gate
+    from demiflow.execution.operator_bindings.dataflow_model_journal import make_native_action_view, RemotePromptRecovery
     action = make_native_action_view(services, node_id=node_id)
     for name, child in actor.actors.items():
         if configuration['routes'][name].get('private_journal') is not None:
@@ -76,6 +82,8 @@ def bind_routed_prompt(actor, *, services, node_id, configuration):
             group_limit=(action.context.limits['max_requests'] if actor.max_requests is None
                          else actor.max_requests))
         journal._bind(node_id, services.store)
+        journal.configure_records(child._runtime.options,
+            create_task=lambda coroutine, child=child: child._runtime._create_service_task(coroutine))
         recovery.journal = journal
         # RemotePromptJournal retains node_id for the original lease check.
         # Only the native request and budget namespace is route-specific.
@@ -85,4 +93,3 @@ def bind_routed_prompt(actor, *, services, node_id, configuration):
         coordinator = child._runtime.coordinator
         coordinator.bind_execution(action.context, semantic_node)
         coordinator._native_group_journal = True
-        child._runtime.request_gate = _rebuild_request_gate(child, child._runtime.concurrency)

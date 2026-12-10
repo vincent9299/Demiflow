@@ -13,7 +13,7 @@ from playwright.sync_api import expect
 from demiflow.forge.platform import content_digest
 from demiflow.workbench.projects import workspace as ws
 from test_forge_markdown_reading import browser
-from test_forge_public_api import service
+from test_workbench_run_module import service
 from test_forge_runs import base, root, prepared
 from test_forge_workbench_browser import page_for, screenshot
 
@@ -31,7 +31,7 @@ def two_flows(root):
     (root / 'flows/navigation.py').write_text(
         'from demiflow import data\n'
         'def run(*, minimum=0.3):\n'
-        '    return data.from_items([{ "minimum": minimum }]).take_all()\n')
+        '    return data.from_items([{ "minimum": minimum }]).take_all(max_rows=128, max_bytes=65536)\n')
     (root / 'flows/navigation.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {'minimum': 0.3}}))
     declare_existing_flow(root, SECOND, params='flows/navigation.json')

@@ -21,6 +21,12 @@ from training_action_programs import waiting_trainer
 
 
 def execute(root, resume, stopped_at):
+    from training_capacity import managed_training_domain
+    with managed_training_domain(root):
+        return execute_in_domain(root, resume, stopped_at)
+
+
+def execute_in_domain(root, resume, stopped_at):
     if stopped_at == 'ready' and not resume:
         from demiflow.execution.hosts.training_host import ManagedFitHost
         activate = ManagedFitHost._activate
@@ -41,10 +47,10 @@ def execute(root, resume, stopped_at):
     else:
         ctx = RunContext.start(location, training=deployment)
     with ctx:
-        scores = data.read_lance(str(root / 'train.lance'), version=1).fit(
-            recipe=replace(recipe(), trainer=waiting_trainer)).checkpoints.select(steps=[3]).predict(
-            on=data.from_items([{'x': 19}]))
-        scores.write_lance(str(root / 'scores.lance'), mode='create')
+        scores = (data.from_items([{'x': 19}])).map_batches(data.read_lance(str(root / 'train.lance'), version=1).fit(
+            recipe=replace(recipe(), trainer=waiting_trainer)).select(steps=[3]))
+        from demiflow.lance import LanceWriteSpec
+        scores.write(LanceWriteSpec(str(root / 'scores.lance'), mode='create'), mode='create').run()
 
 
 @pytest.mark.parametrize('stopped_at', ['training', 'ready'])

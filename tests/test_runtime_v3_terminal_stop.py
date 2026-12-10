@@ -1,4 +1,5 @@
 """Terminal demand is authenticated independently from source exhaustion."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 
 import pyarrow as pa
@@ -25,17 +26,17 @@ def test_single_worker_declared_terminal_demand_keeps_typed_result(tmp_path, mon
         return handle(execution, event)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
     try:
-        with RunContext.start(tmp_path/'run', limits={'timeout_s': 20}) as run, data.local_execution(
+        with RunContext.start(tmp_path/'run', limits={'timeout_s': 20}) as run, _local_execution(
                 workers=1, worker_mode='thread'):
             source = data.from_arrow(table)
             if terminal == 'take':
                 assert source.take(1) == table.to_pylist()
             else:
-                assert source.take_batch(1, batch_format='pyarrow').equals(table, check_metadata=True)
+                assert source.take(1, format='pyarrow').equals(table, check_metadata=True)
             cuts = run.journal.execution_commits('action-1')
             assert cuts and all(c['status'] == 'acked' for c in cuts)
             if events:
-                assert cuts[-1]['prepared']['sinks'][terminal]['manifest']['final'] is False
+                assert cuts[-1]['prepared']['sinks']['take']['manifest']['final'] is False
     finally:
         (tmp_path/'source-stop-events.json').write_text(json.dumps(events, indent=2))
 
@@ -88,7 +89,7 @@ def test_driver_stop_does_not_authorize_forged_or_stale_source_eoi(tmp_path, mon
             checked.append(event)
         return original(execution, event)
     monkeypatch.setattr(DataflowExecution, '_handle_event', observe)
-    with RunContext.start(tmp_path/'run', limits={'timeout_s':20}) as run, data.local_execution(
+    with RunContext.start(tmp_path/'run', limits={'timeout_s':20}) as run, _local_execution(
             workers=1, worker_mode='thread'):
         assert data.from_items([{'v':1}]).take(1) == [{'v':1}]
         assert checked

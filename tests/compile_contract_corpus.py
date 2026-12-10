@@ -6,7 +6,7 @@ real compiler. Nothing is executed: no source is read, no actor is started.
 
 Two families:
 
-* ``CASES`` build an ``ActionRequest`` directly, with fixed bounds, a fixed
+* ``CASES`` build a passive ``CompileAction`` directly, with fixed bounds, a fixed
   action identity and, where a case says so, a stand-in executor (the three
   attributes the compiler reads for defaults) or a stand-in report context (the
   three mappings the compiler reads). They do not depend on the machine.
@@ -34,6 +34,14 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
+
+from demiflow.collect.documents import DecodeDocument
+from demiflow.collect.image_resize import EncodeImage
+from demiflow.collect.wiki_syntax import ParseWikitext
+from demiflow.collect.reading import ReadDocuments
+from demiflow.collect import FetchPolicy, LocalSource, DocumentLibraryTarget, ReadDocumentReceipt
+from demiflow.operator_llm.packing import PackPromptInputs
+from demiflow.operator_llm import load_prompt_pack
 
 from compile_contract_functions import (
     Counter, FixedDatasource, FixedSink, Session, batch, batch_async, build_inputs, connection, double, fold,
@@ -92,6 +100,15 @@ class Context:
                 sys.path.append(str(tests / 'native_search_fixtures'))
                 break
 
+    def lookup_store(self):
+        from demiflow.kv import SQLiteKV
+        # A declaration-only connector: compiling must not open/create this DB.
+        return SQLiteKV(self.path('lookup.sqlite'), 'corpus')
+
+    def vector_source(self):
+        from demiflow.lance import LanceVectorSource
+        return LanceVectorSource(self.lance_uri, vector_column='vec', columns=['x'], version=1)
+
     def rows(self, rows=None):
         from demiflow import data
         return data.from_items(ROWS if rows is None else rows)
@@ -103,15 +120,11 @@ class Context:
         from demiflow import data
         return data.read_lance(self.lance_uri, **options)
 
-    def queue(self):
-        from demiflow.execution.contracts.queue_contract import QueueConfig
-        return QueueConfig(backend='sqlite', queue_id='q', path=self.path('q.db'))
 
-    def producer(self):
-        from demiflow.execution.contracts.queue_contract import ProducerRef, ProducerSourceSpec
-        source = ProducerSourceSpec(kind='records', source_id='src', uri='file:///corpus/x', version=1)
-        return ProducerRef(queue_uuid='qu', pool='pool', generation='gen', producer_id='pid', source=source,
-                           epoch=0, token='tok')
+
+    def fetch(self, *, layout='reference'):
+        return self.rows([{'request': 'https://example.test/object'}]).map_fetch(
+            layout=layout, max_bytes=65536, concurrency=1, queue_depth=1)
 
     def library(self):
         from demiflow.collect.document_library import DocumentLibrary
@@ -139,7 +152,7 @@ class Context:
     def web(self):
         from demiflow.collect import SearchConfig
         from demiflow.collect.session import WebSession
-        engine = {'name': 'alpha', 'module': 'adapter', 'revision': 'fixture-v1', 'base_url': 'http://127.0.0.1:1/alpha',
+        engine = {'name': 'alpha', 'module': 'tests.native_search_fixtures.adapter', 'revision': 'fixture-v1', 'base_url': 'http://127.0.0.1:1/alpha',
                   'enable_http': True, 'weight': 1}
         return WebSession(cache_path=self.root / 'web-cache.sqlite', object_directory=self.root / 'web-objects',
                           search=SearchConfig(engines=(engine,), language='en', host_interval_s=0, workers=1,
@@ -158,9 +171,6 @@ class Context:
         from demiflow.operator_llm.parser import parse_prompt_pack
         return parse_prompt_pack(PACK.replace('base_url_env: TEST_PROMPT_URL', 'base_url: http://127.0.0.1:59999/v1'))
 
-    def snapshot(self):
-        from demiflow.execution.contracts.queue_contract import QueueSnapshot
-        return QueueSnapshot(queue_uuid='qu', pool='default', generation='gen', kind='tasks', cursor=1)
 
 
 # -- stand-ins for the two ambient inputs of the compiler -----------------------
@@ -171,7 +181,9 @@ class _Kernel:
 
 class _Executor:
     def __init__(self, local, block_size=None):
-        self._local_kernel, self._block_size = local, block_size
+        from demiflow.execution import ExecutionConfig
+        self.execution_config = ExecutionConfig(batch_rows=local.batch_rows if local else None,
+            partitions=local.partitions if local else None, block_size=block_size or 256)
 
 
 EXECUTORS = {
@@ -182,10 +194,11 @@ EXECUTORS = {
 
 
 class _Report:
-    """The three mappings ``_Capture`` reads from the checked-execution context."""
+    """Passive identity bindings and the current admitted action."""
 
     def __init__(self):
-        self.source_bindings, self.operation_bindings, self.observations = {}, {}, {}
+        self.source_bindings, self.operation_bindings = {}, {}
+        self.active = None
 
 
 def _walk(source, plan, seen):
@@ -219,9 +232,8 @@ def report_for(source, plan, action_id, *, terminal=True):
     for index, (role, value) in enumerate(_walk(source, plan, {})):
         key = (action_id, 'report-' + role + '-' + str(index), index % 2)
         (report.source_bindings if role == 'source' else report.operation_bindings)[id(value)] = key
-        report.observations[key] = {'state': 'reused' if index % 3 == 1 else 'running'}
     if terminal:
-        report.observations[(action_id, action_id, 0)] = {'state': 'running'}
+        report.active = action_id
     return report
 
 
@@ -279,9 +291,32 @@ def _aggregates():
                  for index, value in enumerate(values))
 
 
-def _queue_sink(c):
-    from demiflow.execution.native_queue.queue_sinks import QueueResultSink
-    return QueueResultSink(c.queue(), pool='default', result='result')
+def _whole_file_write(context):
+    from demiflow.data import FileWriteTarget
+    target = FileWriteTarget('json', context.path('graph-write.jsonl'))
+    return context.rows().write(target, mode='overwrite')
+
+
+def _batch_lance_write(context):
+    import pyarrow as pa
+    from demiflow.lance.model import LanceWriteSpec
+
+    target = LanceWriteSpec(context.path('batch-written.lance'), mode='create',
+                           schema=pa.schema([('x', pa.int64())]), commit_scope='batch')
+    return context.rows().write(target, mode='create')
+
+
+def _lance_write(context, dataset, *, name='written.lance'):
+    from demiflow.lance.model import LanceWriteSpec
+
+    spec = LanceWriteSpec(context.path(name), mode='create')
+    return dataset.write(spec, mode='create')
+
+
+def _lance_write_case(context, dataset):
+    return case(_lance_write(context, dataset), 'run')
+
+
 
 
 def _graph(c, routing, **options):
@@ -301,7 +336,7 @@ def _graph(c, routing, **options):
 
 
 def _routed_prompt(c, **options):
-    return c.rows([{'item': {'x': 1}, 'which': 'first'}]).map_prompt_async(
+    return c.rows([{'item': {'x': 1}, 'which': 'first'}]).map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer',
         routes={'first': {'concurrency': 1}, 'second': {'concurrency': 1}}, route='which', **options)
 
@@ -317,7 +352,7 @@ def _fit_predict(c):
                                  budget={'optimizer_updates': 2}, save_steps=(1, 2),
                                  topology={'nodes': 1, 'world_size': 1, 'gpus_per_node': 0})
     fitted = c.lance(version=1).fit(recipe=recipe)
-    return case(fitted.checkpoints.select(steps=[1, 2]).predict(on=c.rows()))
+    return case((c.rows()).map_batches(fitted.select(steps=[1, 2])))
 
 
 CASES = {
@@ -338,12 +373,12 @@ CASES = {
     'map_streaming_worker_scope': lambda c: case(c.rows().map(Counter, concurrency=2, callable_scope='worker')),
     'map_streaming_catch': lambda c: case(c.rows().map(identity, concurrency=1, catch=(ValueError,))),
     'map_streaming_thread': lambda c: case(c.rows().map(identity, concurrency=2, execution='thread')),
-    'map_async': lambda c: case(c.rows().map_async(identity_async, concurrency=2)),
-    'map_async_labelled': lambda c: case(c.rows().map_async(identity_async, concurrency=2, label='named', catch=(ValueError,))),
-    'batch_map': lambda c: case(c.rows().batch_map(batch_async, max_batch=4)),
-    'batch_map_flush': lambda c: case(c.rows().batch_map(batch_async, max_batch=4, flush_interval=1.0, concurrency=2)),
+    'map_async': lambda c: case(c.rows().map(identity_async, concurrency=2)),
+    'map_async_labelled': lambda c: case(c.rows().map(identity_async, concurrency=2, label='named', catch=(ValueError,))),
+    'batch_map': lambda c: case(c.rows().map_batches(batch_async, batch_size=4)),
+    'batch_map_flush': lambda c: case(c.rows().map_batches(batch_async, batch_size=4, flush_interval=1.0, concurrency=2)),
     'select_drop_rename': lambda c: case(c.rows().select_columns(['x', 'k']).rename_columns({'x': 'y'})),
-    'add_column': lambda c: case(c.rows().add_column('z', identity)),
+    'add_column': lambda c: case(c.rows().map(lambda row: {**row, 'z': identity(row)}, label='identity')),
     'drop_columns': lambda c: case(c.rows().drop_columns(['text'])),
     'limit': lambda c: case(c.rows().limit(1)),
     'random_sample': lambda c: case(c.rows().random_sample(0.5, seed=1)),
@@ -372,8 +407,6 @@ CASES = {
     'source_sql': lambda c: case(_data().read_sql('select 1', connection)),
     'source_iter': lambda c: case(_data().from_iter(rows_factory)),
     'source_datasource': lambda c: case(_data().read_datasource(FixedDatasource())),
-    'source_queue': lambda c: case(_data().read_queue(c.queue()), kind='run_stream'),
-    'source_queue_records': lambda c: case(_data().read_queue_records(c.queue(), pool='default', through=c.snapshot())),
     'source_arrow': lambda c: case(_data().from_arrow(__import__('pyarrow').table({'x': [1, 2]}))),
     # -- relational sources -------------------------------------------------
     'join': lambda c: case(c.rows().join(c.rows(), on='k')),
@@ -392,18 +425,18 @@ CASES = {
     'map_prompt_resources': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer',
         backend_options=_resources(memory_bytes=32 * 1024**2, cpu=0.25))),
-    'map_prompt_async': lambda c: case(
-        c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
-    'map_prompt_async_options': lambda c: case(c.rows().map_prompt_async(
+    'map_prompt_run': lambda c: case(
+        c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
+    'map_prompt_async_options': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer', concurrency=2, catch=(ValueError,),
         call_output='call', error_output='error', label='named')),
-    'map_prompt_service': lambda c: case(c.rows().map_prompt_async(
+    'map_prompt_service': lambda c: case(c.rows().map_prompt(
         'enrich', config=c.service_pack(), inputs={'payload': 'item'}, output='answer', service=c.service('mock-model'), concurrency=4,
         options={'trust_env': False, 'timeout_s': 5, 'max_response_bytes': 65536, 'max_request_bytes': 65536,
                  'max_event_bytes': 65536}, error_output='error', call_output='call')),
     'map_prompt_routed': lambda c: case(_routed_prompt(c)),
     'map_prompt_routed_isolated': lambda c: case(_routed_prompt(c, isolate_route_failures=True)),
-    'agentmap_async': lambda c: case(c.rows().agentmap_async('enrich', config=c.agent(), inputs={'payload': 'item'},
+    'agentmap_async': lambda c: case(c.rows().map_agent('enrich', config=c.agent(), inputs={'payload': 'item'},
                                                              output='answer')),
     'map_embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'})),
     'map_embeddings_options': lambda c: case(c.rows().map_embeddings(
@@ -411,44 +444,46 @@ CASES = {
     'map_embeddings_service': lambda c: case(c.rows().map_embeddings(
         model=__import__('demiflow.embeddings', fromlist=['x']).EmbeddingModel('fixture', 'fixed', 3, 'http://127.0.0.1:59999/v1'),
         inputs={'text': 'text'}, service=c.service())),
-    'document_embeddings': lambda c: case(c.rows([{'document_input': 'hi'}]).document_embeddings(model=c.model)),
-    'pack_prompt_inputs': lambda c: case(c.rows([{'items': [{'x': 1}]}]).pack_prompt_inputs(
-        'enrich', config=c.path('prompt.yaml'), inputs={'payload': 'items'}, item_argument='payload', output='packed', max_items=4,
-        max_input_chars=4096, max_request_bytes=65536, max_expansion_bytes=65536)),
+    'document_embeddings': lambda c: case(c.rows([{'document_input': 'hi'}]).map_embeddings(model=c.model, inputs={'document': 'document_input'})),
+    'pack_prompt_inputs': lambda c: case(c.rows([{'items': [{'x': 1}]}]).map(PackPromptInputs(
+        load_prompt_pack(c.path('prompt.yaml')), prompt='enrich', inputs={'payload': 'items'}, item_argument='payload', output='packed', max_items=4,
+        max_input_chars=4096, max_request_bytes=65536, max_expansion_bytes=65536), execution='thread')),
     # -- SDK native entries (typed operation + passive factory) -------------
-    'map_cached': lambda c: case(c.rows().map_cached(identity, cache_dir=c.path('cache'), version='v1')),
-    'map_cached_sync': lambda c: case(c.rows().map_cached(identity, cache_dir=c.path('cache'), version='v1', synchronous=True)),
-    'map_cached_stateful': lambda c: case(c.rows().map_cached(Counter(), cache_dir=c.path('cache'), version='v1')),
-    'map_cached_async': lambda c: case(c.rows().map_cached(identity_async, cache_dir=c.path('cache'), version='v1')),
-    'lookup': lambda c: case(c.rows().lookup({'a': 1}, key='k')),
-    'lookup_lance': lambda c: case(c.rows().lookup_lance({'uri': c.lance_uri, 'version': 1}, on='k')),
-    'search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).search_vectors(
-        query='vec', output='hits', uri=c.lance_uri, vector_column='vec', columns=['x'])),
-    'search_web': lambda c: case(c.rows([{'queries': [{'query': 'oak'}]}]).search_web(
-        requests='queries', output='found', session=c.web(), request_concurrency=1, concurrency=1, queue_depth=1)),
-    'search_web_foreign_session': lambda c: case(c.rows([{'request': 'r'}]).search_web(
+    'map_cached': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_sync': lambda c: case(c.rows().map(identity, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_stateful': lambda c: case(c.rows().map(Counter(), cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_cached_async': lambda c: case(c.rows().map(identity_async, cache={'cache_dir': c.path('cache'), 'version': 'v1'})),
+    'map_lookup_kv': lambda c: case(c.rows().map_lookup(c.lookup_store(), on='k')),
+    'map_lookup_lance': lambda c: case(c.rows().map_lookup({'uri': c.lance_uri, 'version': 1}, on='k')),
+    'map_search_vectors': lambda c: case(c.rows([{'vec': [1.0, 2.0]}]).map_search_vectors(
+        c.vector_source(), query='vec', output='hits')),
+    'map_search_web': lambda c: case(c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
+        requests='queries', output='found', session=c.web(), query_concurrency=1, concurrency=1, queue_depth=1)),
+    'map_search_web_foreign_session': lambda c: case(c.rows([{'request': 'r'}]).map_search_web(
         requests='request', output='o', session=Session())),
-    'fetch': lambda c: case(c.rows().fetch(store=c.store())),
-    'enqueue': lambda c: case(c.rows().enqueue(c.queue(), producer=c.producer()), kind='run_stream'),
-    'ack_queue': lambda c: case(c.rows().ack_queue(c.queue())),
-    'ack_queue_drop_row': lambda c: case(c.rows().ack_queue(c.queue(), keep_row=False)),
+    'map_fetch': lambda c: case(c.fetch()),
+    'map_fetch_bytes': lambda c: case(c.fetch(layout='bytes')),
     'admit_rows': lambda c: case(c.rows().admit_rows(path=c.path('admit'), key='k')),
     'deduplicate': lambda c: case(c.rows().deduplicate('k', path=c.path('dedup'), key='k')),
-    'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
-    'save_lance': lambda c: case(c.rows().save_lance(c.path('saved.lance'), schema=c.schema(), key='k', stage='s')),
-    'save_lance_when': lambda c: case(c.rows().save_lance(c.path('saved.lance'), schema=c.schema(), key='k', stage='s',
-                                                          when=keep)),
-    'register_documents': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
-        request='request', output='o', library=c.library())),
-    'register_documents_batch': lambda c: case(c.rows([{'request': 'r'}]).register_documents(
-        request='request', output='o', library=c.library(), batch_size=4)),
-    'read_documents': lambda c: case(c.rows([{'request': 'r'}]).read_documents(
-        request='request', output='o', context=c.reading())),
-    'read_object': lambda c: case(c.rows().read_object(reference='ref', output='o', root=c.path('objroot'))),
-    'decode_document': lambda c: case(c.rows().decode_document(column='x', output='o')),
-    'encode_image': lambda c: case(c.rows().encode_image(column='x', output='o', profile='thumbnail_lanczos_v1'),
+    'prepend': lambda c: case(c.rows([{'x': 0}]).union(c.rows(), ordered=True)),
+    'document_write': lambda c: case(c.rows([{'request': 'r'}]).write(
+        DocumentLibraryTarget(c.library(), 'request', batch_rows=1, max_bytes=4096,
+            max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
+        mode='append', output_ref='receipt_ref').map(
+            ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
+    'document_write_batch': lambda c: case(c.rows([{'request': 'r'}]).write(
+        DocumentLibraryTarget(c.library(), 'request', batch_rows=4, max_bytes=4096,
+            max_document_bytes=4096, max_receipt_bytes=2048, index_cache_mb=1),
+        mode='append', output_ref='receipt_ref').map(
+            ReadDocumentReceipt(column='receipt_ref', output='o', max_receipt_bytes=2048))),
+    'read_documents': lambda c: case(c.rows([{'request': 'r'}]).map(ReadDocuments(
+        request='request', output='o', context=c.reading()))),
+    'read_object': lambda c: case(c.rows().map_fetch(request='ref', output='o',
+        policy=FetchPolicy(local=LocalSource(c.path('objroot'))), layout='bytes', concurrency=1)),
+    'decode_document': lambda c: case(c.rows().map(DecodeDocument(column='x', output='o'))),
+    'encode_image': lambda c: case(c.rows().map(EncodeImage(column='x', output='o', profile='thumbnail_lanczos_v1'), execution='thread'),
                                  bounds='image_4g'),
-    'parse_wikitext': lambda c: case(c.rows().parse_wikitext(column='x', output='o')),
+    'parse_wikitext': lambda c: case(c.rows().map(ParseWikitext(column='x', output='o'))),
     # -- worker resources ---------------------------------------------------
     'resources_memory_cpu': lambda c: case(c.rows().map(identity, backend_options=_resources(memory_bytes=512 * 1024**2, cpu=0.5))),
     'resources_gpu': lambda c: case(c.rows().map(identity, backend_options=_resources(gpu=1))),
@@ -457,31 +492,38 @@ CASES = {
     'resources_memory_too_small': lambda c: case(c.rows().map(identity, backend_options=_resources(memory_bytes=1024))),
     'resources_compute_pool': lambda c: case(c.rows().map(identity, backend_options={'ray': {'compute': {'kind': 'task_pool', 'size': 2}}})),
     # -- terminals ----------------------------------------------------------
-    'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'limit': None}),
+    'whole_file_write': lambda c: case(_whole_file_write(c)),
+    'whole_file_write_take_zero': lambda c: case(_whole_file_write(c).map(identity), 'take', {'limit': 0}),
+    'retired_write_commit_scope': lambda c: case(c.rows().write(
+        _data().FileWriteTarget('json', c.path('retired-scope.jsonl')),
+        mode='overwrite', commit_scope='batch')),
+    'batch_lance_write': lambda c: case(_batch_lance_write(c)),
+    'terminal_take_all': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'terminal_take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
-    'terminal_take_batch': lambda c: case(c.rows().map(identity), 'take_batch', {'batch_size': 2, 'batch_format': 'default'}),
-    'terminal_take_batch_zero': lambda c: case(c.rows().map(identity), 'take_batch', {'batch_size': 0, 'batch_format': 'default'}),
+    'terminal_take_formatted': lambda c: case(c.rows().map(identity), 'take', {'limit': 2, 'format': 'rows'}),
+    'terminal_take_formatted_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0, 'format': 'pyarrow'}),
     'terminal_iter_rows': lambda c: case(c.rows().map(identity), 'iter_rows'),
     'terminal_iter_batches': lambda c: case(c.rows().map(identity), 'iter_batches', {
-        'prefetch_batches': 1, 'batch_size': 256, 'batch_format': 'default', 'drop_last': False}),
-    'terminal_count': lambda c: case(c.rows().map(identity), 'count'),
-    'terminal_aggregate': lambda c: case(c.rows().map(identity), 'aggregate', {'names': ['count()', 'sum(x)']},
-                                         programs=_aggregates()),
+        'prefetch_batches': 1, 'batch_size': 256, 'batch_format': 'rows', 'drop_last': False}),
+    'terminal_count': lambda c: case(c.rows().map(identity).count(), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
+    'aggregate_node': lambda c: case(c.rows().count(), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
+    'terminal_aggregate': lambda c: case(c.rows().map(identity).aggregate(
+        *[p.value for p in _aggregates()]), 'take_all', {'max_rows': 1, 'max_bytes': 65536}),
     'terminal_schema': lambda c: case(c.rows().map(identity), 'schema', {'fetch_if_missing': True}),
     'terminal_columns': lambda c: case(c.rows().map(identity), 'columns', {'fetch_if_missing': True}),
     'terminal_size_bytes': lambda c: case(c.rows().map(identity), 'size_bytes'),
     'terminal_materialize': lambda c: case(c.rows().map(identity), 'materialize'),
-    'terminal_collect_summary': lambda c: case(c.rows().map(identity), 'collect_summary'),
-    'terminal_run_stream': lambda c: case(c.rows().map_async(identity_async, concurrency=1), 'run_stream'),
-    'terminal_write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
+    'terminal_take_all_zero': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 0, 'max_bytes': 65536}),
+    'terminal_take_all_missing_bytes': lambda c: case(c.rows().map(identity), 'take_all', {'max_rows': 2}),
+    'terminal_run': lambda c: case(c.rows().map(identity_async, concurrency=1), 'run'),
+    'terminal_write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='append'), 'run'),
     'terminal_write_datasink_missing': lambda c: case(c.rows().map(identity), 'write_datasink'),
-    'terminal_write_datasink_queue': lambda c: case(c.rows().map(identity), 'write_datasink', sink=_queue_sink(c)),
-    'terminal_write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_lance_sorted': lambda c: case(c.rows().sort('x'), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_lance_join': lambda c: case(c.rows().join(c.rows(), on='k'), 'write_lance',
-                                                {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'terminal_write_file': lambda c: case(c.rows().map(identity), 'write_file',
-                                          {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
+    'terminal_write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
+    'terminal_write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
+    'terminal_write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
+    'terminal_write_lance_missing_program': lambda c: case(c.rows(), 'write_lance',
+        {'uri': c.path('written.lance'), 'mode': 'create'}),
+    'terminal_write_file': lambda c: case(c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('out.parquet')), mode='create'), 'run'),
     'terminal_unknown': lambda c: case(c.rows().map(identity), 'not_a_terminal'),
     # -- routed graphs --------------------------------------------------------
     'graph_broadcast': lambda c: _graph(c, 'broadcast'),
@@ -510,12 +552,17 @@ def _direct_native(c, name):
                 kind='take', arguments={'limit': 1})
 
 
-NATIVE_NAMES = ('prompt', 'embedding', 'agent', 'raw_fetch', 'queue_produce', 'queue_ack', 'lance_lookup',
-                'search_vectors', 'search_web', 'deduplicate', 'group_batches', 'stream_prepend', 'save_lance',
-                'register_documents', 'register_documents_batch', 'read_documents', 'pack_prompt_inputs',
+NATIVE_NAMES = ('prompt', 'embedding', 'agent', 'lance_lookup',
+                'search_vectors', 'map_search_web', 'deduplicate', 'group_batches', 'stream_prepend',
+                'read_documents', 'pack_prompt_inputs',
                 'read_local_object', 'decode_document', 'encode_image', 'parse_wikitext')
 for _name in NATIVE_NAMES:
     CASES['native/' + _name] = lambda c, name=_name: _direct_native(c, name)
+
+# D15 names remain explicit refusal cases; they must never regain a factory.
+for _name in ('fetch', 'raw_fetch', 'enqueue', 'queue_produce', 'ack_queue', 'queue_ack', 'save_lance', 'search_web',
+              'register_documents', 'register_documents_batch'):
+    CASES['retired_native/' + _name] = lambda c, name=_name: _direct_native(c, name)
 
 # Executor defaults: the same plans with and without each stand-in executor.
 for _name, _plan in {
@@ -536,10 +583,10 @@ for _name, _build in {
     'chain_terminal_unbound': lambda c: case(c.rows().map(identity).filter(keep), report_terminal=False),
     'shared_prefix_union': lambda c: (lambda base: case(base.map(identity).union(base.filter(keep))))(c.rows().map(identity)),
     'join': lambda c: case(c.rows().map(identity).join(c.rows(), on='k')),
-    'prepend': lambda c: case(c.rows().prepend(c.rows([{'x': 0}]), max_rows=10)),
+    'prepend': lambda c: case(c.rows([{'x': 0}]).union(c.rows(), ordered=True)),
     'exclude_keys': lambda c: case(c.lance().exclude_keys(c.lance(), on='k')),
     'take_zero': lambda c: case(c.rows().map(identity), 'take', {'limit': 0}),
-    'write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
+    'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
     'graph_broadcast': lambda c: _graph(c, 'broadcast'),
     'graph_target': lambda c: _graph(c, 'target', target_field='k', target_classes={'a': ['first'], 'b': ['second']}),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
@@ -548,35 +595,30 @@ for _name, _build in {
 
 # Memory budgets: budget-sensitive plans across the bounds used by the budget tests.
 _BUDGET_PLANS = {
-    'items': lambda c: case(c.rows(), 'take_all', {'limit': None}),
-    'map_chain': lambda c: case(c.rows().map(identity).map(identity).filter(keep), 'take_all', {'limit': None}),
-    'stateful': lambda c: case(c.rows().map(Counter()).map_batches(batch), 'take_all', {'limit': None}),
-    'sorts': lambda c: case(_data().from_iter(rows_factory).limit(2).sort('n').sort('n'), 'take_all', {'limit': None}),
+    'items': lambda c: case(c.rows(), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'map_chain': lambda c: case(c.rows().map(identity).map(identity).filter(keep), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'stateful': lambda c: case(c.rows().map(Counter()).map_batches(batch), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'sorts': lambda c: case(_data().from_iter(rows_factory).limit(2).sort('n').sort('n'), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'worker_memory': lambda c: case(c.rows().map(identity, backend_options=_resources(memory_bytes=128 * 1024)),
-                                    'take_all', {'limit': None}),
-    'join': lambda c: case(c.rows().join(c.rows(), on='k'), 'take_all', {'limit': None}),
-    'reduce': lambda c: case(c.rows().reduce_by_key('k', fold, initial={'n': 0}), 'take_all', {'limit': None}),
-    'groups': lambda c: case(c.rows().group_batches('k', max_rows=2), 'take_all', {'limit': None}),
+                                    'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'join': lambda c: case(c.rows().join(c.rows(), on='k'), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'reduce': lambda c: case(c.rows().reduce_by_key('k', fold, initial={'n': 0}), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'groups': lambda c: case(c.rows().group_batches('k', max_rows=2), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
     'prompt': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer'),
-                             'take_all', {'limit': None}),
-    'prompt_async': lambda c: case(c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'},
-                                                             output='answer', concurrency=2), 'take_all', {'limit': None}),
-    'embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}), 'take_all', {'limit': None}),
-    'fetch': lambda c: case(c.rows().fetch(store=c.store()), 'take_all', {'limit': None}),
-    'write_lance': lambda c: case(c.rows().map(identity), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_items': lambda c: case(c.rows(), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_sorted': lambda c: case(c.rows().sort('x'), 'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_join': lambda c: case(c.rows().join(c.rows(), on='k'), 'write_lance',
-                                       {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_two_joins': lambda c: case(c.rows().join(c.rows(), on='k').join(c.rows(), on='k'), 'write_lance',
-                                            {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_lance_prompt': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
-                                                             output='answer'),
-                                         'write_lance', {'uri': c.path('written.lance'), 'mode': 'create'}),
-    'write_file': lambda c: case(c.rows().map(identity), 'write_file',
-                                 {'format': 'parquet', 'path': c.path('out.parquet'), 'options': {}}),
-    'write_datasink': lambda c: case(c.rows().map(identity), 'write_datasink', sink=FixedSink()),
-    'write_datasink_queue': lambda c: case(c.rows().map(identity), 'write_datasink', sink=_queue_sink(c)),
+                             'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'prompt_async': lambda c: case(c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
+                                                             output='answer', concurrency=2), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'embeddings': lambda c: case(c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'map_fetch': lambda c: case(c.fetch(), 'take_all', {'max_rows': 1000, 'max_bytes': 65536}),
+    'write_lance': lambda c: _lance_write_case(c, c.rows().map(identity)),
+    'write_lance_items': lambda c: _lance_write_case(c, c.rows()),
+    'write_lance_sorted': lambda c: _lance_write_case(c, c.rows().sort('x')),
+    'write_lance_join': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k')),
+    'write_lance_two_joins': lambda c: _lance_write_case(c, c.rows().join(c.rows(), on='k').join(c.rows(), on='k')),
+    'write_lance_prompt': lambda c: _lance_write_case(c, c.rows().map_prompt(
+        'enrich', config=c.pack, inputs={'payload': 'item'}, output='answer')),
+    'write_file': lambda c: case(c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('out.parquet')), mode='create'), 'run'),
+    'write_datasink': lambda c: case(c.rows().map(identity).write(FixedSink(), mode='append'), 'run'),
     'graph': lambda c: _graph(c, 'broadcast'),
     'graph_literal_prefix': lambda c: _graph(c, 'broadcast', base=_data().range(5)),
 }
@@ -589,38 +631,42 @@ for _name, _build in _BUDGET_PLANS.items():
 
 # The real terminal methods under the production capture entry.
 CAPTURED = {
+    'whole_file_write': lambda c: _whole_file_write(c).map(identity).take_all(max_rows=4, max_bytes=65536),
+    'whole_file_write_take_zero': lambda c: _whole_file_write(c).map(identity).take(0),
+    'batch_lance_write': lambda c: _batch_lance_write(c).map(identity).take_all(max_rows=4, max_bytes=65536),
+    'batch_lance_write_take_zero': lambda c: _batch_lance_write(c).map(identity).take(0),
     'take': lambda c: c.rows().map(identity).take(2),
     'take_zero': lambda c: c.rows().map(identity).take(0),
-    'take_all': lambda c: c.rows().map(identity).take_all(),
-    'take_batch': lambda c: c.rows().map(identity).take_batch(2),
-    'count': lambda c: c.rows().map(identity).count(),
-    'sum': lambda c: c.rows().map(identity).sum('x'),
+    'take_all': lambda c: c.rows().map(identity).take_all(max_rows=1_000_000, max_bytes=1024**3),
+    'take_formatted': lambda c: c.rows().map(identity).take(2, format='rows'),
+    'take_formatted_zero': lambda c: c.rows().map(identity).take(0, format='pyarrow'),
+    'count': lambda c: c.rows().map(identity).count().take_all(max_rows=1, max_bytes=65536),
+    'sum': lambda c: c.rows().map(identity).sum('x').take_all(max_rows=1, max_bytes=65536),
     'aggregate': lambda c: c.rows().map(identity).aggregate(
-        __import__('demiflow.data.aggregate', fromlist=['x']).Count(), __import__('demiflow.data.aggregate', fromlist=['x']).Sum('x')),
-    'schema': lambda c: c.rows().map(identity).schema(),
-    'columns': lambda c: c.rows().map(identity).columns(),
-    'size_bytes': lambda c: c.rows().map(identity).size_bytes(),
+        __import__('demiflow.data.aggregate', fromlist=['x']).Count(),
+        __import__('demiflow.data.aggregate', fromlist=['x']).Sum('x')).take_all(max_rows=1, max_bytes=65536),
     'materialize': lambda c: c.rows().map(identity).materialize(),
     'iter_rows': lambda c: list(c.rows().map(identity).iter_rows()),
     'iter_batches': lambda c: list(c.rows().map(identity).iter_batches()),
-    'collect_summary': lambda c: c.rows().map(identity).collect_summary(max_rows=4),
-    'run_stream': lambda c: c.rows().map_async(identity_async, concurrency=1).run_stream(),
-    'write_datasink': lambda c: c.rows().map(identity).write_datasink(FixedSink()),
-    'write_lance': lambda c: c.rows().map(identity).write_lance(c.path('captured.lance'), mode='create'),
-    'write_parquet': lambda c: c.rows().map(identity).write_parquet(c.path('captured.parquet')),
-    'write_json': lambda c: c.rows().map(identity).write_json(c.path('captured.json')),
-    'write_csv': lambda c: c.rows().map(identity).write_csv(c.path('captured.csv')),
+    'take_all_zero': lambda c: c.rows().map(identity).take_all(max_rows=0, max_bytes=65536),
+    'run': lambda c: c.rows().map(identity_async, concurrency=1).run(),
+    'write_datasink': lambda c: c.rows().map(identity).write(FixedSink(), mode='append').run(),
+    'write_lance': lambda c: _lance_write(c, c.rows().map(identity), name='captured.lance').run(),
+    'write_parquet': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('parquet', c.path('captured.parquet')), mode='create').run(),
+    'write_json': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('json', c.path('captured.json')), mode='create').run(),
+    'write_csv': lambda c: c.rows().map(identity).write(_data().FileWriteTarget('csv', c.path('captured.csv')), mode='create').run(),
     'map_batches': lambda c: c.rows().map_batches(batch).take(2),
     'random_shuffle': lambda c: c.rows().random_shuffle(seed=1).take(2),
     'task_chain': lambda c: c.rows().map(identity).select_columns(['x']).filter(keep).take(2),
     'map_prompt': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'}, output='answer').take(2),
-    'map_prompt_async': lambda c: c.rows().map_prompt_async('enrich', config=c.pack, inputs={'payload': 'item'},
-                                                            output='answer').run_stream(),
+    'map_prompt_run': lambda c: c.rows().map_prompt('enrich', config=c.pack, inputs={'payload': 'item'},
+                                                            output='answer').run(),
     'map_embeddings': lambda c: c.rows().map_embeddings(model=c.model, inputs={'text': 'text'}).take(2),
     'join': lambda c: c.rows().join(c.rows(), on='k').take(2),
     'lance_exclude_keys': lambda c: c.lance().exclude_keys(c.lance(), on='k').take(2),
-    'save_lance': lambda c: c.rows().save_lance(c.path('captured-saved.lance'), schema=c.schema(), key='k', stage='s').run_stream(),
-    'fetch': lambda c: c.rows().fetch(store=c.store()).run_stream(),
+    'map_fetch': lambda c: c.fetch().run(),
+    'map_search_web': lambda c: c.rows([{'queries': [{'query': 'oak'}]}]).map_search_web(
+        requests='queries', output='found', session=c.web(), concurrency=1, query_concurrency=1).run(),
 }
 
 
@@ -703,28 +749,31 @@ def _refusal(exc):
 
 def lower_case(name, context):
     """Build and lower one direct case; returns (compiled, bounds, source, plan) or raises the refusal."""
-    from demiflow.execution.pipeline import checked
-    from demiflow.execution.contracts.dataflow import ActionRequest
+    from demiflow.execution.compiler_support.dataflow_compile_inputs import (
+        CompileAction, CompileDefaults, CompileInputs, ReportBindings,
+    )
+    from demiflow.execution.executors.dataflow_api import action_execution_inputs
     from demiflow.planning.dataflow_compile import lower_action
-    token = None
-    try:
-        built = CASES[name](context)
-        dataset = built.get('dataset')
-        source = built['source'] if dataset is None else dataset._source
-        plan = built['plan'] if dataset is None else dataset._plan
-        limits = BOUNDS[built.get('bounds', 'default')]()
-        action_id = 'corpus-' + name.replace('/', '-').replace('@', '-')
-        action = type('Action', (), {'action_id': action_id})()
-        executor = EXECUTORS[built['executor']]() if built.get('executor') is not None else None
-        request = ActionRequest(kind=built['kind'], source=source, plan=plan, arguments=built['arguments'],
-                                sink=built.get('sink'), programs=tuple(built.get('programs', ())), provider='local',
-                                action=action, executor=executor)
-        if built.get('report'):
-            token = checked._CURRENT.set(report_for(source, plan, action_id, terminal=built.get('report_terminal', True)))
-        return lower_action(request, bounds=limits), limits, source, plan
-    finally:
-        if token is not None:
-            checked._CURRENT.reset(token)
+    from demiflow.planning.dataflow_policy import DEFAULT_LIMITS
+    built = CASES[name](context)
+    dataset = built.get('dataset')
+    source = built['source'] if dataset is None else dataset._source
+    plan = built['plan'] if dataset is None else dataset._plan
+    limits = BOUNDS[built.get('bounds', 'default')]()
+    action_id = 'corpus-' + name.replace('/', '-').replace('@', '-')
+    executor = EXECUTORS[built['executor']]() if built.get('executor') is not None else None
+    execution = action_execution_inputs(executor)
+    request = CompileAction(kind=built['kind'], source=source, plan=plan,
+                            arguments=built['arguments'], action_id=action_id)
+    report = (ReportBindings(report_for(source, plan, action_id, terminal=built.get('report_terminal', True)))
+              if built.get('report') else None)
+    batch_limit = (execution.limits or DEFAULT_LIMITS)['batch_rows']
+    inputs = CompileInputs(defaults=CompileDefaults(batch_rows=execution.batch_rows,
+        block_size=execution.block_size, partitions=execution.partitions), report=report,
+        explicit_limits=execution.explicit_limits,
+        aggregate_batch_rows=min(batch_limit, execution.batch_rows or batch_limit,
+                                 execution.block_size or batch_limit))
+    return lower_action(request, bounds=limits, inputs=inputs), limits, source, plan
 
 
 def compile_case(name, context, raw=None):

@@ -7,12 +7,8 @@ import socket
 from pathlib import Path
 import sqlite3
 
-from demiflow.execution.contracts.training import FitBinding, FitRequest
+from demiflow.execution.contracts.training import FitBinding, FitConflict, FitRequest
 from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES, RecoveryContractError, document, identity
-
-
-class FitConflict(RecoveryContractError):
-    pass
 
 
 class TrainingIndex:

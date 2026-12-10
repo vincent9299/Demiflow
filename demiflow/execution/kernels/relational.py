@@ -18,7 +18,6 @@ from demiflow.execution.contracts.relational_region import (
 from demiflow.operators.relational import merge_join_rows
 import itertools
 from collections.abc import Iterator, Mapping
-from dataclasses import replace
 from typing import Any
 
 from demiflow.execution.contracts.dataflow import (
@@ -27,12 +26,13 @@ from demiflow.execution.contracts.dataflow import (
     RuntimeServices,
 )
 
-from demiflow.execution.kernels.dataflow import RECORD_DOMAIN, _check_stop, _cfg, _err, _occurrence, _output_record, _OutputBudget
+from demiflow.execution.kernels.dataflow import RECORD_DOMAIN, _check_stop, _cfg, _err, _occurrence, _output_record, _OutputBudget, logical_work_record_id
 from demiflow.execution.contracts.record_codec import loads_row as _loads_row, dumps_row as _dumps_row
 from demiflow.execution.storage.streams import materialize_row as _materialize_row
 from demiflow.operators.relational import group_key as _group_key
 from demiflow.execution.contracts.record_codec import record_identity as _hash_id
 from demiflow.execution.kernels.ordering import build_sort_runs, merge_sort_runs
+from demiflow.execution.kernels.materials import collect_material_dependencies
 
 
 def _program(services: RuntimeServices, key: str, kind: str) -> Any:
@@ -47,23 +47,22 @@ def _program(services: RuntimeServices, key: str, kind: str) -> Any:
 
 def typed_join_pairs(left, right, *, spec, services, retained_key):
     """Compute with raw declared key columns; finite ports keep the fallback input."""
-    from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX, SQL_CHILD_RSS, SQL_PARENT_WINDOW
+    from demiflow.execution.contracts.relational_region import TYPED_JOIN_SUFFIX, TYPED_JOIN_WINDOW
     from demiflow.execution.contracts.record_codec import ARROW_MEDIA_TYPES
     from demiflow.execution.storage.arrow_payload import batch_cache
-    from demiflow.operators.relational_sql import query_typed_join, json_key_type
+    from demiflow.operators.typed_join import supports_typed_join_key, typed_join_positions
     if not any(s.stage_id.endswith(TYPED_JOIN_SUFFIX) for s in services.assignment.stages):
         return None
-    if services.query_region_offsets is None:
-        raise _err('UNSUPPORTED_CAPABILITY', 'sealed typed join requires its SQL host')
     import pyarrow as pa
-    window = min(SQL_PARENT_WINDOW // 4, SQL_CHILD_RSS // 16)
+    workspace = min(TYPED_JOIN_WINDOW, services.bounds.max_resident_bytes)
+    window = workspace // 4
     columns = (tuple(spec.configuration['on']), tuple(spec.configuration.get('right_on') or spec.configuration['on']))
-    tables, inputs, types = {}, [], None
+    key_inputs, inputs, types = [], [], None
     retained = 4096
     cache = batch_cache(services.store, services.bounds, assignment=getattr(services, 'assignment', None))
     from demiflow.execution.storage.record_schema import RecordSchemas
     schemas = RecordSchemas(services)
-    for name, port, fields in zip(('lkeys', 'rkeys'), (left, right), columns):
+    for port, fields in zip((left, right), columns, strict=True):
         scan = port.within_offset_budget(window // 2048)
         if scan is None:
             return None
@@ -111,7 +110,7 @@ def typed_join_pairs(left, right, *, spec, services, retained_key):
                     del row
                 if types is None:
                     types = declared
-                if declared != types or not all(json_key_type(t) for t in declared):
+                if declared != types or not all(supports_typed_join_key(t) for t in declared):
                     return None
                 records.append(record)
             flush()
@@ -121,21 +120,20 @@ def typed_join_pairs(left, right, *, spec, services, retained_key):
         if not records:
             # Keep empty-source error/typing behavior on the original path.
             return None
-        arrays = [pa.chunked_array(parts, type=dtype) for parts, dtype in zip(chunks, types)]
-        arrays.append(pa.chunked_array([pa.array(range(len(records)), type=pa.int64())]))
-        tables[name] = pa.table(arrays, names=[*('k' + str(i) for i in range(len(fields))), 'off'])
-    pairs = query_typed_join(tables, types, how=spec.configuration.get('how', 'inner'),
-        left_count=len(inputs[0]), right_count=len(inputs[1]), retained=retained,
-        query=services.query_region_offsets, check_stop=services.check_stop)
-    if pairs is None:
+        key_inputs.append(tuple(pa.chunked_array(parts, type=dtype) for parts, dtype in zip(chunks, types, strict=True)))
+    selection = typed_join_positions(*key_inputs, how=spec.configuration.get('how', 'inner'),
+        max_resident_bytes=workspace, retained_bytes=retained, check_stop=services.check_stop)
+    if selection is None:
         return None
+    pairs, peak = selection
     services.check_stop()
-    retained_key(retained + len(pairs) * 256)
+    retained_key(peak)
     def output():
         try:
             for li, ri in pairs:
                 yield inputs[0][li], inputs[1][ri] if ri is not None else None
         finally:
+            pairs.close()
             retained_key(0)
     return output()
 
@@ -211,12 +209,14 @@ def join_partitions(
     try:
         for sequence, (left_record, right_record) in enumerate(pairs):
             _check_stop(services)
+            materials = collect_material_dependencies(
+                record.material_refs for record in (left_record, right_record) if record is not None)
             left_row = _materialize_row(left_record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
             out_row = (left_row if right_record is None else merge_join_rows(left_row,
                 _materialize_row(right_record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None)), lk, rk, suffix))
-            record_id = _hash_id([RECORD_DOMAIN, occurrence, "join", sequence])
+            record_id = logical_work_record_id(services, occurrence, "join", sequence)
             if stored:
-                from demiflow.execution.contracts.record_codec import _typed_shape, admit_workspace
+                from demiflow.execution.contracts.record_codec import _typed_shape, admit_workspace, metadata_bytes
                 from demiflow.execution.contracts.record_codec import _encode_payload
                 # One actual left/right pair, bounded key index, and encoded
                 # output coexist. No payload-sized transport batch is built.
@@ -225,18 +225,21 @@ def join_partitions(
                 size, row_native, tree = _typed_shape(out_row, services.bounds.max_row_bytes)
                 from demiflow.execution.kernels.join_spool import _resident_limit
                 held = native + row_native + key_bytes[0] + _resident_limit(services) // 16 + 16384
+                if materials:
+                    held += metadata_bytes(materials)
                 admit_workspace(tree + 2 * size, services.bounds, resident_bytes=stage_resident_bytes(getattr(services, 'assignment', None)), retained=held)
                 raw = _encode_payload(out_row, max_bytes=services.bounds.max_row_bytes)
                 ref = services.store.put(iter((raw,)), max_bytes=services.bounds.max_row_bytes,
                                          media_type='application/octet-stream')
                 out = Record(record_id, {'join_index':sequence}, ref, None, len(raw), sequence,
-                    left_record.schema_ref if how in ('semi', 'anti') else None)
+                    left_record.schema_ref if how in ('semi', 'anti') else None, material_refs=materials)
                 del raw
                 if retain is not None:
                     retain(held)
             else:
                 out = _output_record(record_id, {"join_index": sequence}, out_row, sequence,
-                    services, schema_ref=left_record.schema_ref if how in ('semi', 'anti') else None)
+                    services, schema_ref=left_record.schema_ref if how in ('semi', 'anti') else None,
+                    material_refs=materials)
             budget.charge(out)
             yield out
             del out, out_row, left_row, left_record, right_record
@@ -248,22 +251,17 @@ def join_partitions(
             retain(0)
 
 
-def _group_sort_spec(spec: KernelSpec, on: tuple[str, ...]) -> KernelSpec:
-    from demiflow.execution.contracts.dataflow_codec import _thaw_json
-    configuration = _thaw_json(spec.configuration)
-    configuration["keys"] = list(on)
-    configuration["descending"] = False
-    return replace(spec, kind="SortOp", configuration=configuration)
-
-
 def _ordered_group_rows(
     records: Iterator[Record], on: tuple[str, ...], spec: KernelSpec, services: RuntimeServices, *, memory=None
 ) -> Iterator[tuple[str, dict[str, Any], Record]]:
-    sort_spec = _group_sort_spec(spec, on)
-    def keyed_records():
-        for record in records:
-            _group_key(_materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None)), on)
-            yield record
+    from demiflow.operators.ordering import field_sort_key
+
+    def group_sort_key(row):
+        from demiflow.operators.relational import group_key_row
+        row = group_key_row(row, on)
+        _group_key(row, on)
+        return field_sort_key(row, on, False)
+
     from demiflow.operators.ordering import reducer_sort_window as sort_window
     from demiflow.execution.contracts.relational_region import reducer_contract as contract
     window = sort_window(services.bounds,key_only=False) if memory is not None or contract(spec) is not None else None
@@ -271,11 +269,19 @@ def _ordered_group_rows(
         from demiflow.operators.ordering import measured_reducer_sort_window
         order, _ = measured_reducer_shares(memory or contract(spec), services.bounds.max_resident_bytes)
         window = measured_reducer_sort_window(services.bounds, order)
-    runs = build_sort_runs(keyed_records(), spec=sort_spec, services=services,window=window)
-    for record in merge_sort_runs(runs, spec=sort_spec, services=services,window=window):
-        row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
-        yield _group_key(row, on), row, record
-        del row, record
+    runs = build_sort_runs(records, spec=spec, services=services, window=window, key_for_row=group_sort_key)
+    merged = merge_sort_runs(runs, spec=spec, services=services, window=window)
+    try:
+        for record in merged:
+            row = _materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None))
+            yield _group_key(row, on), row, record
+            del row, record
+    finally:
+        try:
+            merged.close()
+        finally:
+            from demiflow.execution.kernels.ordering import _release_runs
+            _release_runs(runs, services)
 
 
 
@@ -297,7 +303,7 @@ def check_grant(value, bounds, assignment, *, join_depth=None, required=None):
         required = reducer_resident_bytes(value,bounds,join_depth=join_depth)
     stages = getattr(assignment,'stages',())
     available = sum(min(stage.resident_bytes,stage.profile.requests['memory_bytes']) for stage in stages)
-    if stages and (available < required or required > bounds.max_resident_bytes):
+    if required > bounds.max_resident_bytes or stages and available < required:
         raise _err('RESOURCE_INFEASIBLE','Reducer known copies exceed the admitted resident grant')
 
 
@@ -363,27 +369,44 @@ def reduce_ordered_groups(ordered, *, spec: KernelSpec, services: RuntimeService
     occurrence = _occurrence(spec)
     budget = _OutputBudget(spec, services, streaming=True)
 
+    # The original fold reads one row of the next key before yielding the old
+    # group. Retain only these two bounded dependency sets, never all groups.
+    current_key, current_materials, previous_materials = None, (), ()
+
     def output(state,key,sequence):
-        record_id = _hash_id([RECORD_DOMAIN, occurrence, "reduce", key])
-        out = _output_record(record_id, {"group_key": key}, state, sequence, services)
+        record_id = logical_work_record_id(services, occurrence, "reduce", key)
+        materials = current_materials if key == current_key else previous_materials
+        out = _output_record(record_id, {"group_key": key}, state, sequence, services,
+                             material_refs=materials)
         budget.charge(out)
         return out
 
     iterator = iter(ordered)
     def rows():
+        nonlocal current_key, current_materials, previous_materials
         for key,row,record in iterator:
+            if key != current_key:
+                previous_materials, current_materials = current_materials, ()
+                current_key = key
+            current_materials = collect_material_dependencies((current_materials, record.material_refs))
             yield key,row
             del row,record
 
     def output_roots(record):
-        return record.inline,record.source_position
+        return record.inline,record.source_position,record.material_refs
+
+    def retain_peers(size):
+        if size:
+            from demiflow.execution.contracts.record_codec import metadata_bytes
+            size += sum(metadata_bytes(refs) for refs in (current_materials, previous_materials) if refs)
+        retain(size)
 
     from demiflow.operators.relational import reduce_ordered_groups as fold
     try:
         yield from fold(rows(),reducer=reducer,initial=initial,fn_kwargs=fn_kwargs,pending_bytes=pending_bytes,
                         validation=validation,memory=memory,bounds=services.bounds,
                         output=output,output_roots=output_roots,
-                        check_stop=services.check_stop,retain=retain)
+                        check_stop=services.check_stop,retain=None if retain is None else retain_peers)
     finally:
         close=getattr(iterator,'close',None)
         if close is not None:
@@ -423,6 +446,10 @@ def emit_groups(
 
 def batch_ordered_groups(ordered, *, spec, services, retained_limit=None):
     """One bounded Dataset group implementation for both ordered inputs."""
+    from demiflow.execution.contracts.record_codec import (
+        _typed_shape as typed_shape, admit_workspace, metadata_bytes,
+        resident_limit, retained_record_bytes,
+    )
     on = tuple(_cfg(spec, "on"))
     max_rows = _cfg(spec, "max_rows", 32)
     output = _cfg(spec, "output", "items")
@@ -431,37 +458,54 @@ def batch_ordered_groups(ordered, *, spec, services, retained_limit=None):
     occurrence = _occurrence(spec)
     budget = _OutputBudget(spec, services, streaming=True)
     sequence = 0
+    limit = resident_limit(services.bounds, stage_resident_bytes(getattr(services, 'assignment', None)))
+    if retained_limit is not None:
+        if type(retained_limit) is not int or retained_limit <= 0:
+            raise _err('INVALID_CONTRACT', 'Group resident subwindow must be a positive integer')
+        limit = min(limit, retained_limit)
 
     for key, items in itertools.groupby(ordered, key=lambda item: item[0]):
         _check_stop(services)
         batch: list[dict[str, Any]] = []
+        materials = ()
         base: dict[str, Any] | None = None
         index = 0
         retained = encoded = 0
         for _, row, _record in items:
+            size, resident, _ = typed_shape(row, services.bounds.max_row_bytes)
+            incoming = resident + retained_record_bytes(_record, services.bounds)
+            admit_workspace(incoming + 512, services.bounds, resident_bytes=limit,
+                            retained=retained + metadata_bytes(materials))
             if base is None:
-                base = {field: row[field] for field in on}
+                from demiflow.operators.relational import group_key_row
+                base = group_key_row(row, on)
+            base_bytes = typed_shape(base, services.bounds.max_row_bytes)[1]
             if len(batch) == max_rows:
-                out = _emit_batch(base, output, batch, index, False, occurrence, sequence, services, budget)
+                out = _emit_batch(base, output, batch, index, False, occurrence, sequence, services, budget,
+                    material_refs=materials, retained=retained + incoming + base_bytes + metadata_bytes(materials),
+                    resident_bytes=limit)
                 sequence += 1
                 yield out
+                del out
                 batch = []
+                materials = ()
                 index += 1
                 retained = encoded = 0
-            if retained_limit is not None:
-                from demiflow.execution.contracts.record_codec import _typed_shape as typed_shape
-                size, resident, _ = typed_shape(row, services.bounds.max_row_bytes)
-                encoded += size
-                retained += resident + 16  # one slot and its shallow mapping
-                if encoded > services.bounds.max_row_bytes:
-                    raise _err('BUDGET_EXCEEDED', 'grouped rows exceed the output row ceiling')
-                if retained > retained_limit:
-                    raise _err('BUDGET_EXCEEDED', 'grouped rows exceed the admitted resident window')
+            encoded += size
+            retained += resident + 16  # one slot and its shallow mapping
+            if encoded > services.bounds.max_row_bytes:
+                raise _err('BUDGET_EXCEEDED', 'grouped rows exceed the output row ceiling')
+            materials = collect_material_dependencies((materials, _record.material_refs))
+            admit_workspace(incoming + base_bytes + metadata_bytes(materials), services.bounds,
+                            resident_bytes=limit, retained=retained)
             batch.append(dict(row))
         if batch:
-            out = _emit_batch(base, output, batch, index, True, occurrence, sequence, services, budget)
+            out = _emit_batch(base, output, batch, index, True, occurrence, sequence, services, budget,
+                material_refs=materials, retained=retained + incoming + base_bytes + metadata_bytes(materials),
+                resident_bytes=limit)
             sequence += 1
             yield out
+            del out
 
 
 def _emit_batch(
@@ -474,9 +518,13 @@ def _emit_batch(
     sequence: int,
     services: RuntimeServices,
     budget: _OutputBudget,
+    *, material_refs=(), retained=0, resident_bytes=None,
 ) -> Record:
     row = {**base, output: batch, "group_index": index, "group_last": last}
-    record_id = _hash_id([RECORD_DOMAIN, occurrence, "groups", sequence])
-    out = _output_record(record_id, {"group_index": index}, row, sequence, services)
+    from demiflow.execution.contracts.record_codec import admit_row_copies
+    admit_row_copies(row, services.bounds, resident_bytes=resident_bytes, retained=retained)
+    record_id = logical_work_record_id(services, occurrence, "groups", sequence)
+    out = _output_record(record_id, {"group_index": index}, row, sequence, services,
+                         material_refs=material_refs, retained=retained)
     budget.charge(out)
     return out

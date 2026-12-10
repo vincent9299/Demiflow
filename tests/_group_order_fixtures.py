@@ -31,7 +31,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
             proof['rows'] += len(frames)
         return original_write(frames, services)
     def observed_build(records, *, spec, services, **options):
-        proof = dict(keys=list(spec.configuration['keys']), rows=0,
+        proof = dict(keys=list(spec.configuration['on']), rows=0,
             max_key_bytes=0, max_run_resident_bytes=0, runs=0,
             max_resident_bytes=services.bounds.max_resident_bytes,
             max_row_bytes=services.bounds.max_row_bytes,
@@ -50,5 +50,7 @@ if 'DEMIFLOW_WORKER_CONTROL_FD' in os.environ:
     ordering._write_run = observed_write
 '''.replace('LOG_PATH', repr(str(path)))
     (directory / 'sitecustomize.py').write_text(script)
-    monkeypatch.setenv('PYTHONPATH', str(directory) + os.pathsep + os.environ.get('PYTHONPATH', ''))
+    test_root = Path(__file__).resolve().parent
+    monkeypatch.setenv('PYTHONPATH', os.pathsep.join((str(directory), str(test_root.parent),
+        str(test_root), os.environ.get('PYTHONPATH', ''))))
     return path

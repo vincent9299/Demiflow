@@ -142,6 +142,33 @@ class CosSource:
 
 
 @dataclass(frozen=True)
+class LocalSource:
+    """Explicit local content access for map_fetch, never an output destination.
+
+    Root is the actual canonical absolute read directory. Relocations names at
+    most 16 disjoint historical roots; only their relative suffix is reused.
+    Path_layout is path or sha256_prefix2. Every request still needs its exact
+    URI and SHA256, and readers reject symlinks and changes during the read.
+    Remote workers need a provider path-access proof before execution.
+    """
+    root: str
+    relocations: tuple[str, ...] = ()
+    path_layout: str = 'path'
+
+    def __post_init__(self):
+        from .flow_contract import local_object_location
+        value = local_object_location(self.root, self.relocations, self.path_layout)
+        from demiflow.execution.contracts.filesystem_access import local_read_roots
+        for root in (self.root, *self.relocations):
+            local_read_roots((root,))
+        object.__setattr__(self, 'relocations', tuple(value['relocations']))
+
+    def declaration(self):
+        """Return the bounded read-only declaration, with no filesystem access."""
+        return dict(root=self.root, relocations=list(self.relocations), path_layout=self.path_layout)
+
+
+@dataclass(frozen=True)
 class FetchPolicy:
     max_object_bytes: int = 1024**3
     chunk_bytes: int = 65536
@@ -159,8 +186,9 @@ class FetchPolicy:
     max_request_bytes: int = 16384
     max_receipt_bytes: int = 16384
     ephemeral_redirect_refreshes: int = 1
-    http: HttpSource = field(default_factory=HttpSource)
+    http: HttpSource = field(default_factory=HttpSource, metadata={'demiflow_flow_default': {}})
     cos: tuple = ()
+    local: LocalSource | None = None
 
     def __post_init__(self):
         for name, low, high in [('max_object_bytes',1,1024**4), ('chunk_bytes',16384,1024**2),
@@ -180,13 +208,19 @@ class FetchPolicy:
             raise ValueError('cos requires at most 16 declared CosSource resources')
         if len({v.bucket for v in self.cos}) != len(self.cos):
             raise ValueError('COS bucket resources must be unique')
+        local = LocalSource(**self.local) if type(self.local) is dict else self.local
+        if local is not None and type(local) is not LocalSource:
+            raise ValueError('local requires LocalSource')
+        if local is not None:
+            local = LocalSource(**vars(local))
+        object.__setattr__(self, 'local', local)
         object.__setattr__(self,'http',http)
         object.__setattr__(self,'cos',tuple(self.cos))
         document(self.declaration(),65536)
 
     def declaration(self):
-        return {k: v.declaration() if k == 'http' else [s.declaration() for s in v] if k == 'cos' else v
-                for k,v in vars(self).items()}
+        return {k: v.declaration() if k in {'http', 'local'} else [s.declaration() for s in v] if k == 'cos' else v
+                for k,v in vars(self).items() if k != 'local' or v is not None}
 
 
 def fetch_policy(value=None):
@@ -204,7 +238,119 @@ def wire_quantum(bound, redirects):
     return min(256*1024**2, max(1024**2, (bound + 1 + (redirects+1)*4096 + 127)//128))
 
 
-def validate_result(result, object_fact, domain, *, context=None):
+def validate_result(result, fact=None, domain=None, *, context=None, protocol,
+                    layout='reference', maximum=16384):
+    """Validate a selected sealed protocol, never infer it from receipt fields.
+
+    content-v1 is the original historical acquisition reader. content-v2 only
+    describes already verified content; its business domain is not authority.
+    """
+    if protocol == 'content-v1':
+        return _validate_legacy_result(result, fact, domain, context=context)
+    if protocol != 'content-v2':
+        raise ValueError('Unknown raw result protocol')
+    required = {'status', 'terminal', 'raw_ref', 'size_bytes', 'partial_bytes', 'reason',
+                'detail', 'source', 'checks', 'attempts', 'http_requests', 'retrieved_at', 'storage_domain'}
+    if layout not in ('reference', 'bytes'):
+        raise ValueError('Unknown raw result layout')
+    if layout == 'bytes':
+        required.add('body')
+    if type(result) is not dict or set(result) != required:
+        raise ValueError('Invalid content-v2 receipt schema')
+    integer(maximum, 'maximum', 1, 2**63 - 1)
+    # A bytes result has its own original row/working-byte admission. Never
+    # base64-copy it merely to validate bounded business receipt metadata.
+    document({key: value for key, value in result.items() if key != 'body'}, maximum)
+    if (result['terminal'] is not True or type(result['status']) is not str
+            or result['status'] not in ('ok', 'error')):
+        raise ValueError('Content receipt must describe a completed invocation')
+    integer(result['attempts'], 'attempts', 0, 8)
+    integer(result['http_requests'], 'http_requests', 0, 72)
+    integer(result['partial_bytes'], 'partial_bytes', 0, 1024**4)
+    if result['http_requests'] > result['attempts'] * 9:
+        raise ValueError('Content request count exceeds its actual attempt bound')
+    from datetime import datetime
+    retrieved = result['retrieved_at']
+    if type(retrieved) is not str or len(retrieved) > 64:
+        raise ValueError('Content receipt lacks its bounded observation time')
+    try:
+        observed = datetime.fromisoformat(retrieved)
+    except ValueError as error:
+        raise ValueError('Invalid content observation time') from error
+    if observed.utcoffset() is None:
+        raise ValueError('Content observation time must include its timezone')
+    source = result['source']
+    allowed = {'uri', 'final_uri', 'final_origin', 'locator_redacted', 'redirect_hops',
+               'http_status', 'content_type', 'content_encoding', 'etag', 'cos_version_id',
+               'source_version', 'pinned', 'resolved_uri'}
+    if type(source) is not dict or not {'uri'} <= set(source) <= allowed:
+        raise ValueError('Invalid content source facts')
+    for name, value in source.items():
+        if name in {'locator_redacted', 'pinned'}:
+            if type(value) is not bool:
+                raise ValueError('Invalid content source boolean')
+        elif name in {'redirect_hops', 'http_status'}:
+            integer(value, name, 0 if name == 'redirect_hops' else 100,
+                    8 if name == 'redirect_hops' else 599)
+        elif name == 'source_version':
+            if value is not None:
+                request({'uri': source['uri'], 'source_version': value})
+        elif value is not None and (type(value) is not str or len(value.encode()) > 4096
+                                   or any(ord(char) < 32 for char in value)):
+            raise ValueError('Content source text exceeds its contract')
+    if type(source['uri']) is not str or not source['uri']:
+        raise ValueError('Content source requires its original URI')
+    if urlsplit(source['uri']).scheme != 'file':
+        stable_uri(source['uri'])
+    checks = result['checks']
+    if type(checks) is not dict or set(checks) != {'expected_size', 'expected_sha256',
+                                                  'size_verified', 'sha256_verified'}:
+        raise ValueError('Invalid content integrity facts')
+    expected_size, expected_hash = checks['expected_size'], checks['expected_sha256']
+    if expected_size is not None:
+        integer(expected_size, 'expected_size', 0, 2**63 - 1)
+    if expected_hash is not None and (type(expected_hash) is not str or not re.fullmatch('[0-9a-f]{64}', expected_hash)):
+        raise ValueError('Invalid expected content hash')
+    if any(type(checks[key]) is not bool for key in ('size_verified', 'sha256_verified')):
+        raise ValueError('Content integrity outcomes must be booleans')
+    if result['status'] == 'ok':
+        integer(result['size_bytes'], 'size_bytes', 0, 1024**4)
+        if (type(fact) is not dict or set(fact) != {'uri', 'sha256', 'bytes', 'store_id'}
+                or result['size_bytes'] != fact['bytes'] or result['partial_bytes'] != 0
+                or result['reason'] is not None or result['detail'] is not None):
+            raise ValueError('Successful content receipt differs from its original verified fact')
+        integer(fact['bytes'], 'content bytes', 0, 1024**4)
+        from demiflow.objects import ObjectRef
+        reference = ObjectRef(fact['uri'], fact['sha256']).to_dict()
+        identifier(fact['store_id'])
+        if (checks['size_verified'] != (expected_size is not None)
+                or checks['sha256_verified'] != (expected_hash is not None)
+                or expected_size is not None and expected_size != fact['bytes']
+                or expected_hash is not None and expected_hash != fact['sha256']):
+            raise ValueError('Content integrity facts differ from verified bytes')
+        if layout == 'reference':
+            expected_domain = {'kind': 'run_artifact', 'store_id': fact['store_id']}
+            if result['raw_ref'] != reference or domain != expected_domain or result['storage_domain'] != domain:
+                raise ValueError('Content receipt differs from its original store domain')
+        elif (result['raw_ref'] is not None or domain is not None or result['storage_domain'] is not None
+                or type(result['body']) is not bytes or len(result['body']) != fact['bytes']):
+            raise ValueError('Inline content differs from the verified byte result')
+        if layout == 'bytes':
+            import hashlib
+            if hashlib.sha256(result['body']).hexdigest() != fact['sha256']:
+                raise ValueError('Inline content hash differs from its verified fact')
+    else:
+        if (fact is not None or domain is not None or result['raw_ref'] is not None
+                or result['size_bytes'] is not None or result['storage_domain'] is not None
+                or type(result['reason']) is not str or not result['reason']
+                or result['detail'] is not None and type(result['detail']) is not str
+                or checks['size_verified'] or checks['sha256_verified']
+                or layout == 'bytes' and result['body'] is not None):
+            raise ValueError('Failed content receipt cannot publish or verify bytes')
+    return result
+
+
+def _validate_legacy_result(result, object_fact, domain, *, context=None):
     required={'status','terminal','raw_ref','size_bytes','partial_bytes','reason','detail','source',
               'checks','attempts','http_requests','retrieved_at','acquisition_ref','storage_domain'}
     if type(result) is not dict or set(result)!=required:
@@ -246,7 +392,7 @@ def validate_result(result, object_fact, domain, *, context=None):
     return result
 
 
-__all__ = ['HttpSource','CosSource','FetchPolicy']
+__all__ = ['HttpSource','CosSource','FetchPolicy','LocalSource']
 from .fetch_flow import declare_value as _declare_fetch_value
-for _value,_kind in ((HttpSource,'http_source'),(CosSource,'cos_source'),(FetchPolicy,'fetch_policy')):
+for _value,_kind in ((HttpSource,'http_source'),(CosSource,'cos_source'),(FetchPolicy,'fetch_policy'),(LocalSource,'local_source')):
     _declare_fetch_value(_value,_kind)

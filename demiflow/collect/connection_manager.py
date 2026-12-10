@@ -51,8 +51,9 @@ class ConnectionCapacityError(RuntimeError):
 
 
 class ConnectionManager:
-    def __init__(self, policy=None):
+    def __init__(self, policy=None, *, create_task=None):
         self.policy = connection_policy(policy)
+        self._create_task = create_task
         self.clients = {}
         self.loop = None
         self.maintenance = None
@@ -74,7 +75,8 @@ class ConnectionManager:
             raise RuntimeError('connection_maintenance_failed:' + self.failure)
         if self.loop is None:
             self.loop = loop
-            self.maintenance = loop.create_task(self._maintain(), name='demiflow-connection-maintenance')
+            self.maintenance = (self._create_task(self._maintain()) if self._create_task is not None
+                                else loop.create_task(self._maintain(), name='demiflow-connection-maintenance'))
 
     def client(self, key, *, proxy, capacity, keepalive, timeout, headers, verify=True):
         self.start()
@@ -171,22 +173,31 @@ class ConnectionManager:
         # slow closes do not multiply the shutdown deadline by the client count.
         results = await asyncio.gather(*(self.close_client(entry['client'])
             for entry in tuple(self.clients.values())), return_exceptions=True)
-        errors = [error for error in results if isinstance(error, Exception)]
+        errors = [error for error in results if isinstance(error, BaseException)]
         if self.failure is not None:
             errors.append(RuntimeError('connection_maintenance_failed:' + self.failure))
         if errors:
-            raise ExceptionGroup('Connection cleanup failed', errors)
+            raise BaseExceptionGroup('Connection cleanup failed', errors)
 
     async def aclose(self):
         if self.loop is not None and self.loop is not asyncio.get_running_loop():
             raise RuntimeError('Connection manager belongs to another event loop')
+        if (self.closing is not None and self.closing.done() and self.clients
+                and (self.closing.cancelled() or self.closing.exception() is not None)):
+            self.closing = None  # Retry actual failed closes without refunding retained capacity.
         if self.closing is None:
             self.closing = asyncio.create_task(self._close())
-        try:
-            await asyncio.shield(self.closing)
-        except asyncio.CancelledError:
-            await self.closing
-            raise
+        task, cancelled = self.closing, None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                cancelled = error
+            except BaseException:
+                break
+        task.result()
+        if cancelled is not None:
+            raise cancelled
 
 
 class WebOperatorLifecycle:

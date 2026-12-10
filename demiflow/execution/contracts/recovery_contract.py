@@ -10,7 +10,7 @@ import math
 import re
 import types
 
-from demiflow.data.runtime_contract import RuntimeContractError
+from .control_errors import RuntimeContractError
 
 PROTOCOL_VERSION = 1
 MAX_DOCUMENT_BYTES = 1024 * 1024
@@ -18,6 +18,10 @@ MAX_RECORDS = 16384
 MAX_SINKS = 64
 MAX_STATES = 256
 _IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}\Z")
+_JSON_ESCAPES = re.compile(r'["\\\x00-\x1f]')
+_UTF8_EXTRA = tuple(re.compile(pattern) for pattern in (
+    r'[\u0080-\u07ff]+', r'[\u0800-\uffff]+', r'[\U00010000-\U0010ffff]+'))
+_SURROGATES = re.compile(r'[\ud800-\udfff]')
 COMMIT_STATES = ("pending", "prepared", "data_committed", "checkpoint_committed", "acked")
 
 
@@ -35,62 +39,131 @@ def identifier(value):
     return value
 
 
-def document(value, maximum=MAX_DOCUMENT_BYTES):
-    """Validate before encoding, including depth, node count and finite floats."""
-    pending = [(value, 0)]
-    nodes = 0
-    encoded_upper = 0
-    while pending:
-        item, depth = pending.pop()
-        kind = type(item)
+def _document_size(value, maximum, *, detach=False, frozen=False, max_depth=32, durable=False):
+    """Measure canonical JSON, optionally detaching the same admitted tree.
+
+    Frozen input is restricted to builtin containers and builtin dict proxies.
+    Detachment checks each container before allocating its empty copy and
+    shares immutable scalar leaves. No serialized business payload is built.
+    """
+    if type(maximum) is not int or maximum <= 0:
+        raise RecoveryContractError("Execution metadata requires a positive byte budget")
+    size = nodes = 0
+    active = set() if frozen or detach else None
+
+    def add(amount):
+        nonlocal size
+        size += amount
+        if size > maximum:
+            raise RecoveryContractError("Execution metadata exceeds byte budget")
+
+    def string(item):
+        nonlocal size
+        width = len(item) + 2
+        if width > maximum - size:
+            raise RecoveryContractError("Execution metadata exceeds byte budget")
+        size += width
+        if not item.isascii():
+            if _SURROGATES.search(item) is not None:
+                raise RecoveryContractError("Execution metadata contains invalid Unicode")
+            # Count codepoint runs without encoding or copying their text.
+            # Large Unicode identity bounds are measured on every material
+            # admission; a Python callback per character is unnecessary.
+            for extra, pattern in enumerate(_UTF8_EXTRA, 1):
+                for match in pattern.finditer(item):
+                    add(extra * (match.end() - match.start()))
+        if _JSON_ESCAPES.search(item) is None:
+            return
+        for match in _JSON_ESCAPES.finditer(item):
+            add(1 if match.group() in '\"\\\b\f\n\r\t' else 5)
+
+    def walk(item, depth):
+        nonlocal nodes
         nodes += 1
-        if nodes > 65536 or depth > 32:
+        if nodes > 65536 or depth > max_depth:
             raise RecoveryContractError("Execution metadata exceeds structural budget")
-        if kind is dict:
-            if len(item) > 16384:
-                raise RecoveryContractError("Invalid execution metadata keys")
-            encoded_upper += 2 + 4 * len(item)
-            for key in item:
-                if type(key) is not str:
-                    raise RecoveryContractError("Invalid execution metadata keys")
-                encoded_upper += 6 * len(key)
-            pending.extend((v, depth + 1) for v in item.values())
-        elif kind in (list, tuple):
-            if len(item) > 16384:
-                raise RecoveryContractError("Execution metadata collection exceeds budget")
-            encoded_upper += 2 + len(item)
-            pending.extend((v, depth + 1) for v in item)
-        elif kind is float:
+        kind = type(item)
+        # Most checkpoint leaves are unchanged scalar identities and counters.
+        # They need neither container bookkeeping nor a detached allocation.
+        if kind is str:
+            string(item)
+            return item
+        if kind is int:
+            if item.bit_length() > 4 * (maximum - size):
+                raise RecoveryContractError("Execution metadata integer exceeds byte budget")
+            try:
+                add(len(str(item)))
+            except ValueError as exc:
+                raise RecoveryContractError("Execution metadata integer exceeds decimal conversion budget") from exc
+            return item
+        if item is None:
+            add(4)
+            return item
+        if kind is bool:
+            add(4 if item else 5)
+            return item
+        if kind is float:
             if not math.isfinite(item):
                 raise RecoveryContractError("Nonfinite execution metadata")
-            encoded_upper += 32
-        elif kind not in (str, int, bool, type(None)):
+            add(len(repr(item)))
+            return item
+        if frozen and kind is types.MappingProxyType:
+            from demiflow.resources.contracts import is_plain_mapping
+            if not is_plain_mapping(item):
+                raise RecoveryContractError("Execution metadata requires a builtin mapping backing")
+            kind = dict
+        if kind not in (dict, list, tuple):
             raise RecoveryContractError("Execution metadata must be strict JSON")
-        elif kind is str:
-            if len(item) > maximum:
-                raise RecoveryContractError("Execution metadata exceeds byte budget")
-            encoded_upper += 2 + 6 * len(item)
-        elif kind is int:
-            encoded_upper += item.bit_length() // 3 + 3
+        if active is not None:
+            identity = id(item)
+            if identity in active:
+                raise RecoveryContractError("cyclic execution metadata")
+            active.add(identity)
+        count = len(item)
+        if kind is dict:
+            if count > 16384:
+                raise RecoveryContractError("Invalid execution metadata keys")
+            add(1 + 2 * count if count else 2)
+            result = {} if detach else None
+            for key, child in item.items():
+                if type(key) is not str:
+                    raise RecoveryContractError("Invalid execution metadata keys")
+                string(key)
+                copied = walk(child, depth + 1)
+                if durable and key == 'schema' and type(child) is str and child in ('demiflow.peer.v1', 'demiflow.peer.v2'):
+                    raise RecoveryContractError("Durable boundary cannot contain a live peer")
+                if detach:
+                    result[key] = copied
         else:
-            encoded_upper += 5
-    if encoded_upper <= maximum:
-        # The same structural validation above has proved that the complete
-        # encoded object fits before allowing the C encoder to allocate it.
-        # Six bytes/codepoint bounds UTF-8 and every JSON escape; integer width
-        # uses log10(2) < 1/3. Ambiguous near-budget cases keep the old incremental
-        # path below, so this conservative estimate never rejects a valid input.
-        return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
-                          separators=(",", ":")).encode("utf-8")
-    chunks, size = [], 0
-    for part in json.JSONEncoder(sort_keys=True, ensure_ascii=False, allow_nan=False,
-                                 separators=(",", ":")).iterencode(value):
-        raw = part.encode("utf-8")
-        size += len(raw)
-        if size > maximum:
-            raise RecoveryContractError(f"Execution metadata exceeds byte budget (encoded_prefix_bytes={size}, limit_bytes={maximum})")
-        chunks.append(raw)
-    return b"".join(chunks)
+            if count > 16384:
+                raise RecoveryContractError("Execution metadata collection exceeds budget")
+            add(1 + count if count else 2)
+            result = [] if detach else None
+            for child in item:
+                copied = walk(child, depth + 1)
+                if detach:
+                    result.append(copied)
+        if active is not None:
+            active.remove(identity)
+        return result
+
+    try:
+        result = walk(value, 0)
+        return result if detach else size
+    finally:
+        walk = None
+        if active is not None:
+            active.clear()
+
+
+def document(value, maximum=MAX_DOCUMENT_BYTES):
+    """Encode strict canonical JSON only after its complete byte/structure check."""
+    expected = _document_size(value, maximum)
+    raw = json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False,
+                     separators=(",", ":")).encode("utf-8")
+    if len(raw) != expected:
+        raise RecoveryContractError("Execution metadata changed after byte admission")
+    return raw
 
 
 def identity(value):
@@ -99,6 +172,11 @@ def identity(value):
 
 @dataclass(frozen=True)
 class RunRef:
+    """Original durable run directory and ID, accepted by Dataset.run(resume=...).
+
+    Reuse the returned reference or select its directory; equal input data
+    does not identify a run. Recovery validates both fields against history.
+    """
     directory: str
     run_id: str
 

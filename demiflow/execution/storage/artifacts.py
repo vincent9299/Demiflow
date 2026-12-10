@@ -33,7 +33,10 @@ def resolve_local_artifact(value):
             mapping = _artifact_locations(str(manifest), info.st_mtime_ns, info.st_size,
                                           info.st_dev, info.st_ino, info.st_ctime_ns,
                                           recent_digest(str(manifest), info))
-            target = mapping.get(path.relative_to(root).as_posix())
+            from demiflow.execution.storage.location_index import IndexedLocations
+            key = path.relative_to(root).as_posix()
+            target = (mapping.get(key, allow_index_build=False)
+                      if isinstance(mapping, IndexedLocations) else mapping.get(key))
         except (FileNotFoundError, PermissionError):
             # An optional location manifest may disappear between stat and
             # open during maintenance, or sit above a confined sandbox root.

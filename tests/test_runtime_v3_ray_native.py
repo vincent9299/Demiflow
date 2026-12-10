@@ -23,9 +23,9 @@ def test_ray_prompt_and_relational_chain(tmp_path, native_server, monkeypatch):
         with RunContext.start(tmp_path / 'run') as run:
             source = data.from_items([{'item': 'b'}, {'item': 'a'}])
             ds = Dataset(source._source, source._plan, RayDatasetExecutor())
-            result = ds.map_prompt_async('enrich', config=parse_prompt_pack(PACK),
+            result = ds.map_prompt('enrich', config=parse_prompt_pack(PACK),
                 inputs={'payload': 'item'}, output='answer', concurrency=1, max_requests=2,
-                options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).sort('item').take_all()
+                options={'max_response_bytes': 65536, 'max_event_bytes': 65536}).sort('item').take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert result == [{'item': 'a', 'answer': 'ok'}, {'item': 'b', 'answer': 'ok'}]
             assert len(native_server) == 2
             assert run.journal.execution_commits('action-1')[-1]['status'] == 'acked'
@@ -72,7 +72,7 @@ def test_ray_native_producer_fetch_settlement_and_history(tmp_path, monkeypatch)
                 assert ds.execution_metadata().diagnostics['queue']['settled'] == 2
             assert channel.state('p')['queue_drained'] and calls['/file'] == 2
             historical = hosted(data.read_queue_records(channel.config, pool='p',
-                through=channel.snapshot('p'), results=True)).take_all()
+                through=channel.snapshot('p'), results=True)).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert len(historical) == 2
             assert all(row['verification']['status'] == 'verified' for row in historical)
     finally:

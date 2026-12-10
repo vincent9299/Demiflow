@@ -14,7 +14,7 @@ def inspect_native_write_receipt(journal, action_id):
     """Project a v3 native publication without starting code or changing history."""
     from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.storage.objects import readonly_run_store
-    from demiflow.execution.seal.plan import load_dataflow
+    from demiflow.execution.seal.plan import read_sealed_projection
     binding = journal.recovery_identity()
     action = journal.execution_action(action_id)
     facts = journal.execution_commits(action_id)
@@ -28,12 +28,20 @@ def inspect_native_write_receipt(journal, action_id):
         return None
     bounds = sealed_read_bounds()
     store = readonly_run_store(journal.directory, store_id=seal['physical_ref']['store_id'], bounds=bounds)
-    graph, physical, _ = load_dataflow(journal.directory, action_id, store=store, bounds=bounds, _reader=journal)
-    native_action = observation_action(journal, action_id, action['declaration'], binding)
-    prepared = fact['prepared']['sinks']['write_lance']
-    from demiflow.execution.outputs.sinks import inspect_native_publication
-    return inspect_native_publication(native_action, prepared, store=store, bounds=physical.bounds,
-        make_context=lambda: commit_write_context(native_action, fact['commit_id']))
+    try:
+        projection = read_sealed_projection(journal.directory, action_id, store=store, bounds=bounds, _reader=journal)
+        original_bounds = projection['physical']['bounds']
+        # The original bounds describe the result; they never enlarge this read's allowance.
+        from dataclasses import fields
+        read_bounds = type(bounds)(**{field.name: min(getattr(bounds, field.name), getattr(original_bounds, field.name))
+                                      for field in fields(bounds)})
+        native_action = observation_action(journal, action_id, action['declaration'], binding)
+        from demiflow.execution.outputs.write_history import inspect_write_history
+        return inspect_write_history(native_action, fact['prepared']['sinks'],
+            sink_ids=fact['intent']['sinks'], store=store, bounds=read_bounds,
+            make_context=lambda: commit_write_context(native_action, fact['commit_id']))
+    finally:
+        store.close()
 
 
 def observation_context(journal, binding=None, *, directory=None, attempt=None):
@@ -53,7 +61,9 @@ def observation_context(journal, binding=None, *, directory=None, attempt=None):
         directory=journal.directory if directory is None else directory,
         limits=binding['limits'], journal=journal,
         ref=SimpleNamespace(run_id=binding['run_id']),
-        attempt=attempt, fence='observation-only')
+        attempt=attempt, fence='observation-only',
+        check_stop=lambda: _check_deadline(getattr(journal, 'deadline',
+                                                   getattr(journal, '_maintenance_deadline', None))))
 
 def observation_action(journal, action_id, declaration, binding=None, *, directory=None,
                        attempt=None):
@@ -67,36 +77,75 @@ def observation_action(journal, action_id, declaration, binding=None, *, directo
 def inspect_write_receipt(journal, action_id):
     """Read-only projection using the same native sink inspection as the driver.
 
-    Covers both publication generations: a v3 ``write_lance`` terminal is
-    delegated to ``dataflow_sinks.inspect_native_write_receipt``; an original
-    ``lance`` sink (optionally composed with object rows) is inspected here.
-    Returns the native receipt data, or ``None`` when nothing conclusive exists.
+    Legacy actions return original native receipt data. Original child write
+    scopes return their full receipt after 12 verifies the selected parent and
+    preparation. Neither path acknowledges or repeats a publication.
     """
-    from demiflow.execution.outputs.lance_sink import inspect_prepared_write, spec_from_identity
+    from demiflow.execution.outputs.write_history import inspect_write_history
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     binding = journal.recovery_identity()
     if binding is None:
         return None
     action = journal.execution_action(action_id)
     if action is None:
-        return None
+        return _inspect_scoped_write_receipt(journal, action_id, binding)
     facts = journal.execution_commits(action_id)
     if facts and facts[-1]['intent']['sinks'] == ['write_lance']:
         return inspect_native_write_receipt(journal, action_id)
     if not facts or facts[-1]['prepared'] is None or facts[-1]['intent']['sinks'] != ['lance']:
         return None
     fact = facts[-1]
-    # The immutable native declaration holds the original spec. Schema is
-    # serialized as Arrow IPC, so no candidate code is imported to inspect it.
-    spec = spec_from_identity(action['declaration']['sink'])
     native_action = observation_action(journal, action_id, action['declaration'], binding,
                                        attempt=journal.execution_status()['attempt'])
-    prepared = fact['prepared']['sinks']['lance']
-    receipt = inspect_prepared_write(native_action, spec, prepared,
+    return inspect_write_history(native_action, fact['prepared']['sinks'],
+        sink_ids=fact['intent']['sinks'], store=None, bounds=sealed_read_bounds(),
         make_context=lambda: commit_write_context(native_action, fact['commit_id']))
-    composite = type(prepared) is dict and {'objects', 'rows'} <= set(prepared)
-    if receipt is None:
+
+
+def _inspect_scoped_write_receipt(journal, scope_id, binding):
+    """Select the original parent; only 12 interprets its target/preparation."""
+    from dataclasses import fields
+    from demiflow.execution.contracts.recovery_contract import identifier
+    from demiflow.execution.outputs.write_history import inspect_write_history
+    from demiflow.execution.seal.plan import read_sealed_projection
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
+    from demiflow.execution.storage.objects import readonly_run_store
+    identifier(scope_id)
+    with journal._connection() as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_commit_scopes'").fetchone():
+            return None
+        row = db.execute('SELECT substr(CAST(parent_action_id AS BLOB),1,129),'
+            'substr(CAST(declaration AS BLOB),1,65537) FROM runtime_commit_scopes WHERE scope_id=?',
+            (scope_id,)).fetchone()
+    if row is None:
         return None
-    return receipt['data']['rows'] if composite else receipt['data']
+    if (type(row[0]) is not bytes or len(row[0]) > 128
+            or type(row[1]) is not bytes or len(row[1]) > _MAX_SCOPE_DECLARATION_BYTES):
+        raise PublicationMismatch('Write history parent or declaration exceeds its original bound')
+    parent, declaration = identifier(row[0].decode()), json.loads(row[1])
+    if declaration.get('schema') not in {'demiflow.write.v1', 'demiflow.stream_lance.v3'}:
+        return None
+    fact = journal.latest_execution_commit(scope_id)
+    if fact is None or fact['prepared'] is None:
+        return None
+    seal = journal.source_binding(parent + '-dataflow-sealed')
+    if seal is None:
+        raise PublicationMismatch('Write scope inspection lost its original sealed parent')
+    bounds = sealed_read_bounds()
+    store = readonly_run_store(journal.directory, store_id=seal['physical_ref']['store_id'], bounds=bounds)
+    try:
+        projection = read_sealed_projection(journal.directory, parent, store=store, bounds=bounds,
+            _reader=journal, _deadline=getattr(journal, 'deadline', None))
+        original = projection['physical']['bounds']
+        bounds = type(bounds)(**{field.name: min(getattr(bounds, field.name), getattr(original, field.name))
+                                for field in fields(bounds)})
+        observed = observation_action(journal, scope_id, declaration, binding)
+        return inspect_write_history(observed, fact['prepared']['sinks'],
+            sink_ids=fact['intent']['sinks'], store=store, bounds=bounds,
+            make_context=lambda: commit_write_context(observed, fact['commit_id']), parent_action_id=parent)
+    finally:
+        store.close()
+
 
 def admit_prepared_stage(journal, directory, *, parents, report_node_id, uri,
                          schema_identity, report_digest):
@@ -116,9 +165,11 @@ def admit_prepared_stage(journal, directory, *, parents, report_node_id, uri,
     """
     from demiflow.execution.storage.reading import read_plan_artifact
     from demiflow.execution.journal.dataflow_stage_facts import stage_binding
-    from demiflow.execution.outputs.lance_sink import _BatchSink
+    from demiflow.execution.outputs.write_history import inspect_write_history
+    from demiflow.execution.seal.sealed_plans import sealed_read_bounds
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
-    journal = _ReadonlyJournal(directory, attempt=getattr(journal, 'attempt', None))
+    journal = _ReadonlyJournal(directory, attempt=getattr(journal, 'attempt', None),
+        deadline=getattr(journal, 'deadline', getattr(journal, '_maintenance_deadline', None)))
     binding = journal.recovery_identity()
     if binding is None:
         return None
@@ -144,8 +195,10 @@ def admit_prepared_stage(journal, directory, *, parents, report_node_id, uri,
             action = observation_action(journal, scope_id, declaration, binding,
                                         directory=directory)
             try:
-                receipt = _BatchSink(action, declaration).inspect(
-                    fact['prepared']['sinks']['lance'], commit_write_context(action, fact['commit_id']))
+                receipt = inspect_write_history(action, fact['prepared']['sinks'],
+                    sink_ids=fact['intent']['sinks'], store=None, bounds=sealed_read_bounds(),
+                    make_context=lambda: commit_write_context(action, fact['commit_id']),
+                    parent_action_id=parent)
             except RecoveryContractError as exc:
                 raise PreparedPublicationUnresolved(str(exc)) from exc
             if receipt is None:
@@ -189,8 +242,7 @@ def verify_write_receipt(directory, action_id, *, expected_uri, attempt=None, re
                          require_current_head=False, deadline=None, metadata_reader=None):
     """Explicit fixed-version verification. Safe inside a running record callback."""
     from demiflow.execution.journal.run_reader import _ReadonlyJournal
-    from demiflow.lance.model import LanceWriteReceipt
-    from demiflow.execution.outputs.lance_sink import verify_target_write_receipt
+    from demiflow.execution.outputs.write_history import verify_write_history_receipt
     before, _, selected = _publication_snapshot(directory, action_id, attempt, deadline)
     journal = _ReadonlyJournal(directory, attempt=before['attempt'], deadline=deadline)
     receipt = selected.get('recovered') or selected.get('receipt')
@@ -200,17 +252,16 @@ def verify_write_receipt(directory, action_id, *, expected_uri, attempt=None, re
         inspected = receipt is not None
     if not receipt or receipt.get('status') != 'committed':
         return None
-    parsed = LanceWriteReceipt.from_dict(receipt)
     native = journal.execution_action(action_id)
     intent = selected.get('intent')
-    actual = verify_target_write_receipt(parsed, native['declaration'] if native is not None else None,
+    actual = verify_write_history_receipt(receipt, native['declaration'] if native is not None else None,
         intent, expected_uri=expected_uri, require_current_head=require_current_head,
         deadline=deadline, metadata_reader=metadata_reader, check_deadline=_check_deadline)
     if journal.execution_action(action_id) != native:
         raise PublicationMismatch('Native write identity changed while reading')
     _recheck(directory, action_id, attempt, deadline, before)
     recording = _recording(action_id, before['attempt'], 'recovered', receipt) if inspected else None
-    return _verified(before, action_id, expected_uri, parsed.committed_version, actual, recording=recording)
+    return _verified(before, action_id, expected_uri, actual['version'], actual, recording=recording)
 
 def verify_published_output(directory, action_id, *, expected_uri, expected_schema_identity,
                             publication=None, expected_checkpoint_node=None, report_digest=None,

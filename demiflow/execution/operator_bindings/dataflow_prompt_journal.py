@@ -6,7 +6,7 @@ from demiflow.execution.contracts.dataflow import thaw_record_value
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identity
 from dataclasses import replace
-from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal, make_native_action_view, _rebuild_request_gate
+from demiflow.execution.operator_bindings.dataflow_model_journal import RemotePromptJournal, make_native_action_view
 from demiflow.operator_llm.flow_contract import private_prompt_declaration
 from demiflow.execution.contracts.dataflow_codec import private_prompt_rpc_id as _rpc_id
 
@@ -18,6 +18,8 @@ from demiflow.execution.contracts.dataflow import PrivatePromptJournalPort
 
 
 class RemotePrivatePromptJournal(RemotePromptJournal, PrivatePromptJournalPort):
+    records_enabled = True
+
     def __init__(self, *, services, action, node_id, declaration, route, maximum):
         super().__init__(port=services.journal, action=action, bounds=services.bounds)
         self._bind(node_id, services.store)
@@ -41,9 +43,14 @@ class RemotePrivatePromptJournal(RemotePromptJournal, PrivatePromptJournalPort):
             raise DataflowError('INVALID_CONTRACT', 'Private Prompt RPC lost its original row scope')
         if reservation is not None or operation not in _OPERATIONS:
             raise DataflowError('INVALID_CONTRACT', 'Private Prompt cannot send native HTTP recovery commands')
-        command = super()._command(operation, request, value_ref=value_ref, options={
-            **(options or {}), 'prompt_route': self.route, 'row_scope': scope.occurrence})
-        return replace(command, operation_id=_rpc_id(command, scope.occurrence, self.route))
+        from types import SimpleNamespace
+        from demiflow.execution.contracts.dataflow import NativeJournalCommand
+        from demiflow.operator_llm.journal import request_key
+        fields = dict(operation=operation, action_id=self._action.action_id,
+            node_id=self._node_id, request_key=request_key(request),
+            options={**(options or {}), 'prompt_route': self.route, 'row_scope': scope.occurrence})
+        return NativeJournalCommand(operation_id=_rpc_id(SimpleNamespace(**fields), scope.occurrence, self.route),
+            request_ref=self._stage(request), value_ref=value_ref, reservation=None, **fields)
 
     def reserve(self, request):
         return bool(self._rpc(self._command('reserve', request)))
@@ -80,4 +87,3 @@ def bind_private_prompt_adapter(actor, *, services, node_id, configuration, rout
     coordinator = actor._runtime.coordinator
     coordinator.bind_execution(action.context, node_id if route is None else identity(['routed-prompt-route-v1', node_id, route]))
     coordinator._native_group_journal = True  # driver derives charges; no worker DB
-    actor._runtime.request_gate = _rebuild_request_gate(actor, actor._runtime.concurrency)

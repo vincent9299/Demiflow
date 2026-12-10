@@ -1,4 +1,5 @@
 """Real block layout, identity-compatible sidecars, and append-only snapshots."""
+from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from dataclasses import asdict, replace
 import hashlib
 import json
@@ -67,25 +68,25 @@ def test_forest_appends_without_rewriting_prior_prefix_and_restores():
 @pytest.mark.parametrize('rows,blocks', [(7, 3), (2, 5), (0, 4)])
 def test_real_materialize_has_requested_blocks_and_preserves_rows(tmp_path, rows, blocks):
     source = [{'n': i} for i in range(rows)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, memory_bytes=32 << 20):
         result = data.from_items(source).repartition(blocks).map(lambda r: {'n': r['n'] + 1}).materialize()
         try:
-            assert result.num_blocks() == blocks
-            assert result.take_all() == [{'n': i + 1} for i in range(rows)]
+            assert result._source.handle.num_blocks() == blocks
+            assert result.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'n': i + 1} for i in range(rows)]
         finally:
             result.release()
 
 
 def test_real_target_rows_and_shuffle_partition_setting(tmp_path):
     source = [{'n': i} for i in range(9)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=1, partitions=4, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=1, partitions=4, memory_bytes=32 << 20):
         target = data.from_items(source).repartition(target_num_rows_per_block=2).materialize()
         shuffled = data.from_items(source).random_shuffle(seed=17).materialize()
         try:
-            assert target.num_blocks() == 5
-            assert target.take_all() == source
-            assert shuffled.num_blocks() == 4
-            assert sorted(shuffled.take_all(), key=lambda r: r['n']) == source
+            assert target._source.handle.num_blocks() == 5
+            assert target.take_all(max_rows=1_000_000, max_bytes=1024**3) == source
+            assert shuffled._source.handle.num_blocks() == 4
+            assert sorted(shuffled.take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r: r['n']) == source
         finally:
             target.release()
             shuffled.release()
@@ -94,7 +95,7 @@ def test_real_target_rows_and_shuffle_partition_setting(tmp_path):
 def test_repartition_count_is_admitted_before_worker_launch(tmp_path, monkeypatch):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     launched = []
-    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args: launched.append(args))
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', lambda *args, **kwargs: launched.append(args))
     with pytest.raises(DataflowError, match='block count'):
         with RunContext.start(tmp_path/'run'):
             data.range(1).repartition(4097).materialize()
@@ -116,12 +117,12 @@ def _block_records(saved):
 
 def test_real_hash_blocks_colocate_keys_sort_and_keep_multiplicity(tmp_path):
     source = [{'key': i % 4, 'n': i} for i in range(12)]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items(source).repartition(3, shuffle=True, keys=['key'], sort=True).materialize()
         try:
             seen = {}
             flat = []
-            assert saved.num_blocks() == 3
+            assert saved._source.handle.num_blocks() == 3
             for index, records in enumerate(_block_records(saved)):
                 keys = [r.inline['key'] for r in records]
                 assert keys == sorted(keys)
@@ -141,15 +142,15 @@ def test_batch_flushes_at_real_block_boundary_and_scalar_is_global(tmp_path):
     def batch(table):
         rows = table.to_pylist()
         return [{'n': row['n'], 'batch': len(rows)} for row in rows]
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items([{'n': n} for n in range(7)]).repartition(3).map_batches(batch, batch_size=10, batch_format="pyarrow").materialize()
         try:
-            assert saved.num_blocks() == 3
-            rows = saved.take_all()
+            assert saved._source.handle.num_blocks() == 3
+            rows = saved.take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [r['batch'] for r in rows] == [3, 3, 3, 2, 2, 2, 2]
         finally:
             saved.release()
-        assert data.range(7).repartition(3).count() == 7
+        assert data.range(7).repartition(3).count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 7
 
 
 def recovery_dataset():
@@ -167,16 +168,16 @@ def test_real_partition_manifest_survives_native_committed_recovery(tmp_path, mo
             raise Interrupted()
         return image
     with pytest.raises(Interrupted):
-        with RunContext.start(tmp_path/'run') as run, data.local_execution(workers=2, memory_bytes=32 << 20):
+        with RunContext.start(tmp_path/'run') as run, _local_execution(workers=2, memory_bytes=32 << 20):
             ref = run.ref
             with monkeypatch.context() as patch:
                 patch.setattr(DataflowCheckpointCoordinator, 'commit', after_final)
                 recovery_dataset().materialize()
-    with RunContext.resume(ref) as run, data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.resume(ref) as run, _local_execution(workers=2, memory_bytes=32 << 20):
         before = run.journal.execution_commits('action-1')
         saved = recovery_dataset().materialize()
         try:
-            assert saved.num_blocks() == 3
+            assert saved._source.handle.num_blocks() == 3
             assert list(saved._source.handle.rows()) == [{'n': n} for n in range(20)]
             assert run.journal.execution_commits('action-1') == before
         finally:
@@ -184,11 +185,11 @@ def test_real_partition_manifest_survives_native_committed_recovery(tmp_path, mo
 
 
 def test_randomize_blocks_preserves_within_block_order_and_empty_blocks(tmp_path):
-    with RunContext.start(tmp_path/'run'), data.local_execution(workers=2, memory_bytes=32 << 20):
+    with RunContext.start(tmp_path/'run'), _local_execution(workers=2, memory_bytes=32 << 20):
         saved = data.from_items([{'n': i} for i in range(8)]).repartition(4).randomize_block_order(seed=23).materialize()
         empty = data.from_items([]).repartition(4).randomize_block_order(seed=23).materialize()
         try:
-            assert saved.num_blocks() == empty.num_blocks() == 4
+            assert saved._source.handle.num_blocks() == empty._source.handle.num_blocks() == 4
             blocks = [[r.inline['n'] for r in records] for records in _block_records(saved)]
             assert sorted(blocks) == [[0, 1], [2, 3], [4, 5], [6, 7]]
             assert list(empty._source.handle.rows()) == []
@@ -217,7 +218,7 @@ def test_ray_core_uses_same_logical_block_manifest(tmp_path, monkeypatch):
             hosted = Dataset(source._source, source._plan, RayDatasetExecutor())
             result = hosted.materialize()
             try:
-                assert result.num_blocks() == 3
+                assert result._source.handle.num_blocks() == 3
                 assert list(result._source.handle.rows()) == [{'n': n} for n in range(7)]
                 assert [len(records) for records in _block_records(result)] == [3, 2, 2]
             finally:

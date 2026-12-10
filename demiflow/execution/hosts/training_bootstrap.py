@@ -21,9 +21,42 @@ from demiflow.execution.storage.state_artifacts import atomic_bytes
 from demiflow.execution.storage.objects import RunArtifactStore
 
 
+
+def _loading_window(launch, bounds):
+    from .endpoints import _startup_remaining
+    from demiflow.resources.capacity import inherited_envelope
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    import math
+    loading_bytes, deadline = launch['loading_bytes'], launch['loading_deadline']
+    envelope = inherited_envelope()
+    if (envelope is None or type(loading_bytes) is not int or not 0 < loading_bytes <=
+            min(envelope['memory_bytes'], bounds.max_resident_bytes)):
+        raise DataflowError('RESOURCE_INFEASIBLE', 'Training loader exceeds its original retained allocation')
+    if type(deadline) not in (int,float) or not math.isfinite(deadline):
+        raise DataflowError('INVALID_CONTRACT', 'Training loading deadline must be finite and original')
+    _startup_remaining(deadline)
+    return loading_bytes, deadline
+
+
+def _load_training_program(launch, job, pins, request, *, store, bounds, cache):
+    # The original job allocation stays charged through code use and physical
+    # exit; this loader borrows it, without a private account or refund on load.
+    from .endpoints import _startup_remaining
+    loading_bytes, deadline = _loading_window(launch, bounds)
+    code = verify_dataflow_program(job.program_ref, expected_pin=pins['programs'][job.occurrence_id],
+        store=store, bounds=bounds, cache=cache, loading_bytes=loading_bytes, deadline=deadline)
+    _startup_remaining(deadline)
+    if code.digest != request.semantics['trainer_digest']:
+        raise ValueError("Training request differs from the authorized program pin")
+    return code
+
+
 def main(location, expected, phase=None):
     if not inherited_unit():
         raise ValueError("Managed training bootstrap needs a real process unit")
+    from demiflow.resources.capacity import inherited_envelope
+    if inherited_envelope() is None:
+        raise ValueError('Managed training bootstrap needs its original allocation envelope')
     raw = read_metadata(Path(location), 1024 * 1024)
     if hashlib.sha256(raw).hexdigest() != expected:
         raise ValueError("Training launch differs from the resource allocation")
@@ -35,6 +68,8 @@ def main(location, expected, phase=None):
     if phase != 'worker':
         raise ValueError('Unknown managed training phase')
     bounds = Bounds(**launch['bounds'])
+    from .endpoints import _startup_remaining
+    _, deadline = _loading_window(launch, bounds)
     sealed = decode_wire_document(launch['sealed'], type_name='SealedExecution', bounds=bounds)
     request = FitRequest.from_dict(launch['request'])
     binding = FitBinding.from_dict(launch['binding'])
@@ -53,14 +88,13 @@ def main(location, expected, phase=None):
         ready = document({'request_key': ctx.request_key, 'launch_digest': expected})
         atomic_bytes(ctx.work_dir / 'ready.json', ready)
         while not (ctx.work_dir / 'activate.json').exists():
+            _startup_remaining(deadline)
             ctx.check_cancelled()
             time.sleep(.05)
         if read_metadata(ctx.work_dir / 'activate.json', 4096) != ready:
             raise ValueError("Invalid managed job activation")
-        code = verify_dataflow_program(job.program_ref, expected_pin=pins['programs'][job.occurrence_id],
-                                       store=store, bounds=bounds, cache=ctx.work_dir / 'code')
-        if code.digest != request.semantics['trainer_digest']:
-            raise ValueError("Training request differs from the authorized program pin")
+        code = _load_training_program(launch, job, pins, request, store=store,
+                                      bounds=bounds, cache=ctx.work_dir / 'code')
         ctx.check_cancelled()
         from demiflow.execution.worker.training_job import execute_training_job
         result = execute_training_job(launch, request, code, ctx)

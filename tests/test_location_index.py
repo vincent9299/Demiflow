@@ -73,7 +73,7 @@ def test_fresh_index_rejects_changed_bytes_with_identical_stat_ticks(tmp_path,in
 
 def test_second_process_object_uses_index_without_reparsing(tmp_path,index_config,monkeypatch):
     path=write(tmp_path,dict(version=1,files={'a':'b'}));identity=locations.identity(path.stat())
-    first=locations.IndexedLocations(str(path),identity);assert first.get('a')=='b'
+    first=locations.IndexedLocations(str(path),identity);assert first.get('a',allow_index_build=True)=='b'
     def forbidden(*a): raise AssertionError('Manifest parsed again')
     monkeypatch.setattr(locations,'_records',forbidden)
     second=locations.IndexedLocations(str(path),identity)
@@ -117,10 +117,10 @@ def test_row_budget_and_changed_source_leave_no_index(tmp_path,index_config,monk
 
 def test_cache_pruning_and_rebuild_never_delete_unowned_files(tmp_path,index_config,monkeypatch):
     path=write(tmp_path,dict(version=1,files={'a':'b'}))
-    first=locations.IndexedLocations(str(path),locations.identity(path.stat()));assert first.get('a')=='b'
+    first=locations.IndexedLocations(str(path),locations.identity(path.stat()));assert first.get('a',allow_index_build=True)=='b'
     first.path.write_bytes(b'bad derivative')
     unrelated=index_config/'user.partial';unrelated.write_text('keep')
-    second=locations.IndexedLocations(str(path),locations.identity(path.stat()));assert second.get('a')=='b'
+    second=locations.IndexedLocations(str(path),locations.identity(path.stat()));assert second.get('a',allow_index_build=True)=='b'
     assert unrelated.read_text()=='keep'
 
 
@@ -133,7 +133,7 @@ def test_lookup_closes_every_connection_including_missing_keys(tmp_path,index_co
         def close(self): self.closed=True;super().close()
     monkeypatch.setattr(locations.sqlite3,'connect',lambda *a,**kw:connect(*a,**kw,factory=Tracked))
     mapping=locations.IndexedLocations(str(path),locations.identity(path.stat()))
-    assert mapping.get('a')=='b'
+    assert mapping.get('a',allow_index_build=True)=='b'
     for i in range(20):assert mapping.get('absent'+str(i)) is None
     assert opened and all(connection.closed for connection in opened)
 

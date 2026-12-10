@@ -6,7 +6,6 @@ carrier before using a selected member. Stateful/native/buffered kernels keep
 their existing individual image protocol.
 """
 from demiflow.execution.contracts.state_codec import PACK_MEDIA, _HEADER_BYTES, _MAGIC, _MAX_MEMBERS, _header, pack_limit
-import hashlib
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
@@ -16,10 +15,10 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 _IMAGE_WORKSPACE = 256 * 1024
 
 
-def _pack(kernels, *, store, bounds):
+def _pack(images, *, store, bounds):
     """Return one ref or decline before side effects; no user snapshot is repeated."""
     limit = min(pack_limit(bounds), bounds.max_spill_bytes)
-    if (len(kernels) < 2 or limit < _HEADER_BYTES * len(kernels)
+    if (len(images) < 2 or limit < _HEADER_BYTES * len(images)
             or bounds.max_control_bytes < _MAX_MEMBERS * _HEADER_BYTES * 4
             or bounds.max_state_bytes < 4 * _IMAGE_WORKSPACE
             or bounds.max_batch_bytes < _IMAGE_WORKSPACE
@@ -33,11 +32,9 @@ def _pack(kernels, *, store, bounds):
     # no new grant, row/batch/state ceiling, or process-RSS promise is introduced.
     descriptors = []
     total = len(_MAGIC) + 2  # Member count is one decimal digit and a newline.
-    for (occurrence, partition), kernel in kernels:
-        raw = kernel._snapshot_bytes()
+    for (occurrence, partition), raw in images:
         header = _header(occurrence, partition, raw)
         size = len(raw)
-        del raw  # Preflight retains only bounded descriptors, never prior images.
         if header is None or total + len(header[1]) + size + 1 > limit:
             return None
         descriptors.append(header)
@@ -49,14 +46,10 @@ def _pack(kernels, *, store, bounds):
         nonlocal began_encoding
         began_encoding = True
         yield _MAGIC
-        yield str(len(kernels)).encode() + b'\n'
-        for (_, kernel), (value, header) in zip(kernels, descriptors):
-            raw = kernel._snapshot_bytes()
-            if len(raw) != value[2] or hashlib.sha256(raw).hexdigest() != value[3]:
-                raise DataflowError('INVALID_CONTRACT', 'pure kernel changed during checkpoint packing')
+        yield str(len(images)).encode() + b'\n'
+        for (_, raw), (_, header) in zip(images, descriptors):
             yield header
             yield raw
-            del raw  # Store must release its view/chunk before advancing us.
             yield b'\n'
 
     from demiflow.execution.contracts.errors import ExecutionBudgetExceeded
@@ -70,30 +63,44 @@ def _pack(kernels, *, store, bounds):
         raise
 
 
-def snapshot_kernel_images(kernels, *, store, bounds):
-    """Snapshot in original order; combine up to eight adjacent eligible images."""
-    from demiflow.execution.kernels.operator import OperatorKernel
+def snapshot_kernel_images(images, *, store, bounds, partition_id):
+    """Save fixed images without retaining or calling a live kernel.
+
+    Only the explicit drained format is packed. Stateful/partial images keep
+    their own artifact, including the original state admission on restore.
+    """
+    from demiflow.execution.contracts import state_codec
+    from demiflow.execution.kernels.operator import IMAGE_MEDIA_TYPE, PURE_IMAGE_VERSION
     states, pending = {}, []
+
+    def put(raw):
+        return store.put(iter((raw,)), max_bytes=len(raw), media_type=IMAGE_MEDIA_TYPE)
 
     def flush():
         if not pending:
             return
         ref = _pack(pending, store=store, bounds=bounds)
-        for (occurrence, _), kernel in pending:
-            own = ref if ref is not None else kernel.snapshot()
-            if own is not None:
-                states[occurrence] = own
+        for (occurrence, _), raw in pending:
+            states[occurrence] = ref if ref is not None else put(raw)
         pending.clear()
 
-    for key, kernel in kernels.items():
-        if type(kernel) is OperatorKernel and kernel._pack_snapshot_ready():
-            pending.append((key, kernel))
+    for occurrence, raw in images.items():
+        if raw is None:
+            continue
+        if type(raw) is not bytes or len(raw) > bounds.max_state_bytes:
+            raise DataflowError('INVALID_CONTRACT', 'Kernel persistence requires bounded immutable captured bytes')
+        # Decoding is bounded by the fixed small format; large images take the
+        # individual path without copying their state just to choose a carrier.
+        image = state_codec.loads(raw, max_bytes=8192) if len(raw) <= 8192 else None
+        eligible = isinstance(image, dict) and image.get('schema_version') == PURE_IMAGE_VERSION
+        if eligible:
+            if image.get('occurrence_id') != occurrence or image.get('partition_id') != partition_id:
+                raise DataflowError('INVALID_CONTRACT', 'Captured kernel identity differs from its original owner')
+            pending.append(((occurrence, partition_id), raw))
             if len(pending) == _MAX_MEMBERS:
                 flush()
         else:
             flush()
-            ref = kernel.snapshot()
-            if ref is not None:
-                states[key[0]] = ref
+            states[occurrence] = put(raw)
     flush()
     return states

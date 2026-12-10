@@ -1,4 +1,6 @@
-"""Run: python -B examples/fetch_metadata_links.py [--workdir NEW_DIR]."""
+"""Retired queue API example; retained as history, not a current SDK recipe.
+
+Run: python -B examples/fetch_metadata_links.py [--workdir NEW_DIR]."""
 import json
 from demiflow import data
 from demiflow.collect import FetchPolicy,HttpSource
@@ -26,7 +28,7 @@ def main():
             rows=(data.from_items([{'request':{'uri':url+'/metadata'}}])
                 .fetch(store=LocalObjectStore(root/'metadata-raw'),concurrency=1,
                     policy=FetchPolicy(max_object_bytes=8192,max_attempts=1,http=HttpSource(allow_private=True)))
-                .flat_map(metadata_links).take_all(limit=8))
+                .flat_map(metadata_links).take_all(max_rows=8, max_bytes=1024**3))
         path,producer=fixed_producer(channel,root,rows,kind='records',source_id='metadata-links-v1')
         with RunContext.start(root/'producer',limits=RUN_LIMITS):
             data.read_json(str(path)).map(request_messages).enqueue(channel.config,producer=producer).run_stream()

@@ -9,26 +9,23 @@ from __future__ import annotations
 from pathlib import Path
 from copy import deepcopy
 from ..operator_llm.model import PromptPack
+from ..operator_llm.declaration import PromptCallSpec
 from ..operator_llm.parser import load_prompt_pack
 
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 
+from .aggregate import AggregateFnV2
 from .flow_contract import flow_api as _flow_api
-from .training import analyze_fit as _analyze_fit
+from ..collect.fetch_flow import declare_fetch_api as _fetch_api
+from .training import analyze_fit as _analyze_fit, ModelSelection
 from . import flow_grouping as _flow_grouping
 from ..embeddings import authoring as _embedding_authoring
 from ..operator_llm.flow_contract import normalize_prompt as _normalize_prompt, prompt_resources as _prompt_resources, analyze_prompt as _analyze_prompt
-from ..lance.flow_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
-from ..lance.flow_contract import normalize_save as _normalize_save, analyze_save as _analyze_save
-from ..collect import flow_contract as _collect_contract
-from ..collect import fetch_flow as _fetch_flow
-from demiflow.execution.executors import queue_flow as _queue_flow
-from ..operator_llm import packing as _prompt_packing
+from ..operators.lookup_contract import normalize_lookup as _normalize_lookup, lookup_resources as _lookup_resources, analyze_lookup as _analyze_lookup
+from ..lance.flow_contract import normalize_vector_search as _normalize_vector_search, vector_search_resources as _vector_search_resources, analyze_vector_search as _analyze_vector_search
 from .datasink import Datasink
 from .plan import (
-    AddColumnOp,
-    AsyncMapOp,
-    BatchMapOp,
+    AggregateOp,
     BoundMapOp,
     CallableSpec,
     DropColumnsOp,
@@ -39,7 +36,6 @@ from .plan import (
     MapOp,
     MapStreamOptions,
     MapBatchesOp,
-    OperatorLLMMapOp,
     RandomSampleOp,
     RandomShuffleOp,
     RandomizeBlockOrderOp,
@@ -52,7 +48,7 @@ from .plan import (
     validate_bound_signature,
     is_stream_operation,
 )
-from .sources import MaterializedSource, SourcePlan
+from .sources import LanceSource, MaterializedSource, RangeSource, SourcePlan
 from .native_options import parse_native_options
 from . import execution_contract as _actions
 from .execution_contract import normalize_batch_format as _batch_format
@@ -81,7 +77,7 @@ class Dataset:
     """A lazy source and immutable transformation plan.
 
     Source and transform methods build a plan; terminal actions such as
-    ``take``, ``take_all``, ``count``, ``materialize``, and ``write_*`` execute
+    ``take``, ``take_all``, ``iter_rows``, ``iter_batches``, ``materialize``, and ``run`` execute
     it. Multiple actions on the same non-materialized Dataset may execute the
     full upstream plan repeatedly, including external reads, Python callables,
     and Operator LLM requests. Use ``materialize()`` when computed rows must be
@@ -105,7 +101,19 @@ class Dataset:
         # 惰性路径不带 stages，终结动作收尾为空操作）
         self._stages = tuple(stages)
 
-    def replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> "Dataset":
+    def __getattr__(self, name):
+        if name == 'collect_summary':
+            raise AttributeError(
+                'Dataset.collect_summary was retired. Collect a bounded aggregate with '
+                'dataset.take_all(max_rows=..., max_bytes=...); both limits are required '
+                'and exceeding either raises instead of truncating the result.')
+        if name == 'take_batch':
+            raise AttributeError(
+                "Dataset.take_batch was retired. Use dataset.take(n, format='pyarrow') "
+                "or format='pandas' to collect at most n rows.")
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
+    def _replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> "Dataset":
         """Replace a checked plan view without starting execution or copying rows."""
         return Dataset(source, plan, self._executor, self._stages)
 
@@ -113,7 +121,7 @@ class Dataset:
     def fit(self, *, recipe, monitors=None, retrain_id=None, resume_from=None):
         """Declare a managed training job on this Dataset and return a FitRef.
 
-        A downstream Dataset action (for example ``fit_ref.select(steps=...).predict(on=...).write_lance(...)``)
+        A downstream Dataset action (for example ``dataset.map_batches(fit_ref.select(steps=...)).run()``)
         submits the captured training job and binds its sealed model checkpoints.
 
         Args:
@@ -145,13 +153,15 @@ class Dataset:
         """
         from ..data.sources import PlanInput
         from .relational_declaration import compose_keyed_source
+        if not isinstance(other, Dataset):
+            raise TypeError('join requires another Dataset')
         source = compose_keyed_source(
             PlanInput(self._source, self._plan, self._executor), 'join', on,
             right=PlanInput(other._source, other._plan, other._executor) if other is not None else None,
             right_on=right_on,
             how=how, suffix=suffix, chunk_bytes=chunk_bytes,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages + other._stages)
 
     @_flow_api('reduce', datasets=('self',), callable='reducer', version=2)
     def reduce_by_key(self, on, reducer, *, initial=None, chunk_bytes=32*1024*1024, fn_kwargs=None):
@@ -172,25 +182,20 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'reduce', on,
             reducer=reducer, initial=initial, chunk_bytes=chunk_bytes, reducer_kwargs=fn_kwargs,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages)
 
     def exclude_keys(self, other, *, on):
-        """Exclude matching keys from a Lance scan, retaining scan order.
+        """Return left rows with no matching key in the other Dataset.
 
-        Only keys and internal row IDs enter the managed native relation. Read
-        surviving payloads from the same pinned snapshot in bounded batches.
         Duplicate left rows survive independently; null keys do not match.
-        This requires an untransformed read_lance scan without SQL projection;
-        put row transforms after this filter. It does not collect a Python set
-        of all keys or materialize the payload into a join/sort scratch table.
+        The planner may use fixed key positions when the source proves that
+        capability. Other inputs use the bounded native anti join. Output order
+        is unspecified; neither path collects an unbounded Python key set.
         """
-        from .sources import LanceSource
-        from ..lance.model import LanceScanSpec
         from .relational_declaration import keys, compose_keyed_source
         from ..data.sources import PlanInput
-        if (not isinstance(self._source,LanceSource) or not isinstance(self._source.query,LanceScanSpec)
-                or self._plan.operations or self._source.query.projection or self._source.native_options is not None):
-            raise ValueError('exclude_keys requires an untransformed read_lance scan without projection/native options')
+        if not isinstance(other, Dataset):
+            raise TypeError('exclude_keys requires another Dataset')
         fields=keys(on)
         if not fields or len(set(fields))!=len(fields) or any(not isinstance(k,str) or not k or k=='_rowid' for k in fields):
             raise ValueError('exclude_keys requires distinct nonempty key names excluding _rowid')
@@ -199,7 +204,7 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'exclude_keys', fields,
             right=PlanInput(right._source, right._plan, right._executor), how='anti',
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages + other._stages)
 
     @_flow_api('group_batches', datasets=('self',),
                normalize=_flow_grouping.normalize_grouping, analyze=_flow_grouping.analyze_grouping)
@@ -213,25 +218,17 @@ class Dataset:
         and buffer_bytes bound retained Python-object estimates, not process RSS.
         Without flush_interval the existing complete-group semantics are retained.
         """
+        arguments = _flow_grouping.normalize_grouping(dict(on=on, max_rows=max_rows,
+            output=output, chunk_bytes=chunk_bytes, flush_interval=flush_interval,
+            max_groups=max_groups, buffer_bytes=buffer_bytes))
+        on = arguments['on']
         if flush_interval is not None:
-            import math
             from functools import partial
             from .plan import StreamGroupBatchesOp
             from demiflow.operators.grouping import pack_group
-            keys = (on,) if isinstance(on, str) else tuple(on)
-            if (not keys or len(keys) > 32 or len(set(keys)) != len(keys)
-                    or any(not isinstance(k, str) or not k for k in keys)
-                    or not isinstance(output, str) or not output or output in keys):
-                raise ValueError('Streaming grouping requires distinct key and output fields')
-            if type(flush_interval) not in (int, float) or not math.isfinite(flush_interval) or not 0 < flush_interval <= 3600:
-                raise ValueError('Streaming grouping requires a positive finite flush_interval')
-            for name, value, ceiling in [('max_rows', max_rows, 10000), ('max_groups', max_groups, 1024),
-                    ('chunk_bytes', chunk_bytes, 1024**3), ('buffer_bytes', buffer_bytes, 1024**3)]:
-                if type(value) is not int or not 1 <= value <= ceiling:
-                    raise ValueError('Invalid streaming grouping bound: ' + name)
-            if buffer_bytes < chunk_bytes:
-                raise ValueError('buffer_bytes must cover one chunk_bytes batch')
-            declared = self.batch_map(partial(pack_group, on=keys, output=output), max_batch=max_rows,
+            keys = tuple(on)
+            declared = self.map_batches(partial(pack_group, on=keys, output=output),
+                batch_size=max_rows, batch_format='rows',
                 flush_interval=flush_interval, concurrency=1, queue_depth=1, label='group_batches')
             operation = declared._plan.operations[-1]
             return Dataset(self._source, self._plan.append(StreamGroupBatchesOp(**vars(operation),
@@ -243,128 +240,79 @@ class Dataset:
             PlanInput(self._source, self._plan, self._executor), 'groups', on,
             max_rows=max_rows, output=output, chunk_bytes=chunk_bytes,
         )
-        return Dataset(source, LogicalPlan(), self._executor)
+        return Dataset(source, LogicalPlan(), self._executor, self._stages)
 
-    def map_cached(self, fn, *, cache_dir, version, synchronous=False, cache_when=None,
-                   inputs=None, output=None, outputs=None, when=None, namespace='default',
-                   wait_timeout_s=120., max_input_bytes=8*1024**2,
-                   max_result_bytes=8*1024**2, max_entries=2_000_000,
-                   max_cache_bytes=8*1024**3, concurrency=None, queue_depth=None):
-        """Map with atomic per-input results and separate error records.
+    @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
+               normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup,
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def map_lookup(self, source, *, on: str | Sequence[str], output: str = 'matches',
+                   columns: Sequence[str] | None = None, max_matches: int = 1,
+                   max_bytes: int = 1024**2, when=None, concurrency: int = 1,
+                   queue_depth: int = 1, node_concurrency: int | None = None,
+                   concurrency_group: str | None = None, request_policy: str | None = None) -> Dataset:
+        """Preserve each row and attach a bounded list of exact-key matches.
 
-        The default accepts async callables. ``synchronous=True`` accepts only
-        synchronous callables and runs as a normal map, including in the local
-        process kernel. Inputs and outputs must be JSON-compatible. Namespace,
-        version, actual inputs and optional callable.cache_identity define the
-        identity. With inputs/output(s), cache only the callable return value
-        and attach it to the current row, preserving unrelated fields.
-        Optional cache_when(output) selects completed results to persist/reuse;
-        false still delivers the row, e.g. a budget-exhausted item never submitted.
+        A fixed Lance ``{uri, version}`` declaration supports scalar or composite
+        ``on`` keys; a KV connector retains its original get(key) semantics.
+        SQLiteKV uses one original string key. A hit is one KV value or matching
+        Lance records; a miss is an empty list. Backend/shape/capacity failures
+        propagate, and ``when=False`` leaves the original row unchanged.
+        Columns project mapping values. No connector is opened at declaration;
+        a named request policy is rejected when its actual sends cannot be controlled.
         """
-        from .result_cache import CachedMap, CachedSyncMap
-        if type(synchronous) is not bool:
-            raise TypeError('synchronous must be a boolean')
-        if cache_when is not None and not callable(cache_when):
-            raise TypeError('cache_when must be a synchronous callable or None')
-        options = dict(cache_when=cache_when, inputs=inputs, output=output, outputs=outputs,
-            when=when, namespace=namespace, wait_timeout_s=wait_timeout_s,
-            max_input_bytes=max_input_bytes, max_result_bytes=max_result_bytes,
-            max_entries=max_entries, max_cache_bytes=max_cache_bytes)
+        from ..operators.lookup_contract import lookup_backend
+        arguments = _normalize_lookup(dict(source=source, on=on, output=output, columns=columns,
+            max_matches=max_matches, max_bytes=max_bytes, when=when, request_policy=request_policy))
         from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("cache",
-            configuration={"cache_dir": str(cache_dir), "version": version,
-                           "namespace": namespace, "synchronous": synchronous,
-                           "max_entries": max_entries},
-            bindings={"version": version})
-        if synchronous:
-            if concurrency is not None or queue_depth is not None:
-                raise ValueError('synchronous map_cached uses normal map execution policy')
-            return self.map(CachedSyncMap(fn, cache_dir, version, **options))
-        return self.map_async(CachedMap(fn, cache_dir, version, **options),
-                              concurrency=concurrency, queue_depth=queue_depth)
-
-    def lookup(self, source, *, key, output='lookup', when=None, concurrency=1, queue_depth=1):
-        """Read one KV value per input row; missing is {hit: False, value: None}.
-
-        Source is an explicit resource with get(key). Errors propagate, reads
-        never fetch/parse/register, and one input always produces one output.
-        """
-        from ..kv import Lookup
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("lookup",
-            configuration={"key": key, "output": output, "concurrency": concurrency},
-            bindings={"key": key})
-        return self.map(Lookup(source, key, output, when), execution='thread',
-                        concurrency=concurrency, queue_depth=queue_depth, label='lookup')
+        validate_native_operation('lookup', configuration={
+            'on': arguments['on'], 'output': output, 'columns': arguments['columns'],
+            'max_matches': max_matches, 'max_bytes': max_bytes}, bindings={'output': output})
+        if lookup_backend(source) == 'lance':
+            from ..operators.lookup import LanceLookup
+            actor = LanceLookup(source, arguments['on'], arguments['columns'], output,
+                                max_matches, max_bytes, when)
+            execution = 'inline'
+        else:
+            from ..kv import Lookup
+            actor = Lookup(source, arguments['on'], output, when, arguments['columns'], max_matches, max_bytes)
+            execution = 'thread'
+        return self.map(actor, execution=execution, concurrency=concurrency, queue_depth=queue_depth,
+                        label='lookup_' + output, node_concurrency=node_concurrency,
+                        concurrency_group=concurrency_group)
 
     @_flow_api("union", datasets=("self", "others"))
-    def union(self, *others):
-        """Concatenate datasets lazily, retaining this Dataset's execution context.
+    def union(self, *others: Dataset, ordered: bool = False) -> Dataset:
+        """Combine rows without deduplication or schema coercion.
 
-        The unified engine uses native read tasks on either host; does not
-        materialize rows. The terminal's executor hosts the whole unified graph;
-        upstream operator declarations and fixed source identities are retained.
-        No schema coercion.
+        All inputs must share this Dataset's execution scope. ``ordered=False``
+        permits interleaving; ``ordered=True`` emits each complete input before
+        the next, in declaration order. Original source and callable owners are
+        retained. Declaration creates no reader, callable instance or action.
         """
         if not all(isinstance(ds, Dataset) for ds in others):
             raise TypeError('union requires Datasets')
+        if type(ordered) is not bool:
+            raise TypeError('union ordered must be a bool')
+        inputs = (self, *others)
+        if any(not _actions.same_declaration_scope(self._executor, ds._executor) for ds in inputs):
+            raise ValueError('union requires Datasets from the same execution scope')
         from ..data.sources import PlanInput
         from .relational_declaration import compose_union_sources
         source = compose_union_sources(tuple(
-            PlanInput(ds._source, ds._plan) for ds in (self, *others)
-        ))
-        return Dataset(source, LogicalPlan(), self._executor)
+            PlanInput(ds._source, ds._plan, ds._executor) for ds in inputs
+        ), ordered=ordered)
+        owners = tuple({id(owner): owner for ds in inputs for owner in ds._stages}.values())
+        return Dataset(source, LogicalPlan(), self._executor, owners)
 
-    @_flow_api("checkpoint", datasets=("self",), execution="action")
-    def checkpoint(self, path, *, version):
-        """Retired facade; execution-owned recovery uses the platform RunRef."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint')
 
-    @_flow_api("checkpoint_async", datasets=("self",), execution="action")
-    async def checkpoint_async(self, path, *, version):
-        """Retired facade; reject before dispatching a worker thread."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_async')
-        import asyncio
-        return await asyncio.to_thread(self.checkpoint, path, version=version)
-
-    @_flow_api("checkpoint_lance", datasets=("self",), execution="action")
-    def checkpoint_lance(
-        self, uri: str, *, schema, fingerprint: str,
-        storage_options: Optional[Mapping[str, str]] = None,
-        max_rows_per_batch: int = 8192,
-    ) -> "Dataset":
-        """Retired facade; execution-owned recovery uses the platform RunRef."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_lance')
-        from ..lance.checkpoint import checkpoint_lance
-        return checkpoint_lance(
-            self, uri, schema=schema, fingerprint=fingerprint,
-            storage_options=storage_options,
-            max_rows_per_batch=max_rows_per_batch,
-        )
-
-    @_flow_api("checkpoint_lance_async", datasets=("self",), execution="action")
-    async def checkpoint_lance_async(
-        self, uri: str, *, schema, fingerprint: str,
-        storage_options: Optional[Mapping[str, str]] = None,
-        max_rows_per_batch: int = 8192,
-    ) -> "Dataset":
-        """Retired facade; reject before dispatching a worker thread."""
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('checkpoint_lance_async')
-        import asyncio
-        return await asyncio.to_thread(
-            self.checkpoint_lance, uri, schema=schema, fingerprint=fingerprint,
-            storage_options=storage_options,
-            max_rows_per_batch=max_rows_per_batch,
-        )
-
-    @_flow_api("map", datasets=("self",), callable="fn")
+    @_flow_api("map", datasets=("self",), callable_ports=(
+        {'name': 'fn', 'role': 'transform', 'optional': False},
+        {'name': 'cache', 'path': ('cache', 'when'), 'role': 'predicate', 'optional': True},
+        {'name': 'cache', 'path': ('cache', 'cache_when'), 'role': 'predicate', 'optional': True},
+    ))
     def map(
         self,
-        fn: Callable[..., Any],
+        fn: Callable[..., Any] | ModelSelection,
         *,
         inputs: Optional[Mapping[str, str] | Sequence[str]] = None,
         output: Optional[str] = None,
@@ -380,20 +328,36 @@ class Dataset:
         catch: Optional[tuple] = None,
         label: Optional[str] = None,
         callable_scope: Optional[str] = None,
+        cache: Mapping[str, Any] | None = None,
+        hard_timeout: Optional[float] = None,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
-        """Append a synchronous Python row transformation and optional stream policy.
+        """Append a synchronous or asynchronous one-row transformation.
 
         Without ``inputs``, ``fn`` receives the complete row mapping and its
         returned mapping becomes the complete output row. With ``inputs``, the
-        mapping direction is callable argument name to Dataset row field name;
-        existing fields are preserved. ``output`` stores the complete callable
+        mapping direction is callable argument name to Dataset row field name.
+        The returned mapping is the complete row unless a field projection is
+        declared. ``output`` stores the complete callable
         return value in one row field. ``outputs`` maps callable return keys to
         destination row fields. Use at most one of ``output`` and ``outputs``.
+        ``cache`` declares a bounded result cache with required ``cache_dir``
+        and ``version``. It stores the raw callable result; both a cache hit and
+        a new result use the same input validation and output projection.
+        A ModelSelection is a passive managed model binding. It requires one
+        selected step and explicit PredictorSpec.output_cardinality='one_to_one'.
+        Its recipe owns batching, model loading and output schema; ``inputs``
+        remaps model input names and ``fn_kwargs`` overrides model parameters.
+        Model caching retains each complete ordered recipe batch, including the
+        tail batch, with the selected model identity and effective parameters.
+        One-to-one cardinality does not imply independently cacheable rows.
+        No ordinary constructor arguments or output patch is applied to models.
         Demiflow plans worker resources and parallelism at action time.
 
-        map accepts a synchronous callable; map_async accepts synchronous or
-        asynchronous callables. Local and Ray Core use the same dataflow runtime
-        for lazy iteration, materialization and run_stream(). Explicit stream
+        Local and Ray Core use the same dataflow runtime for lazy iteration and
+        materialization. Explicit stream
         options belong to the operator and are checked against the action's
         capabilities and budgets. Worker placement and bounded handoff are
         chosen from the complete plan. Resource-only backend options remain
@@ -414,11 +378,29 @@ class Dataset:
 
         Concurrent output is unordered. catch only accepts Exception subclasses;
         listed row errors are dropped and counted, other errors stop the stream.
-        This API does not add operator checkpoint or hard_timeout support; the
-        existing run_stream(checkpoint=...) sink recovery remains available.
+        An asynchronous inline callable may use ``hard_timeout``.
         Queues bound row counts, not payload bytes or arbitrary callback memory.
         See docs/streaming-map.md for lifecycle, resource and replay contracts.
+        ``node_concurrency`` caps this declaration across its replicas in the
+        run; ``concurrency_group`` shares the run's named execution cap.
+        ``request_policy`` names the run's actual request policy. Ordinary
+        callbacks must explicitly receive a matching controlled RequestClient.
         """
+        from .training import managed_transform, validate_model_call_options
+        if isinstance(fn, ModelSelection):
+            validate_model_call_options({'output': output, 'outputs': outputs, 'fn_args': fn_args,
+                'fn_constructor_args': fn_constructor_args, 'fn_constructor_kwargs': fn_constructor_kwargs,
+                'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch,
+                'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout,
+                'concurrency': concurrency, 'node_concurrency': node_concurrency,
+                'concurrency_group': concurrency_group, 'request_policy': request_policy}, scalar=True)
+            return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
+                native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
+                node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                queue_depth=queue_depth, catch=() if catch is None else catch, label=label,
+                hard_timeout=hard_timeout, request_policy=request_policy, cache=cache)
+        from .result_cache import normalize_cache_configuration
+        cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
             fn,
             fn_args=fn_args,
@@ -428,24 +410,40 @@ class Dataset:
         )
         native_options = parse_native_options(backend_options, family="row_transform")
         values = dict(concurrency=concurrency, queue_depth=queue_depth, execution=execution,
-                      catch=catch, label=label, callable_scope=callable_scope)
-        stream_options = None
-        if any(value is not None for value in values.values()):
-            stream_options = MapStreamOptions(**{key: value for key, value in values.items() if value is not None})
-            stream_options.validate_callable(spec)
-            from .native_options import validate_stream_native_options
-            validate_stream_native_options(native_options)
+                      catch=catch, label=label, callable_scope=callable_scope, hard_timeout=hard_timeout,
+                      node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                      request_policy=request_policy)
+        # Read passive actor policy only. Descriptors must never execute during
+        # plan construction; explicit map arguments always take precedence.
+        import inspect
+        owner = fn.__self__ if inspect.ismethod(fn) else fn
+        is_actor = not (inspect.isclass(owner) or inspect.isroutine(owner))
+        for name in ('concurrency', 'queue_depth', 'catch', 'label', 'hard_timeout'):
+            if values[name] is None:
+                declared = inspect.getattr_static(owner, name, None)
+                if declared is not None:
+                    if hasattr(type(declared), '__get__'):
+                        raise TypeError('map actor policy must be passive: ' + name)
+                    values[name] = declared
+        # One row contract applies whether the declaration is sync, async or
+        # returns an awaitable dynamically. Optional policy does not select a
+        # different owner lifecycle or a second result/cardinality protocol.
+        stream_options = MapStreamOptions(row_result='mapping',
+            **{key: value for key, value in values.items() if value is not None})
+        stream_options.validate_callable(spec)
+        from .native_options import validate_stream_native_options
+        validate_stream_native_options(native_options)
         if inputs is None:
             if output is not None or outputs is not None:
                 raise TypeError("Dataset.map output(s) require inputs")
-            operation = MapOp(spec, native_options, stream_options)
+            operation = MapOp(spec, native_options, stream_options, cache=cache)
         else:
             if output is not None and outputs is not None:
                 raise TypeError("Dataset.map accepts either output or outputs, not both")
             normalized_inputs = normalize_bound_inputs(inputs)
             normalized_outputs = normalize_outputs(outputs)
-            normalized_output = str(output) if output is not None else None
-            if normalized_output == "":
+            normalized_output = output
+            if normalized_output is not None and (type(normalized_output) is not str or not normalized_output):
                 raise TypeError("Dataset.map output must be non-empty")
             validate_bound_signature(spec, normalized_inputs)
             operation = BoundMapOp(
@@ -455,9 +453,10 @@ class Dataset:
                 normalized_outputs,
                 native_options,
                 stream_options,
+                cache=cache,
             )
         return Dataset(
-            self._source, self._plan.append(operation), self._executor, self._stages,
+            self._source, self._plan.append(operation), self._executor, self._stages + (owner,) if is_actor else self._stages,
         )
 
     @_flow_api("flat_map", datasets=("self",), callable="fn")
@@ -468,8 +467,18 @@ class Dataset:
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
-        """Append a lazy transform that emits zero or more row mappings per input row."""
+        """Append a lazy transform emitting zero or more mappings per input.
+
+        ``concurrency`` caps one replica; ``node_concurrency`` and the named
+        ``concurrency_group`` also constrain calls across the run. A generator
+        keeps its execution slot until it is exhausted or actually closed.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
+        """
         operation = FlatMapOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,
@@ -477,391 +486,79 @@ class Dataset:
                 fn_constructor_kwargs=fn_constructor_kwargs,
             ),
             parse_native_options(backend_options, family="row_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
         )
 
-    @_flow_api("map", datasets=("self",), callable="fn", execution="stream")
-    def map_async(
-        self,
-        fn: Callable[..., Any],
-        *,
-        concurrency: Optional[int] = None,
-        queue_depth: Optional[int] = None,
-        catch: Optional[tuple] = None,
-        label: Optional[str] = None,
-        hard_timeout: Optional[float] = None,
-        execution: str = "inline",
-        checkpoint=None,
-        checkpoint_operator: Optional[str] = None,
-        checkpoint_lease_s: float = 300.0,
-    ) -> "Dataset":
-        """Append one async streaming transformation（**推模型**执行路径）。
-
-        执行模型（两轴定版）：每级 N 个 worker 协程从有界输入队列取行、
-        算完推给下一级队列——节点解耦、级间并发、背压由 queue_depth 承载；
-        与 map 族（拉模型：终结动作按需向上游要行）相对。"async" 标记
-        callable 形态轴：同步/异步函数皆可（awaitable 会被等待）。
-
-        fn(row) -> row | None | list[row]，同步或异步函数均可（awaitable
-        会被等待）。None = 认缺丢弃并计数；list = 展开（flat 语义合一，
-        不设单独 flat 变体）。concurrency = 该级 worker 数即并发封顶；
-        queue_depth = 该级输入缓冲深度（None = concurrency；载字节载荷时
-        深度×载荷即内存上界，按需收窄）。catch = 认缺异常白名单：命中只
-        计数不断链（网络类瞬态/确定性失败），白名单外异常终止整链。
-        用 run_stream() 执行，或 materialize() 固定结果后连接标准 writer；
-        普通惰性动作不直接执行异步链。
-
-        输入多态（fn/actor 二元注入，2026-09-07 收敛 map_stage 入此）：
-        fn 为裸函数时策略取 kwargs（concurrency 缺省 1）；fn 为 actor
-        形态（带齐 label/concurrency/queue_depth/catch/__call__ 的可调用
-        类实例，StreamStage 即其继承式基类）时策略随对象，显式 kwargs
-        覆盖对象声明；actor 记入计划算子表供 run_stream 退出期 aclose。
-
-        ``execution='thread'`` runs a synchronous blocking callable in a
-        stage-owned thread pool, with at most ``concurrency`` calls in flight.
-        It preserves contextvars and the row/None/list/catch contract. The
-        callable is shared and must be thread-safe. Async callables and
-        hard_timeout are rejected: threads cannot be forcibly stopped. Supply
-        I/O deadlines inside the callable; cancellation drains running calls
-        before actor cleanup. The default 'inline' preserves existing behavior.
-        """
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('async_map', dict(checkpoint=checkpoint,
-            checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        import inspect
-        owner = fn.__self__ if inspect.ismethod(fn) else fn
-        policy_attrs = ("label", "concurrency", "queue_depth", "catch",
-                        "hard_timeout")
-        is_actor = not inspect.isclass(owner) and not (
-            inspect.isfunction(owner) or inspect.isbuiltin(owner)
-        )
-        if any(hasattr(owner, a) for a in policy_attrs):
-            conc = int(concurrency if concurrency is not None
-                       else getattr(owner, "concurrency", 1))
-            depth = (queue_depth if queue_depth is not None
-                     else getattr(owner, "queue_depth", None))
-            ctch = tuple(catch) if catch is not None \
-                else tuple(getattr(owner, "catch", ()))
-            lbl = label or getattr(owner, "label", None) or type(owner).__name__
-            hto = (hard_timeout if hard_timeout is not None
-                   else getattr(owner, "hard_timeout", None))
-        else:
-            conc = int(concurrency if concurrency is not None else 1)
-            depth = queue_depth
-            ctch = tuple(catch) if catch is not None else ()
-            lbl = label
-            hto = hard_timeout
-        from .flow_contract import normalize_stream_parameters
-        policy = normalize_stream_parameters(dict(concurrency=conc, queue_depth=depth,
-            hard_timeout=hto, execution=execution), effective=False)
-        conc, depth, hto = policy['concurrency'], policy['queue_depth'], policy['hard_timeout']
-        if execution == 'thread':
-            import inspect
-            if hto is not None:
-                raise ValueError('thread execution cannot enforce hard_timeout; use callable I/O deadlines')
-            if inspect.iscoroutinefunction(fn) or inspect.iscoroutinefunction(getattr(fn, '__call__', None)):
-                raise TypeError('thread execution requires a synchronous callable')
-        operation = AsyncMapOp(
-            CallableSpec.create(fn.__call__ if is_actor and not inspect.ismethod(fn) else fn),
-            conc,
-            None if depth is None else int(depth),
-            ctch,
-            lbl,
-            None if hto is None else float(hto),
-            execution,
-        )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-            self._stages + (owner,) if is_actor else self._stages,
-        )
-
-
-    @_flow_api("batch_map", datasets=("self",), callable="fn", execution="stream")
-    def batch_map(
-        self,
-        fn: Callable[..., Any],
-        *,
-        max_batch: int,
-        flush_interval: Optional[float] = None,
-        concurrency: int = 1,
-        queue_depth: Optional[int] = None,
-        catch: Optional[tuple] = None,
-        label: Optional[str] = None,
-        hard_timeout: Optional[float] = None,
-        checkpoint=None,
-        checkpoint_operator: Optional[str] = None,
-        checkpoint_lease_s: float = 300.0,
-    ) -> "Dataset":
-        """Append a batching async transformation（引擎攒批，2026-09-14）。
-
-        fn(list[row]) -> list[row] | None。引擎在级前把连续行攒成批：
-        条数满 max_batch / 首行起 flush_interval 秒 / 上游 EOF 三触发；
-        批输出经既有 list 展开扇出，批调用异常按 catch 整批计 miss 并
-        记入 stats.dead_batches（幂等重跑即重试）。动机与契约详见
-        plan.BatchMapOp；惰性路径遇到本算子将显式拒绝（同 AsyncMapOp）。
-        """
-        from demiflow.execution.compiler_support.capabilities import require_action
-        require_action('batch_map', dict(checkpoint=checkpoint,
-            checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s))
-        from .flow_contract import normalize_stream_parameters
-        policy = normalize_stream_parameters(dict(max_batch=max_batch, flush_interval=flush_interval,
-            concurrency=concurrency, queue_depth=queue_depth, hard_timeout=hard_timeout), batch=True, effective=False)
-        import inspect
-        owner = fn.__self__ if inspect.ismethod(fn) else fn
-        owns_instance = not inspect.isclass(owner) and not (inspect.isfunction(owner) or inspect.isbuiltin(owner))
-        operation = BatchMapOp(
-            CallableSpec.create(fn.__call__ if owns_instance and not inspect.ismethod(fn) else fn),
-            policy['max_batch'],
-            policy['flush_interval'],
-            policy['concurrency'],
-            policy['queue_depth'],
-            tuple(catch) if catch is not None else (),
-            label,
-            policy['hard_timeout'],
-        )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-            self._stages + ((owner,) if owns_instance else ()),
-        )
-
-    # map_stage 已于 2026-09-07 移除：actor 形态输入由 map_async 多态承接
-    # （策略随对象、显式 kwargs 覆盖、记入计划算子表供 aclose）。注入
-    # 形态二元：map（惰性 fn）与 map_async（流式 fn|actor）。
-
-    def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label):
-        declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label)
+    def _native_web_node(self, actor, node_type, fields, concurrency, queue_depth, label, node_concurrency=None, concurrency_group=None):
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         return Dataset(self._source, self._plan.append(node_type(**vars(operation), **fields)),
                        self._executor, declared._stages)
 
-    def search_web(self, *, requests, output, session, max_candidates=5,
-                   request_concurrency=2, concurrency=8, queue_depth=None, when=None,
-                   checkpoint=None, checkpoint_operator='search_web', checkpoint_lease_s=300.0,
-                   label='search_web'):
-        """Search each row's bounded list of {request_id,query,bindings} requests.
+    def map_search_web(self, *, requests: str, output: str, session, max_candidates: int=5,
+                       query_concurrency: int=2, concurrency: int=8, queue_depth: int | None=None,
+                       when=None, label: str='map_search_web', node_concurrency: int | None=None,
+                       concurrency_group: str | None=None, request_policy: str | None=None) -> Dataset:
+        """Append bounded search candidates and technical receipts to each input row.
 
-        Optional per-request language, pageno, safesearch, time_range, engines,
-        categories, engine_data and network are passed to the session. With
-        WebSession(search=SearchConfig(...)), bundled sources execute natively.
-
-        Preserve row grain; output is a list of candidate/technical receipts.
-        Session is a lazy WebSession shared with fetch nodes in this action.
-        Neither snippets nor engine rank are semantic acceptance decisions.
-        ``checkpoint`` is an execution ledger path (or mapping with path,
-        operator and lease_s); it records each opaque request task and its
-        result. It is independent of business sinks such as ``save_lance``.
+        Queries discover links and snippets; downstream operators decide what
+        to download, accept and write. Query concurrency is internal to a row;
+        request_policy names the run's shared actual HTTP request limits.
         """
         from ..collect.operators import SearchWeb
         from .plan import SearchWebOp
-        self._validate_web_node(requests, output, when, request_concurrency, max_candidates)
-        if not callable(getattr(session,'search',None)) or not callable(getattr(session,'aclose',None)):
-            raise TypeError('search_web session must provide search and aclose')
-        if checkpoint is not None:
-            from pathlib import Path
-            if isinstance(checkpoint, dict):
-                checkpoint_path = checkpoint.get('path')
-                checkpoint_operator = checkpoint.get('operator', checkpoint_operator)
-                checkpoint_lease_s = checkpoint.get('lease_s', checkpoint_lease_s)
-            else:
-                checkpoint_path = checkpoint
-            if not checkpoint_path:
-                raise ValueError('search_web checkpoint requires a path')
-            checkpoint_path = str(Path(checkpoint_path))
-        else:
-            checkpoint_path = None
-        actor = SearchWeb(requests, output, session, when, max_candidates, request_concurrency,
-                          checkpoint=checkpoint_path, checkpoint_operator=checkpoint_operator,
-                          checkpoint_lease_s=checkpoint_lease_s)
+        self._validate_web_node(requests, output, when, query_concurrency, max_candidates)
+        import inspect
+        for name in ('search', 'aclose'):
+            method = inspect.getattr_static(session, name, None)
+            if type(method) in (staticmethod, classmethod):
+                method = method.__func__
+            if not callable(method):
+                raise TypeError('map_search_web session must provide passive search and aclose methods')
+        if request_policy is not None and (type(request_policy) is not str or not request_policy):
+            raise ValueError('map_search_web request_policy must be a nonempty reference')
+        actor = SearchWeb(requests, output, session, when, max_candidates, query_concurrency,
+                          request_policy_ref=request_policy)
         from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("search_web",
-            configuration={"requests": requests, "output": output,
-                           "max_candidates": max_candidates,
-                           "request_concurrency": request_concurrency,
-                           "concurrency": concurrency, "label": label},
-            bindings={"requests": requests})
+        validate_native_operation('map_search_web',
+            configuration={'requests': requests, 'output': output, 'max_candidates': max_candidates,
+                           'query_concurrency': query_concurrency, 'concurrency': concurrency, 'label': label},
+            bindings={'requests': requests})
         return self._native_web_node(actor, SearchWebOp,
-            dict(requests=requests, output=output, checkpoint=checkpoint_path,
-                 checkpoint_operator=checkpoint_operator, checkpoint_lease_s=checkpoint_lease_s),
-            concurrency, queue_depth, label)
+            dict(requests=requests, output=output, request_policy=request_policy),
+            concurrency, queue_depth, label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
 
-    @_flow_api('read_object', datasets=('self',), execution='stream', effects=('objects',),
-               normalize=_collect_contract.normalize_object, resource_references=_collect_contract.object_resources,
-               analyze=_collect_contract.analyze_object)
-    def read_object(self, *, reference, output, root, relocations=(), layout='path', max_bytes=8 * 1024**2,
-                    error_output=None, concurrency=1, queue_depth=None, label='read_object'):
-        """Read SHA256-verified bytes under an explicit root, with no search/network.
+    @_fetch_api
+    def map_fetch(self, *, request='request', output='result', policy=None,
+                  layout='reference', max_bytes=8 * 1024**2, concurrency=4, queue_depth=None,
+                  label='map_fetch', node_concurrency=None, concurrency_group=None, request_policy=None):
+        """Fetch a URL or verified content reference into an ordinary result row.
 
-        A null reference propagates null without I/O. Explicit relocations map
-        complete directory roots; ambiguous roots and symlinks are rejected.
-        error_output retains bounded row errors; otherwise errors stop the action.
+        Output is a bounded status record with raw_ref (reference layout) or
+        body (explicit bytes layout). Null requests propagate null without I/O.
+        Input material references reuse their authenticated dependency. External
+        local URI/SHA256 references require policy.local=LocalSource(...), whose
+        root, relocations and path_layout are sealed; no directory is searched.
+        Local bytes are verified and copied to the same run artifact store before
+        output, with no HTTP attempt or separate acquisition ledger. File errors
+        return status='error'; callers can filter them or raise in an ordinary map.
+        Local thread/process workers share the source namespace. Remote providers
+        without a verified filesystem access capability reject before execution.
         """
-        from ..objects import ReadLocalObject
-        actor = ReadLocalObject(reference=reference, output=output, root=root, relocations=relocations,
-            layout=layout, max_bytes=max_bytes, error_output=error_output,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("read_object",
-            configuration={"reference": reference, "output": output, "root": str(root),
-                           "layout": layout, "max_bytes": max_bytes, "label": label},
-            bindings={"reference": reference})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
+        from demiflow.collect.fetch_declaration import FetchFactory, declare_fetch
 
-    @_flow_api('decode_document', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_document, analyze=_collect_contract.analyze_document)
-    def decode_document(self, *, column, output, max_bytes=8 * 1024**2, max_blocks=16384,
-                        error_output=None, concurrency=1, queue_depth=None, label='decode_document'):
-        """Decode normalized document bytes into stable source/blocks records.
+        plan, depth = declare_fetch(request=request, output=output, policy=policy, layout=layout,
+                                   max_bytes=max_bytes, concurrency=concurrency, queue_depth=queue_depth,
+                                   label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                                   request_policy=request_policy)
+        return self.map(FetchFactory, fn_constructor_args=(plan,), concurrency=concurrency,
+                        queue_depth=depth, label=label, node_concurrency=node_concurrency,
+                        concurrency_group=concurrency_group)
 
-        No file reads or business text selection. Null bytes propagate null.
-        """
-        from ..collect.documents import DecodeDocument
-        actor = DecodeDocument(column=column, output=output, max_bytes=max_bytes, max_blocks=max_blocks,
-            error_output=error_output, concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("decode_document",
-            configuration={"column": column, "output": output, "max_bytes": max_bytes,
-                           "max_blocks": max_blocks, "label": label},
-            bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
-    @_flow_api('encode_image', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_image, analyze=_collect_contract.analyze_image)
-    def encode_image(self, *, column, output, profile, max_side=1536, quality=90,
-                     max_source_pixels=160000000, max_bytes=32 * 1024**2, memory_bytes=1536 * 1024**2,
-                     timeout_s=45, error_output=None, concurrency=1, queue_depth=None, label='encode_image'):
-        """Encode verified bytes to JPEG data URL/SHA using an explicit profile.
-
-        Decoding runs in the existing bounded Pillow subprocess. Null inputs
-        propagate null. Original objects are never modified.
-        """
-        from ..collect.image_resize import EncodeImage
-        actor = EncodeImage(column=column, output=output, profile=profile, max_side=max_side, quality=quality,
-            max_source_pixels=max_source_pixels, max_bytes=max_bytes, memory_bytes=memory_bytes,
-            timeout_s=timeout_s, error_output=error_output, concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("encode_image",
-            configuration={"column": column, "output": output, "max_side": max_side,
-                           "quality": quality, "max_bytes": max_bytes, "label": label},
-            bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
-    @_flow_api('parse_wikitext', datasets=('self',), execution='stream',
-               normalize=_collect_contract.normalize_wiki, analyze=_collect_contract.analyze_wiki)
-    def parse_wikitext(self, *, column, output, max_chars=262144, max_nodes=16384, max_depth=32,
-                       max_bytes=8 * 1024**2, error_output=None, concurrency=1, queue_depth=None, label='parse_wikitext'):
-        """Expose bounded flat syntax records; template policy remains business code."""
-        from ..collect.wiki_syntax import ParseWikitext
-        actor = ParseWikitext(column=column, output=output, max_chars=max_chars, max_nodes=max_nodes,
-            max_depth=max_depth, max_bytes=max_bytes, error_output=error_output,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("parse_wikitext",
-            configuration={"column": column, "output": output, "max_chars": max_chars,
-                           "max_nodes": max_nodes, "max_depth": max_depth, "label": label},
-            bindings={"column": column})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
-    @_flow_api('fetch',datasets=('self',),execution='stream',effects=('network','objects'),
-               normalize=_fetch_flow.normalize_fetch,resource_references=_fetch_flow.fetch_resources,
-               analyze=_fetch_flow.analyze_fetch)
-    def fetch(self, *, request='request', output='result', store, policy=None,
-              concurrency=4, queue_depth=None, label='fetch'):
-        """Acquire one complete raw HTTP(S)/COS object per input row.
-
-        Preserve input fields and append a bounded durable receipt. Object bytes
-        stay in the declared LocalObjectStore. Parsing and business acceptance
-        belong to subsequent ordinary functions/actors.
-        """
-        from demiflow.execution.native_queue.raw_fetch import RawFetch
-        actor = RawFetch(request=request, output=output, store=store, policy=policy,
-                         concurrency=concurrency, queue_depth=queue_depth, label=label)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("fetch",
-            configuration={"request": request, "output": output,
-                           "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label)
-
-    def register_documents(self, *, request, output, library, max_bytes=2*1024*1024,
-                           max_document_bytes=8*1024*1024, concurrency=4, queue_depth=None,
-                           when=None, label='register_documents', batch_size=1, prepare_workers=4, index_cache_mb=64,
-                           publish_pause_s=0.):
-        """Register local source documents or exact redirects, without source HTTP.
-
-        Each row supplies document_ref, format='wikitext_sections' with source
-        and sections, or format='redirect' with url/target_url. Exact aliases,
-        source_id and revision are optional. Verify/copy objects before indexing.
-        batch_size>1 prepares sources in prepare_workers processes and publishes
-        each batch in one transaction. Output is a technical receipt, not a
-        credibility decision. concurrency controls batches in that mode.
-        index_cache_mb sets the batch publisher's SQLite page-cache target in MiB,
-        not a hard bound on total process memory. publish_pause_s leaves a gap
-        without an index transaction between batch commits for shared consumers.
-        """
-        from ..collect.document_library import DocumentLibrary, RegisterDocuments, BatchRegisterDocuments
-        from .plan import RegisterDocumentsOp, RegisterDocumentsBatchOp
-        import math
-        self._validate_web_node(request, output, when, max_bytes, max_document_bytes,batch_size,prepare_workers,index_cache_mb)
-        if type(publish_pause_s) not in (int,float) or not math.isfinite(publish_pause_s) or publish_pause_s<0:
-            raise ValueError('publish_pause_s must be finite and nonnegative')
-        if publish_pause_s and batch_size==1:
-            raise ValueError('publish_pause_s requires batch_size > 1')
-        if not isinstance(library, DocumentLibrary):
-            raise TypeError('register_documents requires a DocumentLibrary declaration')
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("register_documents",
-            configuration={"request": request, "output": output, "batch_size": batch_size,
-                           "max_bytes": max_bytes, "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        if batch_size>1:
-            actor=BatchRegisterDocuments(request,output,library,when,max_bytes,max_document_bytes,
-                                         prepare_workers=prepare_workers,index_cache_mb=index_cache_mb,publish_pause_s=publish_pause_s)
-            declared=self.batch_map(actor,max_batch=batch_size,concurrency=concurrency,
-                                    queue_depth=queue_depth,label=label)
-            operation=declared._plan.operations[-1]
-            return Dataset(self._source,self._plan.append(RegisterDocumentsBatchOp(
-                **vars(operation),request=request,output=output)),self._executor,declared._stages)
-        actor = RegisterDocuments(request, output, library, when, max_bytes, max_document_bytes)
-        return self._native_web_node(actor, RegisterDocumentsOp, dict(request=request,output=output),
-                                     concurrency, queue_depth, label)
-
-    def read_documents(self, *, request, output, context, document_concurrency=2,
-                       timeout_s=30, max_bytes=8*1024*1024, concurrency=4, queue_depth=None,
-                       when=None, label='read_documents', reuse_workers=0, reuse_worker_max_tasks=128):
-        """Verify document objects, select whole blocks and fit the actual prompt.
-
-        Request contains documents/questions/retained/requests/new_tokens/total_tokens.
-        PromptContext declares the prompt, TokenBudget and a pure business input
-        builder. CharacterBudget instead uses new_chars/total_chars and reports
-        material_chars/prompt_chars. Output reports unread ranges and failures.
-        Reused isolated workers recycle after reuse_worker_max_tasks operations
-        (1..8192, default 128); timeout/cancellation still terminates immediately.
-        """
-        from ..collect.reading import ReadDocuments, PromptContext
-        from .plan import ReadDocumentsOp
-        self._validate_web_node(request, output, when, document_concurrency, max_bytes)
-        import math
-        if type(timeout_s) not in (int,float) or not math.isfinite(timeout_s) or timeout_s <= 0:
-            raise ValueError('read_documents timeout_s must be positive and finite')
-        from ..operator_llm.tokens import TokenBudget, CharacterBudget
-        if not isinstance(context,PromptContext) or not isinstance(context.budget,(TokenBudget, CharacterBudget)) or not callable(context.build_inputs):
-            raise TypeError('read_documents requires PromptContext with a pure input builder')
-        context.budget.validate_model(context.prompt.model.name)
-        if type(reuse_workers) is not int or not 0 <= reuse_workers <= concurrency * document_concurrency:
-            raise ValueError('reuse_workers must be 0 or within the node document concurrency')
-        if type(reuse_worker_max_tasks) is not int or not 1 <= reuse_worker_max_tasks <= 8192:
-            raise ValueError('reuse_worker_max_tasks must be 1..8192')
-        actor = ReadDocuments(request,output,context,when,document_concurrency,timeout_s,max_bytes,
-                              reuse_workers,reuse_worker_max_tasks)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("read_documents",
-            configuration={"request": request, "output": output,
-                           "document_concurrency": document_concurrency,
-                           "max_bytes": max_bytes, "concurrency": concurrency, "label": label},
-            bindings={"request": request})
-        return self._native_web_node(actor, ReadDocumentsOp, dict(request=request,output=output), concurrency, queue_depth, label)
 
     @staticmethod
     def _validate_web_node(request, output, when, *limits):
@@ -870,37 +567,6 @@ class Dataset:
         if when is not None and not callable(when): raise TypeError('when must be a row predicate')
         if any(type(v) is not int or v < 1 for v in limits): raise ValueError('Concurrency/size limits must be positive integers')
 
-    @_flow_api('enqueue', datasets=('self',), execution='stream', effects=('queue',),
-               normalize=_queue_flow.normalize_enqueue, analyze=_queue_flow.analyze_untyped)
-    def enqueue(self, config, *, producer, messages='messages', queue_depth=1):
-        """Publish bounded task messages from a fixed source, one input unit at a time.
-
-        Open a ProducerRef first. Native progress records empty expansions and
-        actual source EOS; QueueChannel.seal then closes the producer explicitly.
-        """
-        from demiflow.execution.native_queue.queue_producer import QueueProducer
-        actor=QueueProducer(config,producer=producer,messages=messages,queue_depth=queue_depth)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("enqueue",
-            configuration={"messages": messages, "queue_depth": queue_depth},
-            bindings={"messages": messages})
-        return self.map_async(actor,concurrency=1,queue_depth=queue_depth,label='enqueue')
-
-    @_flow_api('ack_queue', datasets=('self',), execution='stream', effects=('queue',),
-               normalize=_queue_flow.normalize_ack, analyze=_queue_flow.analyze_untyped)
-    def ack_queue(self, config, *, result='result', queue_depth=1, keep_row=True):
-        """Settle each task through native result commit at an explicit graph tail.
-
-        Requires read_queue(settlement='explicit') and run_stream. It uses the
-        same QueueResultSink and atomic source completion as automatic mode.
-        """
-        from demiflow.execution.native_queue.queue_ack import QueueAcknowledge
-        actor=QueueAcknowledge(config,result=result,queue_depth=queue_depth,keep_row=keep_row)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("ack_queue",
-            configuration={"result": result, "queue_depth": queue_depth, "keep_row": keep_row},
-            bindings={"result": result})
-        return self.map_async(actor,concurrency=1,queue_depth=queue_depth,label='ack_queue')
 
     def admit_rows(self, *, path, key, unique_on=(), quotas=(), output='admission', when=None,
                    max_entries=100000, max_key_bytes=16384, max_disk_bytes=256*1024**2,
@@ -925,7 +591,7 @@ class Dataset:
             configuration={"path": str(path), "key": key, "output": output,
                            "unique_on": list(unique_on), "max_entries": max_entries},
             bindings={"key": key})
-        return self.map_async(actor, concurrency=1, queue_depth=queue_depth, label='admit_'+output)
+        return self.map(actor.__call__, concurrency=1, queue_depth=queue_depth, label='admit_'+output)
 
     def deduplicate(self, on, *, path, key, output='deduplication', when=None,
                     keep_duplicates=False, max_entries=100000, max_key_bytes=16384,
@@ -952,12 +618,12 @@ class Dataset:
             output=output, when=when, max_entries=max_entries, max_key_bytes=max_key_bytes,
             max_disk_bytes=max_disk_bytes, queue_depth=queue_depth)
         operation = declared._plan.operations[-1]
-        typed = DeduplicateOp(**{**vars(operation), 'label': 'deduplicate_'+output},
-                              on=fields, key=key, output=output)
-        from demiflow.execution.seal.plan_facts import _deduplicate_arguments
-        from demiflow.execution.contracts.recovery_contract import identity
+        from dataclasses import replace
+        typed = DeduplicateOp(**{**vars(operation), 'stream_options': replace(
+            operation.stream_options, label='deduplicate_'+output)}, on=fields, key=key, output=output)
+        from demiflow.operators.admission import seal_deduplicate_declaration
         actor = operation.callable.target.__self__
-        actor._deduplicate_declaration = identity(_deduplicate_arguments(actor))
+        seal_deduplicate_declaration(actor)
         from ..planning.dataflow_declaration import validate_native_operation
         validate_native_operation("deduplicate",
             configuration={"on": list(fields), "key": key, "output": output,
@@ -966,144 +632,97 @@ class Dataset:
         result = Dataset(self._source, self._plan.append(typed), self._executor, declared._stages)
         return result if keep_duplicates else result.filter(lambda r: r[output]['status'] != 'duplicate')
 
-    @_flow_api('lookup', datasets=('self',), execution='stream', effects=('read_table',),
-               normalize=_normalize_lookup, resource_references=_lookup_resources, analyze=_analyze_lookup)
-    def lookup_lance(self, source, *, on, columns=None, output='matches', max_matches=1, max_bytes=1024**2):
-        """Attach bounded exact-key matches from a fixed Lance version per row.
+    @_flow_api("run", datasets=("self",), execution="action")
+    def run(self, *, on_progress=None, on_drain=None, log_every: int = 0,
+            cancellation=None, stall_timeout: float | None = None, stop_file=None,
+            execution=None, directory=None, resume=None):
+        """Consume this Dataset and return its confirmed RunResult.
 
-        Does not buffer the input stream. A single actor owns a 128-key/8MiB
-        result cache. Oversized or ambiguous matches fail explicitly. Limits
-        cover returned Arrow/Python payloads, not Lance's internal allocation.
+        Callbacks observe StreamStats on the driver; they do not supply commit
+        facts. Cancellation requests a safe prefix stop, and stall_timeout is an
+        optional finite positive number of seconds without observed progress.
+        The result identifies this run/action and each write node's last ACK.
+
+        ``execution`` is an ExecutionConfig. ``directory`` selects a new run's
+        durable directory; omit it for an automatically allocated directory.
+        ``resume`` explicitly continues a prior standalone Dataset.run using
+        its RunResult, RunRef, or directory. It preserves the original run ID,
+        settings and total budgets and creates a new attempt. Rebuild the same
+        Dataset declaration; changed code or inputs are rejected. A completed
+        run cannot resume. Directory and resume are mutually exclusive.
+
+        If a worker connection is lost, a standalone run may automatically
+        continue once after the original recovery checks succeed. Cancellation,
+        business errors and unknown external results do not request this retry.
+        If the calling process itself exits, restart it and explicitly resume.
+
+        Inside managed execution, the action reuses its existing run. Run
+        selection belongs to that host. Outside it, failures after admission
+        retain their original exception type and expose ``error.run_ref``.
         """
-        from demiflow.operators.lookup import LanceLookup
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("lookup",
-            configuration={"on": list(on) if isinstance(on, (list, tuple)) else on,
-                           "output": output, "max_matches": max_matches, "max_bytes": max_bytes},
-            bindings={"output": output})
-        return self.map_async(LanceLookup(source, on, columns, output, max_matches, max_bytes),
-            concurrency=1, queue_depth=1, label='lookup_'+output)
-
-    @_flow_api('prepend', datasets=('self','other'), execution='stream',
-               normalize=_flow_grouping.normalize_prepend, analyze=_flow_grouping.analyze_prepend)
-    def prepend(self, other, *, max_rows, max_row_bytes=1024**2):
-        """Inject a finite synchronous Dataset into this point of a live stream.
-
-        The prefix is read one row at a time on a reader thread, with downstream
-        backpressure. It must contain no streaming actors or external requests.
-        This is useful for pending rows from fixed checkpoints; no upstream live
-        stage is materialized or restarted. Bounds cover returned Python rows,
-        not allocations inside the source reader (configure its scan budgets).
-        """
-        from .plan import StreamPrependOp
-        if not isinstance(other, Dataset) or other._stages or any(
-                is_stream_operation(op) for op in other._plan.operations):
-            raise ValueError('prepend requires a finite synchronous Dataset without actors')
-        if type(max_rows) is not int or not 0 <= max_rows <= 10000000:
-            raise ValueError('prepend max_rows must be 0..10000000')
-        if type(max_row_bytes) is not int or not 1 <= max_row_bytes <= 64*1024**2:
-            raise ValueError('Invalid prepend max_row_bytes')
-        node = self.map_async(lambda row: row, concurrency=1, queue_depth=1, label='prepend')
-        op = node._plan.operations[-1]
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("prepend",
-            configuration={"max_rows": max_rows, "max_row_bytes": max_row_bytes},
-            bindings={})
-        return Dataset(self._source, self._plan.append(StreamPrependOp(**vars(op),
-            source_dataset=other, max_rows=max_rows, max_row_bytes=max_row_bytes)),
-            self._executor, self._stages)
-
-    @_flow_api('save_lance', datasets=('self',), effects=('write_table',), execution='stream',
-               normalize=_normalize_save, analyze=_analyze_save,
-               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
-    def save_lance(self, uri, *, schema, key, stage, max_batch=32, flush_interval=5., queue_depth=64,
-                   output_ref=None, mode='overwrite', when=None, max_rows=1000000,
-                   max_row_bytes=16*1024**2, max_key_bytes=4096, max_index_bytes=512*1024**2):
-        """Commit verified microbatches and pass rows downstream, with one writer.
-
-        Declaration performs no I/O. run_stream owns target locks, initial empty
-        snapshots, tail flush and cleanup. stats.outputs[stage] is a fixed URI /
-        version receipt, also exposed to on_drain on a failed action.
-        Optional output_ref adds this microbatch's committed uri/version to each
-        downstream row. It is not persisted in this table or inferred from head.
-        mode='append' retains the existing snapshot. Repeated keys must have
-        identical saved content; changed content fails instead of overwriting.
-        when selects which rows to persist; other rows pass through unchanged.
-        """
-        from demiflow.execution.native_queue.stream_lance import StreamLanceSink
-        from .plan import SaveLanceOp
-        import math
-        if not isinstance(stage,str) or not stage: raise ValueError('save_lance stage is required')
-        if type(queue_depth) is not int or queue_depth < 1: raise ValueError('save_lance queue_depth must be positive')
-        if type(flush_interval) not in (int,float) or not math.isfinite(flush_interval) or flush_interval <= 0:
-            raise ValueError('save_lance flush_interval must be positive and finite')
-        actor = StreamLanceSink(uri,schema,key=key,stage=stage,output_ref=output_ref,
-            mode=mode, when=when, max_rows=max_rows, max_row_bytes=max_row_bytes,
-            max_key_bytes=max_key_bytes, max_index_bytes=max_index_bytes)
-        declared = self.batch_map(actor.__call__,max_batch=max_batch,flush_interval=flush_interval,
-                                  concurrency=1,queue_depth=queue_depth,label='save_'+stage)
-        op = declared._plan.operations[-1]
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("save_lance",
-            configuration={"uri": actor.uri, "stage": stage, "mode": mode,
-                           "max_batch": max_batch, "queue_depth": queue_depth},
-            bindings={"stage": stage})
-        return Dataset(self._source,self._plan.append(SaveLanceOp(**vars(op),uri=actor.uri,stage=stage,key=key,output_ref=output_ref,mode=mode)),
-                       self._executor,self._stages+(actor,))
-
-    @_flow_api("run_stream", datasets=("self",), execution="action")
-    def run_stream(
-        self,
-        *,
-        on_progress=None,
-        on_drain=None,
-        log_every: int = 0,
-        cancellation=None,
-        queue_factory=None,
-        stall_timeout: Optional[float] = None,
-        stop_file=None,
-        source_batch_size=None,
-        checkpoint=None,
-    ):
-        """驱动含 map_async 或显式流式 map 策略的计划至完成。
-
-        同步入口（内部自建事件循环；不要再包在 asyncio.run 里调用）。
-        stop_file 出现时停止新投喂，并按 ServiceStopped 收尾已发出的原生模型请求。
-        返回 StreamStats（per-stage 计数 + 认缺归集）。on_progress(stats)
-        在首级每消费 log_every 行时回调（同步/异步皆可）；on_drain(stats)
-        收尾钩子在完成与 Ctrl-C/异常路径都执行——钩子内必须落盘的同步
-        写放最前（await 段在中断路径可能被取消截断，契约见 stream.py）。
-        """
-        if checkpoint is not None:
-            from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-            raise RecoveryContractError('Explicit checkpoint mode is retired; use RunContext recovery')
-        if queue_factory is not None:
-            from ..errors import UnsupportedExecutionOptionError
-            raise UnsupportedExecutionOptionError('worker exchange queues are owned by the unified engine')
-        if source_batch_size is not None and (type(source_batch_size) is not int or not 1 <= source_batch_size <= 256):
-            raise ValueError('source_batch_size must be 1..256')
-        from demiflow.planning.dataflow_compile import validate_stream_plan
-        validate_stream_plan(self._plan, source=self._source)
-        from ..planning.dataflow_declaration import validate_native_operation
-        validate_native_operation("run_stream", configuration={"action": "run_stream"}, bindings={})
-        return self._executor.execute(_actions.RunStream(
-            self._source, self._plan, on_progress, on_drain, log_every, cancellation,
-            stall_timeout, stop_file, source_batch_size,
-        ))
+        # The selected executor compiles with the owning run/capture's actual
+        # configuration. A second preflight with default local bounds would
+        # reject valid explicit budgets before that owner can inspect them.
+        return self._executor.execute(_actions.Run(
+            self._source, self._plan, on_progress, on_drain, log_every,
+            cancellation, stall_timeout, stop_file, execution, directory, resume))
 
 
+    @_flow_api("map_batches", datasets=("self",), callable="fn")
     def map_batches(
-        self, fn: Callable[..., Any], *, batch_size: Optional[int] = None,
+        self, fn: Callable[..., Any] | ModelSelection, *, batch_size: Optional[int] = None,
         batch_format: Optional[str] = "default", zero_copy_batch: bool = False,
+        batch_semantics: str = 'batch_dependent', flush_interval: float | None = None,
+        queue_depth: int | None = None, catch: tuple = (), label: str | None = None,
+        hard_timeout: float | None = None, request_policy: str | None = None,
         fn_args: Optional[Sequence[Any]] = None,
         fn_kwargs: Optional[Mapping[str, Any]] = None,
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Append a lazy batch transform using the requested backend-supported batch format."""
-        if batch_size is not None and int(batch_size) <= 0:
-            raise ValueError("map_batches batch_size must be positive or None")
+        """Append a lazy fixed-batch transform in the requested batch format.
+
+        A ModelSelection keeps its original training dependency, manifest and
+        selected steps. Its recipe provides batch format, size and output
+        schema; ``fn_kwargs`` overrides model parameters. Arbitrary models may
+        emit N-to-M rows, including zero; explicit one_to_one capability is
+        checked against actual output count and original row correspondence.
+        ``batch_format='rows'`` supplies a row list; default/numpy supply column
+        arrays, with pandas and pyarrow also supported. Sync and awaitable calls
+        share the same instance and cancellation lifecycle. Empty input does not
+        invoke the callback; empty/None results emit no rows. Output columns must
+        have equal lengths, independently of input length. Explicit ``catch``
+        drops only matching business errors; control failures and cancellation propagate.
+        ``batch_dependent`` fixes original members and order before invocation;
+        the whole batch must fit. ``row_independent`` also permits bounded
+        regrouping. ``flush_interval`` starts with the first pending row and its
+        remaining wait is part of the original checkpoint. queue_depth and
+        concurrency bound pending calls; request_policy names a run policy and
+        requires a connector with controlled actual sends.
+        Each actual batch call counts once against ``concurrency`` per replica,
+        optional ``node_concurrency`` and the run's named ``concurrency_group``.
+        """
+        from .batch_options import batch_options
+        policy = batch_options(dict(batch_size=batch_size, batch_format=batch_format,
+            zero_copy_batch=zero_copy_batch, batch_semantics=batch_semantics,
+            flush_interval=flush_interval, queue_depth=queue_depth, catch=catch, label=label,
+            hard_timeout=hard_timeout, request_policy=request_policy, concurrency=concurrency,
+            node_concurrency=node_concurrency, concurrency_group=concurrency_group))
+        from .training import managed_transform, validate_model_call_options
+        if isinstance(fn, ModelSelection):
+            validate_model_call_options({'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args,
+                'fn_constructor_kwargs': fn_constructor_kwargs, 'zero_copy_batch': zero_copy_batch,
+                'concurrency': concurrency, 'node_concurrency': node_concurrency,
+                'concurrency_group': concurrency_group}, scalar=False)
+            return managed_transform(self, fn, scalar=False, parameters=fn_kwargs,
+                batch_size=batch_size, batch_format=_batch_format(batch_format), native_options=backend_options,
+                concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+                batch_semantics=batch_semantics, flush_interval=flush_interval, queue_depth=queue_depth,
+                catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy)
         operation = MapBatchesOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,
@@ -1111,13 +730,22 @@ class Dataset:
                 fn_constructor_kwargs=fn_constructor_kwargs,
             ),
             None if batch_size is None else int(batch_size),
-            _batch_format(batch_format), bool(zero_copy_batch), parse_native_options(backend_options, family="batch_transform"),
+            policy['batch_format'], zero_copy_batch, parse_native_options(backend_options, family="batch_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            batch_semantics=batch_semantics, flush_interval=flush_interval, queue_depth=queue_depth,
+            catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy,
         )
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor,
-        )
+        if hard_timeout is not None:
+            from .plan import is_async_callable
+            if not is_async_callable(operation.callable.target):
+                raise ValueError('map_batches hard_timeout requires an asynchronous callable')
+        import inspect
+        owner = fn.__self__ if inspect.ismethod(fn) else fn
+        is_actor = not inspect.isclass(owner) and not inspect.isroutine(owner)
+        return Dataset(self._source, self._plan.append(operation), self._executor,
+                       self._stages + (owner,) if is_actor else self._stages)
 
-    def map_prompt(
+    def _prompt_operation(
         self,
         prompt: str,
         *,
@@ -1129,86 +757,8 @@ class Dataset:
         temperature: float | None = None,
         max_requests: int | None = None,
         backend_options=None,
-    ) -> "Dataset":
-        """Append a model node with its own configuration and request budget.
-
-        ``config`` is a PromptPack or an actual YAML path, not a registered alias.
-        Relative paths use the execution resource directory (cwd for plain scripts).
-        ``options`` applies only to this node, in both sync and async execution.
-        ``max_requests`` caps new provider requests by this node across its rows,
-        workers and schema retries. Replays do not consume requests. Declaring
-        another node creates an independent budget, even for the same prompt.
-
-        The file must use ``demiflow_prompt_pack_v2``. This minimal generic
-        example is valid (business prompt text and model values must still come
-        from the current Goal)::
-
-            schema_version: demiflow_prompt_pack_v2
-            prompts:
-              example:
-                version: example-v1
-                model:
-                  name: user-provided-model-name
-                  transport: openai_compatible
-                  base_url_env: MODEL_BASE_URL
-                  api_key_env: MODEL_API_KEY
-                schema_retries: 1
-                response_schema:
-                  type: object
-                  additionalProperties: false
-                  required: [result]
-                  properties:
-                    result: {type: string}
-                template: |
-                  Structured input:
-                  {{ payload | json }}
-                  Image:
-                  {{ image | image }}
-
-        Each prompt has exactly ``version``, ``model``, ``response_schema``,
-        optional ``schema_retries``, and ``template``. ``template`` is a
-        non-empty YAML string, not an OpenAI role/content list. Placeholder
-        forms are ``{{ name }}`` or ``{{ name | text }}`` for text/scalars,
-        ``{{ name | json }}`` for strict JSON, and ``{{ name | image }}`` for
-        image bytes with detectable PNG/JPEG/GIF/WebP type, data-image URLs,
-        HTTP(S) URLs, ``ImageValue``, or a sequence of image values. Parts are
-        emitted in template order. ``{{ name | numbered_image }}`` accepts the
-        same image values and puts ``Image 1:``, ``Image 2:``, etc. directly
-        before each image, so references need not rely on counting pictures.
-
-        A model requires ``name``, ``transport``, and ``api_key_env`` plus
-        exactly one of ``base_url`` and ``base_url_env``. Transport is
-        ``azure_openai`` or ``openai_compatible``. Azure requires
-        ``api_version``; OpenAI-compatible forbids it. Environment names match
-        ``[A-Z_][A-Z0-9_]*`` and configuration stores names, never secrets.
-
-        ``response_schema`` must have object root. Supported keywords are
-        ``type``, ``properties``, ``required``, ``additionalProperties``,
-        ``items``, ``minItems``, ``maxItems``, ``minLength``, ``maxLength``,
-        ``minimum``, ``maximum``, ``exclusiveMinimum``, ``exclusiveMaximum``,
-        ``enum``, ``const``, and ``format``; formats are ``date`` and
-        ``date-time``. Responses are
-        strict JSON and ``schema_retries`` is 0 or 1.
-
-        ``inputs`` maps template argument names to Dataset row field names and
-        must exactly cover all placeholders. Use exactly one of ``output`` and
-        ``outputs``. ``output`` is valid only for one required top-level
-        response property and writes that property's value, not the complete
-        response object. For multiple required properties, ``outputs`` maps
-        every response property name to its destination row field.
-
-        This transform executes on workers when a terminal action runs. More
-        than one action on a non-materialized Dataset may repeat model calls;
-        materialize before reuse when repetition is unintended.
-
-        ``temperature`` is sent only when given (finite, >= 0); the platform
-        never injects a default. It applies to HTTP transports only, merges into
-        ``options['request_options']`` and rejects a conflicting value there.
-
-        ``options={'cli': {...}}`` runs any local CLI as the model transport
-        instead of HTTP (the CLI manages its own login and credentials; same
-        options contract as ``map_prompt_async``, see its docstring).
-        """
+    ) -> PromptCallSpec:
+        """Validate the original passive prompt value, without starting a client."""
         name = str(prompt or "").strip()
         if not name:
             raise TypeError("Dataset.map_prompt requires a non-empty prompt name")
@@ -1231,7 +781,7 @@ class Dataset:
         normalized_output = str(output) if output is not None else None
         if normalized_output == "":
             raise TypeError("Dataset.map_prompt output must be non-empty")
-        operation = OperatorLLMMapOp(
+        operation = PromptCallSpec(
             name,
             pack,
             normalize_bound_inputs(inputs),
@@ -1251,65 +801,54 @@ class Dataset:
                            "outputs": dict(operation.outputs) if operation.outputs else None,
                            "max_requests": operation.max_requests},
             bindings=dict(operation.inputs))
-        return Dataset(
-            self._source, self._plan.append(operation), self._executor, self._stages,
-        )
+        return operation
 
-    def search_vectors(
-        self, *, query: str, output: str, uri: str, vector_column: str,
-        columns: Sequence[str], top_k: int = 20, version: int | None = None,
+    @_flow_api('vector_search', datasets=('self',), execution='stream', effects=('read_table',),
+               normalize=_normalize_vector_search, resource_references=_vector_search_resources,
+               analyze=_analyze_vector_search)
+    def map_search_vectors(
+        self, source, *, query: str, output: str, top_k: int = 20,
         metric: str | None = None, filter: str | None = None,
-        filter_column: str | None = None, storage_options=None,
-        concurrency: int = 4, queue_depth: int | None = None,
-        options: Mapping[str, Any] | None = None, label: str = 'search_vectors',
+        filter_column: str | None = None, concurrency: int = 4,
+        queue_depth: int | None = None, options: Mapping[str, Any] | None = None,
+        label: str = 'map_search_vectors', node_concurrency: int | None = None,
+        concurrency_group: str | None = None, request_policy: str | None = None,
     ) -> "Dataset":
-        """Search Lance once per input row, preserving rows and adding top-k hits.
+        """Preserve each query row and attach bounded nearest-neighbor candidates.
 
-        query names the input vector column; vector_column names the table's
-        vector field. columns explicitly projects hit fields; _distance is added
-        by Lance. output is a list sorted by ascending distance (empty when no
-        matches), never flattened. Equal-distance tie order is unspecified.
-        filter is a fixed SQL prefilter; filter_column optionally supplies a
-        per-row SQL prefilter, combined with AND. Invalid input/search fails the
-        action rather than dropping a row or pretending it has no matches.
+        ``source`` is a passive LanceVectorSource. Candidate mappings retain its
+        selected columns plus Lance's ``_distance``, sorted by ascending distance
+        (ties unspecified). Source uri/version/vector_column remain in the sealed
+        node's search_spec; no user candidate field is overwritten with metadata.
+        A missing match is []; malformed queries and backend errors fail normally.
 
-        Each action lazily opens one table snapshot and shares its bounded
-        caches across thread workers. version=None pins the head at first use;
-        pass an explicit published version for reproducibility. concurrency and
-        queue_depth bound in-flight searches and queued rows. options controls
-        native ANN parameters (nprobes, refine_factor, HNSW ef) and
-        cache/scan/result budgets. Explicit ef must cover top_k * refine_factor;
-        max_search_candidates bounds expanded candidates and the HNSW beam. See
-        docs/vectors.md. The node does not create or update indices.
-
-        Planned by the unified engine on either host: chain after map_embeddings
-        and before downstream nodes, execute with run_stream() or materialize().
-        Completion order may differ from input order. Native calls drain before
-        cancellation cleanup.
+        An explicit version fixes the table. None pins the head lazily on first
+        query and keeps that pin in the original kernel checkpoint. Columns=None
+        projects all source fields. top_k, ANN options and Arrow/Python result
+        bounds retain their original meanings; no index is created automatically.
+        One ordinary map owns callbacks, concurrency and actual cancellation drain.
+        A single query is one input row; flattening candidates is an explicit flat_map.
         """
-        from ..lance.search import VectorSearch, positive_int
+        from ..lance.search import VectorSearch
+        from ..lance.flow_contract import vector_search_parameters
         from ..planning.dataflow_declaration import validate_native_operation
         from .plan import VectorSearchOp
-        positive_int(concurrency, 'concurrency')
-        if queue_depth is not None:
-            positive_int(queue_depth, 'queue_depth')
-        actor = VectorSearch(query=query, output=output, uri=uri,
-            vector_column=vector_column, columns=columns, top_k=top_k,
-            version=version, metric=metric, filter=filter,
-            filter_column=filter_column, storage_options=storage_options,
-            options=options, label=label)
-        declared = self.map_async(actor, concurrency=concurrency,
-            queue_depth=queue_depth, label=label, execution='thread')
+        parameters = vector_search_parameters(dict(source=source, query=query, output=output,
+            top_k=top_k, metric=metric, filter=filter, filter_column=filter_column,
+            concurrency=concurrency, queue_depth=queue_depth, options=options, label=label,
+            request_policy=request_policy))
+        actor = VectorSearch(**parameters)
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
+            label=label, execution='thread', node_concurrency=node_concurrency,
+            concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
-        from copy import deepcopy
         typed = VectorSearchOp(**vars(operation), query=query, output=output,
                                search_spec=deepcopy(actor.spec))
-        validate_native_operation("search_vectors",
-            configuration={"query": query, "output": output, "search_spec": typed.search_spec,
-                           "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
-            bindings={"query": query})
-        return Dataset(self._source, self._plan.append(typed), self._executor,
-                       declared._stages)
+        validate_native_operation('search_vectors',
+            configuration={'query': query, 'output': output, 'search_spec': typed.search_spec,
+                           'concurrency': concurrency, 'queue_depth': queue_depth, 'label': label},
+            bindings={'query': query})
+        return Dataset(self._source, self._plan.append(typed), self._executor, declared._stages)
 
     @_flow_api("embeddings", datasets=("self",), effects=("network",), execution="stream",
                normalize=_embedding_authoring.normalize_embedding,
@@ -1319,12 +858,13 @@ class Dataset:
         self, *, model, inputs, output='embedding', batch_size=16,
         concurrency=1, queue_depth=None, flush_interval=None, prefetch_batches=0,
         call_output=None, error_output=None, options=None, max_requests=None,
-        service=None, request_gate=None, request_policy=None, label='map_embeddings',
+        service=None, request_policy: str | None=None, label='map_embeddings',
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
         """Encode images or text through a native, bounded async embedding node.
 
         ``model`` is demiflow.embeddings.EmbeddingModel. ``inputs`` maps one of
-        image/text to a row column. Images are SHA256 ObjectRefs, optionally a
+        image/text/document to a row column. Images are SHA256 ObjectRefs, optionally a
         list of alternate locations for the same bytes. Existing columns survive;
         output holds a validated float32 vector. error_output retains input
         failures; provider, service, protocol and journal failures stop the action.
@@ -1337,93 +877,62 @@ class Dataset:
         layout for verified object inputs. Managed image/document flows require
         this root to match a registered workspace location; no arbitrary URI
         fallback occurs when it is declared.
+        inputs={'document': column} accepts verified normalized-document spans:
+        document_ref, block_id/start/end Unicode offsets, prefix and exact
+        text_sha256. Preparation preserves those original text correspondences
+        and bounded block-cache semantics without adding body text to rows.
+
         options.io_workers bounds journal work; options.response_workers separately
         bounds response parsing/validation. options.batch_request_bytes enables byte packing within each
         row batch; an oversized individual input still obeys max_request_bytes.
         options.batch_decode_pixels additionally splits by aggregate image pixels;
         larger single images still obey max_decode_pixels without being resized.
         Groups run sequentially within a worker and retain independent journal
-        identities. request_gate can share fixed or adaptive request
-        admission. request_policy declares an operator-owned adaptive gate and
-        is mutually exclusive with request_gate. GPU placement remains explicit in service=VLLMService(...) or
+        identities. request_policy names the run's shared request policy. Its
+        adaptive settings control the original local HTTP gate; they never
+        replace the shared account, egress and target limits. GPU placement remains explicit in service=VLLMService(...) or
         ManagedHTTPService(...); None uses an external endpoint. Managed services
         start only on a journal miss and close at action exit. SQLite request
         journals preserve exact batches; uncertain calls require explicit recovery.
 
-        Execute with run_stream(), or materialize() before relational work/writers.
+        Trigger execution with run(), materialize() or the other consumption actions.
         Planned by the unified engine on either host. See docs/vectors.md for options and examples.
         """
         from ..embeddings.runtime import EmbeddingActor
         from ..embeddings import embedding_execution_config
-        from demiflow.inference import resolve_request_gate as _resolve_request_gate
         from ..planning.dataflow_declaration import validate_native_operation
         from .plan import EmbeddingMapOp
         execution = embedding_execution_config(batch_size=batch_size, concurrency=concurrency,
             queue_depth=queue_depth, flush_interval=flush_interval, prefetch_batches=prefetch_batches,
             max_requests=max_requests, request_policy=request_policy, options=options)
-        request_gate = _resolve_request_gate(policy=execution['request_policy'],
-                                             gate=request_gate, concurrency=concurrency)
         actor = EmbeddingActor(model=model, inputs=inputs, output=output,
             call_output=call_output, error_output=error_output, concurrency=concurrency,
             label=label, options=execution['options'], max_requests=max_requests,
-            service=service, request_gate=request_gate)
+            service=service, request_gate=None)
         from ..embeddings.flow_contract import freeze_declaration
         actor._request_policy = execution['request_policy']
         freeze_declaration(actor)
-        declared = self.batch_map(actor.__call__, max_batch=batch_size,
-            concurrency=concurrency + prefetch_batches, queue_depth=queue_depth,
-            flush_interval=flush_interval, label=actor.label)
+        # Callback slots can prepare bounded future batches while the single
+        # original actor's request gate still caps actual HTTP concurrency.
+        workers = concurrency + prefetch_batches
+        declared = self.map_batches(actor.__call__, batch_size=batch_size, batch_format='rows',
+            concurrency=workers, queue_depth=queue_depth,
+            flush_interval=flush_interval, label=actor.label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
         operation = declared._plan.operations[-1]
         typed = EmbeddingMapOp(**vars(operation), model_contract=actor.model.contract(),
                                inputs=actor.inputs, output=output)
         validate_native_operation("embeddings",
             configuration={"model_contract": typed.model_contract, "inputs": dict(typed.inputs),
-                           "output": output, "max_batch": batch_size, "concurrency": concurrency,
+                           "output": output, "max_batch": batch_size, "concurrency": workers,
                            "queue_depth": queue_depth, "label": actor.label},
             bindings=dict(typed.inputs))
         return Dataset(self._source, self._plan.append(typed), self._executor,
                        self._stages + (actor,))
 
-    def document_embeddings(self, *, model, document='document_input', **kwargs) -> "Dataset":
-        """Encode verified normalized-document spans through map_embeddings.
-
-        ``document`` names a column containing document_ref (ObjectRef), spans
-        (block_id/start/end Unicode offsets), prefix, and exact text_sha256.
-        The action's bounded preparation pool reads and verifies objects, retains
-        a bounded block cache, and reuses native batching, admission, HTTP,
-        journals, cancellation and managed services. No body text is added to
-        result rows. All map_embeddings execution/output options are accepted.
-        """
-        return self.map_embeddings(model=model, inputs={'document': document}, **kwargs)
-
-    @_flow_api('pack_prompt_inputs', datasets=('self',), execution='stream',
-               normalize=_prompt_packing.normalize_packing, resource_references=_prompt_packing.packing_resources,
-               analyze=_prompt_packing.analyze_packing)
-    def pack_prompt_inputs(self, prompt, *, config, inputs, item_argument, output, max_items,
-                           max_input_chars, max_request_bytes, max_expansion_bytes,
-                           max_input_items=10000, max_measure_bytes=256 * 1024**2,
-                           concurrency=1, queue_depth=None, label='pack_prompt_inputs'):
-        """Measure greedy contiguous input ranges with the native Prompt renderer.
-
-        Returns start/stop/error ranges in original order. Oversized individual
-        items retain their own error range; none are truncated or silently lost.
-        No model calls, business IDs or acceptance decisions. Work/count and wire
-        budgets are explicit; character counts make no token-capacity claim.
-        """
-        if type(config) is not str:
-            raise TypeError('Prompt packing requires a declared configuration path')
-        pack = load_prompt_pack(Path(getattr(self._executor, 'resource_root', Path.cwd())) / config)
-        actor = _prompt_packing.PackPromptInputs(pack, prompt=prompt, config=config, inputs=inputs,
-            item_argument=item_argument, output=output, max_items=max_items, max_input_chars=max_input_chars,
-            max_request_bytes=max_request_bytes, max_expansion_bytes=max_expansion_bytes,
-            max_input_items=max_input_items, max_measure_bytes=max_measure_bytes,
-            concurrency=concurrency, queue_depth=queue_depth, label=label)
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth, label=label, execution='thread')
-
     @_flow_api('prompt', datasets=('self',), execution='stream', effects=('network',),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},),
                normalize=_normalize_prompt, resource_references=_prompt_resources, analyze=_analyze_prompt, version=2)
-    def map_prompt_async(
+    def map_prompt(
         self, prompt: str, *, config: str | Path | PromptPack,
         inputs: Mapping[str, str] | Sequence[str],
         output: Optional[str] = None, outputs: Optional[Mapping[str, str]] = None,
@@ -1432,93 +941,43 @@ class Dataset:
         when=None, call_output: Optional[str] = None, error_output: Optional[str] = None,
         options: Mapping[str, Any] | None = None, temperature: float | None = None,
         max_requests: int | None = None,
-        service=None, request_policy=None, token_budget=None,
-        routes=None, route=None, isolate_route_failures=False,
+        service=None, request_policy: str | None=None, token_budget=None,
+        routes=None, route=None, isolate_route_failures=False, backend_options=None,
+        node_concurrency: int | None = None, concurrency_group: str | None = None,
     ) -> "Dataset":
-        """Native streaming prompt actor, sharing map_prompt's prompt-pack contract.
+        """Declare one prompt computation per row using the common worker contract.
 
-        Same template, model, inputs/output(s), JSON schema and schema_retries.
-        A prompt-pack definition with response_format='image' uses the native
-        image backend and returns an ObjectRef instead of text/JSON. It requires
-        output (or outputs={'image': ...}), call_output, error_output and finite
-        max_requests. options declares object_store and
-        optional image_encoding/limits. Image concurrency is 1..8 (Diffusers 1),
-        queue_depth defaults to 1 and is at most 8. Transport, ordered image
-        inputs, exact request identity and service lifecycle are preserved.
-        Image output does not support routes, request policies, token budgets,
-        offline/Codex options or schema retries. See docs/image_generation.md.
-        Adds map_async worker/queue/error policies. Execute with supported native
-        terminals; materialize before later joins or lazy transforms. Recovery
-        belongs to RunContext rather than explicit checkpoint orchestration.
-        Configuration and limits belong to this node. Non-local executors
-        currently reject this async interface explicitly. HTTP is truly asynchronous; transport
-        errors are not silently retried. Repeated actions can repeat calls.
-        options={'offline_dir': ...} materializes the same model context
-        for external authors and validates submitted responses through this
-        actor. Missing responses produce PromptResponsePending; no HTTP call
-        or provider-budget reservation occurs in offline mode.
+        ``config`` is a PromptPack or YAML path relative to the execution resource
+        directory. ``inputs`` binds template arguments to row fields. Choose
+        ``output`` for a single response property or ``outputs`` for named
+        properties; existing fields pass through. ``when`` skips the request
+        while preserving the row. call_output/error_output add the configured
+        delivery/error values without replacing model output fields.
 
-        Request journals are not accepted. Managed execution checkpoints progress
-        at the downstream materialize boundary after committing output batches.
-        The actor only returns results; it never persists requests or responses.
-        Recovery may repeat an uncommitted batch. Unmanaged run_stream has no
-        automatic durable boundary and repeated actions may repeat model calls.
+        Text, structured JSON and image responses retain their original model
+        protocol. Image output requires bounded object_store options, output,
+        call_output, error_output and finite max_requests; its existing route,
+        transport and concurrency restrictions remain. CLI/offline transports
+        retain their explicit options and validation. ``temperature`` is sent
+        only when specified and must agree with request_options.
 
-        ``options={'stream': True}`` receives SSE internally and publishes one
-        complete, schema-validated response per row. Default False retains the
-        ordinary JSON request. One HTTP client/pool is shared by this node;
-        default max_connections equals concurrency. connect_timeout_s,
-        read_timeout_s (idle gap), write_timeout_s and pool_timeout_s are distinct
-        from timeout_s (total HTTP exchange). Truncated streams fail without implicit retries. ``gateway='litellm'`` explicitly
-        sends zero-retry/no-fallback controls. Generic endpoints receive none.
-        See docs/llm.md for bounds, logs and recovery semantics.
+        concurrency/queue_depth bound callback work; node_concurrency and a named
+        concurrency_group constrain the same callbacks across replicas. Routes
+        use the input route column, bounded per-route capacities and the original
+        whole-node request ceiling; they never choose fallback models. A managed
+        service starts lazily through its original lifecycle. backend_options
+        carries resource declarations, never a separate execution backend.
 
-        ``request_policy`` declares an operator-owned adaptive gate. Its maximum
-        cannot exceed node concurrency.
-        ``token_budget`` validates exact rendered messages, including schema, before
-        journal lookup/reservation. Neither policy changes the request cache key.
-
-        ``service=VLLMService(...)`` or ``ManagedHTTPService(...)`` declares a node-owned local server. None
-        keeps the external endpoint behavior. The actor starts it only before
-        an uncached request and closes it when this stream action exits, including
-        failure/cancellation. Service failures abort the node, even with
-        error_output. Service placement is not part of request/cache identity.
-        Managed services require local async execution and cannot be combined
-        with offline or alternate transports. Two nodes in the same stream can
-        overlap; materialize between models that must reuse the same GPUs.
-
-        ``routes={key: {config, options, concurrency, max_requests, ...}}``
-        and ``route='column'`` dispatch assigned rows inside one worker pool.
-        Total concurrency and each route's concurrency are both bounded. The
-        caller assigns rows upstream; the platform does not choose a model or
-        retry a failed row on another model. Child actors retain native journal,
-        lifecycle and metrics. ``isolate_route_failures=True`` records provider
-        stop/service failures in error_output; user stop and storage failures
-        still stop the action. Upstream assignment must bound route backlog to
-        avoid filling all workers with one route's waiting rows.
-
-        ``temperature`` is sent only when given (finite, >= 0); the platform
-        never injects a default. It applies to HTTP transports only, merges into
-        ``options['request_options']`` and rejects a conflicting value there.
-
-        ``options={'cli': {...}}`` runs any local CLI (or script) as the model
-        transport instead of HTTP; the CLI manages its own login/credentials.
-        Keys: ``command`` (required argv list, no shell) may use placeholders
-        ``{model}``, ``{prompt_file}``, ``{messages_file}``, ``{schema_file}``,
-        ``{output_file}``, ``{work_dir}``, ``{images_dir}``, ``{artifacts_dir}``;
-        ``input`` is ``'stdin'`` (default) or ``'file'``; ``output`` is
-        ``'stdout'`` (default) or ``'file'`` (requires ``{output_file}``);
-        optional ``cwd`` (absolute path), ``env_passthrough`` (environment
-        variable names), ``artifact_store`` with ``max_artifact_files`` /
-        ``max_artifact_bytes`` (required for ``{artifacts_dir}``). A sibling
-        ``options['timeout_s']`` bounds each call. Responses are journaled,
-        replayed and schema-validated like HTTP; ``temperature`` is rejected.
-        Example: ``options={'cli': {'command': ['my-llm', '--model', '{model}',
-        '--prompt-file', '{prompt_file}', '--out', '{output_file}'],
-        'output': 'file'}}``.
+        max_requests is the original cumulative request budget, shared across
+        rows and retries. Checkpoint/recovery belongs to RunContext; this actor
+        does not establish another result or request ledger. Repeating an action
+        may repeat work; use materialize for in-run reuse. token_budget validates
+        rendered messages. request_policy names an ExecutionConfig request policy;
+        adaptive settings belong to that declaration, not to an operator-local
+        dictionary. Only the actual controlled HTTP transport consumes shares.
         """
         if 'journal_dir' in (options or {}):
-            raise ValueError('map_prompt_async recovery is execution-owned; remove journal options')
+            raise ValueError('map_prompt recovery is execution-owned; remove journal options')
         from demiflow.operator_llm.flow_contract import private_prompt_declaration
         private_prompt_declaration(options)
         from ..operator_llm.parser import resolve_prompt
@@ -1530,8 +989,8 @@ class Dataset:
         if definition.response_format == 'image':
             from ..operator_llm.media import execution_options
             if (routes is not None or route is not None or isolate_route_failures
-                    or request_policy is not None or token_budget is not None):
-                raise ValueError('Image prompts do not support routing, request policies or token budgets')
+                    or token_budget is not None):
+                raise ValueError('Image prompts do not support routing or token budgets')
             if type(concurrency) is not int or not 1 <= concurrency <= 8:
                 raise ValueError('Image prompt concurrency must be in 1..8')
             if queue_depth is None:
@@ -1569,9 +1028,9 @@ class Dataset:
                     max_requests=max_requests, service=service,
                     request_policy=request_policy, token_budget=token_budget)
                 params.update(spec)
-                declared = self.map_prompt_async(prompt, **params, inputs=inputs, output=output,
+                declared = self.map_prompt(prompt, **params, inputs=inputs, output=output,
                     outputs=outputs, when=when, call_output=call_output, error_output=error_output,
-                    queue_depth=1, label=(label or prompt)+':'+name)
+                    queue_depth=1, label=(label or prompt)+':'+name, backend_options=backend_options)
                 actors[name] = declared._stages[-1]
                 if actors[name]._prompt.response_format == 'image':
                     raise ValueError('Image prompts cannot be used as prompt routes')
@@ -1581,15 +1040,17 @@ class Dataset:
                 raise ValueError('Routed prompt total concurrency must be 1..512')
             actor = RoutedPromptActor(actors, limits, route, isolate_failures=isolate_route_failures,
                                       max_requests=max_requests)
-            declared = self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
-                catch=catch, label=label)
-            return Dataset(declared._source, declared._plan, declared._executor,
+            declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
+                catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+            from dataclasses import replace
+            native_options = parse_native_options(backend_options, family='row_transform')
+            operation = replace(declared._plan.operations[-1], native_options=native_options)
+            return Dataset(self._source, self._plan.append(operation), self._executor,
                            declared._stages+tuple(actors.values()))
         if route is not None or isolate_route_failures:
             raise ValueError('route/isolate_route_failures require routes')
-        from demiflow.inference import resolve_request_gate as _resolve_request_gate, request_admission_config
-        declared_request_policy = request_admission_config(request_policy, concurrency=concurrency)
-        request_gate = _resolve_request_gate(policy=request_policy, gate=None, concurrency=concurrency)
+        from demiflow.inference import request_policy_reference
+        declared_request_policy = request_policy_reference(request_policy)
         if isinstance(token_budget, Mapping):
             from ..operator_llm.tokens import input_budget
             token_budget = input_budget(token_budget, resource_root=getattr(self._executor, 'resource_root', Path.cwd()))
@@ -1601,10 +1062,12 @@ class Dataset:
             if any(key in (options or {}) for key in ('offline_dir', 'offline_store', 'codex_exec', 'codex_agent', 'cli')):
                 raise ValueError('Managed service requires online HTTP prompt execution')
         from ..operator_llm.http_options import merge_temperature_option
-        merged_options = merge_temperature_option(options, temperature)
-        declared = self.map_prompt(prompt, config=config, inputs=inputs,
-                                   output=output, outputs=outputs, options=merged_options,
-                                   max_requests=max_requests)
+        from demiflow.inference import named_http_options
+        merged_options = named_http_options(merge_temperature_option(options, temperature),
+            declared_request_policy, transport=definition.model.transport)
+        operation = self._prompt_operation(prompt, config=config, inputs=inputs,
+            output=output, outputs=outputs, options=merged_options, max_requests=max_requests,
+            backend_options=backend_options)
         from ..planning.dataflow_declaration import validate_native_operation
         # This is a passive declaration on either host. The unified compiler
         # seals its factory; the worker constructs the execution-owned actor.
@@ -1615,9 +1078,11 @@ class Dataset:
         destinations=set((outputs or {}).values()) | ({output} if output else set())
         extra=[v for v in (call_output,error_output) if v]
         if len(set(extra))!=len(extra) or destinations.intersection(extra):raise ValueError('Prompt output columns must be distinct')
-        operation = declared._plan.operations[-1]
         if token_budget is not None and callable(getattr(token_budget,'validate_model',None)):
             token_budget.validate_model(operation.config.prompt_definitions[operation.prompt_name].model.name)
+        if service is not None:
+            from demiflow.services.declaration import managed_service_declaration
+            service = managed_service_declaration(service, definition.model)
         actor = PromptActor(operation, operation.config,
             InProcessOperatorLLMCoordinator(operation.max_requests), operation.options, service=service)
         if service is not None:
@@ -1627,13 +1092,8 @@ class Dataset:
             from ..operator_llm.http_options import validate_http_options
             validate_http_options({**(merged_options or {}),
                 'max_connections': (merged_options or {}).get('max_connections', concurrency)})
-        actor._runtime.request_gate = request_gate
         if declared_request_policy is not None:
-            # Immutable declaration, independent of the adaptive gate's mutable
-            # observations. Preserve the owned reference through serialization
-            # so replacing it with a caller-owned gate fails sealing.
-            actor._request_policy = tuple(sorted(declared_request_policy.items()))
-            actor._owned_request_gate = request_gate
+            actor._request_policy = declared_request_policy
         actor._runtime.token_budget = token_budget
         actor._runtime.concurrency = concurrency
         actor.when=when;actor.call_output=call_output;actor.error_output=error_output
@@ -1643,10 +1103,15 @@ class Dataset:
                            "outputs": dict(operation.outputs) if operation.outputs else None,
                            "concurrency": concurrency, "queue_depth": queue_depth, "label": label},
             bindings=dict(operation.inputs))
-        return self.map_async(actor, concurrency=concurrency, queue_depth=queue_depth,
-                              catch=catch, label=label)
+        declared = self.map(actor, concurrency=concurrency, queue_depth=queue_depth,
+            catch=catch, label=label, node_concurrency=node_concurrency, concurrency_group=concurrency_group)
+        from dataclasses import replace
+        bound = replace(declared._plan.operations[-1], native_options=operation.native_options)
+        return Dataset(self._source, self._plan.append(bound), self._executor, declared._stages)
 
-    def agentmap_async(self, prompt: str, *, config, **kwargs) -> "Dataset":
+    def map_agent(self, prompt: str, *, config, concurrency: int = 1,
+                  node_concurrency: int | None = None, concurrency_group: str | None = None,
+                  request_policy: str | None = None, **kwargs) -> "Dataset":
         """One row -> model/operator interactions -> one final business result.
 
         config is one demiflow_agent_v2 YAML path or resolved AgentConfig.
@@ -1657,19 +1122,20 @@ class Dataset:
 
         For runtime=demiflow, set options.stream=true in the agent config to
         receive HTTP SSE on every model turn, including tool continuations and
-        schema repairs. This reuses map_prompt_async's transport, timeouts,
+        schema repairs. This reuses map_prompt's transport, timeouts,
         bounded assembly and journal; one complete business result is emitted
         per row. Omitted/false keeps JSON HTTP. Node options are storage-only;
         do not put stream in node options or request_options. Codex owns its
         own transport and does not accept these HTTP options.
         """
         from ..agent import AgentConfig, load_agent_config
+        kwargs.update(concurrency=concurrency, request_policy=request_policy)
         if 'environment' in kwargs:
-            raise TypeError('agentmap_async accepts one agent config; move environment into config')
+            raise TypeError('map_agent accepts one agent config; move environment into config')
         if isinstance(config, (str, Path)):
             config = load_agent_config(Path(getattr(self._executor, 'resource_root', Path.cwd())) / config)
         if not isinstance(config, AgentConfig):
-            raise TypeError('agentmap_async config must be AgentConfig or demiflow_agent_v2 YAML')
+            raise TypeError('map_agent config must be AgentConfig or demiflow_agent_v2 YAML')
         environment = config.environment
         limit = kwargs.get('max_requests')
         if limit is not None and (type(limit) is not int or limit < 0):
@@ -1691,14 +1157,17 @@ class Dataset:
             raise ValueError('options.codex_agent requires environment.runtime=codex')
         # Declaration only: reuse the same node/client/coordinator/lifecycle.
         # The newly-created actor is private to this returned immutable plan.
-        declared = self.map_prompt_async(prompt, **kwargs)
+        declared = self.map_prompt(prompt, node_concurrency=node_concurrency,
+                                        concurrency_group=concurrency_group, **kwargs)
         actor = declared._stages[-1]
         environment.prompt(actor._prompt)  # validate generated schema before execution
         actor.environment = environment
         actor.label = kwargs.get('label') or 'agent:' + prompt
         from .plan import AgentMapOp
         operation = declared._plan.operations[-1]
-        agent_op = AgentMapOp(**{**vars(operation), 'label': actor.label}, environment=environment)
+        from dataclasses import replace
+        agent_op = AgentMapOp(**{**vars(operation), 'stream_options':
+            replace(operation.stream_options, label=actor.label)}, environment=environment)
         from ..planning.dataflow_declaration import validate_native_operation
         validate_native_operation("agent",
             configuration={"concurrency": kwargs.get('concurrency', 1),
@@ -1717,8 +1186,17 @@ class Dataset:
         fn_constructor_args: Optional[Sequence[Any]] = None,
         fn_constructor_kwargs: Optional[Mapping[str, Any]] = None,
         backend_options=None,
+        concurrency: int = 1,
+        node_concurrency: int | None = None,
+        concurrency_group: str | None = None,
+        request_policy: str | None = None,
     ) -> "Dataset":
-        """Append a lazy predicate; Demiflow plans bounded parallelism."""
+        """Append a lazy predicate with bounded callback parallelism.
+
+        ``concurrency`` caps one replica; optional ``node_concurrency`` and
+        ``concurrency_group`` also constrain actual calls across the run.
+        ``request_policy`` requires an explicitly supplied matching RequestClient.
+        """
         spec = CallableSpec.create(
             fn,
             fn_args=fn_args,
@@ -1729,6 +1207,8 @@ class Dataset:
         operation = FilterOp(
             spec,
             parse_native_options(backend_options, family="row_transform"),
+            concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
+            request_policy=request_policy,
         )
         return Dataset(
             self._source, self._plan.append(operation), self._executor, self._stages,
@@ -1737,11 +1217,11 @@ class Dataset:
     @_flow_api("limit", datasets=("self",))
     def limit(self, limit: int) -> "Dataset":
         """Append an early-stop limit; Local stops upstream iteration promptly."""
-        value = int(limit)
-        if value < 0:
+        value = limit
+        if type(value) is not int or value < 0:
             raise ValueError("Dataset.limit requires a non-negative limit")
         return Dataset(
-            self._source, self._plan.append(LimitOp(value)), self._executor,
+            self._source, self._plan.append(LimitOp(value)), self._executor, self._stages,
         )
 
     @_flow_api("project", datasets=("self",))
@@ -1759,7 +1239,7 @@ class Dataset:
     def drop_columns(
         self, cols: str | Sequence[str],
     ) -> "Dataset":
-        """Append a lazy transform that removes the named columns and fails if a column is absent."""
+        """Append a lazy transform that removes present named columns."""
         columns = (cols,) if isinstance(cols, str) else tuple(cols)
         if any(not isinstance(column, str) or not column for column in columns):
             raise ValueError("Dataset.drop_columns requires non-empty column names")
@@ -1774,11 +1254,10 @@ class Dataset:
     ) -> "Dataset":
         """Append a lazy transform that renames columns using a mapping or aligned name sequence."""
         if isinstance(names, Mapping):
-            normalized: tuple[str, ...] | Mapping[str, str] = {
-                str(old): str(new) for old, new in names.items()
-            }
+            normalized: tuple[str, ...] | Mapping[str, str] = dict(names)
             if not normalized or any(
-                not old or not new for old, new in normalized.items()
+                type(old) is not str or type(new) is not str or not old or not new
+                for old, new in normalized.items()
             ):
                 raise ValueError(
                     "Dataset.rename_columns requires non-empty names"
@@ -1788,25 +1267,25 @@ class Dataset:
                     "Dataset.rename_columns target names must be unique"
                 )
         else:
+            if isinstance(names, (str, bytes)):
+                raise TypeError('Dataset.rename_columns requires a mapping or name sequence')
             normalized = _columns(tuple(names), "Dataset.rename_columns")
+        schema = self.schema()
+        if schema is not None:
+            fields = tuple(schema.names)
+            if isinstance(normalized, Mapping):
+                if set(normalized) - set(fields):
+                    raise ValueError('Dataset.rename_columns names an unknown input column')
+                result = tuple(normalized.get(name, name) for name in fields)
+            else:
+                if len(normalized) != len(fields):
+                    raise ValueError('Dataset.rename_columns needs one name per input column')
+                result = normalized
+            if len(set(result)) != len(result):
+                raise ValueError('Dataset.rename_columns collides with an input column')
         operation = RenameColumnsOp(normalized)
         return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
-    def add_column(
-        self, col: str, fn: Callable[..., Any], *,
-        batch_format: Optional[str] = "pandas", backend_options=None,
-    ) -> "Dataset":
-        """Append a lazy batch callable that computes one new column."""
-        column = str(col or "")
-        if not column:
-            raise ValueError(
-                "Dataset.add_column requires a non-empty column name"
-            )
-        operation = AddColumnOp(
-            column, CallableSpec.create(fn), _batch_format(batch_format),
-            parse_native_options(backend_options, family="batch_transform"),
-        )
-        return Dataset(self._source, self._plan.append(operation), self._executor)
 
     @_flow_api("sample", datasets=("self",))
     def random_sample(
@@ -1822,7 +1301,7 @@ class Dataset:
         return Dataset(
             self._source,
             self._plan.append(RandomSampleOp(value, seed)),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("sort", datasets=("self",))
@@ -1846,9 +1325,10 @@ class Dataset:
             )
         normalized_boundaries = None
         if boundaries is not None:
+            import math
             normalized_boundaries = tuple(boundaries)
             if any(
-                isinstance(item, bool) or not isinstance(item, (int, float))
+                isinstance(item, bool) or not isinstance(item, (int, float)) or not math.isfinite(item)
                 for item in normalized_boundaries
             ):
                 raise TypeError("Dataset.sort boundaries must be numeric")
@@ -1857,7 +1337,7 @@ class Dataset:
             self._plan.append(SortOp(
                 keys, normalized_descending, normalized_boundaries,
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("repartition", datasets=("self",))
@@ -1873,15 +1353,17 @@ class Dataset:
                 "Dataset.repartition requires exactly one of num_blocks or "
                 "target_num_rows_per_block"
             )
-        if num_blocks is not None and int(num_blocks) <= 0:
+        if num_blocks is not None and (type(num_blocks) is not int or num_blocks <= 0):
             raise ValueError("Dataset.repartition num_blocks must be positive")
         if (
             target_num_rows_per_block is not None
-            and int(target_num_rows_per_block) <= 0
+            and (type(target_num_rows_per_block) is not int or target_num_rows_per_block <= 0)
         ):
             raise ValueError(
                 "Dataset.repartition target_num_rows_per_block must be positive"
             )
+        if type(shuffle) is not bool or type(sort) is not bool:
+            raise TypeError('Dataset.repartition shuffle and sort must be bools')
         normalized_keys = None if keys is None else _columns(
             tuple(keys), "Dataset.repartition keys",
         )
@@ -1893,7 +1375,7 @@ class Dataset:
                 else int(target_num_rows_per_block),
                 bool(shuffle), normalized_keys, bool(sort),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("shuffle", datasets=("self",))
@@ -1903,7 +1385,7 @@ class Dataset:
     ) -> "Dataset":
         """Append a global random shuffle planned by the unified engine."""
         normalized_seed = _optional_seed(seed, "Dataset.random_shuffle")
-        if num_blocks is not None and int(num_blocks) <= 0:
+        if num_blocks is not None and (type(num_blocks) is not int or num_blocks <= 0):
             raise ValueError("Dataset.random_shuffle num_blocks must be positive")
         return Dataset(
             self._source,
@@ -1911,7 +1393,7 @@ class Dataset:
                 normalized_seed,
                 None if num_blocks is None else int(num_blocks),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("block_order", datasets=("self",))
@@ -1924,7 +1406,7 @@ class Dataset:
             self._plan.append(RandomizeBlockOrderOp(
                 _optional_seed(seed, "Dataset.randomize_block_order"),
             )),
-            self._executor,
+            self._executor, self._stages,
         )
 
     @_flow_api("materialize", datasets=("self",), effects=("materialize",), execution="bridge")
@@ -1948,144 +1430,126 @@ class Dataset:
             LogicalPlan(), self._executor,
         )
 
-    def take(self, limit: int = 20) -> list[object]:
-        """Execute and return at most ``limit`` rows to the Driver.
+    @_flow_api("take", datasets=("self",), role="query", execution="action")
+    def take(self, n: int = 20, *, format: str = "rows") -> Any:
+        """Return at most n rows as Python values or one formatted batch."""
+        return self._executor.execute(_actions.Take(self._source, self._plan, n, format))
 
-        Use for bounded sampling or inspection. Fewer rows may be returned, and
-        global order is not stable without explicit sorting.
+    @_flow_api('take_all', datasets=('self',), role='query', execution='action')
+    def take_all(self, *, max_rows: int, max_bytes: int) -> list[object]:
+        """Collect a complete bounded result, or raise if either limit is exceeded.
+
+        Both max_rows and max_bytes are required. max_bytes includes retained
+        rows and read/conversion workspace. The former limit argument and
+        collect_summary method are retired; use these explicit bounds instead.
+        Use take(n) when a truncated sample is intended.
         """
-        maximum = int(limit)
-        if maximum < 0:
-            raise ValueError("Dataset.take limit must be non-negative")
-        return self._executor.execute(_actions.Take(self._source, self._plan, maximum))
+        return self._executor.execute(_actions.TakeAll(self._source, self._plan, max_rows, max_bytes))
 
-    def take_all(self, limit: Optional[int] = None) -> list[object]:
-        """Execute and collect accepted rows in Driver memory.
 
-        Without ``limit`` every row is collected. With ``limit``, Demiflow
-        verifies that no additional row exists and raises rather than silently
-        truncating. Use only for statically bounded analysis. Do not use
-        ``take_all`` followed by ``ctx.data.from_items`` solely to write the
-        same detail rows. On a non-materialized Dataset this action can repeat
-        every upstream operation.
-        """
-        maximum = None if limit is None else int(limit)
-        if maximum is not None and maximum < 0:
-            raise ValueError("Dataset.take_all limit must be non-negative")
-        return self._executor.execute(_actions.TakeAll(self._source, self._plan, maximum, limit))
+    @_flow_api('count', datasets=('self',), version=2)
+    def count(self) -> Dataset:
+        """Declare an aggregate with one row and a single integer ``count`` field."""
+        from .aggregate import Count
 
-    def take_batch(
-        self, batch_size: int = 20, *, batch_format: Optional[str] = "default",
-    ) -> Any:
-        """Execute and return one bounded batch in the requested supported batch format."""
-        size = int(batch_size)
-        if size <= 0:
-            raise ValueError("Dataset.take_batch batch_size must be positive")
-        return self._executor.execute(_actions.TakeBatch(self._source, self._plan, size, batch_format))
+        return self.aggregate(Count(alias_name="count"))
 
-    @_flow_api('require_columns', datasets=('self',), role='action', execution='action')
-    def require_columns(self, columns: list[str], *, exact: bool = True) -> None:
-        """Require an exact set (or subset) of columns before later actions.
+    def aggregate(self, *aggs: AggregateFnV2) -> Dataset:
+        """Declare one result row with a field for each aggregation."""
+        return Dataset(self._source, self._plan.append(AggregateOp(aggs)), self._executor, self._stages)
 
-        This checks names, not physical types or row values. Use on the fixed
-        input before projection when newly added source fields must be rejected.
-        Fetching a computed Dataset schema follows the backend's normal behavior.
-        """
-        from .flow_contract import normalize_arguments
-        arguments = normalize_arguments('require_columns', 'action', dict(columns=columns, exact=exact))
-        return self._executor.execute(_actions.RequireColumns(self._source, self._plan, arguments['columns'], exact))
-
-    @_flow_api('count', datasets=('self',), role='query', execution='action')
-    def count(self) -> int:
-        """Execute the lazy plan and count rows without returning row payloads."""
-        return self._executor.execute(_actions.Count(self._source, self._plan))
-
-    @_flow_api('collect_summary', datasets=('self',), role='query', execution='action')
-    def collect_summary(self, *, max_rows: int, max_bytes: int = 65536) -> list[dict]:
-        """Collect an explicitly bounded summary; overflow fails, never truncates.
-
-        Use after aggregation/reduction. At most 128 JSON rows / 256 KiB are retained;
-        the native reader and process budget still bound individual allocations.
-        """
-        from .flow_contract import normalize_arguments
-        normalize_arguments('collect_summary', 'action', dict(max_rows=max_rows, max_bytes=max_bytes))
-        return self._executor.execute(_actions.CollectSummary(self._source, self._plan, max_rows, max_bytes))
-
-    def aggregate(self, *aggs: Any) -> Any:
-        """Aggregate values using mergeable functions; this is a terminal action."""
-        from .aggregate import AggregateFnV2
-        if not aggs:
-            raise ValueError("Dataset.aggregate requires at least one aggregation")
-        if any(not isinstance(aggregate, AggregateFnV2) for aggregate in aggs):
-            raise TypeError("Dataset.aggregate accepts demiflow AggregateFnV2 instances")
-        names = [aggregate.name for aggregate in aggs]
-        if len(names) != len(set(names)):
-            raise ValueError("Dataset.aggregate names must be unique")
-        return self._executor.execute(_actions.Aggregate(self._source, self._plan, aggs))
+    def _static_columns(self) -> tuple[str, ...] | None:
+        names = None
+        if type(self._source) is RangeSource:
+            names = ("id",)
+        elif type(self._source) is LanceSource:
+            query = self._source.query
+            if query.projection:
+                names = tuple(name for name, _ in query.projection)
+            elif query.columns:
+                names = tuple(query.columns)
+        for operation in self._plan.operations:
+            kind = type(operation)
+            if kind is AggregateOp:
+                names = operation.names
+            elif kind is SelectColumnsOp:
+                names = tuple(operation.columns)
+            elif kind is DropColumnsOp and names is not None:
+                names = tuple(name for name in names if name not in operation.columns)
+            elif kind is RenameColumnsOp and names is not None:
+                mapping = operation.names
+                names = tuple(mapping.get(name, name) for name in names) if isinstance(mapping, Mapping) else tuple(mapping)
+            elif kind not in (FilterOp, LimitOp, RandomSampleOp, SortOp,
+                              RepartitionOp, RandomShuffleOp, RandomizeBlockOrderOp):
+                names = None
+        return names
 
     def _aggregate_columns(
-        self, aggregate_type: Any, on: str | Sequence[str] | None,
+        self, aggregate_type: type[AggregateFnV2], on: str | Sequence[str] | None,
         **kwargs: Any,
-    ) -> Any:
-        scalar = isinstance(on, str)
-        columns = [on] if scalar else (
-            list(on) if on is not None else self.columns()
-        )
-        if not columns:
-            return None
-        result = self.aggregate(*(
-            aggregate_type(column, **kwargs) for column in columns
-        ))
-        if scalar and result is not None:
-            return result[next(iter(result))]
-        return result
+    ) -> Dataset:
+        if on is None:
+            schema = self.schema()
+            # Declared column names do not require complete Arrow field types.
+            # Preserve the original name-only inference for range/projection
+            # and aggregate outputs when the common schema is still unknown.
+            on = tuple(schema.names) if schema is not None else self._static_columns()
+            if on is None:
+                raise ValueError("Aggregate input columns are unknown. Pass explicit column names in on.")
+        columns = _columns(on, "Dataset aggregation")
+        return self.aggregate(*(aggregate_type(column, **kwargs) for column in columns))
 
     def sum(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable sum over one or more columns."""
+    ) -> Dataset:
+        """Declare a sum over one or more columns."""
         from .aggregate import Sum
         return self._aggregate_columns(Sum, on, ignore_nulls=ignore_nulls)
 
     def min(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable minimum over one or more columns."""
+    ) -> Dataset:
+        """Declare a minimum over one or more columns."""
         from .aggregate import Min
         return self._aggregate_columns(Min, on, ignore_nulls=ignore_nulls)
 
     def max(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable maximum over one or more columns."""
+    ) -> Dataset:
+        """Declare a maximum over one or more columns."""
         from .aggregate import Max
         return self._aggregate_columns(Max, on, ignore_nulls=ignore_nulls)
 
     def mean(
         self, on: str | Sequence[str] | None = None,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable arithmetic mean over one or more columns."""
+    ) -> Dataset:
+        """Declare an arithmetic mean over one or more columns."""
         from .aggregate import Mean
         return self._aggregate_columns(Mean, on, ignore_nulls=ignore_nulls)
 
     def std(
         self, on: str | Sequence[str] | None = None, ddof: int = 1,
         ignore_nulls: bool = True,
-    ) -> Any:
-        """Execute a terminal mergeable standard deviation with the requested delta degrees of freedom."""
+    ) -> Dataset:
+        """Declare a standard deviation with the requested delta degrees of freedom."""
         from .aggregate import Std
+
+        if type(ddof) is not int or ddof < 0:
+            raise ValueError("ddof must be a non-negative integer")
         return self._aggregate_columns(
             Std, on, ddof=ddof, ignore_nulls=ignore_nulls,
         )
 
+    @_flow_api("iter_rows", datasets=("self",), execution="action")
     def iter_rows(self) -> Iterable[object]:
         """Execute and consume rows incrementally without building a driver list."""
         return self._executor.execute(_actions.IterRows(self._source, self._plan))
 
+    @_flow_api("iter_batches", datasets=("self",), execution="action")
     def iter_batches(
         self,
         *,
@@ -2095,118 +1559,182 @@ class Dataset:
         drop_last: bool = False,
     ) -> Iterable[Any]:
         """Execute and consume bounded blocks with executor-native batch formats."""
-        size = None if batch_size is None else int(batch_size)
-        if size is not None and size <= 0:
+        size = batch_size
+        if size is not None and (type(size) is not int or size <= 0):
             raise ValueError("Dataset.iter_batches batch_size must be positive or None")
         normalized_format = _batch_format(batch_format)
         return self._executor.execute(_actions.IterBatches(
             self._source, self._plan, prefetch_batches, size, batch_format, normalized_format, drop_last,
         ))
 
-    def schema(self, fetch_if_missing: bool = True) -> Any:
-        """Return the backend-native Dataset schema, fetching source metadata when requested."""
-        if not fetch_if_missing:
-            return self._executor.schema(self._source, self._plan, fetch_if_missing=False)
-        return self._executor.execute(_actions.Schema(self._source, self._plan, fetch_if_missing))
+    def schema(self) -> Any | None:
+        """Return known Arrow structure, or None when declarations are insufficient.
 
-    def columns(self, fetch_if_missing: bool = True) -> list[str] | None:
-        """Return known column names, fetching source metadata when requested."""
-        if not fetch_if_missing:
-            return self._executor.columns(self._source, self._plan, fetch_if_missing=False)
-        return self._executor.execute(_actions.Columns(self._source, self._plan, fetch_if_missing))
+        This query never scans a source, invokes a user function, starts a worker
+        or creates a run. It cannot infer missing types by sampling business rows.
+        """
+        return self._executor.schema(self._source, self._plan)
 
-    def size_bytes(self) -> int:
-        """Execute or inspect the plan as required to return its estimated size in bytes."""
-        return self._executor.execute(_actions.SizeBytes(self._source, self._plan))
 
-    def stats(self) -> str:
-        """Return backend execution statistics for this Dataset plan."""
-        return self._executor.stats(self._source, self._plan)
-
-    def execution_metadata(self):
-        """Return backend-native execution metadata; Candidate code should not use this internal diagnostic surface."""
-        return self._executor.execution_metadata(self._source, self._plan)
-
-    def write_datasink(
-        self, datasink: Datasink, *, backend_options=None,
-    ) -> None:
-        """Execute the lazy plan through a formal Datasink."""
-        from demiflow.execution.contracts.recovery_contract import RecoveryContractError
-        if not callable(getattr(datasink, 'recovery_identity', None)):
-            raise RecoveryContractError('A durable Datasink needs its immutable recovery_identity')
-        native = parse_native_options(backend_options, family='sink')
-        return self._executor.execute(_actions.WriteDatasink(self._source, self._plan, datasink, native))
-
-    @_flow_api("write_table", datasets=("self",), effects=("write_table",), execution="action", version=2)
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
     def write_lance(
         self, uri: str, *, expected_version: int | None = None,
         storage_options: Mapping[str, str] | None = None,
-        mode: str = "append", schema=None,
-        on=None, update_columns=None, when_not_matched=None, return_receipt=False,
-        backend_options=None,
-    ):
-        """将 Dataset 以追加、覆盖或部分列 merge 提交到 Lance。
+        mode: str = "append", schema=None, on=None, update_columns=None,
+        when_not_matched=None, commit_scope: str = "whole", backend_options=None,
+        when=None, output_ref: str | None = None,
+    ) -> Dataset:
+        """Declare a Lance write and return a lazy Dataset of the original rows.
 
-        ``mode='create'`` 只创建不存在的表，原子拒绝已存在的表，不接受 expected_version。
-        ``mode='append'`` 保留默认的创建/追加行为，已有表要求 schema 一致；
-        ``mode='overwrite'`` 用本次数据及 schema 替换当前内容，旧版本仍可读取。
-        显式 ``schema`` 约束 Arrow 类型，并允许无数据时创建或覆盖为空表；
-        无 schema 的空输入仍报错。``expected_version`` 在提交时检查并发冲突；
-        compare-and-append 仍要求至少一行。返回值为 ``None``，提交结果不确定时
-        抛出带回执的 ``LanceWriteError``，不自动重试或去重。
-        这是同步 Dataset 的终结动作；异步算子仍通过 ``run_stream()`` 执行。
+        Nothing is published until a consumption action such as ``run()``.
+        Create requires an absent table; append creates or appends; overwrite
+        replaces the current contents. ``expected_version`` checks the original
+        target version at publication. ``schema`` supplies explicit types and
+        permits empty create/overwrite. Storage options configure the connector.
 
-        ``mode='merge'`` 按 ``on`` 主键更新已有表，只更新输入中的非主键列；
-        ``update_columns`` 可显式限定列，输入多列或缺列时报错。未提交列保留，
-        显式 null 清空。键要求唯一且非空。``when_not_matched`` 默认 error，
-        也可 ignore 或 insert；插入时省略的目标列为 null。新增字段须先使用
-        ``data.add_lance_columns``。整个 Dataset 一次提交，不按 worker 提交。
-        ``return_receipt=True`` 返回含实际固定版本的写入回执，默认仍返回 None。
+        Merge uses distinct, non-null ``on`` keys and optional ``update_columns``;
+        unmatched rows use error (default), ignore or insert. Merge requires
+        whole scope. Other modes support whole (default) or batch publication;
+        recovery preserves already confirmed batches and their original receipts.
+        ``when`` selects rows to write while all input rows continue downstream.
+        ``output_ref`` adds the confirmed Lance reference to selected rows only.
+        ``backend_options`` declares existing sink execution resources.
+        Read receipts from ``run().write_receipts``; this is not a write action
+        and does not accept the former immediate ``return_receipt`` option.
         """
         from ..lance.model import LanceWriteSpec
 
-        spec = LanceWriteSpec(
-            uri=uri, expected_version=expected_version,
+        target = LanceWriteSpec(uri=uri, expected_version=expected_version,
             storage_options=storage_options, mode=mode, schema=schema,
-            on=on or (), update_columns=update_columns, when_not_matched=when_not_matched,
-        )
-        native = parse_native_options(backend_options, family="sink")
-        receipt = self._executor.execute(_actions.WriteLance(self._source, self._plan, spec, native))
-        return receipt if return_receipt else None
+            on=on if on is not None else (), update_columns=update_columns,
+            when_not_matched=when_not_matched, commit_scope=commit_scope)
+        return self.write(target, mode=mode, on=target.on if mode == 'merge' else None,
+            when_not_matched=target.when_not_matched or 'error',
+            backend_options=backend_options, when=when, output_ref=output_ref)
 
-    def _write_file(
-        self, format_name: str, path: str, options: Mapping[str, Any],
-    ) -> None:
-        options = dict(options)
-        native = options.pop("_demiflow_native_options", None)
-        return self._executor.execute(_actions.WriteFile(self._source, self._plan, format_name, path, options, native))
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_parquet(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                      backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare one whole Parquet file write; return the lazy original rows.
 
-    def write_parquet(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Execute and write rows to a backend-native Parquet output location; returns None."""
-        _write_options(options, filesystem, backend_options)
-        self._write_file("parquet", path, options)
-
-    def write_json(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Write rows as JSON Lines to a backend-native output location.
-
-        This terminal action returns ``None``. Local and Ray Core use the same
-        native file sink and commit protocol. Dataset row fields become
-        top-level JSON record fields; select required conclusion fields directly
-        instead of wrapping them in an extra container field.
+        ``mode`` is overwrite (default) or create, which requires an absent
+        target. Only the existing local filesystem sink is supported; leave
+        ``filesystem`` unset. Writer options such as compression are passed to
+        that sink. ``when`` selects target rows, and ``backend_options`` declares
+        sink execution resources. Consume with ``run()`` or another Dataset
+        action; publication and recovery use the original whole-file receipt.
         """
-        _write_options(options, filesystem, backend_options)
-        self._write_file("json", path, options)
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('parquet', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
 
-    def write_csv(
-        self, path: str, *, filesystem=None, backend_options=None, **options: Any,
-    ) -> None:
-        """Execute and write rows to a backend-native CSV output location; returns None."""
-        _write_options(options, filesystem, backend_options)
-        self._write_file("csv", path, options)
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_json(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                   backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare a whole JSON Lines file write and return lazy original rows.
+
+        Use overwrite (default) or create for an absent target. Rows are written
+        as top-level JSON objects; lines=False is unsupported by the bounded
+        sink. Only the local filesystem is supported; leave ``filesystem`` unset.
+        ``when`` selects target rows without filtering downstream rows, and
+        ``backend_options`` declares sink resources. Consume the returned Dataset
+        to publish; recovery checks the original whole-file receipt.
+        """
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('json', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_csv(self, path: str, *, mode: str = "overwrite", filesystem=None,
+                  backend_options=None, when=None, **options: Any) -> Dataset:
+        """Declare one whole CSV file write and return a lazy Dataset.
+
+        ``mode`` is overwrite (default) or create for an absent target. The
+        existing sink supports local files and its default CSV encoding; custom
+        filesystems and unsupported writer options are rejected. ``when`` selects
+        target rows while every original row continues. ``backend_options``
+        declares sink resources. Publication starts only at consumption and uses
+        the same whole-file commit and recovery checks as a generic write.
+        """
+        from .datasink import FileWriteTarget
+        target = FileWriteTarget('csv', path, tuple(dict(options, filesystem=filesystem).items()))
+        return self.write(target, mode=mode, backend_options=backend_options, when=when)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write_datasink(self, datasink: Datasink, *, backend_options=None,
+                       when=None, output_ref: str | None = None) -> Dataset:
+        """Declare a Datasink write; return the original rows as a lazy Dataset.
+
+        The sink declares its immutable recovery identity and destination
+        semantics. Ordinary custom sinks use append/whole scope; a native sink
+        retains its own supported publication scope. ``when`` selects written
+        rows. ``output_ref`` requires an existing native target reference
+        capability; it is not supported by arbitrary custom sinks.
+        ``backend_options`` declares sink resources. Consume the returned Dataset
+        to run the sink. A plain write callback gains no safe retry or commit
+        lookup; uncertain effects still require the original inspect contract.
+        """
+        if not isinstance(datasink, Datasink):
+            raise TypeError('write_datasink requires a Datasink')
+        return self.write(datasink, mode='append', backend_options=backend_options,
+            when=when, output_ref=output_ref)
+
+    @_flow_api("write", datasets=("self",), effects=("write_table",),
+               callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
+    def write(self, target, *, mode: str, request_policy: str | None = None,
+              on: str | Sequence[str] | None = None, when_not_matched: str | None = None,
+              backend_options=None, when=None, output_ref: str | None = None) -> Dataset:
+        """Declare a write barrier and continue with its original Dataset rows.
+
+        Native targets expose their actual create/append/overwrite/merge modes.
+        A custom Datasink uses mode='append' and whole scope: its callback owns
+        destination semantics and does not gain CAS or safe retry by adaptation.
+        The target declares its commit scope. ``merge`` requires distinct ``on``
+        columns; ``when_not_matched`` selects the unmatched-row policy. Omitted
+        matching options use the Lance target declaration; explicit values must
+        agree with it. Other targets default to error for unmatched rows.
+        Backend options describe execution resources.
+        ``when`` selects target rows while every original row continues downstream.
+        ``output_ref`` adds the confirmed target reference to selected rows; it
+        must not collide with an input field or belong to the target schema.
+        DocumentLibraryTarget supports fixed batch scope; its batch_rows is not
+        regrouped by runtime batching. Material references retain the original
+        run's lifetime and selected-member ordinal for ReadDocumentReceipt.
+        """
+        from .datasink import _require_graph_write_target
+        from .plan import WriteOp
+
+        _require_graph_write_target(target)
+        from demiflow.lance.model import LanceWriteSpec
+        if mode == 'merge' and type(target) is LanceWriteSpec:
+            if on is None:
+                on = target.on
+            if when_not_matched is None:
+                when_not_matched = target.when_not_matched
+        if when_not_matched is None:
+            when_not_matched = 'error'
+        if on is not None:
+            if mode != 'merge':
+                raise ValueError('Dataset.write matching options require mode=merge')
+            if not isinstance(on, (str, Sequence)) or isinstance(on, (bytes, bytearray)):
+                raise TypeError('Dataset.write on must be a column name or sequence of names')
+        operation = WriteOp(target=target, mode=mode,
+            on=(on,) if isinstance(on, str) else tuple(on) if on is not None else (),
+            when_not_matched=when_not_matched,
+            native_options=parse_native_options(backend_options, family='sink'),
+            request_policy=request_policy, when=when, output_ref=output_ref)
+        from demiflow.execution.outputs.sinks import check_write_declaration
+        check_write_declaration(target, mode=operation.mode, on=operation.on,
+                                when_not_matched=operation.when_not_matched)
+        if (output_ref is not None and type(target) is LanceWriteSpec
+                and output_ref in getattr(target.schema, 'names', ())):
+            raise ValueError('Dataset.write output_ref must be outside the target schema')
+        return Dataset(self._source, self._plan.append(operation), self._executor, self._stages)
 
 
 class MaterializedDataset(Dataset):
@@ -2225,17 +1753,18 @@ class MaterializedDataset(Dataset):
         release()
 
     def __enter__(self):
+        handle = self._source.handle
+        check = getattr(handle, 'check_open', None) or getattr(handle, '_check_open', None)
+        if check is None:
+            raise NotImplementedError('This materialized handle cannot prove it is open')
+        check()
         return self
 
-    def __exit__(self, *_):
-        self.release()
-
-    def num_blocks(self) -> int:
-        """Return the number of pinned blocks in this current-run materialized Dataset."""
-        return int(self._source.handle.num_blocks())
-
-
-def _write_options(options, filesystem, backend_options):
-    if filesystem is not None: options["filesystem"] = filesystem
-    native=parse_native_options(backend_options, family="sink")
-    if native is not None: options["_demiflow_native_options"] = native
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            self.release()
+        except BaseException as cleanup:
+            if exc is None:
+                raise
+            if cleanup is not exc:
+                exc.add_note('Materialized result release also failed: ' + str(cleanup))

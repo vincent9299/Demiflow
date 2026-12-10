@@ -35,17 +35,26 @@ def compose_keyed_source(
 ) -> KeyedSource:
     reject_streaming_map_options(left.plan, 'local relational')
     if right is not None:
+        from .execution_contract import same_declaration_scope
+        if not same_declaration_scope(left.executor, right.executor):
+            raise ValueError('relational inputs require the same execution scope')
         reject_streaming_map_options(right.plan, 'local relational')
     fields = tuple(keys(on))
-    rfields = tuple(keys(right_on or on))
-    if not fields or any(not isinstance(k, str) or not k for k in fields):
+    rfields = tuple(keys(right_on or fields))
+    if (not fields or any(type(k) is not str or not k for k in fields)
+            or (kind != "join" and len(set(fields)) != len(fields))):
         raise ValueError("nonempty key field names are required")
-    if chunk_bytes < 1:
+    if type(chunk_bytes) is not int or chunk_bytes < 1:
         raise ValueError("chunk_bytes must be positive")
     if right is not None:
         if how not in {"inner", "left", "semi", "anti"} or len(fields) != len(rfields):
             raise ValueError("invalid join type or key arity")
-    if kind == "groups" and (max_rows < 1 or output in fields or output in {"group_index", "group_last"}):
+        from .flow_contract import join_arguments
+        join_arguments(dict(on=fields, right_on=rfields, how=how,
+                            suffix=suffix, chunk_bytes=chunk_bytes))
+    if kind == "groups" and (type(max_rows) is not int or max_rows < 1
+            or type(output) is not str or not output or output in fields
+            or output in {"group_index", "group_last"}):
         raise ValueError("invalid grouping fields or max_rows")
     if kind == "reduce" and not callable(reducer):
         raise TypeError("reducer must be callable")
@@ -56,12 +65,13 @@ def compose_keyed_source(
     return source
 
 
-def compose_union_sources(inputs: Sequence[PlanInput]) -> UnionSource:
+def compose_union_sources(inputs: Sequence[PlanInput], *, ordered=False) -> UnionSource:
     """Flatten only an untransformed union, preserving input order and identity."""
     flattened = []
     for item in inputs:
-        if isinstance(item.source, UnionSource) and not item.plan.operations:
+        if (type(item.source) is UnionSource and not item.plan.operations
+                and item.source.ordered == ordered):
             flattened.extend(item.source.inputs)
         else:
             flattened.append(item)
-    return UnionSource(tuple(flattened))
+    return UnionSource(tuple(flattened), ordered=ordered)

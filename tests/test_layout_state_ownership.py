@@ -42,9 +42,8 @@ def kernel_for(target, *, maximum=65536):
     return OperatorKernel(policy, services=svc, partition_id='p0'), svc, policy
 
 
-def image(svc, ref):
-    return state_codec.loads(b''.join(svc.store.read(ref, max_bytes=ref.size_bytes)),
-                            max_bytes=ref.size_bytes)
+def image(raw):
+    return state_codec.loads(raw, max_bytes=len(raw))
 
 
 @pytest.mark.parametrize('form', ['hooks', 'plain', 'partial'])
@@ -56,7 +55,7 @@ def test_actual_kernel_snapshots_and_restores_original_owner(form):
     second = None
     try:
         first.start()
-        initial = image(svc, first.snapshot())['state']
+        initial = image(first.snapshot())['state']
         if form == 'hooks':
             assert initial == {'mode': 'hooks', 'value': {'values': [7]}}
         else:
@@ -64,14 +63,16 @@ def test_actual_kernel_snapshots_and_restores_original_owner(form):
         assert rows_of(first.push('input', rec({'n': 10}))) == [
             {'n': 10, 'count': 2 if form == 'hooks' else 1}]
         saved = first.snapshot()
-        snapshot = image(svc, saved)
+        snapshot = image(saved)
         assert snapshot['state']['mode'] == ('hooks' if form == 'hooks' else 'plain_json')
-        before = image(svc, saved)
+        before = image(saved)
         list(first.push('input', rec({'n': 11}, sequence=1)))
-        assert image(svc, saved) == before
+        assert image(saved) == before
         first.close()
         second = OperatorKernel(policy, services=svc, partition_id='p0')
-        second.restore(saved)
+        ref = svc.store.put(iter((saved,)), max_bytes=len(saved),
+                            media_type='application/x-demiflow-kernel-image-v3')
+        second.restore(ref)
         second.start()
         assert rows_of(second.push('input', rec({'n': 12}, sequence=1))) == [
             {'n': 12, 'count': 3 if form == 'hooks' else 2}]

@@ -19,7 +19,7 @@ def _identity(row):
 def test_run_stream_uses_the_sealed_worker_limits(tmp_path):
     from demiflow.execution.seal.sealed_plans import load_sealed_plan
     with RunContext.start(tmp_path/'run', limits={'checkpoint_rows':2}) as run:
-        stats = data.from_items([{'id': 1}, {'id': 2}]).map_async(lambda row: row).run_stream()
+        stats = data.from_items([{'id': 1}, {'id': 2}]).map(lambda row: row).run_stream()
         physical = load_sealed_plan(run.directory, 'action-1', version='v3')['physical']
         assert physical.policy.checkpoint_rows == 2
         assert stats.emitted == 2
@@ -87,9 +87,11 @@ def test_embedding_batch_workers_share_native_journal(embedding_server, tmp_path
         ds = data.from_items([{'text': str(i)} for i in range(7)]).map_embeddings(
             model=embedding_server['model'], inputs={'text': 'text'}, batch_size=2,
             concurrency=2, max_requests=8)
-        result = ds.materialize().take_all()
+        result = ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
         assert sorted(row['text'] for row in result) == list(map(str, range(7)))
-        assert run._native_prompt_journal.path == run.journal.path
+        assert run.journal.budget_consumed('requests') == len(embedding_server['bodies'])
+        with run.journal._connection() as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='calls'").fetchone() is None
 
 
 class Counter:
@@ -103,13 +105,14 @@ class Counter:
 
 def test_plain_instance_auto_state_and_prepend_public_composition(tmp_path):
     with RunContext.start(tmp_path / 'run'):
-        ds = data.from_items([{'id': 1}, {'id': 2}]).prepend(
-            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1)
-        assert ds.materialize().take_all() == [dict(id=i, count=i+1) for i in range(3)]
+        ds = (data.from_items([{'id': 0}])).union(data.from_items([{'id': 1}, {'id': 2}]), ordered=True).map(Counter(), concurrency=1)
+        assert ds.materialize().take_all(max_rows=1_000_000, max_bytes=1024**3) == [dict(id=i, count=i+1) for i in range(3)]
 
 
-def test_embedding_known_http_failure_is_replayed_without_request(embedding_server, tmp_path):
+def test_embedding_http_failure_keeps_original_charge_without_default_replay(embedding_server, tmp_path):
     from httpx import HTTPStatusError
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.execution.journal.run_journal import RunJournal
     embedding_server['status'] = 500
     def build():
         return data.from_items([{'text': 'x'}]).map_embeddings(
@@ -118,21 +121,23 @@ def test_embedding_known_http_failure_is_replayed_without_request(embedding_serv
         with RunContext.start(tmp_path / 'run') as run:
             ref = run.ref
             build()
-    count = len(embedding_server['bodies'])
-    assert count == 1
+    journal = RunJournal(ref.directory)
+    assert len(embedding_server['bodies']) == journal.budget_consumed('requests') == 1
+    assert journal.execution_commits('action-1') == []
     embedding_server['status'] = 200
-    with pytest.raises(HTTPStatusError):
+    # The default path does not archive failed response bodies. Without an
+    # original cut there is no input/state proof on which to resume this run.
+    with pytest.raises(DataflowError, match='No committed cut with journal proof'):
         with RunContext.resume(ref):
             build()
-    assert len(embedding_server['bodies']) == count
+    assert len(embedding_server['bodies']) == journal.budget_consumed('requests') == 1
 
 
 def test_auto_json_state_restores_with_committed_prepend_frontier(tmp_path, monkeypatch):
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.journal.run_journal import RunJournal
     def build():
-        return data.from_items([{'id': i} for i in range(1, 9)]).prepend(
-            data.from_items([{'id': 0}]), max_rows=1).map(Counter(), concurrency=1).materialize().take_all()
+        return (data.from_items([{'id': 0}])).union(data.from_items([{'id': i} for i in range(1, 9)]), ordered=True).map(Counter(), concurrency=1).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     def crash(name, commit_id):
         fact = RunJournal(tmp_path / 'run').execution_commit(commit_id)
         if name == 'after_acked' and fact['intent']['sinks'] == ['materialize']:
@@ -166,24 +171,23 @@ from demiflow.execution.contracts.recovery_contract import RunRef
 import demiflow.execution.checkpoint.commit as commit
 root, endpoint, window = sys.argv[1:]
 if window != 'resume':
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    original_commit = DataflowCheckpointCoordinator.commit
+    final_publication = False
+    def committing(coordinator, cut_id, **kwargs):
+        global final_publication
+        final_publication = coordinator._pending[cut_id].request.final
+        try:
+            return original_commit(coordinator, cut_id, **kwargs)
+        finally:
+            final_publication = False
     def fault(name, commit_id):
         fact = RunJournal(root).execution_commit(commit_id)
-        if name == window and fact['intent']['sinks'] == ['materialize'] and fact['sequence'] == 2:
-            # Model calls keep flowing while a cut commits, so lose the process only once
-            # all 8 requests are answered: recovery must then reuse every response.
-            import sqlite3, time
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                try:
-                    with sqlite3.connect(Path(root, 'run.sqlite')) as db:
-                        total, unanswered = db.execute(
-                            'SELECT count(*), coalesce(sum(response_json IS NULL), 0) FROM calls').fetchone()
-                except sqlite3.OperationalError:
-                    total, unanswered = 0, 0
-                if total == 8 and unanswered == 0:
-                    os._exit(73)
-                time.sleep(0.01)
-            os._exit(74)
+        if name == window and final_publication and fact['intent']['sinks'] == ['materialize']:
+            # The original final prepared material contains every result. A
+            # response existing before an arbitrary cut is not this guarantee.
+            os._exit(73)
+    DataflowCheckpointCoordinator.commit = committing
     commit.fault_point = fault
 prior = RunJournal(root).recovery_identity() if Path(root, 'run.sqlite').exists() else None
 scope = RunContext.resume(RunRef(root, prior['run_id'])) if prior else RunContext.start(root,
@@ -191,7 +195,7 @@ scope = RunContext.resume(RunRef(root, prior['run_id'])) if prior else RunContex
 with scope:
     rows = data.from_items([{'text':str(i)} for i in range(23)]).map_embeddings(
         model=EmbeddingModel('fixture', 'fixed-revision', 3, endpoint),
-        inputs={'text':'text'}, batch_size=3, concurrency=2, max_requests=30).materialize().take_all()
+        inputs={'text':'text'}, batch_size=3, concurrency=2, max_requests=30).materialize().take_all(max_rows=128, max_bytes=65536)
 Path(root, 'result.json').write_text(json.dumps(rows))
 '''
     root = Path(__file__).resolve().parents[1]
@@ -212,7 +216,7 @@ def test_materialized_inputs_survive_nested_relational_binding(tmp_path):
     with RunContext.start(tmp_path / 'run'):
         held = data.from_items([{'id': 1, 'x': 2}]).materialize()
         combined = held.union(held).join(data.from_items([{'id': 1, 'y': 3}]), on='id')
-        assert combined.take_all() == [{'id': 1, 'x': 2, 'y': 3}] * 2
+        assert combined.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'id': 1, 'x': 2, 'y': 3}] * 2
 
 
 def test_native_program_stage_swap_is_rejected_before_execution(tmp_path):
@@ -237,7 +241,7 @@ def test_timed_embedding_packed_requests_keep_distinct_membership(embedding_serv
         rows = [{'text': str(i) + 'x'*160} for i in range(9)]
         result = data.from_items(rows).map_embeddings(model=embedding_server['model'],
             inputs={'text':'text'}, batch_size=3, concurrency=2, flush_interval=.01,
-            options={'batch_request_bytes':300, 'max_request_bytes':1024}).materialize().take_all()
+            options={'batch_request_bytes':300, 'max_request_bytes':1024}).materialize().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted(r['text'] for r in result) == sorted(r['text'] for r in rows)
     assert sorted(t for body in embedding_server['bodies'] for t in body['input']) == sorted(r['text'] for r in rows)
     assert len(embedding_server['bodies']) == 9
