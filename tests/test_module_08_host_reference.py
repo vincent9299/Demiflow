@@ -1,5 +1,6 @@
 """08 producer with the original 16 WorkerHostRef definition, merged together."""
 from dataclasses import replace
+from pathlib import Path
 import tempfile
 import uuid
 
@@ -72,11 +73,15 @@ def test_owned_ray_job_survives_failed_exit_and_context_gc(monkeypatch):
     from demiflow.execution.hosts.ray_connection import connect_ray_core
     assert not ray.is_initialized()
     with tempfile.TemporaryDirectory(prefix='df-m08-owned-', dir='/tmp') as root:
-        cluster = Cluster(initialize_head=True, shutdown_at_exit=False, head_node_args={
-            'num_cpus': 1, 'include_dashboard': False, 'object_store_memory': 80 * 1024**2,
-            'temp_dir': root})
-        monkeypatch.setenv('RAY_ADDRESS', cluster.address)
+        # Cluster writes its discovery file separately from the head's temp_dir.
+        # Both locations belong to this fixture, including on a fresh TMPDIR.
+        monkeypatch.setenv('RAY_TMPDIR', root)
+        (Path(root) / 'ray').mkdir()
+        cluster = Cluster(shutdown_at_exit=False)
         try:
+            cluster.add_node(num_cpus=1, include_dashboard=False,
+                object_store_memory=80 * 1024**2, temp_dir=root)
+            monkeypatch.setenv('RAY_ADDRESS', cluster.address)
             owner = connect_ray_core(namespace='original-owned')
             connection = owner.__enter__()
             assert owner._owned
