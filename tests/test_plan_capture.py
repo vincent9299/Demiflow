@@ -125,9 +125,9 @@ def test_datasink_lifecycle_is_not_called(no_execution):
         on_write_start = on_write_failed = on_write_complete = forbidden
         prepare = commit = abort = inspect = write = forbidden
 
-    captured = capture_pipeline(lambda: data.range(2).write_datasink(Sink()), {})
-    assert captured.kind == 'write_datasink'
-    assert kinds(captured)[-1] == 'write_datasink'
+    captured = capture_pipeline(lambda: data.range(2).write_datasink(Sink()).run(), {})
+    assert captured.kind == 'run'
+    assert kinds(captured)[-2:] == ['WriteOp', 'run']
 
 
 def test_stream_callbacks_and_cancellation_are_not_entered(no_execution):
@@ -139,9 +139,9 @@ def test_stream_callbacks_and_cancellation_are_not_entered(no_execution):
     async def transform(row):
         forbidden()
 
-    captured = capture_pipeline(lambda: data.range(2).map(transform).run_stream(
+    captured = capture_pipeline(lambda: data.range(2).map(transform).run(
         on_progress=forbidden, on_drain=forbidden, cancellation=Cancellation()), {})
-    assert captured.kind == 'run_stream'
+    assert captured.kind == 'run'
 
 
 def test_prompt_configuration_is_compiled_without_model_lifecycle(no_execution, monkeypatch):
@@ -212,18 +212,19 @@ def test_declared_business_labels_are_compiler_facts_not_topology(no_execution):
 
 def test_lance_write_keeps_original_program_without_publication(no_execution, tmp_path):
     import pyarrow as pa
-    from demiflow.execution.executors.dataset_runtime import bind_lance_action
     target = tmp_path / 'untouched.lance'
 
     def entry():
-        with bind_lance_action(forbidden, max_rows_per_batch=8):
-            return data.range(2).write_lance(str(target), mode='create',
-                schema=pa.schema([('id', pa.int64())]), return_receipt=True)
+        return data.range(2).write_lance(str(target), mode='create',
+            schema=pa.schema([('id', pa.int64())])).run()
 
-    captured = capture_pipeline(entry, {})
-    programs = [d.action_program for d in captured.compiled.declarations if d.action_program]
-    assert captured.kind == 'write_lance'
-    assert len(programs) == 1 and programs[0].value.uri == str(target)
+    captured = capture_pipeline(entry, {}, execution=ExecutionConfig(
+        native_resources={'batch_rows': 8}))
+    writes = [n.kernel for n in captured.compiled.graph.nodes if n.kernel.kind == 'WriteOp']
+    assert captured.kind == 'run'
+    assert len(writes) == 1
+    assert writes[0].configuration['target']['fields']['uri'] == str(target)
+    assert writes[0].configuration['mode'] == 'create'
     assert captured.policy.native_limits['batch_rows'] == 8
     assert not target.exists()
 

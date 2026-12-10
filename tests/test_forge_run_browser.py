@@ -9,6 +9,7 @@ import socket
 import socketserver
 import threading
 import sys
+import time
 
 import pytest
 
@@ -90,6 +91,18 @@ def take_one(*, source, target):
             browser = runtime.chromium.launch(executable_path=str(executable), headless=True,
                 args=['--no-sandbox', '--disable-dev-shm-usage'])
             context = browser.new_context(viewport={'width': 1600, 'height': 1050}, device_scale_factor=1)
+            pending_reads = set()
+            def observe_reads(context):
+                pending_reads.clear()
+                def requested(request):
+                    endpoint = request.url.split('?', 1)[0].rsplit('/', 1)[-1]
+                    if endpoint in {'graph', 'graph-source', 'plan-preview',
+                                    'plan-node-detail', 'plan-pipeline-source'}:
+                        pending_reads.add(request)
+                context.on('request', requested)
+                context.on('requestfinished', pending_reads.discard)
+                context.on('requestfailed', pending_reads.discard)
+            observe_reads(context)
             page = context.new_page()
             page.set_default_timeout(90000)
             page.on('pageerror', lambda error: errors.append(str(error)))
@@ -104,7 +117,15 @@ def take_one(*, source, target):
                     back.click()
                 page.get_by_role('complementary', name='管线导航').get_by_role('button', name=entry, exact=True).click()
                 expect(page.locator('.wb-node').first).to_be_visible(timeout=65000)
-                expect(page.locator('.wb-actions').get_by_role('button', name='运行', exact=True)).to_be_enabled()
+                run_button = page.locator('.wb-actions').get_by_role('button', name='运行', exact=True)
+                expect(run_button).to_be_enabled()
+                # Selecting an entry also reads its source and compiles a
+                # preview through the bounded HTTP worker. Finish those reads
+                # before this test submits; do not retry or hide admission errors.
+                deadline = time.monotonic() + 65000 / 1000
+                while pending_reads or not run_button.is_enabled():
+                    assert time.monotonic() < deadline, [r.url.split('?', 1)[0] for r in pending_reads]
+                    page.wait_for_timeout(20)
             def submit():
                 page.locator('.wb-actions').get_by_role('button', name='运行', exact=True).click()
             def run(variant, paused=False):
@@ -113,7 +134,11 @@ def take_one(*, source, target):
                 if paused:
                     page.route('**/run-start', lambda route: held.append(route))
                 with page.expect_response('**/run-prepare', timeout=90000) as prepared:
-                    submit()
+                    with page.expect_response('**/run-admission', timeout=90000) as admitted:
+                        submit()
+                    admission = admitted.value
+                    assert admission.ok, admission.text()
+                    assert admission.json()['status'] == 'requires_prepare', admission.text()
                 response = prepared.value
                 assert response.ok, response.text()
                 identity = response.json()['run_id']
@@ -146,6 +171,7 @@ def take_one(*, source, target):
             held[0].fulfill(response=started)
             context.close()
             context=browser.new_context(viewport={'width':1600,'height':1050})
+            observe_reads(context)
             page=context.new_page();page.set_default_timeout(90000)
             page.on('pageerror',lambda error:errors.append(str(error)))
             page.goto(origin+'/#token='+server.token)
