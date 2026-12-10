@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-label="DemiFlow Architecture">
+  <defs>
+    <style>
+      .font-sans {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      }
+      .title-lg { font-size: 16px; font-weight: 700; fill: #0F172A; }
+      .title-md { font-size: 14.5px; font-weight: 600; fill: #0F172A; }
+      .sub-text { font-size: 11.5px; font-weight: 400; fill: #64748B; }
+      .badge-text { font-size: 11px; font-weight: 600; }
+      .pill-text { font-size: 11.5px; font-weight: 500; fill: #334155; }
+      .engine-item { font-size: 12.5px; font-weight: 500; fill: #1E293B; }
+    </style>
+
+    <filter id="card-shadow" x="-4%" y="-6%" width="108%" height="116%">
+      <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0F172A" flood-opacity="0.05"/>
+    </filter>
+
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#94A3B8"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6C47FF"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0A7EA4"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1120" height="430" rx="16" fill="#FFFFFF"/>
+
+  <!-- DemiFlow Container -->
+  <rect x="216" y="22" width="644" height="386" rx="16" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+  <rect x="234" y="34" width="84" height="24" rx="6" fill="#0F172A"/>
+  <text x="276" y="50" text-anchor="middle" class="font-sans" font-size="12.5" font-weight="700" fill="#FFFFFF" letter-spacing="0.3">DemiFlow</text>
+
+  <!-- LEFT: AI & People -->
+  <g filter="url(#card-shadow)">
+    <rect x="28" y="102" width="144" height="84" rx="12" fill="#F5F3FF" stroke="#C4B5FD" stroke-width="1.5"/>
+    <text x="100" y="139" text-anchor="middle" class="font-sans title-lg" fill="#4C1D95">AI</text>
+    <text x="100" y="162" text-anchor="middle" class="font-sans sub-text" fill="#6D28D9">Authors &amp; iterates</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="28" y="277" width="144" height="84" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="100" y="314" text-anchor="middle" class="font-sans title-lg">People</text>
+    <text x="100" y="337" text-anchor="middle" class="font-sans sub-text">Inspect &amp; decide</text>
+  </g>
+
+  <!-- CENTER-LEFT: Forge & Workbench -->
+  <g filter="url(#card-shadow)">
+    <rect x="240" y="74" width="296" height="140" rx="12" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.5"/>
+    <rect x="240" y="74" width="296" height="4" rx="2" fill="#6C47FF"/>
+    <text x="256" y="104" class="font-sans title-lg">Forge</text>
+    <rect x="308" y="88" width="112" height="22" rx="11" fill="#F5F3FF"/>
+    <text x="364" y="103" text-anchor="middle" class="font-sans badge-text" fill="#6C47FF">Pipeline Harness</text>
+
+    <rect x="256" y="124" width="84" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="298" y="142" text-anchor="middle" class="font-sans pill-text">API Registry</text>
+
+    <rect x="346" y="124" width="76" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="384" y="142" text-anchor="middle" class="font-sans pill-text">Sandbox</text>
+
+    <rect x="428" y="124" width="92" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="474" y="142" text-anchor="middle" class="font-sans pill-text">Plan Checks</text>
+
+    <rect x="256" y="162" width="88" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="300" y="180" text-anchor="middle" class="font-sans pill-text">Test Receipts</text>
+
+    <rect x="350" y="162" width="80" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="390" y="180" text-anchor="middle" class="font-sans pill-text">Code Review</text>
+
+    <rect x="436" y="162" width="84" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="478" y="180" text-anchor="middle" class="font-sans pill-text">Managed Runs</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="240" y="256" width="296" height="126" rx="12" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="256" y="286" class="font-sans title-lg">Workbench</text>
+    <rect x="352" y="270" width="60" height="22" rx="11" fill="#F1F5F9"/>
+    <text x="382" y="285" text-anchor="middle" class="font-sans badge-text" fill="#475569">Optional</text>
+
+    <rect x="256" y="302" width="128" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="320" y="320" text-anchor="middle" class="font-sans pill-text">Operator Graph</text>
+
+    <rect x="392" y="302" width="128" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="456" y="320" text-anchor="middle" class="font-sans pill-text">Dev Sessions</text>
+
+    <rect x="256" y="338" width="128" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="320" y="356" text-anchor="middle" class="font-sans pill-text">Sealed Runs</text>
+
+    <rect x="392" y="338" width="128" height="28" rx="6" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <text x="456" y="356" text-anchor="middle" class="font-sans pill-text">Notebooks &amp; Data</text>
+  </g>
+
+  <!-- CENTER-RIGHT: Engine -->
+  <g filter="url(#card-shadow)">
+    <rect x="584" y="74" width="252" height="308" rx="12" fill="#FFFFFF" stroke="#BAE6FD" stroke-width="1.5"/>
+    <rect x="584" y="74" width="252" height="4" rx="2" fill="#0A7EA4"/>
+    <text x="600" y="104" class="font-sans title-lg">Engine</text>
+    <rect x="662" y="88" width="96" height="22" rx="11" fill="#F0F9FF"/>
+    <text x="710" y="103" text-anchor="middle" class="font-sans badge-text" fill="#0A7EA4">AI Data Engine</text>
+
+    <rect x="600" y="126" width="220" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="616" cy="145" r="3.5" fill="#0A7EA4"/>
+    <text x="628" y="149.5" class="font-sans engine-item">Unified Dataset API</text>
+
+    <rect x="600" y="174" width="220" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="616" cy="193" r="3.5" fill="#0A7EA4"/>
+    <text x="628" y="197.5" class="font-sans engine-item">AI Operators &amp; Quotas</text>
+
+    <rect x="600" y="222" width="220" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="616" cy="241" r="3.5" fill="#0A7EA4"/>
+    <text x="628" y="245.5" class="font-sans engine-item">Streaming &amp; Backpressure</text>
+
+    <rect x="600" y="270" width="220" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="616" cy="289" r="3.5" fill="#0A7EA4"/>
+    <text x="628" y="293.5" class="font-sans engine-item">Async Checkpoints</text>
+
+    <rect x="600" y="318" width="220" height="38" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+    <circle cx="616" cy="337" r="3.5" fill="#0A7EA4"/>
+    <text x="628" y="341.5" class="font-sans engine-item">Versioned Data &amp; Eval</text>
+  </g>
+
+  <!-- RIGHT: External Services & Storage -->
+  <g filter="url(#card-shadow)">
+    <rect x="904" y="102" width="188" height="84" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+    <text x="998" y="139" text-anchor="middle" class="font-sans title-md">Models &amp; Services</text>
+    <text x="998" y="162" text-anchor="middle" class="font-sans sub-text">LLM · Embed · Search · Fetch</text>
+  </g>
+
+  <g filter="url(#card-shadow)">
+    <rect x="904" y="277" width="188" height="84" rx="12" fill="#F0F9FF" stroke="#BAE6FD" stroke-width="1.5"/>
+    <text x="998" y="314" text-anchor="middle" class="font-sans title-md" fill="#0C4A6E">Versioned Tables</text>
+    <text x="998" y="337" text-anchor="middle" class="font-sans sub-text" fill="#0369A1">Lance · Atomic Versions</text>
+  </g>
+
+  <!-- ARROWS -->
+  <line x1="172" y1="144" x2="236" y2="144" stroke="#6C47FF" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+  <line x1="172" y1="319" x2="236" y2="319" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="388" y1="256" x2="388" y2="218" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="536" y1="144" x2="580" y2="144" stroke="#6C47FF" stroke-width="1.8" marker-end="url(#arrow-indigo)"/>
+  <line x1="536" y1="319" x2="580" y2="319" stroke="#94A3B8" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <line x1="836" y1="144" x2="900" y2="144" stroke="#0A7EA4" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+  <line x1="836" y1="319" x2="900" y2="319" stroke="#0A7EA4" stroke-width="1.8" marker-end="url(#arrow-teal)"/>
+</svg>
