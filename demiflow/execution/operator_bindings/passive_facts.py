@@ -24,7 +24,7 @@ def _operation_capability(operation):
         ops.SearchWebOp: "map", ops.DeduplicateOp: "map",
         ops.FilterOp: "filter",
         ops.FlatMapOp: "flat_map", ops.MapBatchesOp: "map_batches", ops.EmbeddingMapOp: "map_batches",
-        ops.StreamGroupBatchesOp: "map_batches", ops.PredictOp: "predict",
+        ops.StreamGroupBatchesOp: "map_batches",
         ops.LimitOp: "limit", ops.SelectColumnsOp: "project", ops.DropColumnsOp: "drop",
         ops.RenameColumnsOp: "rename",
         ops.RandomSampleOp: "sample",
@@ -36,8 +36,6 @@ def _operation_capability(operation):
     if kind is None:
         kind = "unknown"
     native = getattr(operation, "native_options", None) if type(operation) in kinds else None
-    if type(operation) is ops.PredictOp:
-        native = operation.native_options or operation.fit.recipe.predictor.native_options
     stream = operation.stream_options if type(operation) in {ops.MapOp, ops.BoundMapOp, ops.VectorSearchOp, ops.AgentMapOp,
         ops.SearchWebOp, ops.DeduplicateOp} else None
     fact = {"kind": kind, "driver": "stream" if kind == "map_batches" or stream is not None else "pull",
@@ -47,7 +45,7 @@ def _operation_capability(operation):
         from demiflow.data.native_options import resource_only_options
         try:
             fact['resource_declaration'] = resource_only_options(native,
-                family='batch_transform' if kind in {'map_batches','predict'} else 'row_transform')
+                family='batch_transform' if kind == 'map_batches' else 'row_transform')
         except (ValueError, TypeError):
             # Retain the original unsupported-fact/error path for legacy
             # compute/ranges and unknown options. No declaration means no grant.
@@ -117,17 +115,6 @@ def _operation_facts(operation, *, describe_value):
         arguments["cols"] = list(operation.columns)
     elif kind == "rename":
         arguments["names"] = operation.names
-    elif kind == "predict":
-        arguments.update(steps=list(operation.steps), inputs=_thaw_json(operation.inputs),
-                         parameters=_thaw_json(operation.parameters), model_format=operation.fit.recipe.model_format,
-                         batch_size=operation.fit.recipe.predictor.batch_size,
-                         concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
-                         concurrency_group=operation.concurrency_group,
-                         batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
-                         queue_depth=operation.queue_depth or operation.concurrency, catch=_catch_facts(operation.catch),
-                         label=operation.label, hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
-        if getattr(operation, 'cache', None) is not None:
-            arguments['cache'] = describe_value(operation.cache)
     elif kind == "map_batches":
         arguments.update(batch_size=operation.batch_size, batch_format=operation.batch_format,
                          zero_copy_batch=operation.zero_copy_batch,
@@ -296,14 +283,17 @@ def external_content_declarations(declaration):
 
 
 def prediction_consumer_supported(spec):
-    """Match actual prediction invocation/binding support, never cardinality."""
+    """The one node that consumes a fitted model: a prompt answered by its bound model selection.
+
+    The worker binds the model value to that prompt's sealed factory; the prompt
+    runtime then owns its requests, validation, budget and journal.
+    """
     from demiflow.execution.contracts.dataflow import KernelSpec
-    from demiflow.execution.contracts.dataflow_kinds import permits_execution_adapter
-    if type(spec) is not KernelSpec or spec.kind != 'MapBatchesOp':
+    from demiflow.operator_llm.model import MANAGED_MODEL_TRANSPORT
+    if type(spec) is not KernelSpec or spec.kind != 'prompt':
         return False
-    # The existing prediction bridge binds model values to the batch callable;
-    # invoke_batch then enforces the original model's input/output schemas.
-    return permits_execution_adapter(spec.kind, spec.configuration.get('binding_adapter'), row_local=False)
+    model = spec.configuration.get('model')
+    return isinstance(model, Mapping) and model.get('transport') == MANAGED_MODEL_TRANSPORT
 
 
 def operator_identity_facts(value, *, projection, describe_value):
@@ -333,7 +323,7 @@ def operator_declaration_facts(operation, *, bounds, concurrency):
     from demiflow.execution.contracts.dataflow_errors import DataflowError
     from demiflow.execution.compiler_support.operator_policy import operator_lifecycle_facts
     from .declaration_facts import (declaration_facts, collect_fixed_residency,
-        operator_instance_resident_bytes, declared_output_growth, fixed_batch_cache_predicates)
+        operator_instance_resident_bytes, declared_output_growth)
     if (type(bounds) is not Bounds or type(concurrency) is not int
             or not 0 < concurrency < 2**63):
         raise DataflowError('INVALID_CONTRACT', 'Operator facts need original bounds and concurrency')
@@ -343,13 +333,6 @@ def operator_declaration_facts(operation, *, bounds, concurrency):
     target = callable_spec.target if type(callable_spec) is ops.CallableSpec else None
     from .dataflow_model_factory import CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory
     deferred = declaration is not None and declaration.target in (CacheFactory, PromptFactory, RoutedPromptFactory, EmbeddingFactory)
-    if fixed_batch_cache_predicates(callable_spec) is not None:
-        # This sealed carrier always constructs the exact platform wrapper.
-        # Its hooks delegate to the original predictor after construction;
-        # the wrapper's lifecycle itself is statically known. State remains
-        # runtime-validated by that wrapper before capture or restoration.
-        from demiflow.data.result_cache import CachedFixedBatch
-        target, deferred = CachedFixedBatch, False
     lifecycle = operator_lifecycle_facts(target, after_construct=deferred)
     native = collect_fixed_residency(operation, concurrency=concurrency)
     share = operator_instance_resident_bytes(operation)

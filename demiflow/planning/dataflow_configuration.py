@@ -176,13 +176,10 @@ def _key(name, stage, shape, meaning):
 # declarations are admitted by ``_admitted`` below and carry no shape here:
 # their values are whatever the declaration said.
 PREDICTION_KEYS = {key.name: key for key in (
-    _key('predict_step', 'lowering', _count, 'the manifest step selected for this prediction branch'),
-    _key('predict_inputs', 'lowering', _mapping, 'predictor input names mapped to holdout columns'),
-    _key('predict_parameters', 'lowering', _mapping, 'effective predictor parameters'),
-    _key('predict_input_schema', 'lowering', _mapping, 'required holdout columns and types'),
-    _key('predict_output_schema', 'lowering', _mapping, 'the columns and types emitted by the predictor'),
-    _key('predict_model_format', 'lowering', _text, 'model format accepted by the predictor'),
-    _key('prediction_cache', 'lowering', _mapping, 'owner-normalized raw fixed batch cache; callbacks stay in the predictor program'),
+    _key('predict_step', 'lowering', _count, 'the manifest step selected for this model branch'),
+    _key('predict_inputs', 'lowering', _mapping, 'prompt argument names mapped to holdout columns'),
+    _key('predict_parameters', 'lowering', _mapping, 'the responder parameters of this model branch'),
+    _key('predict_model_format', 'lowering', _text, 'model format accepted by the responder'),
 )}
 
 def _policy_refs(value):
@@ -417,7 +414,9 @@ def _admitted(node) -> frozenset | None:
               'native_input_min_bytes'} | GRAPH_MARKS | SHARED_KEYS
     common |= contract
     if kind in MODEL_KEYS:
-        return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'}
+        # Only a prompt answered by a fitted model selection carries the model facts of its branch.
+        prediction = set(PREDICTION_KEYS) if kind == 'prompt' else set()
+        return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'} | prediction
     declared = declared_fields(kind)
     if declared is None:
         return None
@@ -431,7 +430,7 @@ def _admitted(node) -> frozenset | None:
     if kind == 'MapOp' and node.kernel.configuration.get('material_output') is True:
         keys |= {'resource_budget', 'material_output', 'request_policy_ref', 'external_content_stores'}
     if kind == 'MapBatchesOp':
-        keys |= {'default_batch_size', *PREDICTION_KEYS}
+        keys |= {'default_batch_size'}
     if kind == 'SortOp':
         keys |= {'wide_body_refs'}
     if kind == 'AggregateOp':

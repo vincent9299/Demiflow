@@ -14,7 +14,7 @@ from demiflow._compat.observability import log_event
 
 from .client import create_operator_llm_client, create_async_operator_llm_client, _journal_io
 from .errors import PromptBudgetExceededError, PromptReplayMissError, PromptResponseContractError, PromptResponseParseError
-from .model import OperatorLLMRequest, OperatorLLMResponse, PromptPack
+from .model import MANAGED_MODEL_TRANSPORT, OperatorLLMRequest, OperatorLLMResponse, PromptPack, UNBOUND_MODEL_TRANSPORT
 from .parser import resolve_prompt
 from .template import render_template
 from .http_retry import HTTPRetryCall, retry_call
@@ -124,6 +124,8 @@ class OperatorLLMRuntime:
             raise ValueError('Image output requires Dataset.map_prompt')
         if resolve_prompt(self.config, prompt_name).model.deployment is not None:
             raise ValueError('Managed model deployment requires map_prompt or the async agent runtime')
+        if resolve_prompt(self.config, prompt_name).model.transport in (UNBOUND_MODEL_TRANSPORT, MANAGED_MODEL_TRANSPORT):
+            raise ValueError('A prompt answered by a model selection requires Dataset.map_prompt(model=...)')
         if self.options is not None:
             # The synchronous worker uses the same option-aware transport,
             # including offline responses and journals, and closes it per call.
@@ -169,7 +171,8 @@ class OperatorLLMRuntime:
             except StopIteration as done:
                 return done.value
 
-    def _exchange(self, prompt, parts, client=None, traces=None, response_parser=None, messages=None, systemone=None):
+    def _exchange(self, prompt, parts, client=None, traces=None, response_parser=None, messages=None, systemone=None,
+                  fields=None):
         """Shared schema retries and accounting for both transport forms."""
         contract_errors: list[Exception] = []
         validation_feedback = ""
@@ -186,6 +189,7 @@ class OperatorLLMRuntime:
                 messages=messages,
                 template=prompt.template.source,
                 systemone=prompt.systemone if systemone is None else systemone,
+                fields=fields,
             )
             cached = None
             if client is not None and hasattr(client, 'lookup'):
@@ -265,6 +269,9 @@ class OperatorLLMRuntime:
 
 def validate_prompt_binding(operation, config):
     prompt = resolve_prompt(config, operation.prompt_name)
+    if prompt.model.transport == UNBOUND_MODEL_TRANSPORT:
+        raise PromptResponseContractError(
+            f'prompt {operation.prompt_name!r} declares no model; pass model= to map_prompt')
     required_inputs = set(prompt.arguments)
     if prompt.input_mode == 'messages' and any(k in (operation.options or {}) for k in ('codex_exec', 'codex_agent', 'cli')):
         raise PromptResponseContractError('messages mode requires HTTP or offline transport; CLI transport does not preserve chat roles')
@@ -319,6 +326,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
         self.token_budget = None
         self.concurrency = 1
         self.artifact_store=None
+        # The bound model of a prompt answered by a fitted model selection; None for every other prompt.
+        self.model_transport = None
 
     @asynccontextmanager
     async def transport_context(self, model):
@@ -354,12 +363,14 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                               response_parser=None, client_override=None):
         prompt = prompt_override or resolve_prompt(self.config, prompt_name)
         from .messages import render_input, admit_template
-        if prompt.response_format != 'image':
+        from .managed_model import bound_fields
+        if prompt.response_format != 'image' and prompt.input_mode != 'fields':
             admit_template(prompt, values, self.options or {})
         if prompt.response_format == 'image':
             from .media import bounded_values
             values = bounded_values(prompt, values, self.options)
         parts, messages = render_input(prompt, values)
+        fields = bound_fields(prompt, values, self.options)
         client = client_override if client_override is not None else self._clients.get(prompt.model)
         if client is None:
             try:
@@ -379,6 +390,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                                   'create_task': self._create_service_task}
                 if native_journal is not None:
                     native_options['native_journal'] = native_journal
+                if self.model_transport is not None:
+                    native_options['native_transport'] = self.model_transport
                 client = (create_async_operator_llm_client(prompt.model,self.options,**native_options)
                           if self.options else create_async_operator_llm_client(prompt.model,**native_options))
                 if recovery is not None:
@@ -393,7 +406,8 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
                 if self.artifact_store is not None:client.artifact_store=self.artifact_store
                 if configure is not None:
                     configure(self.concurrency)
-                if hasattr(client, 'transport_context'):
+                if hasattr(client, 'transport_context') and getattr(client, '_native', None) is None:
+                    # A model that runs in this process has no service endpoint to select.
                     from functools import partial
                     client.transport_context = partial(self.transport_context, prompt.model)
             except Exception as exc:
@@ -404,7 +418,7 @@ class AsyncOperatorLLMRuntime(OperatorLLMRuntime):
         traces = [] if self._retain_call_output else None
         from .systemone import render_questions
         exchange = self._exchange(prompt, parts, client, traces, response_parser=response_parser, messages=messages,
-                                  systemone=render_questions(prompt.systemone, values))
+                                  systemone=render_questions(prompt.systemone, values), fields=fields)
         try:request = next(exchange)
         except StopIteration as done:return done.value, ({**(traces[-1] if traces else {}), "attempts": traces} if traces is not None else {})
         while True:
@@ -597,6 +611,10 @@ class PromptActor(BoundOperatorLLMMap):
                 service.bind(validate_prompt_binding(operation, config).model)
         super().__init__(operation, AsyncOperatorLLMRuntime(config, coordinator, options, service=service))
         self.when=None;self.call_output=None;self.error_output=None
+        # A prompt answered by a fitted model selection. The declaration carries the passive selection,
+        # the responder declaration and its parameters; the worker binds the model and its step.
+        self.model_selection=None;self.model_responder=None;self.model_parameters=None
+        self.model_output=None;self.model_step=None
         self._call_validations = {}
         self.environment = None
         self.label = operation.prompt_name
@@ -618,7 +636,7 @@ class PromptActor(BoundOperatorLLMMap):
                 if validation is not None:
                     validation.output(selected)
                 if not selected:
-                    return row
+                    return self._answered_by(row)
             if self.environment is None:
                 result, trace = await self._runtime.call_with_trace(self._operation.prompt_name, self.values(row))
             else:
@@ -626,7 +644,7 @@ class PromptActor(BoundOperatorLLMMap):
                 result, trace = await call_in_environment(self._runtime, self._operation.prompt_name,
                     self.values(row), row[self.environment.resources] if self.environment.resources else {},
                     self.environment)
-            out=self.merge(row,result)
+            out=self._answered_by(self.merge(row,result))
             if self.call_output:out[self.call_output]=self._delivery_trace(trace)
             if self._prompt.response_format == 'image' and self.error_output:
                 out[self.error_output] = None
@@ -644,11 +662,19 @@ class PromptActor(BoundOperatorLLMMap):
                 raise
             if not self.error_output:raise
             if self._prompt.response_format == 'image':
-                out = self.merge(row, {'image': None})
+                out = self._answered_by(self.merge(row, {'image': None}))
                 return {**out, self.error_output: f'{type(exc).__name__}: {exc}',
                         self.call_output: self._delivery_trace(getattr(exc, 'call', None))}
             from .errors import error_category
-            return {**row,self.error_output:{'category':error_category(exc),'type':type(exc).__name__,'detail':str(exc),'call':self._delivery_trace(getattr(exc,'call',{}))}}
+            return {**self._answered_by(row),self.error_output:{'category':error_category(exc),'type':type(exc).__name__,'detail':str(exc),'call':self._delivery_trace(getattr(exc,'call',{}))}}
+
+    def _answered_by(self, row):
+        """Name the answering model on every row this node emits, answered or not."""
+        if self.model_output is None:
+            return row
+        if self.model_step is None:
+            raise RuntimeError('Prompt model column requires its bound model selection')
+        return {**row, self.model_output: self.model_step}
 
     # Options whose responses do not pass through this node's HTTP response cap,
     # or may replay a response recorded under another cap.

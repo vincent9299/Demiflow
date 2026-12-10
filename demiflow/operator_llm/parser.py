@@ -112,7 +112,7 @@ def _inspect_prompt(name: str, raw: Any, *, model=None) -> tuple[PromptDefinitio
     if response_format == 'image' and model is not None:
         issues.append(PromptContractDiagnostic('prompt_image_invalid',
             'Image output is not supported in agent tasks', 'model', name))
-    for field in sorted(set(raw) - {"version", "model", "response_schema", "schema_retries", "template", "response_format", "input_mode", "message_limits", "systemone"}):
+    for field in sorted(set(raw) - {"version", "model", "response_schema", "schema_retries", "template", "response_format", "input_mode", "message_limits", "systemone", "fields"}):
         issues.append(PromptContractDiagnostic(
             "prompt_field_unsupported",
             f"prompt {name!r} has unsupported field: {field}",
@@ -124,7 +124,12 @@ def _inspect_prompt(name: str, raw: Any, *, model=None) -> tuple[PromptDefinitio
             "prompt_version_required", f"{name!r} requires non-empty version",
             f"$.prompts.{name}.version", name,
         ))
-    if model is None:
+    unbound = False
+    if model is None and 'model' not in raw:
+        # No model block: the call supplies the model through map_prompt(model=...).
+        from .model import PromptModel, UNBOUND_MODEL_TRANSPORT
+        model, unbound = PromptModel('', UNBOUND_MODEL_TRANSPORT), True
+    elif model is None:
         model, model_issues = inspect_prompt_model(
             raw.get("model"), label=f"prompt {name!r} model", prompt=name,
             media=response_format == 'image',
@@ -133,7 +138,13 @@ def _inspect_prompt(name: str, raw: Any, *, model=None) -> tuple[PromptDefinitio
     from .model import CompiledTemplate
     from .messages import message_limits
     mode, limits = raw.get('input_mode', 'template'), {}
-    if mode == 'messages':
+    if mode == 'fields':
+        template = _inspect_fields(name, raw, unbound=unbound, issues=issues)
+    elif 'fields' in raw:
+        template = None
+        issues.append(PromptContractDiagnostic('prompt_fields_invalid',
+            'fields requires input_mode: fields', 'fields', name))
+    elif mode == 'messages':
         template = CompiledTemplate('', ())
         try:
             if 'template' in raw or raw.get('schema_retries', 0) != 0:
@@ -145,7 +156,7 @@ def _inspect_prompt(name: str, raw: Any, *, model=None) -> tuple[PromptDefinitio
         template, template_issues = inspect_template(raw.get("template"), prompt=name)
         issues.extend(template_issues)
         if mode != 'template' or 'message_limits' in raw:
-            issues.append(PromptContractDiagnostic('prompt_input_mode_invalid', 'message_limits requires messages mode; input_mode must be template or messages', 'input_mode', name))
+            issues.append(PromptContractDiagnostic('prompt_input_mode_invalid', 'message_limits requires messages mode; input_mode must be template, messages or fields', 'input_mode', name))
     default_schema = None
     if response_format == 'image':
         from .media import IMAGE_RESPONSE_SCHEMA
@@ -189,6 +200,32 @@ def _inspect_prompt(name: str, raw: Any, *, model=None) -> tuple[PromptDefinitio
     if issues or model is None or template is None or schema is None:
         return None, tuple(issues)
     return PromptDefinition(name, version, model, template, schema, retries, response_format, mode, limits, systemone or {}), ()
+
+def _inspect_fields(name, raw, *, unbound, issues):
+    """Named inputs without a template: the bound values reach the model by name.
+
+    Only a model supplied by the call can read named inputs, so the prompt
+    declares no endpoint. The names are kept as JSON placeholders of an empty
+    template; the existing argument and binding checks then apply unchanged.
+    """
+    import re
+    from .model import CompiledTemplate, PlaceholderKind, PromptPlaceholder
+    def issue(message):
+        issues.append(PromptContractDiagnostic('prompt_fields_invalid', message, 'fields', name))
+    names = raw.get('fields')
+    if (not isinstance(names, list) or not 1 <= len(names) <= 64
+            or any(not isinstance(item, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', item) for item in names)
+            or len(set(names)) != len(names)):
+        issue('input_mode: fields requires 1..64 distinct field identifiers')
+        return None
+    if any(key in raw for key in ('template', 'message_limits', 'systemone')):
+        issue('input_mode: fields forbids template, message_limits and systemone')
+    if raw.get('response_format', 'json') == 'image':
+        issue('input_mode: fields supports json and text responses')
+    if not unbound:
+        issue('input_mode: fields is answered by the model given to map_prompt(model=...); remove the model block')
+    return CompiledTemplate('', tuple(PromptPlaceholder(item, PlaceholderKind.JSON, 0, 0) for item in names))
+
 
 def load_prompt_pack(path: str | Path) -> PromptPack:
     target = Path(path)

@@ -21,8 +21,12 @@ def _prompt_model_json(model):
 def _base_model(operation):
     if isinstance(operation, PromptCallSpec):
         prompt = operation.config.prompt_definitions[operation.prompt_name]
-        gpu = prompt.model.transport == 'diffusers'
-        role = 'gpu' if gpu else 'remote_api'
+        from demiflow.operator_llm.model import MANAGED_MODEL_TRANSPORT
+        managed = prompt.model.transport == MANAGED_MODEL_TRANSPORT
+        # A fitted model runs in this node with the resources its declaration names.
+        declared = getattr(operation.native_options, 'worker_resources', None) or {}
+        gpu = prompt.model.transport == 'diffusers' or managed and bool(declared.get('gpu'))
+        role = 'gpu' if gpu else 'cpu' if managed else 'remote_api'
         config = {'prompt_name': operation.prompt_name, 'inputs': _json_config(operation.inputs),
                   'output': operation.output, 'outputs': _json_config(operation.outputs),
                   'options': _json_config(operation.options or {}), 'max_requests': operation.max_requests,

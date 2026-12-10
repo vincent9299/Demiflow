@@ -1170,7 +1170,7 @@ class FlowChecker:
             )
         except (ValueError, TypeError, SyntaxError) as exc:
             self.fail("FL-03", str(exc), node, module)
-        if kind in {"training_recipe", "predictor_spec"}:
+        if kind in {"training_recipe", "responder_spec"}:
             return self._training_declaration(kind, values, node, module)
         if kind == "select_model":
             from ..data.training import training_steps
@@ -1188,11 +1188,15 @@ class FlowChecker:
         callable_ports = {tuple(p.get('path', (p['name'],))): p for p in sem['callable_ports']}
         direct_callables = {path[0] for path in callable_ports if len(path) == 1}
         primary = next((p['name'] for p in callable_ports.values() if p['role'] == 'transform'), None)
-        managed_selection = values.get('fn') if kind in ('map', 'map_batches') else None
-        if not (isinstance(managed_selection, DeclaredValue) and managed_selection.type == scalar('model_selection')):
-            managed_selection = None
-        if managed_selection is not None:
-            primary = None  # A model value is never an ordinary callable/actor.
+        retired = values.get('fn') if kind in ('map', 'map_batches') else None
+        if isinstance(retired, DeclaredValue) and retired.type == scalar('model_selection'):
+            from ..data.training import RETIRED_MODEL_CALL
+            self.fail('FL-04', RETIRED_MODEL_CALL, node, module)
+        # A prompt answered by a fitted model: the selection is a passive value whose fit node feeds this node.
+        managed_selection = values.get('model') if kind == 'prompt' else None
+        if managed_selection is not None and not (isinstance(managed_selection, DeclaredValue)
+                                                  and managed_selection.type == scalar('model_selection')):
+            self.fail('FL-04', 'map_prompt model requires fit(...).select(steps=[...])', node, module)
         for name, value in values.items():
             if name != 'catch' and self._has_undeclared_callback(value, (name,), callable_ports):
                 self.fail('OP-02', self._callback_detail(record['id'], name, value, {'.'.join(path): port for path, port in callable_ports.items()}), node, module)
@@ -1283,24 +1287,19 @@ class FlowChecker:
                 model_dependencies.add(parent.value["fit_node"])
         elif managed_selection is not None:
             model_dependencies.add(managed_selection.value['fit_node'])
-        elif kind == "predict":
-            selection = values["self"]
-            if not isinstance(selection, DeclaredValue) or selection.type != scalar("model_selection"):
-                self.fail("FL-04", "predict requires a model selection", node, module)
-            model_dependencies.add(selection.value["fit_node"])
         runtime_values.update(model_dependencies)
         stream = sem["execution"] == "stream" or any(ds.stream for ds in inputs)
         resource_declaration = None
         native_options = values.get('backend_options')
         if managed_selection is not None and native_options is None:
-            native_options = managed_selection.value['recipe']['predictor']['native_options']
+            native_options = managed_selection.value['recipe']['responder']['native_options']
         if native_options is not None:
             if sem['role'] != 'transform':
                 self.fail('FL-08', 'Managed native resources currently require an operator', node, module, incomplete=True)
             try:
                 from ..data.native_options import resource_only_options
                 resource_declaration = resource_only_options(native_options,
-                    family='batch_transform' if managed_selection is not None or kind in {'map_batches', 'batch_map', 'predict'} else 'row_transform')
+                    family='batch_transform' if kind in {'map_batches', 'batch_map'} else 'row_transform')
             except (ValueError, TypeError) as exc:
                 self.fail('FL-08', str(exc), node, module, incomplete=True)
         schema = {}
@@ -1309,6 +1308,9 @@ class FlowChecker:
         opaque = unknown_input
         deferrals = self.deferrals
         effects = list(sem["effects"])
+        if managed_selection is not None:
+            # The selected fitted model answers inside this node; no request leaves it.
+            effects = [effect for effect in effects if effect != 'network']
         operator = None
         description = None
         callbacks, callable_facts = {}, []
@@ -1772,7 +1774,7 @@ class FlowChecker:
                 # source function, synchronous bool return and call arity.
                 argument = ({**scalar('record'), 'fields': inputs[0].fields}
                             if len(path) == 1 else scalar('unknown'))
-                if path == ('cache', 'when') and managed_selection is None:
+                if path == ('cache', 'when'):
                     argument = {**scalar('record'), 'fields': inputs[0].fields}
                 elif path == ('cache', 'cache_when') and description is not None:
                     argument = description['returns']
@@ -1800,12 +1802,7 @@ class FlowChecker:
                 callable_facts.append(fact)
             ordinary = {key: value for key, value in values.items()
                         if key not in sem["datasets"] and key not in direct_callables}
-            if managed_selection is not None:
-                from ..data.training import validate_model_call_options
-                validate_model_call_options(self._json_value(ordinary), scalar=kind == 'map', described_catch=True)
             normalized = handlers["normalize"](self._json_value(ordinary))
-            if managed_selection is not None:
-                normalized['model_selection'] = self._json_value(managed_selection)
             references = handlers["resource_references"](normalized)
             if references:
                 if type(references) is not list:
@@ -1833,15 +1830,11 @@ class FlowChecker:
                 # The native analysis needs facts this node does not have. Whether it would accept
                 # them is unknown; a declaration that does not depend on them still gets its result.
                 try:
-                    if managed_selection is not None:
-                        from ..data.training import analyze_managed_transform
-                        analysis = analyze_managed_transform(normalized, scalar=kind == 'map', inputs=[ds.fields for ds in inputs])
-                    else:
-                        analysis = handlers["analyze"](
-                            normalized, inputs=[ds.fields for ds in inputs],
-                            callables=([{'name': primary, 'role': 'transform', "returns": description["returns"], "async": description["async"]}] if description else []) + callable_facts,
-                            resources=resources,
-                        )
+                    analysis = handlers["analyze"](
+                        normalized, inputs=[ds.fields for ds in inputs],
+                        callables=([{'name': primary, 'role': 'transform', "returns": description["returns"], "async": description["async"]}] if description else []) + callable_facts,
+                        resources=resources,
+                    )
                     bounded_json(analysis, 1024 * 1024)
                 except (InspectionError, ForgeError, ValueError, TypeError, KeyError):
                     if kind == 'fit' or managed_selection is not None or sem['role'] in {'source', 'value'}:
@@ -1850,9 +1843,6 @@ class FlowChecker:
                                   'operators before it', node, module, incomplete=True)
                     undecided = True
                     analysis = {"fields": {}, "driver": "stream" if stream else "pull", "value_type": scalar("unknown")}
-            elif managed_selection is not None:
-                from ..data.training import analyze_managed_transform
-                analysis = analyze_managed_transform(normalized, scalar=kind == 'map', inputs=[ds.fields for ds in inputs])
             else:
                 analysis = handlers["analyze"](
                     normalized, inputs=[ds.fields for ds in inputs],
@@ -1864,7 +1854,7 @@ class FlowChecker:
                 self.fail('FL-08', 'Native input requires materialized synchronous input', node, module)
             if analysis.get('input_driver') == 'stream' and not any(ds.stream for ds in inputs):
                 self.fail('FL-08', 'Native streaming action requires a streaming input', node, module)
-            required = set(sem['effects']) & {'network', 'ledger', 'objects'}
+            required = set(effects) & {'network', 'ledger', 'objects'}
             if not undecided and required - {r['kind'] for r in analysis.get('resources', [])}:
                 self.fail('FL-07', 'Native effects require explicit resource facts', node, module)
             schema = analysis["fields"]
@@ -1979,20 +1969,20 @@ class FlowChecker:
 
     def _training_declaration(self, kind, values, node, module):
         """Bind source-level callable identities. No project code is imported or run."""
-        from ..data.training import predictor_values, recipe_values, training_json
+        from ..data.training import responder_values, recipe_values, training_json
         key = "trainer" if kind == "training_recipe" else "factory"
         definition = values[key]
         if not isinstance(definition, Definition):
             self.fail("OP-02", "training callables must resolve to project source", node, module)
-        if kind == "predictor_spec":
+        if kind == "responder_spec":
             if not isinstance(definition.node, ast.ClassDef):
-                self.fail("OP-02", "predictor factory requires an actor class", node, module)
+                self.fail("OP-02", "responder factory requires a class", node, module)
             methods = {m.name: m for m in definition.node.body if isinstance(m, ast.FunctionDef)}
             if "__init__" not in methods or "__call__" not in methods:
-                self.fail("OP-02", "predictor needs a model constructor and batch call", node, module)
-            bind_parameters(parameters(methods["__init__"], drop_self=True), [], dict(model=None, inputs={}, parameters={}))
+                self.fail("OP-02", "responder needs a model constructor and a call that answers one request", node, module)
+            bind_parameters(parameters(methods["__init__"], drop_self=True), [], dict(model=None, parameters={}))
             bind_parameters(parameters(methods["__call__"], drop_self=True), [None], {})
-            normalized = predictor_values(values)
+            normalized = responder_values(values)
         else:
             if isinstance(definition.node, ast.ClassDef):
                 methods = {m.name: m for m in definition.node.body if isinstance(m, ast.FunctionDef)}
@@ -2005,9 +1995,9 @@ class FlowChecker:
                 bind_parameters(parameters(definition.node), [None, None], {})
             else:
                 self.fail("OP-02", "trainer must be a synchronous function or actor class", node, module)
-            predictor = values["predictor"]
-            if not isinstance(predictor, DeclaredValue) or predictor.type != scalar("predictor_spec"):
-                self.fail("FL-06", "recipe requires an original PredictorSpec", node, module)
+            responder = values["responder"]
+            if not isinstance(responder, DeclaredValue) or responder.type != scalar("responder_spec"):
+                self.fail("FL-06", "recipe requires an original ResponderSpec", node, module)
             normalized = recipe_values(values)
         value = {**self._json_value(values), **training_json(normalized)}
         bounded_json(value, 1024 * 1024)

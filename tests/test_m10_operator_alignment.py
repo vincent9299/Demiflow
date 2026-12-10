@@ -143,14 +143,6 @@ async def test_plain_adapter_detaches_and_unknown_version_rejects():
             'binding_adapter': {'adapter_id': 'demiflow.operator.MapOp', 'version': 'unknown'}}))
 
 
-@pytest.mark.parametrize('identities', [('x',), ('x', 'x'), ('x', 0)])
-def test_predict_membership_rejects_missing_duplicate_and_invalid_id(identities):
-    from demiflow.operators.arrow_batches import correlate_prediction_input
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    with pytest.raises(DataflowError):
-        correlate_prediction_input([{'x': 1}, {'x': 1}], None, identities)
-
-
 def test_reducer_bounds_apply_without_stage_assignment():
     from types import SimpleNamespace
     from demiflow.execution.kernels.relational import check_grant

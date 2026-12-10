@@ -17,7 +17,7 @@ from demiflow.execution.journal.run_journal import RunJournal
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
 from test_training_dataset_action import recipe
 from test_training_domain import setup_request
-from training_action_programs import waiting_trainer
+from training_action_programs import answer_steps, waiting_trainer
 
 
 def execute(root, resume, stopped_at):
@@ -47,7 +47,7 @@ def execute_in_domain(root, resume, stopped_at):
     else:
         ctx = RunContext.start(location, training=deployment)
     with ctx:
-        scores = (data.from_items([{'x': 19}])).map_batches(data.read_lance(str(root / 'train.lance'), version=1).fit(
+        scores = answer_steps(data.from_items([{'x': 19}]), data.read_lance(str(root / 'train.lance'), version=1).fit(
             recipe=replace(recipe(), trainer=waiting_trainer)).select(steps=[3]))
         from demiflow.lance import LanceWriteSpec
         scores.write(LanceWriteSpec(str(root / 'scores.lance'), mode='create'), mode='create').run()

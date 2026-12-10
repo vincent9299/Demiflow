@@ -143,8 +143,8 @@ def test_retained_native_classes_only_have_original_construction_and_uses():
         'D15: retire queue/fetch/save_lance; ordinary map_fetch and map_search_web declarations; '
         'D09 map_lookup: passive Lance/KV adapters and common map execution controls; '
         'D09 map_search_vectors: passive connector and common map execution controls; '
-        'D09: common MapStreamOptions and passive ModelSelection validation; cache normalization retained; CacheFactory only constructs in worker; '
-        'M01/M02: ModelSelection forwards declared request_policy/cache through managed_transform; original executor scope checks')
+        'D09: common MapStreamOptions; cache normalization retained; CacheFactory only constructs in worker; '
+        'unified map_prompt: map/map_batches reject a ModelSelection; map_prompt(model=...) declares it passively on the prompt actor')
     assert_native_boundary((ROOT / 'demiflow/data/dataset.py').read_text(), fixture['native_uses'])
 
 

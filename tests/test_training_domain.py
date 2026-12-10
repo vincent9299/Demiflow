@@ -521,6 +521,7 @@ def _concurrent_dataset_driver(root, run_name):
     from demiflow import data
     from demiflow.execution.pipeline.training_deployment import TrainingDeployment
     from test_training_dataset_action import recipe
+    from training_action_programs import answer_steps
     _, binding = setup_request(root)
     class SharedTransport(Provider):
         def submit(self, request, binding, key, *, deadline):
@@ -531,7 +532,7 @@ def _concurrent_dataset_driver(root, run_name):
         def inspect(self, job, *, deadline):
             return 'succeeded' if (root/'release-service').exists() else 'running'
     with RunContext.start(root/run_name, training=TrainingDeployment('project',binding,SharedTransport())):
-        prediction = (data.from_items([{'x':1}])).map_batches(data.read_lance(str(root/'inputs.lance'),version=1).fit(
+        prediction = answer_steps(data.from_items([{'x':1}]), data.read_lance(str(root/'inputs.lance'),version=1).fit(
             recipe=recipe()).select(steps=[1,3]))
         # count is an in-graph aggregate; its single row is read by an actual bounded take.
         assert prediction.count().take_all(max_rows=1, max_bytes=4096) == [{'count': 2}]
@@ -807,6 +808,7 @@ def _quota_lance_action_in_domain(root, resume):
     from demiflow.execution.contracts.recovery_contract import RunRef
     from demiflow.execution.journal.run_journal import RunJournal
     from test_training_dataset_action import recipe
+    from training_action_programs import answer_steps
     from training_action_programs import waiting_trainer
     _, binding = setup_request(root,managed=True)
     original = replace(binding,max_files=1,provider_options={'cpu_millis':100,'memory_bytes':16<<20})
@@ -820,7 +822,7 @@ def _quota_lance_action_in_domain(root, resume):
     with context:
         model = data.read_lance(str(root/'input.lance'),version=1).fit(recipe=replace(recipe(),trainer=waiting_trainer))
         from demiflow.lance import LanceWriteSpec
-        (data.from_items([{'x':7}])).map_batches(model.select(steps=[1,3])).write(
+        answer_steps(data.from_items([{'x':7}]), model.select(steps=[1,3])).write(
             LanceWriteSpec(str(root/'scored.lance'),mode='create'),mode='create').run()
 
 
@@ -902,6 +904,7 @@ def _score_after_reference_quota_failure(tmp_path):
     import pyarrow as pa
     from demiflow import data
     from test_training_dataset_action import recipe
+    from training_action_programs import answer_steps
     _, original = setup_request(tmp_path)
     original = replace(original,max_references=1)
     provider = Provider()
@@ -921,7 +924,7 @@ def _score_after_reference_quota_failure(tmp_path):
             # The retired write_lance helper is the original native WriteOp: write(...).run().
             from demiflow.lance.model import LanceWriteSpec
             schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
-            (data.from_items([{'x':2}])).map_batches(fitted.select(steps=[1])).write(
+            answer_steps(data.from_items([{'x':2}]), fitted.select(steps=[1])).write(
                 LanceWriteSpec(scores, mode='create', schema=schema), mode='create').run()
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.execution.journal.dataflow_authority import DriverJournalService

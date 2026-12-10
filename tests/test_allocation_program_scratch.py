@@ -149,7 +149,7 @@ def test_real_managed_training_inherits_one_admitted_scratch_grant(tmp_path):
     from demiflow.execution.pipeline.training_deployment import TrainingDeployment
     from test_training_domain import setup_request
     from test_training_dataset_action import recipe
-    from training_action_programs import managed_trainer
+    from training_action_programs import answer_steps, managed_trainer
     source = tmp_path / 'training.lance'
     lance.write_dataset(pa.table({'x': [1]}), str(source))
     _, binding = setup_request(tmp_path, managed=True)
@@ -157,7 +157,7 @@ def test_real_managed_training_inherits_one_admitted_scratch_grant(tmp_path):
     with local_capacity_domain(str(tmp_path / 'capacity'), scratch_bytes=2<<20):
         with RunContext.start(tmp_path / 'training-run', training=TrainingDeployment('project', binding)):
             fitted = data.read_lance(str(source), version=1).fit(recipe=replace(recipe(), trainer=managed_trainer))
-            rows = data.from_items([{'x': 9}]).map_batches(fitted.select(steps=[1, 3]))
+            rows = answer_steps(data.from_items([{'x': 9}]), fitted.select(steps=[1, 3]))
             assert rows.count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 2
     paths = tuple((tmp_path / 'training-run-driver-resources' / 'units').glob('fit-*/*/envelope.json'))
     assert paths

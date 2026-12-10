@@ -114,7 +114,6 @@ _RECORDS = (
     _kind("MapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
           ("none", "pure", "cpu", True), row_local_adapters=('material_output',)),
     _kind("FlatMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
-    _kind("PredictOp", TYPED, (), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("MapBatchesOp", TYPED, ("batch", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("BoundMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("FilterOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),

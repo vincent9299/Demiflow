@@ -20,7 +20,7 @@
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
-    "PredictorSpec",
+    "ResponderSpec",
     "Dataset",
     "MaterializedDataset",
     "BlockMetadata",
@@ -183,9 +183,9 @@
       "demiflow.data.training",
       "TrainingRecipe"
     ],
-    "PredictorSpec": [
+    "ResponderSpec": [
       "demiflow.data.training",
-      "PredictorSpec"
+      "ResponderSpec"
     ]
   }
 }

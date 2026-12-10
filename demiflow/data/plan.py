@@ -366,33 +366,6 @@ class FitDeclaration:
     parent: Any
 
 
-@dataclass(frozen=True, eq=False)
-class PredictOp(LogicalOp):
-    fit: FitDeclaration
-    steps: tuple[int, ...]
-    inputs: Mapping[str, str]
-    parameters: Mapping[str, Any]
-    cache: Mapping[str, Any] | None = field(default=None, kw_only=True)
-    native_options: NativeOptions | None = field(default=None, kw_only=True)
-    concurrency: int = field(default=1, kw_only=True)
-    node_concurrency: int | None = field(default=None, kw_only=True)
-    concurrency_group: str | None = field(default=None, kw_only=True)
-    _execution_token: str | None = field(default=None, repr=False, compare=False, kw_only=True)
-
-    batch_semantics: str = field(default='batch_dependent', kw_only=True)
-    flush_interval: float | None = field(default=None, kw_only=True)
-    queue_depth: int | None = field(default=None, kw_only=True)
-    catch: tuple[type[Exception], ...] = field(default=(), kw_only=True)
-    label: str | None = field(default=None, kw_only=True)
-    hard_timeout: float | None = field(default=None, kw_only=True)
-    request_policy: str | None = field(default=None, kw_only=True)
-
-    def __post_init__(self):
-        from .batch_options import batch_options
-        batch_options(vars(self))
-        _initialize_execution_control(self)
-
-
 @dataclass(frozen=True)
 class WriteOp(LogicalOp):
     target: object

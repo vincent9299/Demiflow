@@ -55,9 +55,11 @@ def bind_completed_http_error(error, request, status, attempt):
 
 
 def retry_call(request, error, policy):
+    if policy is None:
+        return None  # No retry policy: nothing to inspect, and no HTTP library is needed.
     from .errors import PromptResponseContractError
     import httpx
-    if policy is None or not isinstance(error, (PromptResponseContractError, httpx.HTTPStatusError)):
+    if not isinstance(error, (PromptResponseContractError, httpx.HTTPStatusError)):
         return None
     proof = getattr(error, '_completed_http_error', None)
     if type(proof) is _CompletedHTTPError:

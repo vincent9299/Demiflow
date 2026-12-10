@@ -14,6 +14,7 @@ from demiflow.execution.journal.training_index import TrainingIndex
 from demiflow.execution.journal.run_reader import read_run
 from demiflow.execution.journal.dataflow_stage_facts import stream_scope
 from test_training_dataset_action import recipe
+from training_action_programs import answer_steps
 from test_training_domain import setup_request
 from test_training_initial_proof import DeadlineProvider
 
@@ -58,7 +59,7 @@ def test_native_write_retains_model_before_publish_and_confirms_only_original_ac
         with RunContext.start(directory, training=deployment) as run:
             train = data.read_lance(source, version=1)
             fitted = train.fit(recipe=recipe()).select(steps=[1, 3])
-            scores = data.from_items([{'x': 7}, {'x': 8}]).map_batches(fitted)
+            scores = answer_steps(data.from_items([{'x': 7}, {'x': 8}]), fitted)
             schema = pa.schema([('x', pa.int64()), ('step', pa.int64())])
             scores.write(LanceWriteSpec(target, mode='create', schema=schema), mode='create', commit_scope=scope).run()
     run = None
