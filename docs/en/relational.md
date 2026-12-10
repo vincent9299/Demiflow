@@ -1,6 +1,6 @@
 # Relational operations: join, group, sort
 
-A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `run()`. When the data does not fit in memory the platform spills to disk; there is no engine to choose.
+A Dataset offers operations across rows: joins, grouping, sorting, deduplication. They are written like every other Dataset method and are lazy; nothing runs until a terminal action such as `take_all(max_rows=..., max_bytes=...)`, `take()` or `run()`. Operators that support spilling use their admitted temporary-storage budget. Indivisible rows or states can still exceed their limits. There is no engine to choose.
 
 ## Joining: `join`
 
@@ -49,7 +49,7 @@ totals.take_all(max_rows=1000, max_bytes=8 * 1024**2)
 - The signature is `reducer(state, row) -> state`. On the first call of a group `state` is `initial` (default `None`).
 - The final `state` of each group becomes one output row; `None` produces no row.
 - Calls within a group follow the original order. The platform does not assume the function is commutative or associative and does not split it for parallel execution.
-- The size of the accumulated state is up to your function; the platform does not limit it.
+- Accumulated state is bounded by max_state_bytes and the actual operator memory grant; an indivisible state that exceeds either limit fails explicitly.
 
 ## Batching by key: `group_batches`
 
@@ -68,11 +68,11 @@ In a streaming chain you can pass `flush_interval=seconds`: batches are emitted 
 ## Whole-dataset aggregation: `aggregate`
 
 ```python
-orders.aggregate(data.Count(), data.Sum("amount"), data.Mean("amount"))
-# {'count()': 3, 'sum(amount)': 49, 'mean(amount)': 16.333333333333332}
+orders.aggregate(data.Count(), data.Sum("amount"), data.Mean("amount")).take_all(max_rows=1, max_bytes=65536)
+# [{'count()': 3, 'sum(amount)': 49, 'mean(amount)': 16.333333333333332}]
 ```
 
-Available aggregations: `Count`, `Sum`, `Min`, `Max`, `Mean`, `Std`, `AbsMax`. `aggregate` is a terminal action and returns the result directly.
+Available aggregations: `Count`, `Sum`, `Min`, `Max`, `Mean`, `Std`, `AbsMax`. `aggregate` returns a lazy Dataset. Consume it with take_all or another action; take_all returns a list containing the aggregate row.
 
 ## Sorting, concatenating, limiting
 
@@ -110,7 +110,7 @@ enriched = orders.lookup_lance(
 
 ## Together with streaming nodes
 
-Joins and grouping need complete inputs. The planner connects their finite input boundaries to upstream concurrent nodes. Materialize explicitly when the same result will be reused:
+Finite joins and final grouping need complete inputs; timed group_batches can emit partial groups earlier. The planner connects their finite input boundaries to upstream concurrent nodes. Materialize explicitly when the same result will be reused:
 
 ```python
 scored = rows.map(score, concurrency=8).materialize()
@@ -141,5 +141,5 @@ The platform first sizes `join` and `reduce_by_key` as if every row were as larg
 
 - If the row and batch limits (and, for a reduce, the state limit) are defaults, the join and reduce run by actual size: they first get one batch plus one row, the remaining memory is given back to them as far as it goes, and each row and group state is counted by its actual bytes. Ordinary rows run as usual; a row or group state that does not fit the memory the step received fails during the run with `BUDGET_EXCEEDED`, naming the memory it received and what maximum-size rows would need.
 - Such a plan logs a warning when it starts, naming the step, the memory it received and roughly the largest row it is sure to hold. The explicit run configuration and sealed plan retain the resource limits; `demiflow.execution.report_run(result)` reads existing evidence and never creates additional capacity.
-- If these limits are set explicitly in the run limits (declared by the deployment or managed run), the platform still checks maximum-size rows and refuses the plan before it starts, without calling any of your functions. To know before spending anything that a run will finish, set `max_row_bytes` and `max_batch_bytes` (plus `max_state_bytes` for a reduce) explicitly.
+- If these limits are set explicitly in the run limits (declared by the deployment or managed run), the platform still checks maximum-size rows and refuses the plan before it starts, without calling any of your functions. To validate declared maximum-size row/state windows before starting requests, set `max_row_bytes` and `max_batch_bytes` (plus `max_state_bytes` for a reduce) explicitly.
 - Plans that fit maximum-size rows are not affected.

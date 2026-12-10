@@ -395,6 +395,7 @@ demiflow forge workflow resume --root ./my_project RUN_ID --from-node eval_candi
 | 关联、分组与排序 | [docs/relational.md](docs/relational.md) |
 | 写入 Lance 表与部分列合并 | [docs/lance-write.md](docs/lance-write.md) |
 | 调用大模型 | [docs/llm.md](docs/llm.md) |
+| 请求策略与资源 | [docs/request-policies.md](docs/request-policies.md) |
 | Agent 算子 | [docs/agents.md](docs/agents.md) |
 | 图片生成 | [docs/image_generation.md](docs/image_generation.md) |
 | 向量编码、建索引与检索 | [docs/vectors.md](docs/vectors.md) |

@@ -18,7 +18,7 @@ rows.write_lance("/data/items.lance", mode="overwrite").run()   # 用本次数�
 |---|---|---|
 | `create` | 表不存在时创建 | 表已存在则报错；不接受 `expected_version` |
 | `append`（默认） | 创建或追加 | 已有表要求 schema 一致 |
-| `overwrite` | 替换当前内容和 schema | 旧版本仍可按版本号读取 |
+| `overwrite` | 替换当前内容，保留已有列的类型约束 | 旧版本仍可按版本号读取 |
 | `merge` | 按主键更新已有行的部分列 | 见下一节 |
 
 其他参数：
@@ -32,7 +32,7 @@ rows.write_lance("/data/items.lance", mode="overwrite").run()   # 用本次数�
 ## 只更新部分列：`mode='merge'`
 
 ```python
-patch = data.from_items([{"id": 1, "score": 0.9}, {"id": 2, "score": 0.4}])
+patch = data.from_items([{"id": 1, "title": "updated a"}, {"id": 2, "title": "updated b"}])
 patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 ```
 
@@ -47,7 +47,7 @@ patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 | `ignore` | 跳过这些行 |
 | `insert` | 插入为新行，输入里没有的列为 null |
 
-- merge 不能新增字段；目标 schema 必须已经包含需要更新的列。
+- 普通 merge 不隐式扩展目标字段。新增字段需使用本地绝对路径、固定 `expected_version`，并在 `schema` 中只声明原主键和新增的可空基础类型字段；`when_not_matched` 仅支持 error/ignore，不带 storage_options。不能同时修改旧列或任意改变已有类型。
 
 ## 失败时会怎样
 
@@ -71,3 +71,5 @@ patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 - 只改少量行也可能写出较多数据：替换的列文件以数据分片为单位。
 - 大补丁的 merge 需要较多内存。平台会限制它的内存和临时磁盘用量，超出时停止并报错，表保持原版本；不会自动换一种更省内存的方式重试。
 - 这项优化目前只在 Linux 本地执行时启用。
+
+`overwrite` 不隐式删除旧列或改变已有类型；缺失的可空列补 null，缺失的非空列拒绝。新列须有明确的可空类型。保留模型失败行的标准写法见[调用大模型](llm.md#保留失败行并写表)。

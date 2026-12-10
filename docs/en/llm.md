@@ -1,6 +1,6 @@
 # Calling LLMs
 
-`map_prompt` and `map_prompt_async` turn a model call into a Dataset node: each row renders a prompt, calls the model, has the reply validated against a JSON Schema, and gets the result written back. The model, the prompt and the reply format live together in one versioned YAML file (a prompt pack); secrets are supplied only through environment variables.
+`map_prompt` turns a model call into a Dataset node: each row renders a prompt, calls the model, has the reply validated against a JSON Schema, and gets the result written back. The model, the prompt and the reply format live together in one versioned YAML file (a prompt pack); secrets are supplied only through environment variables.
 
 ## Quick start
 
@@ -39,30 +39,23 @@ rows = table.map_prompt(
 # [{'title': 'Attention is all you need', 'summary': '...'}]
 ```
 
-## Two entry points
+## Concurrency and failures
 
-| | `map_prompt` | `map_prompt_async` |
-|---|---|---|
-| Execution | Synchronous, row by row | Streaming, several rows at once |
-| Concurrency | — | `concurrency`, `queue_depth` |
-| A failing row | Ends the action | Can be kept as a row with `error_output` |
-| Backends | Local and Ray | Local only at present |
-
-Both share the same prompt pack, the same input and output bindings and the same validation. Use `map_prompt_async` for large volumes:
+By default `map_prompt` calls the model one row at a time. For large volumes, set `concurrency` to the number of requests in flight and `queue_depth` to bound the rows waiting upstream:
 
 ```python
-rows = (
-    table.map_prompt_async(
-        "summarize", config="prompts.yaml",
-        inputs={"title": "title"}, output="summary",
-        concurrency=8, call_output="call", error_output="error",
-        max_requests=10_000,
-    )
-    .materialize()
+rows = table.map_prompt(
+    "summarize", config="prompts.yaml",
+    inputs={"title": "title"}, output="summary",
+    concurrency=8, call_output="call", error_output="error",
+    max_requests=10_000,
 )
 ```
 
-`materialize()` before joins, grouping and other relational operations.
+- Without `error_output`, a failing row ends the whole action and its error is reported.
+- With `error_output`, a failing row is kept with the reason recorded and the other rows continue; see "Handling failures" below.
+
+The result of `map_prompt` can feed joins, filters and writes directly.
 
 ## Writing a prompt pack
 
@@ -103,27 +96,27 @@ Use exactly one of `output` and `outputs`.
 
 ## Controlling cost
 
-- `max_requests`: the most new model requests this node may make; retries count, results that already exist do not. The node stops when the budget is exceeded.
-- Every node has its own budget; two nodes declared for the same prompt have two budgets.
+- `max_requests`: the most new model requests this node may make; retries count, results that already exist do not. Once the budget is spent no further request is sent: with `error_output`, the remaining rows are kept and marked `request_budget`; otherwise the action ends with `PromptBudgetExceededError`.
+- A node budget is shared by its workers and survives resuming the run. Independent nodes retain separate node limits, within the unchanged run-wide budget.
 - `token_budget`: checks the token count of the complete rendered messages before a request is sent.
 - `temperature`: sent only when given explicitly; the platform injects no default.
 
-## Handling failures (`map_prompt_async`)
+## Handling failures
 
 ```python
-rows = table.map_prompt_async(
+rows = table.map_prompt(
     "summarize", config="prompts.yaml", inputs={"title": "title"}, output="summary",
     concurrency=8, call_output="call", error_output="error", max_requests=10_000,
-).materialize().take_all(max_rows=1000, max_bytes=8 * 1024**2)
+).take_all(max_rows=1000, max_bytes=8 * 1024**2)
 
 failed = [row for row in rows if row.get("error")]
 ```
 
 - `error_output="column"`: when the call or the validation of a row fails, the original row is kept with `{category, type, detail, call}` in this column and no result column. For example, `category` is `invalid_response` when both attempts return invalid JSON.
-- `call_output="column"`: attaches information about the call to every row, including duration, HTTP status, model name and request identifier.
-- `when=function`: rows for which it returns `False` pass through unchanged without a model call. For a single-route `map_prompt_async` node, a `when` predicate can provide `snapshot_state()` and `restore_state(value)` to preserve state across rows. The engine drains the node’s pending calls before a checkpoint and restores the predicate together with its input progress. Continuing from an older checkpoint that omitted an already-used predicate’s state requires a new run.
+- `call_output="column"`: attaches available receipt fields to successful calls, such as duration, HTTP status, model and request identifier. Failure receipts are in error_output.call; not every failure has every field.
+- `when=function`: rows for which it returns `False` pass through unchanged without a model call. For a single-route `map_prompt` node, a `when` predicate can provide `snapshot_state()` and `restore_state(value)` to preserve state across rows. Predicate state is saved and restored with that operator’s input progress. New runs use independent asynchronous operator checkpoints, without a coordinated whole-graph cut. Continuing from an older checkpoint that omitted an already-used predicate’s state requires a new run.
 - `catch=(ExceptionType, ...)`: matching rows are dropped and counted.
-- Transport errors are never retried silently. A managed model service that fails to start ends the whole node, even with `error_output`.
+- There is no implicit transport retry. options.http_error_retry can explicitly retry selected complete HTTP error responses with bounded attempts and backoff; uncertain outcomes and cancellation are not made retryable by this option. A managed model service that fails to start ends the whole node, even with `error_output`.
 
 ## Interruption and recovery
 
@@ -157,14 +150,14 @@ Passed through `options`:
 | `gateway` | none | `litellm` explicitly turns off the gateway's retries and fallbacks |
 | `max_response_bytes` | 8 MiB | Byte cap of one reply; a larger reply fails. A smaller cap reduces each call's memory reservation and raises how many calls run at once; see the call window in the streaming map guide |
 
-`request_policy={"initial_concurrency": 2, "max_concurrency": 4}` lets the node adapt the number of requests in flight to latency and errors, never above `concurrency`.
+`request_policy="name"` refers to a request policy declared in the execution configuration (`ExecutionConfig.request_policies`). Quotas for external requests are counted there against their owners, such as accounts, egresses and services, and adaptive concurrency settings belong to that declaration too. Only a policy name is accepted here, not a dictionary. See [request policies and resources](request-policies.md) for complete declarations and scope.
 
 ## Several models in one node: `routes`
 
 Send different rows to different models, decided by an upstream field:
 
 ```python
-rows.map_prompt_async(
+rows.map_prompt(
     "review", config=pack_a, inputs={"payload": "request"}, output="result",
     routes={"a": {"config": pack_a, "concurrency": 4},
             "b": {"config": pack_b, "concurrency": 8}},
@@ -184,11 +177,38 @@ In this mode the platform sends the messages as they are: no system instruction 
 
 ## Using a local model server
 
-`service=VLLMService({...})` lets the node manage a local model server: it starts when the first request that really needs a call arrives and closes when the action finishes, fails or is cancelled. When two models have to use the same GPUs one after the other, `materialize()` between them.
+`service=VLLMService({...})` is a passive declaration. The admitted host starts and retires the service under its deployment and GPU/resource limits; it does not replicate arbitrary local servers to Ray nodes. Use materialize() to separate stages that need to reuse GPU capacity.
 
 ## Limits to be aware of
 
-- `map_prompt_async` currently supports local execution only.
 - Concurrency and queues limit rows. Estimate the memory of large images and long contexts yourself as "concurrency × size of one request".
-- The number of requests in flight is also bounded by a memory window: each request reserves the actual size of its input row plus one full output row. Under the default budget "read → model call → output" runs at most 7 requests at once; further requests queue and nothing fails. The concurrency actually reached is `call_concurrency` in the run statistics; see [streaming map](streaming-map.md#estimating-memory).
-- `max_requests` applies within one process; it is not a global quota across processes.
+- `max_requests` is the node's cumulative request budget. It is shared across workers and keeps accumulating after a recovery.
+
+Ordinary text/JSON `map_prompt` supports Local and Ray Core, subject to the original host, model credentials and deployment capabilities. Image, CLI/offline and managed-service paths retain their own restrictions. Named policies and resources are declared through [ExecutionConfig](request-policies.md).
+
+Actual concurrency is bounded by node/worker settings, request quotas and admitted memory. Full windows cause backpressure; an indivisible row or state that cannot fit fails explicitly. There is no fixed default of seven calls.
+
+A private SQLite cache requires an explicit bounded declaration and a path accessible on the actual host. It does not automatically provide cross-host sharing or replace original recovery evidence.
+
+## Write every row, including failures
+
+Successful, failed and skipped rows can have different fields. Declare a complete table schema rather than relying on the first row. This example keeps every row:
+
+```python
+import pyarrow as pa
+from demiflow.operator_llm import prompt_error_for_table, prompt_error_type
+
+def for_table(row):
+    return {"title": row["title"], "summary": row.get("summary"),
+            "error": prompt_error_for_table(row.get("error"))}
+
+schema = pa.schema([("title", pa.string()), ("summary", pa.string()),
+                    ("error", prompt_error_type())])
+flow = table.map_prompt(
+    "summarize", config="prompts.yaml", inputs={"title": "title"}, output="summary",
+    error_output="error", concurrency=2, max_requests=100,
+)
+result = flow.map(for_table).write_lance("summaries.lance", mode="create", schema=schema).run()
+```
+
+`prompt_error_for_table` leaves the original error unchanged and returns category/type/detail/call_json. call_json losslessly stores the complete nested call receipt as JSON; decode it with json.loads. Successful rows have a null error. max_bytes bounds the original error before encoding (default 1 MiB); excess data fails explicitly. prompt_error_type() supplies the fixed Arrow type, including for all-success batches. Image error strings are supported. This example projects the listed business columns; declare and keep any others you need. Existing tables and batch commits must retain the same explicit schema.

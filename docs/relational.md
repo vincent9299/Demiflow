@@ -1,6 +1,6 @@
 # 关系运算：关联、分组、排序
 
-Dataset 提供关联、分组、排序、去重这类跨行运算。写法和其他 Dataset 方法一样，都是惰性的，遇到 `take_all(max_rows=..., max_bytes=...)`、`take()` 或 `run()` 等消费操作才执行。数据量超过内存时由平台自动落盘，不需要选择执行引擎。
+Dataset 提供关联、分组、排序、去重这类跨行运算。写法和其他 Dataset 方法一样，都是惰性的，遇到 `take_all(max_rows=..., max_bytes=...)`、`take()` 或 `run()` 等消费操作才执行。支持落盘的算子按已准入的临时空间预算执行；不可拆分的单行或状态仍可能超限。无需选择执行引擎。
 
 ## 关联：`join`
 
@@ -49,7 +49,7 @@ totals.take_all(max_rows=1000, max_bytes=8 * 1024**2)
 - 函数签名是 `reducer(state, row) -> state`。每组第一次调用时 `state` 是 `initial`（默认 `None`）。
 - 每组最后的 `state` 作为一行输出；`None` 不输出。
 - 组内按原来的顺序调用。平台不假设这个函数可交换或可结合，不会并行拆分它。
-- 累计状态的大小由你的函数决定，平台不限制。
+- 累计状态受 `max_state_bytes` 和算子实际授予的内存限制；不可拆分的状态超过额度时明确失败。
 
 ## 按键分批：`group_batches`
 
@@ -68,11 +68,11 @@ orders.group_batches("uid", max_rows=10, output="items").take_all(max_rows=1000,
 ## 整体聚合：`aggregate`
 
 ```python
-orders.aggregate(data.Count(), data.Sum("amount"), data.Mean("amount"))
-# {'count()': 3, 'sum(amount)': 49, 'mean(amount)': 16.333333333333332}
+orders.aggregate(data.Count(), data.Sum("amount"), data.Mean("amount")).take_all(max_rows=1, max_bytes=65536)
+# [{'count()': 3, 'sum(amount)': 49, 'mean(amount)': 16.333333333333332}]
 ```
 
-可用的聚合：`Count`、`Sum`、`Min`、`Max`、`Mean`、`Std`、`AbsMax`。`aggregate` 是终结动作，直接返回结果。
+可用的聚合：`Count`、`Sum`、`Min`、`Max`、`Mean`、`Std`、`AbsMax`。`aggregate` 返回惰性 Dataset，通过 `take_all` 等动作消费，结果是包含聚合行的列表。
 
 ## 排序、合并、限量
 
@@ -141,5 +141,5 @@ result = users.join(orders, on="uid").run(execution=ExecutionConfig(
 
 - 行上限、批次上限（reduce 还有状态上限）都是默认值时，join 和 reduce 改为按实际大小运行：先只给它们一个批次加一行，再把剩下的内存尽量补回给它们，运行时按每一行、每个分组状态的实际字节计算。行不大时照常运行；某一行或某个分组状态在分到的内存里放不下时，运行中报 `BUDGET_EXCEEDED`，报错写明分到多少内存、按最大行需要多少。
 - 这种计划开始时日志里有一条警告，写明是哪个步骤、分到多少内存、单行大约超过多大可能失败。显式运行配置与已封存计划保留资源约束；`demiflow.execution.report_run(result)` 只读原运行证据，不能从报告生成新的额度。
-- 在运行上限（由部署或托管运行声明）里显式设置了这些上限时，平台仍按最大行检查，放不下就在开始前拒绝，不调用任何函数。想在花钱之前就确定一定能跑完，就显式设置 `max_row_bytes`、`max_batch_bytes`（reduce 再加 `max_state_bytes`）。
+- 在运行上限（由部署或托管运行声明）里显式设置了这些上限时，平台仍按最大行检查，放不下就在开始前拒绝，不调用任何函数。要在请求开始前校验声明的最大行／状态窗口，可显式设置 `max_row_bytes`、`max_batch_bytes`（reduce 再加 `max_state_bytes`）。
 - 能按最大行排下的计划不受影响。

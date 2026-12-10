@@ -3,6 +3,9 @@ from importlib import import_module as _import_module
 
 _EXPORTS = {
     "ExecutionConfig": ('demiflow.execution.pipeline.execution_config', 'ExecutionConfig'),
+    **{name: ('demiflow.execution.contracts.request_shares', name) for name in (
+        "RateLimit", "QuotaLimit", "QuotaRule", "RequestPolicyDeclaration", "RequestResourceDeclaration",
+    )},
     "report_run": ('demiflow.execution.journal.run_report', 'report_run'),
     **{name: ('demiflow.execution.contracts.recovery_contract', name) for name in (
         "RunRef", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
@@ -24,5 +27,6 @@ def __dir__():
 
 
 __all__ = [
+    "RateLimit", "QuotaLimit", "QuotaRule", "RequestPolicyDeclaration", "RequestResourceDeclaration",
     "ExecutionConfig", "RunRef", "report_run", "SourcePosition", "RecoveryContractError", "UnresolvedCommit",
 ]

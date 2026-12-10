@@ -116,6 +116,7 @@ def _validate_proxy(value):
 
 @dataclass(frozen=True)
 class RateLimit:
+    """Bound request starts in a finite period_s window; starts is the allowed count."""
     starts: int
     period_s: float
 
@@ -126,6 +127,7 @@ class RateLimit:
 
 @dataclass(frozen=True)
 class QuotaLimit:
+    """Declare finite concurrency, start rate, or both; at least one limit is required."""
     concurrency: int | None = None
     rate: RateLimit | None = None
 
@@ -140,6 +142,7 @@ class QuotaLimit:
 
 @dataclass(frozen=True)
 class QuotaRule:
+    """Apply a QuotaLimit to a named combination of account, egress, target, replica or pool identities."""
     selector: Mapping[str, str]
     limit: QuotaLimit
 
@@ -153,6 +156,14 @@ class QuotaRule:
 
 @dataclass(frozen=True)
 class RequestResourceDeclaration:
+    """Declare one passive request account, egress, target, replica or pool.
+
+    quota_identity identifies shared accounting; aliases do not create credit.
+    limit optionally bounds concurrency/rate. origins constrain target or account
+    destinations. Accounts may reference a Secret credential; egress declares a
+    stable IP/entry identity and optional proxy. Replicas specify endpoint; pools
+    list same-kind member names. Constructing this value performs no network I/O.
+    """
     kind: str
     quota_identity: str
     limit: QuotaLimit | None = None
@@ -246,6 +257,14 @@ def _finite_number(value):
 
 @dataclass(frozen=True)
 class RequestPolicyDeclaration:
+    """Name allowed accounts, egresses, services, quota rules and adaptive settings.
+
+    Bind this passive value in ExecutionConfig.request_policies and reference
+    its key through request_policy. services name replica or replica-pool
+    declarations. Only scope="run" is supported: workers share original run
+    accounting, not an unlimited or cross-run quota service. namespace separates
+    explicitly declared quota keys; adaptive limits cannot widen hard grants.
+    """
     quotas: Mapping[str, QuotaRule] = field(default_factory=dict)
     accounts: tuple[str, ...] = ()
     egresses: tuple[str, ...] = ()

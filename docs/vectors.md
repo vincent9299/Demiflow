@@ -85,7 +85,7 @@ hits = (
 - `call_output="列名"`：附带这次调用的信息（延迟、是否命中缓存、用量）。用量是整批的，不要按行累加。
 - `error_output="列名"`：读不到或不合法的输入保留为一行，向量为 null，原因写在这一列。不设时这类输入会让整个动作失败。
 - 配置错误、服务不可用、返回不合协议一律终止动作，不会产出空向量。
-- 关系运算或普通写表之前先 `materialize()`；`run_stream()` 直接执行。目前只支持本地执行。
+- 可以直接接关系运算和惰性写入，由 `run()` 或其他消费动作执行；需要复用结果时再 `materialize()`。Local/Ray Core 受原模型和宿主能力约束。
 
 ### 并发与批量
 
@@ -96,7 +96,7 @@ hits = (
 | `queue_depth` | — | 上游最多排多少行 |
 | `prefetch_batches` | 0 | 请求进行时额外提前准备多少批输入 |
 | `max_requests` | 不限 | 请求批数上限 |
-| `request_policy` | — | 按延迟和错误自动调节并发，例如 `{"min_concurrency": 1, "initial_concurrency": 2, "max_concurrency": 4}` |
+| `request_policy` | — | 执行配置中声明的策略名；额度和自适应设置见[请求策略](request-policies.md) |
 
 `options` 里常用的项：
 
@@ -204,3 +204,5 @@ index = data.ensure_lance_vector_index(
 - 向量查询经共同Kernel运行；线程与进程worker的非最终检查点恢复已覆盖。建索引仍由独立Lance工具完成。
 - 各项预算限制的是请求、候选和单个对象的规模，不是进程内存的硬上限。需要硬隔离时，把整个任务放进有内存和时间限制的独立进程。
 - 检索不会建索引，也不会修改数据；新写入的向量在重建索引前按精确扫描参与检索。
+
+`request_policy` 接受 `ExecutionConfig.request_policies` 的策略名，不接受字典；配置见[请求策略与资源](request-policies.md)。结果可直接连接后续算子，专业写入口必须由 `.run()` 等动作执行。

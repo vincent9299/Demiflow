@@ -85,7 +85,7 @@ Queries and stored vectors must use the same model declaration. Equal dimensions
 - `call_output="column"`: information about the call (latency, cache hit, usage). Usage describes the whole batch; do not sum it across rows.
 - `error_output="column"`: an unreadable or invalid input stays as a row with a null vector and the reason in this column. Without it such an input fails the whole action.
 - Configuration errors, an unavailable service and responses that break the protocol always end the action; no empty vectors are produced.
-- `materialize()` before relational operations or ordinary writers; `run_stream()` executes directly. Only local execution is supported at present.
+- Results feed relational operators and lazy writes directly. Execute with run() or another consumption action; materialize() is useful when reusing results. Execution still requires the original model and host capabilities.
 
 ### Concurrency and batching
 
@@ -96,7 +96,7 @@ Queries and stored vectors must use the same model declaration. Equal dimensions
 | `queue_depth` | — | Most upstream rows waiting |
 | `prefetch_batches` | 0 | Extra batches prepared ahead while requests are in flight |
 | `max_requests` | unlimited | Upper bound on the number of request batches |
-| `request_policy` | — | Adapts concurrency to latency and errors, e.g. `{"min_concurrency": 1, "initial_concurrency": 2, "max_concurrency": 4}` |
+| `request_policy` | — | Name in ExecutionConfig.request_policies; see [request policies](request-policies.md) |
 
 Commonly used `options`:
 
@@ -204,3 +204,5 @@ Use `data.from_items([{"q": vector}]).map_search_vectors(source, query="q", outp
 - Vector queries use the common Kernel; nonfinal checkpoint recovery is covered on thread and process workers. Index building remains a separate Lance tool.
 - The budgets bound the size of requests, candidates and single objects; they are not a hard limit on process memory. For hard isolation, put the whole job into a separate process limited in memory and time.
 - Search builds no index and changes no data; vectors written after the index was built take part in the search through an exact scan until the index is rebuilt.
+
+request_policy accepts a name in ExecutionConfig.request_policies, not an inline dictionary; see [request policies](request-policies.md). Results connect directly to downstream operators. Lazy writes require .run() or another consumption action.

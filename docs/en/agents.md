@@ -85,7 +85,7 @@ One `demiflow_agent_v2` configuration holds everything and refers to no other pr
 | `options` | Request settings such as `timeout_s` and `stream` |
 | `tasks` | Tasks: `version`, `template`, `response_schema`, written as in a prompt pack |
 
-The node parameters (`inputs`, `output` / `outputs`, `call_output`, `error_output`, `concurrency`, `queue_depth`) are the same as for `map_prompt_async`. A node's `max_requests` can only lower the ceiling of the configuration.
+The node parameters (`inputs`, `output` / `outputs`, `call_output`, `error_output`, `concurrency`, `queue_depth`) are the same as for `map_prompt`. A node's `max_requests` can only lower the ceiling of the configuration.
 
 ## Opening tools
 

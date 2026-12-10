@@ -121,13 +121,13 @@ Each request has one result object:
 | `search_failed` | No source completed normally; see `engine_receipts` for the reason, e.g. `captcha`, `rate_limited`, `timeout`, `parse_error` |
 | `response_too_large` | The result exceeds the output limit |
 
-A failed search does not fail the whole action: it is a status in the result, and your downstream logic decides what to do with it.
+Ordinary source failures become result statuses. Cancellation, invalid configuration, exhausted resource budgets, unresolved request outcomes and service-level failures can still terminate the action; they are not ordinary empty results.
 
 Be aware that after a site redesign a source may parse an empty list without raising, so `no_results` does not mean "the web really has nothing". Whether results are relevant and true is still for the downstream to judge.
 
 ## Caching, retries and suspension
 
-- **Cache**: results and failures of every source are stored in the SQLite file at `cache_path`. The same request run again is served from it without visiting the site; when several processes issue the same request at once, it runs once.
+- **Cache**: results and failures of every source are stored in the SQLite file at `cache_path`. The same request run again is served from it without visiting the site; concurrent duplicate requests in the same cache are coalesced by their original key. An uncertain outcome does not imply exactly-once execution.
 - A change in source configuration, language, page, network or credentials makes a new request.
 - **Retries**: 0 by default. When set, only network errors, timeouts and HTTP 5xx are retried; captchas, authentication failures and rate limits are never retried automatically.
 - **Suspension**: a source that meets a captcha, an authentication failure or a rate limit is suspended at once for this session; other failures suspend it after a number in a row. A suspended source shows as `suspended` in the results; other sources are unaffected.
@@ -177,7 +177,7 @@ SearchConfig(engines=({"name": "catalog", "module": "my_sources.catalog", "revis
 
 ## Limits to be aware of
 
-- The result of one search is limited in item count and bytes; exceeding a limit ends with `response_too_large`, never with a truncation.
+- max_candidates deliberately selects the first K merged candidates. The complete merged payload remains in response_json within its response cap. Source/response count or byte protection can report response_too_large; that differs from normal top-K selection.
 - A session declares at most 32 sources and 16 network groups; `workers` is at most 8 and `retries` at most 3.
 - When a process is killed, cleanup code inside a custom source is not guaranteed to run; a source with external side effects has to be idempotent on its own.
 - The platform provides the search capability only. Availability of the target sites, their terms of access and the quality of results are for the user to confirm.

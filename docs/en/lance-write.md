@@ -18,7 +18,7 @@ rows.write_lance("/data/items.lance", mode="overwrite").run()   # replace the cu
 |---|---|---|
 | `create` | Creates the table if it does not exist | Fails if the table exists; does not accept `expected_version` |
 | `append` (default) | Creates or appends | An existing table requires the same schema |
-| `overwrite` | Replaces the current content and schema | Old versions can still be read by version number |
+| `overwrite` | Replaces contents while preserving existing column type constraints | Old versions can still be read by version number |
 | `merge` | Updates some columns of existing rows by key | See the next section |
 
 Other parameters:
@@ -32,7 +32,7 @@ Other parameters:
 ## Updating some columns: `mode='merge'`
 
 ```python
-patch = data.from_items([{"id": 1, "score": 0.9}, {"id": 2, "score": 0.4}])
+patch = data.from_items([{"id": 1, "title": "updated a"}, {"id": 2, "title": "updated b"}])
 patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 ```
 
@@ -47,7 +47,7 @@ patch.write_lance("/data/items.lance", mode="merge", on="id").run()
 | `ignore` | Skips those rows |
 | `insert` | Inserts them as new rows; columns missing from the input are null |
 
-- A merge cannot add fields; the target schema must already contain the columns being updated.
+- Ordinary merge does not implicitly widen the target. Adding fields requires a local absolute path, fixed expected_version and a schema containing only original keys plus new nullable primitive fields. when_not_matched must be error/ignore, without storage_options. This add-only operation cannot also update old columns or change their types.
 
 ## What happens on failure
 
@@ -71,3 +71,5 @@ Limits to be aware of:
 - Changing a few rows can still write a lot of data: replacement column files cover whole data fragments.
 - Merging a large patch needs a lot of memory. The platform limits its memory and temporary disk use, stops with an error when a limit is exceeded and leaves the table at its previous version; it does not retry with a different strategy.
 - This optimization is currently enabled only for local execution on Linux.
+
+Overwrite does not implicitly drop old columns or change their known types. Missing nullable columns become null; missing nonnullable columns fail. New columns require an explicit nullable type. See [LLM calls](llm.md#write-every-row-including-failures) for preserving model failures in a table.

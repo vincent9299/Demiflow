@@ -274,40 +274,40 @@ def worker_lease(sender):
 
 
 def test_original_driver_services_use_one_run_share_owner_across_actions(tmp_path, monkeypatch):
-    monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'resources'))
-    with RunContext.start(tmp_path / 'run') as run, ExitStack() as cleanup:
-        state = run.request_shares = authority(run=run)
-        policy, bounds = resolve_runtime_policy({}, run.limits, provider='local')
-        a, b = binding(state, 'a'), binding(state, 'b', 'action-2')
-        with run.action({'kind': 'test', 'test': 'first'}) as first:
-            services = make_driver_services(first, policy=policy, bounds=bounds)
-            cleanup.callback(services.journal_service.close, deadline_ms=1000)
-            cleanup.callback(services.store.close)
-            first_control = services.journal_service
-            first_control.register_worker(worker_lease(a), ('node',))
-            with pytest.raises(DataflowError, match='no registered original owner'):
-                first_control.request_share(a, request(state, a, 1))
-            first_control.bind_request_sender(a)
-            (first_grant,) = first_control.request_share(a, request(state, a, 1))
-            first.complete({'done': True})
-        with run.action({'kind': 'test', 'test': 'second'}) as second:
-            services = make_driver_services(second, policy=policy, bounds=bounds)
-            cleanup.callback(services.journal_service.close, deadline_ms=1000)
-            cleanup.callback(services.store.close)
-            second_control = services.journal_service
-            second_control.register_worker(worker_lease(b), ('node',))
-            second_control.bind_request_sender(b)
-            with pytest.raises(DataflowError, match='no current action'):
-                second_control.request_share(a, request(state, a, 2))
-            with pytest.raises(DataflowError, match='does not match its original sender'):
-                second_control.request_share(b, replace(request(state, b, 1), sender_id=a.sender_id))
-            assert second_control.request_share(b, request(state, b, 1)) == ShareWait('capacity')
-            assert second_control.request_share(b, request(state, b, 2)) == ShareWait('capacity')
-            first_control.request_share(a, RequestShareReturn(a.sender_id, state.quota_epoch, '2',
-                                                               first_grant.grant_id, 1, False))
-            (second_grant,) = second_control.request_share(b, request(state, b, 3))
-            assert second_grant.grant_id != first_grant.grant_id
-            second.complete({'done': True})
+    # Real actions own and retire actual senders. The old fixture injected an
+    # unbound authority and kept synthetic workers alive after action completion.
+    from demiflow import RequestClient, data
+    from demiflow.execution import ExecutionConfig
+    from demiflow.execution.action_driver import dataflow
+    from test_request_client_resource import server, fetch
+
+    owners = []
+    original = dataflow.make_driver_services
+    def observed(*args, **kwargs):
+        services = original(*args, **kwargs)
+        owner = services.journal_service._request_shares
+        if owner is not None:
+            owners.append(owner)
+        return services
+    monkeypatch.setattr(dataflow, 'make_driver_services', observed)
+    with server() as (origin, calls):
+        execution = ExecutionConfig(worker_mode='thread', workers=4, partitions=1,
+            request_policies={'policy': RequestPolicyDeclaration()},
+            request_resources={'target': RequestResourceDeclaration('target', 'service',
+                limit=QuotaLimit(1), origins=(origin,))})
+        with RunContext.start(tmp_path / 'run', execution=execution,
+                              limits={'max_requests': 2}) as run:
+            _, bounds = resolve_runtime_policy({}, run.limits, provider='local')
+            state = run.get_request_shares(bounds=bounds)
+            for _ in range(2):
+                rows = data.from_items([{'url': origin + '/ok'}]).map(
+                    fetch, fn_kwargs={'client': RequestClient('policy')})
+                assert rows.take_all(max_rows=1, max_bytes=65536) == [{'value': 'xx'}]
+                assert run.get_request_shares(bounds=bounds) is state
+            assert run.journal.budget_consumed('requests') == 2
+        assert len(calls) == 2 and len(owners) == 2
+        assert all(owner is state for owner in owners)
+        assert state.close() is True  # Actual senders retired before run exit.
 
 
 def test_real_local_process_retirement_releases_exact_sender_shares(local_env, monkeypatch):

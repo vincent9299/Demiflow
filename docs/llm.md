@@ -1,6 +1,6 @@
 # 调用大模型
 
-`map_prompt` 和 `map_prompt_async` 把一次模型调用变成 Dataset 的一个节点：每行渲染一段提示词，调用模型，按 JSON Schema 校验返回，再把结果写回这一行。模型、提示词和返回格式集中写在一个带版本的 YAML 文件（prompt pack）里，密钥只通过环境变量提供。
+`map_prompt` 把一次模型调用变成 Dataset 的一个节点：每行渲染一段提示词，调用模型，按 JSON Schema 校验返回，再把结果写回这一行。模型、提示词和返回格式集中写在一个带版本的 YAML 文件（prompt pack）里，密钥只通过环境变量提供。
 
 ## 快速开始
 
@@ -39,30 +39,23 @@ rows = table.map_prompt(
 # [{'title': 'Attention is all you need', 'summary': '...'}]
 ```
 
-## 两个入口
+## 并发与失败处理
 
-| | `map_prompt` | `map_prompt_async` |
-|---|---|---|
-| 执行方式 | 同步，逐行 | 流式，多行并发 |
-| 并发 | — | `concurrency`、`queue_depth` |
-| 单行失败 | 终止动作 | 可用 `error_output` 保留为一行 |
-| 后端 | 本地和 Ray | 目前只支持本地 |
-
-两者共用同一份 prompt pack、同样的输入输出绑定和校验规则。大批量调用用 `map_prompt_async`：
+`map_prompt` 默认逐行调用模型。大批量调用时，用 `concurrency` 设置同时进行的请求数，用 `queue_depth` 限制上游排队的行数：
 
 ```python
-rows = (
-    table.map_prompt_async(
-        "summarize", config="prompts.yaml",
-        inputs={"title": "title"}, output="summary",
-        concurrency=8, call_output="call", error_output="error",
-        max_requests=10_000,
-    )
-    .materialize()
+rows = table.map_prompt(
+    "summarize", config="prompts.yaml",
+    inputs={"title": "title"}, output="summary",
+    concurrency=8, call_output="call", error_output="error",
+    max_requests=10_000,
 )
 ```
 
-后面要接关联、分组等运算时先 `materialize()`。
+- 不设 `error_output` 时，一行失败会终止整个动作，并报告这一行的错误。
+- 设了 `error_output` 时，失败的行予以保留并记录原因，其余行继续处理，见下文“处理失败”。
+
+`map_prompt` 的结果可以直接接关联、过滤、写表等后续运算。
 
 ## 编写 prompt pack
 
@@ -103,27 +96,27 @@ rows = (
 
 ## 控制花费
 
-- `max_requests`：这个节点最多发起多少次新的模型请求，重试也计入。命中已有结果不计数。超出后节点停止。
-- 每个节点的额度独立；同一个 prompt 声明两个节点就是两份额度。
+- `max_requests`：这个节点最多发起多少次新的模型请求，重试也计入。命中已有结果不计数。预算用完后不再发出新的请求：设了 `error_output` 时，后续的行保留并标记为 `request_budget`；否则动作以 `PromptBudgetExceededError` 结束。
+- 节点请求额度在其各 worker 间共用，继续原运行时不清零。重试也消耗额度；运行总额度及请求资源的并发／速率限制同时生效。独立声明的节点各有节点上限，不会因此扩大运行总额度。
 - `token_budget`：发请求前按渲染后的完整消息检查 token 数。
 - `temperature`：只在显式给出时发送，平台不注入默认值。
 
-## 处理失败（`map_prompt_async`）
+## 处理失败
 
 ```python
-rows = table.map_prompt_async(
+rows = table.map_prompt(
     "summarize", config="prompts.yaml", inputs={"title": "title"}, output="summary",
     concurrency=8, call_output="call", error_output="error", max_requests=10_000,
-).materialize().take_all(max_rows=1000, max_bytes=8 * 1024**2)
+).take_all(max_rows=1000, max_bytes=8 * 1024**2)
 
 failed = [row for row in rows if row.get("error")]
 ```
 
 - `error_output="列名"`：这一行调用或校验失败时，保留原行并写入 `{category, type, detail, call}`，不写结果列。例如返回两次都不是合法 JSON 时，`category` 为 `invalid_response`。
-- `call_output="列名"`：每行附带这次调用的信息，包括耗时、HTTP 状态、模型名和请求标识。
-- `when=函数`：返回 `False` 的行不调用模型，原样通过。 单路 `map_prompt_async` 的 `when` 判断器可用成对的 `snapshot_state()` 和 `restore_state(value)` 保存跨行状态。引擎在检查点前收完该节点的在途调用，把判断器状态和输入进度一起恢复。旧检查点缺少已使用的判断器状态时，继续计算需要新开一次运行。
+- `call_output="列名"`：成功调用时附带原回执中可用的信息，如耗时、HTTP 状态、模型名和请求标识；失败回执在 `error_output` 的 `call` 中。不同错误不保证所有字段都有值。
+- `when=函数`：返回 `False` 的行不调用模型，原样通过。 单路 `map_prompt` 的 `when` 判断器可用成对的 `snapshot_state()` 和 `restore_state(value)` 保存跨行状态。判断器状态与该算子的输入进度一起保存、恢复；新运行使用算子独立异步 Checkpoint，不要求全图同步制作切点。旧检查点缺少已使用的判断器状态时，继续计算需要新开一次运行。
 - `catch=(异常类型, ...)`：命中的行被丢弃并计数。
-- 传输错误不会被悄悄重试。受管模型服务启动失败会终止整个节点，即使设置了 `error_output`。
+- 默认不隐式重试传输错误。`options.http_error_retry` 可显式配置已完整收到的 HTTP 错误响应的状态码、有限次数与退避；它不把结果未知或取消变成可重试事件。受管模型服务启动失败会终止整个节点，即使设置了 `error_output`。
 
 ## 中断与恢复
 
@@ -157,14 +150,14 @@ options={"sqlite_journal": {"path": "/abs/path/review.sqlite", "max_requests": 1
 | `gateway` | 无 | 设为 `litellm` 时明确关闭网关的重试和回退 |
 | `max_response_bytes` | 8MiB | 单个回复的字节上限，超出即失败。调小可以减少每个调用的内存预留，提高同时进行的调用数，见流式 map 文档“调用窗口” |
 
-`request_policy={"initial_concurrency": 2, "max_concurrency": 4}` 让节点按延迟和错误自动调节同时进行的请求数，上限不超过 `concurrency`。
+`request_policy="策略名"` 引用执行配置（`ExecutionConfig.request_policies`）里声明的请求策略：外部请求的额度在那里按账号、出口、服务等归属统一计数，自适应调节并发的设置也写在该声明里。这里只接受策略名，不接受字典。完整声明和作用范围见[请求策略与资源](request-policies.md)。
 
 ## 一个节点里用多个模型：`routes`
 
 把不同的行分给不同的模型，由上游的一个字段决定去向：
 
 ```python
-rows.map_prompt_async(
+rows.map_prompt(
     "review", config=pack_a, inputs={"payload": "request"}, output="result",
     routes={"a": {"config": pack_a, "concurrency": 4},
             "b": {"config": pack_b, "concurrency": 8}},
@@ -184,11 +177,35 @@ rows.map_prompt_async(
 
 ## 使用本地模型服务
 
-`service=VLLMService({...})` 让节点自己管理一个本地模型服务：第一个真正需要调用的请求到来时启动，动作结束、失败或取消时关闭。两个模型要先后使用同一批 GPU 时，在它们之间 `materialize()`。
+`service=VLLMService({...})` 是被动的模型服务声明。引擎在获准的宿主上分配资源、启动和回收服务；声明时不会启动进程。服务配置、模型协议、GPU 与部署能力必须匹配。它不等于把任意本地服务自动复制到 Ray 节点；远程宿主须有对应部署、模型与资源。需要让两段 GPU 工作分开执行并复用中间结果时，可以在中间 `materialize()`。
 
 ## 需要知道的限制
 
-- `map_prompt_async` 目前只支持本地执行。
 - 并发和队列限制的是行数。大图片、长上下文的内存占用要按“并发数 × 单个请求大小”自行估算。
-- 同时进行的请求数还受内存窗口限制：每个请求预留它这一行输入的实际大小加一整行输出。默认额度下，“读取 → 模型调用 → 输出”最多同时进行 7 个请求，多出的请求排队等待，不报错。实际并发见运行统计的 `call_concurrency`，说明见 [流式 map](streaming-map.md#内存估算)。
-- `max_requests` 在单个进程内生效，不是跨进程的全局配额。
+- 实际并发受节点、worker、请求策略和已准入内存窗口共同限制，没有固定的“默认 7 个请求”保证。窗口满时等待，无法准入的单行或状态会明确失败。运行进度与公开报告见[流式执行](streaming-map.md#结果与进度)。
+- `max_requests` 是这个节点的累计请求预算，跨 worker 共用，恢复后继续累计。
+
+普通文本／JSON `map_prompt` 支持 Local 和 Ray Core；宿主仍须具备原模型访问权限、环境变量及部署能力。图片、CLI／离线及受管服务各自的来源、路径和宿主限制仍适用。私有 SQLite 缓存要求显式路径和有界配置，不自动保证跨主机共享或替代原运行的恢复凭据。
+
+## 保留失败行并写表
+
+成功、失败和跳过的行可能含有不同字段；写表时显式声明完整类型，不靠第一行猜测。以下示例保留每一行：
+
+```python
+import pyarrow as pa
+from demiflow.operator_llm import prompt_error_for_table, prompt_error_type
+
+def for_table(row):
+    return {"title": row["title"], "summary": row.get("summary"),
+            "error": prompt_error_for_table(row.get("error"))}
+
+schema = pa.schema([("title", pa.string()), ("summary", pa.string()),
+                    ("error", prompt_error_type())])
+flow = table.map_prompt(
+    "summarize", config="prompts.yaml", inputs={"title": "title"}, output="summary",
+    error_output="error", concurrency=2, max_requests=100,
+)
+result = flow.map(for_table).write_lance("summaries.lance", mode="create", schema=schema).run()
+```
+
+`prompt_error_for_table` 不修改原错误，返回 `category/type/detail/call_json`。`call_json` 用 JSON 无损保存完整的嵌套 `call`，用 `json.loads` 读取；所有成功行的错误值为 null。转换前按 `max_bytes` 检查大小（默认 1 MiB），超限明确失败。`prompt_error_type()` 给出统一 Arrow 类型，避免手写回执内部字段。图片错误字符串同样可以转换。此示例只投影所列业务列；需要其他列时一并声明并保留。已有表和按批提交仍须保持同一显式 schema。

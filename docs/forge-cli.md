@@ -172,7 +172,7 @@ demiflow workbench run show ./experiment RUN_ID
 
 `RUN_ID` 和 `DIGEST` 取自 `prepare` 的输出。其他子命令：`list`、`logs`、`cancel`、`resume`。
 
-受管运行对 Flow 有额外要求，不满足时 `prepare` 会拒绝并说明原因。例如写 Lance 表必须用 `mode="create"` 并给出显式 `schema`（上面的例子已经这样写）；项目目录还需要位于部署允许的运行分区内。
+受管运行对 Flow 有额外要求，不满足时 `prepare` 会拒绝并说明原因。例如写表的目标、模式和版本条件必须匹配已授权输出；新建表可用上面的 create 与显式 schema，覆盖已有表还需允许 overwrite 和固定 expected_version。项目目录须位于部署允许的运行分区内。
 
 ## 运行编排
 

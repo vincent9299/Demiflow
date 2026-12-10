@@ -126,3 +126,5 @@ Project unused fields, bound response sizes, and lower concurrency or queue dept
 `run()` returns `RunResult`: `run_ref` identifies the original run; `completion` describes completion; `committed_output_rows` is its confirmed row count (possibly `None`); `write_receipts` contains the last acknowledged receipt for each write node. The `on_progress` callback receives live `StreamStats`; observation does not authorize commits.
 
 A standalone run may continue once after worker connection loss, after original recovery checks and cleanup succeed. It retains the same identity and remaining budget. Cancellation, business errors and unknown external outcomes do not trigger this retry. If the calling process exits, its host must restart it and explicitly resume.
+
+Long-running actions normally emit a liveness message about every 30 seconds with phase, elapsed time and confirmed output rows. An unchanged confirmed row count alone does not establish a deadlock; use on_progress for more detailed observations.

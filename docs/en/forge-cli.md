@@ -172,7 +172,7 @@ demiflow workbench run show ./experiment RUN_ID
 
 `RUN_ID` and `DIGEST` come from the output of `prepare`. Other subcommands: `list`, `logs`, `cancel`, `resume`.
 
-Managed runs put extra requirements on a Flow; when they are not met, `prepare` refuses and says why. For example, writing a Lance table must use `mode="create"` with an explicit `schema` (as the example above does), and the project directory has to lie inside the run partition the deployment allows.
+Managed runs put extra requirements on a Flow; when they are not met, `prepare` refuses and says why. For example, the target, write mode and version condition must match the authorized output. The example creates a new table with an explicit schema; overwriting requires overwrite permission and a fixed expected_version. The project must lie inside the allowed run partition.
 
 ## Running workflows
 

@@ -2336,8 +2336,8 @@ def _select_physical_dataflow(
         raise
     from demiflow.execution.contracts.relational_region import measured_relational_windows
     for occurrence, kind, granted, preferred in measured_relational_windows(graph, physical):
-        _LOG.warning('%s %s runs with measured memory: %d of its preferred %d bytes, because the plan does not '
-                     'fit with maximum-size rows; a row above about %d bytes may fail with BUDGET_EXCEEDED during '
+        _LOG.warning('Resource notice: %s %s is running with measured memory: %d of its preferred %d bytes; the plan does not '
+                     'fit with maximum-size rows. This is not an execution failure; a row above about %d bytes may exceed the budget during '
                      'the run. Raise memory_bytes, or declare max_row_bytes to have the plan checked before it starts.',
                      kind, occurrence[:12], granted, preferred, bounds.max_row_bytes * granted // preferred)
     return physical

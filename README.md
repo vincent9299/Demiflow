@@ -396,6 +396,7 @@ The repository's multimodal controlled experiment asks: **for the same question,
 | Joins, grouping and sorting | [docs/en/relational.md](docs/en/relational.md) |
 | Writing Lance tables and partial-column merge | [docs/en/lance-write.md](docs/en/lance-write.md) |
 | Calling LLMs | [docs/en/llm.md](docs/en/llm.md) |
+| Request policies and resources | [docs/en/request-policies.md](docs/en/request-policies.md) |
 | Agent operators | [docs/en/agents.md](docs/en/agents.md) |
 | Image generation | [docs/en/image_generation.md](docs/en/image_generation.md) |
 | Embeddings, vector index and vector search | [docs/en/vectors.md](docs/en/vectors.md) |

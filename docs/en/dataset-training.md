@@ -1,6 +1,6 @@
 # Training and evaluation in a Dataset graph
 
-Training data and the holdout set can each go through Dataset transformations. `fit` creates a reference to the training result, `checkpoints.select` names the model steps to read, and `predict` joins the model reference and the holdout set into one graph and returns a Dataset. Execution is triggered by the existing Dataset actions.
+Training data and the holdout set can each go through Dataset transformations. `fit` creates a reference to the training result, `select` names the model steps to use, and passing the selection to `map_batches` on the holdout set joins the model reference and the holdout set into one graph and returns a Dataset. Execution is triggered by the existing Dataset actions.
 
 ```python
 from demiflow import data
@@ -11,11 +11,11 @@ holdout = data.read_lance(holdout_uri, version=holdout_version).filter(is_scored
 
 fitted = train.fit(recipe=recipe, monitors={"validation": validation})
 scores = (
-    fitted.checkpoints.select(steps=[400, 800])
-    .predict(on=holdout, inputs={"prompt": "question"})
+    holdout.map_batches(fitted.select(steps=[400, 800]))
     .map(score_sample)
+    .write_lance(scores_uri, mode="create")
 )
-scores.write_lance(scores_uri, mode="create").run()
+scores.run()
 ```
 
 The URIs, data versions, row functions and the recipe in this example come from the project. Every selected model reads the whole holdout. The validation set used inside training changes the training identity. When only the downstream holdout, the scoring function or the selected steps change, a committed training result can be reused.
@@ -96,5 +96,5 @@ An older version may have registered the deployment digest and exited before `fi
 
 - Within one project the training identity is determined by the pinned training and monitor data, the recipe code, the environment, the base model, the effective training parameters, the budget, the save steps, the numeric topology and an explicit parent snapshot. Concurrent consumers share one producer, and only the producer requests training resources. Selecting a step that was not saved is an error. An explicit retraining uses a stable `retrain_id`; an explicit continuation passes `resume_from` and declares the new total update budget in the recipe.
 - When the driver exits before the first prediction row is committed, resume the **original run** from the Workbench. The engine takes the accepted fit back along the original action. An explicit `create` can continue when the absence of the original target was registered and it can still be shown at recovery that nothing external wrote to the target. With the default `append` and no row committed yet, or when the target already holds a foreign table, the engine refuses to replay. An accepted job can be reconciled under the authorization of the original run; continuing the evaluation requires the recovery conditions of the original terminal.
-- Once a row recovery point exists, prediction, ordinary row processing and table writing share the existing row recovery protocol. The weight reference must agree with the prediction node actually processed at that cut. The recoverability of an actor follows the state check of ordinary batch operators. An actor holding model tensors or other state that cannot be saved automatically should provide a matching pair of `snapshot_state` / `restore_state`; a Qwen actor that can be rebuilt saves and re-verifies only the identities of the model and the predictor. The training framework manages optimizer and RNG snapshots. Only after the exit of the old training group is confirmed may a verified snapshot be used to recover, and the number of recoveries is bounded by the deployment.
+- Once a row recovery point exists, prediction, ordinary row processing and table writing share the existing row recovery protocol. The weight reference must agree with the confirmed progress and model identity of that prediction operator; it does not require a coordinated whole-graph cut. The recoverability of an actor follows the state check of ordinary batch operators. An actor holding model tensors or other state that cannot be saved automatically should provide a matching pair of `snapshot_state` / `restore_state`; a Qwen actor that can be rebuilt saves and re-verifies only the identities of the model and the predictor. The training framework manages optimizer and RNG snapshots. Only after the exit of the old training group is confirmed may a verified snapshot be used to recover, and the number of recoveries is bounded by the deployment.
 - The training budget can state `optimizer_updates` and `max_epochs`. When an epoch limit is declared, also provide `topology.effective_batch`; by default the samples available per epoch are estimated from the row count of the pinned training table, and a project with a verified traversal rule can provide `budget.examples_per_epoch`. An unreachable number of updates is refused before training resources are allocated.

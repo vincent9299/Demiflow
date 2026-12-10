@@ -85,7 +85,7 @@ rows = (
 | `options` | 请求设置，如 `timeout_s`、`stream` |
 | `tasks` | 任务：`version`、`template`、`response_schema`，写法同 prompt pack |
 
-节点上的参数（`inputs`、`output` / `outputs`、`call_output`、`error_output`、`concurrency`、`queue_depth`）与 `map_prompt_async` 相同。节点的 `max_requests` 只能把配置里的上限调低。
+节点上的参数（`inputs`、`output` / `outputs`、`call_output`、`error_output`、`concurrency`、`queue_depth`）与 `map_prompt` 相同。节点的 `max_requests` 只能把配置里的上限调低。
 
 ## 开放工具
 
