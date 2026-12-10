@@ -49,3 +49,14 @@
 ## PC-012 · 2026-12-06 · main-20261206-1
 - 会话里每次运行 pytest（`pytest`、`python -m pytest`、脚本里的 `pytest.main`，均用 PATH 上的 `python` / `pytest`），平台按 pytest 自己的结果记一份测试回执，对应到当时的代码版本，输出末尾多一行 `[Forge]` 说明记录情况。改了代码的轮次，轮末以最后一次改动之后的完整运行为准：没有、只跑了部分（用了 `-k`/`-m`、只跑某些文件或用例、遇到失败提前停止）或之后又改了代码，平台会请你补跑完整测试；有失败的用例像检查失败一样返工。平台不替你运行测试，也不看命令写法和输出文本。
 - 独立评审只读代码、检查结果与测试回执，不运行任何代码。只有真实运行才能确认的事项（训练产出、GPU、模型或判官调用、费用）列为"运行时待验证"，不再算作缺口，不挡评审通过。评审读得到需求里以绝对路径点名的外部参考和参数文件声明的外部表（以你能读为前提）。
+
+## PC-013 · 2026-12-10 · main-20261210-3
+执行引擎已升级，公开的 Dataset 接口有一批合并和改名。按旧接口写的代码会在调用处报 `AttributeError` 或参数错误。写代码前用 `demiflow forge context --root . --api <符号>` 查当前签名，不要沿用旧示例或记忆。主要变化：
+- **取数与执行**：`take_all` 必须给出 `max_rows` 和 `max_bytes`，超限报错而不截断；`take(n, format=...)` 最多取 n 行；`collect_summary` 改用 `take_all`，`take_batch` 改用 `take`，`run_stream` 改用 `run()`。
+- **写入是声明**：`write_lance` 等只声明写入并返回 Dataset，调用 `.run()` 才执行；回执从 `run().write_receipts` 读取，`return_receipt` 参数已取消；`save_lance` 改用 `write_lance`。
+- **模型调用**：`map_prompt_async` 并入 `map_prompt`，并发、排队、失败列等参数都在 `map_prompt` 上；`agentmap_async` 改用 `map_agent`；`request_policy` 传执行配置里声明的策略名，不接受字典。
+- **检索与获取**：`fetch`、`read_object` 改用 `map_fetch`；`lookup_lance` 改用 `map_lookup`；`search_vectors` 改用 `map_search_vectors`；`search_web` 改用 `map_search_web`。
+- **训练与预测**：`fitted.checkpoints.select(...).predict(on=...)` 改为先 `fitted.select(steps=[...])` 选定模型，再把它交给目标 Dataset 的 `map_batches`（一对一输出也可用 `map`）。
+- **并发的行函数**：`map_async` 并入 `map`（`concurrency=`），`batch_map` 并入 `map_batches`。
+
+其余已退役的方法不在 `--topic sdk` 的目录里；需要的能力在目录里按名称查找对应的算子。
