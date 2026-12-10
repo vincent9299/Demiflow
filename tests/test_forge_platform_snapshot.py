@@ -315,15 +315,17 @@ def test_v1_snapshot_retains_its_catalog_and_standard_version(tmp_path):
 
 
 @pytest.mark.parametrize('version', [3, 4, 5])
-@pytest.mark.parametrize('kind', ['batch_map', 'async_map'])
-def test_saved_catalogue_retains_retired_facts_without_authorizing_new_calls(small_platform, tmp_path, version, kind):
+@pytest.mark.parametrize('kind,mode,callable_port', [('batch_map', 'stream', 'fn'),
+                                                   ('async_map', 'stream', 'fn'),
+                                                   ('count', 'action', None)])
+def test_saved_catalogue_retains_retired_facts_without_authorizing_new_calls(small_platform, tmp_path, version, kind, mode, callable_port):
     from demiflow.data.flow_contract import flow_api, validate_semantics
     _, catalog = small_platform
-    @flow_api(kind, datasets=('self',), callable='fn')
+    @flow_api(kind, datasets=('self',), callable=callable_port, execution=mode)
     def retired(self, fn):
         raise AssertionError('Reading catalogue facts must not execute a callable')
     semantics = retired.__demiflow_flow__
-    parameters = [{'name': 'self'}, {'name': 'fn'}]
+    parameters = [{'name': 'self'}, *([{'name': 'fn'}] if callable_port else [])]
     item = catalog['objects'][0]
     item['signature'] = dict(status='available', text='(self, fn)', parameters=parameters)
     item['native_semantics'] = semantics
@@ -333,7 +335,7 @@ def test_saved_catalogue_retains_retired_facts_without_authorizing_new_calls(sma
     original = path.read_bytes()
     assert snapshots.load_snapshot(path) == value
     assert path.read_bytes() == original
-    with pytest.raises(ValueError, match='Retired callable declaration'):
+    with pytest.raises(ValueError, match='Retired callable declaration|Native execution mode'):
         validate_semantics(semantics, parameters)
 
 

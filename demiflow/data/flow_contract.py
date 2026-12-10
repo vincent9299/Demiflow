@@ -185,6 +185,8 @@ def validate_semantics(value, parameters, *, historical=False):
                 else {"bridge"} if kind in {"materialize", "from_items"} else {"stream"} if kind == "batch_map" else {"lazy"}
             )
         )
+        if historical and kind == "count":
+            modes.add("action")  # Saved catalogues predate the lazy count value.
         if value["execution"] not in modes:
             raise ValueError("Native execution mode conflicts with its semantics")
     if len(json.dumps(value)) > 16384:
