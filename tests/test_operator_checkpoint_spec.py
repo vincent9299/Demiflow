@@ -83,7 +83,8 @@ def test_independent_units_keep_full_state_and_sum_all_live_owners():
 
 
 def test_specification_is_versioned_and_topology_cannot_drop_internal_edges(tmp_path):
-    with prepared(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
+    from _checkpoint_protocol_fixtures import prepared_cut_storage
+    with prepared_cut_storage(tmp_path, data.range(3).map(pure, concurrency=1, node_concurrency=1)) as (execution, _):
         original = execution._physical
         assert original.operator_checkpoint is None
         assert decode_wire(encode_wire(original, type_name='PhysicalDataflow', bounds=original.bounds),

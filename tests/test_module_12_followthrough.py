@@ -39,8 +39,10 @@ def test_public_write_uses_target_scope_and_seals_all_matching_options(tmp_path)
     assert configuration['on'] == ['id']
     assert configuration['when_not_matched'] == 'ignore'
     assert configuration['native_options'] is None
+    inherited = data.range(2).write(target, mode='merge')
+    assert graph_write_configuration(inherited._plan.operations[-1]) == configuration
     with pytest.raises(DataflowError, match='matching'):
-        data.range(2).write(target, mode='merge', on='id')
+        data.range(2).write(target, mode='merge', on='id', when_not_matched='error')
     with pytest.raises(ValueError, match='unsupported'):
         data.range(2).write(target, mode='write')
 

@@ -38,7 +38,7 @@ def run(*, output: str, limit: int = 10):
     """Keep even values and write them to a Lance table."""
     rows = data.from_items([{"value": value} for value in range(limit)])
     rows.filter(is_even).write_lance(output, mode="create",
-                                     schema=pa.schema([("value", pa.int64())]))
+                                     schema=pa.schema([("value", pa.int64())])).run()
 ```
 
 The parameters of a Flow live in a configuration file:

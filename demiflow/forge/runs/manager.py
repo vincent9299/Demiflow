@@ -1536,18 +1536,35 @@ def execution_stopped(target, state):
     except FileNotFoundError:
         # Only a positively recorded pre-spawn failure can lack a unit file.
         return state.get('status')=='prepared' or state.get('execution_stopped') is True and state.get('reason') == 'launch_failed'
+def _load_for_reconcile(root, run_id, *, detail='full'):
+    # Only the explicit control command may recover SQLite's abandoned
+    # transaction. Ordinary show/list/log inspection remains strictly read-only.
+    # The caller owns the workspace execution lock; SQLite still arbitrates
+    # its original writer locks and never rolls back a live transaction.
+    try:
+        return _load(root, run_id, detail=detail)
+    except ForgeError as exc:
+        cause = exc.__cause__
+        if not isinstance(cause, RunReadError) or not cause.requires_recovery:
+            raise
+        journal(root, run_id).execution_status()
+        return _load(root, run_id, detail=detail)
+
+
 def reconcile(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT):
     from demiflow.forge.runs.inspector import operation
     from demiflow.forge.runs.domain import preparation_lock
-    expected_attempt = _attempt(show(root, run_id)['attempt'], expected_attempt)
     with preparation_lock() as lease:
+        with execution_lock(root):
+            _, value = _load_for_reconcile(root, run_id, detail='identity')
+            expected_attempt = _attempt(value['state'].get('attempt'), expected_attempt)
         return operation('run_reconcile', root, run_id=run_id, expected_attempt=expected_attempt,_pass_fds=(lease,))
 
 
 def reconcile_in_worker(root, run_id, *, expected_attempt):
     from demiflow.forge.runs.storage import cleanup_deadline, remove_attempt_work, clean_stopped
     with execution_lock(root):
-        target, value = _load(root, run_id)
+        target, value = _load_for_reconcile(root, run_id)
         state = value['state']
         _attempt(state.get('attempt'), expected_attempt)
         if process_matches(state.get('supervisor')) or process_matches(state.get('worker')):

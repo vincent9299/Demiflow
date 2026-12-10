@@ -268,7 +268,7 @@ first = data.from_items([
 target = LanceWriteSpec(uri, mode="merge", on="case_id", update_columns=["score"],
                         expected_version=committed_version(first))
 reviewed = data.from_items([{"case_id": "c02", "score": 0.9}]).write(
-    target, mode="merge", on="case_id").run()
+    target, mode="merge").run()
 
 for version in (committed_version(first), committed_version(reviewed)):
     (row,) = data.read_lance(uri, version=version).take_all(max_rows=10, max_bytes=1 << 20)
@@ -327,6 +327,8 @@ result = flow.run(resume="runs/newsletter")
 ```
 
 `directory` creates a new run; `resume` accepts its directory, `RunRef`, or `RunResult` and preserves its identity and total budgets. Admitted failures expose `error.run_ref`. Execution settings belong to `flow.run(execution=ExecutionConfig(...))`; `report_run(result)` reads existing run evidence without starting work. `Dataset.run()` is the public explicit start/resume entry; `take`, `take_all`, `materialize`, `iter_rows`, and `iter_batches` remain direct consumption actions.
+
+The retired `collect_summary` action is replaced by bounded `take_all(max_rows=..., max_bytes=...)`; both limits are required, and the former `limit=` argument is unsupported. For a sample, use `take(n)`; for the former `take_batch`, use `take(n, format="pyarrow")` or `format="pandas"`. Keep aggregation in the Dataset before collecting a summary.
 
 A standalone run may automatically continue once after verified worker loss and completed cleanup. Cancellation, business failures and unknown external outcomes do not trigger this retry. If the calling process exits, restart it and explicitly resume the original run. Completed runs cannot create another attempt.
 

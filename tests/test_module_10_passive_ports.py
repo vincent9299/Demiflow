@@ -66,7 +66,7 @@ def test_identity_port_matches_original_and_refuses_arbitrary_recursion():
         operator_identity_facts(operation, projection='operation_identity', describe_value=lambda x: {})
 
 
-def test_fixed_predictor_cache_describes_the_actual_deferred_adapter(tmp_path):
+def test_fixed_predictor_cache_describes_the_actual_static_adapter(tmp_path):
     from demiflow.data.plan import MapBatchesOp
     from demiflow.execution.operator_bindings.dataflow_model_factory import prediction_cache_declaration
     declaration, _ = prediction_cache_declaration(CallableSpec.create(SyncOwner),
@@ -74,8 +74,9 @@ def test_fixed_predictor_cache_describes_the_actual_deferred_adapter(tmp_path):
     operation = MapBatchesOp(declaration, batch_size=3)
     facts = operator_declaration_facts(operation, bounds=make('Bounds'), concurrency=1)
     assert facts['state'] == 'adapter'
-    assert facts['lifecycle']['resolution'] == 'after_construct'
-    assert set(facts['lifecycle']['hooks'].values()) == {None}
+    assert facts['lifecycle']['resolution'] == 'static'
+    assert facts['lifecycle']['hooks'] == {
+        'start': False, 'astart': True, 'astop': True, 'close': False, 'aclose': True}
     assert facts['local_read_roots'] == ()
 
 

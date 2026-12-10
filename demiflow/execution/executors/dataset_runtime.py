@@ -253,7 +253,8 @@ def _run_action(executor: actions.ExecutionPort, spec: actions.Run, *, observati
     if binding is not None:
         from demiflow.execution.contracts.dataflow import EXECUTION_LIMITS
         arguments[EXECUTION_LIMITS] = {"inflight_rows": binding[1]}
-    with _selected_executor(executor, spec.source), action("run", spec.source, spec.plan, arguments=arguments) as checked:
+    with _selected_executor(executor, spec.source), action("run", spec.source, spec.plan, arguments=arguments) as checked, \
+            observe_action("run", spec.source, spec.plan, executor) as observer:
         request = make_action_request(executor, checked.source, checked.plan,
                                       kind="run", arguments=arguments)
         if observation_executor is not None and observation_executor is not executor:
@@ -275,6 +276,8 @@ def _run_action(executor: actions.ExecutionPort, spec: actions.Run, *, observati
         result = run_result(terminal, run_ref=request.action.context.ref,
                             action_id=request.action.action_id)
         checked.ran(result)
+        observer.rows = result.committed_output_rows
+        observer.complete()
         return result
 
 

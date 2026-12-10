@@ -733,7 +733,9 @@ class DeliveryExchange:
         return saved == (physical, (work_id, assignment_epoch))
 
     def acknowledge(self, key, receiver, *, work_id=None, assignment_epoch=None,
-                    producer_partition=None, consumed_rows=None, admitted=None, released=None):
+                    producer_partition=None, consumed_rows=None, admitted=None, released=None, dispatch=True):
+        if type(dispatch) is not bool:
+            raise DataflowError('INVALID_CONTRACT', 'Delivery dispatch selection must be boolean')
         entry = self._inflight.get(key)
         if entry is None:
             previous = self._released_peers.get(key)
@@ -770,6 +772,10 @@ class DeliveryExchange:
             entry.pending_ack = (consumed_rows, admitted, released)
             return
         producer_exited = self._park_producer_exited(key, entry)
+        cleanup = getattr(entry.producer, 'transport_cleanup_confirmed', None)
+        producer_cleaned = callable(cleanup) and cleanup() is True
+        if producer_cleaned and _binding_snapshot(entry.producer).worker_identity != entry.producer_identity[0]:
+            raise DataflowError('FENCED', 'Transport cleanup differs from original producer')
         delta = consumed_rows - entry.consumed_rows
         entry.consumed_rows = consumed_rows
         self._acked += delta
@@ -777,7 +783,7 @@ class DeliveryExchange:
             self._edge_acks[entry.edge] = self._edge_acks.get(entry.edge, 0) + delta
         entry.admitted = admitted
         if admitted and not entry.admission_notified:
-            if entry.producer is not None and not producer_exited:
+            if entry.producer is not None and not producer_exited and not producer_cleaned:
                 command = _ack_command(key, entry.producer_identity,
                                        **({'phase': 'input_admitted'} if entry.peer or entry.physical_output else {}))
                 entry.producer.send_business(command)
@@ -785,8 +791,9 @@ class DeliveryExchange:
         entry.released = released
         if released and not entry.release_notified and (entry.peer or entry.physical_output) and not entry.domain_retained:
             entry.pending_release = True
-            entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
-            entry.release_notified = True
+            if not producer_cleaned:
+                entry.producer.send_business(_ack_command(key, entry.producer_identity, phase='release_body'))
+                entry.release_notified = True
         if not (entry.peer or entry.physical_output) and entry.admitted and entry.released:
             del self._inflight[key]
             self._remember(key, entry)
@@ -796,8 +803,9 @@ class DeliveryExchange:
             if parked is not None:
                 parked['consumed'] = True
                 if entry.producer is not None and not producer_exited: self._credited.add(key)
-        for target, command in self._dispatch_receiver(entry.receiver_identity) + self._flush_eoi():
-            target.send_business(command)
+        if dispatch:
+            for target, command in self._dispatch_receiver(entry.receiver_identity) + self._flush_eoi():
+                target.send_business(command)
 
     def release_chunk_material(self, *, domain_id, position):
         """Drop domain custody after the original confirmed consumed boundary.

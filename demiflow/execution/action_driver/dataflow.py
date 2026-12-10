@@ -2507,7 +2507,12 @@ class DataflowExecution:
 
     def pump(self, *, deadline_ms: int) -> ExecutionStatus:
         try:
-            return self._pump_once(deadline_ms=deadline_ms)
+            status = self._pump_once(deadline_ms=deadline_ms)
+            from demiflow.observability import current_action_observer
+            observer = current_action_observer()
+            if observer is not None:
+                observer._report_execution_progress(status.state, status.confirmed_rows)
+            return status
         except BaseException as failure:
             self._failure = failure
             if self._publication_future is not None or self._completed_save is not None:
@@ -3111,9 +3116,12 @@ class DataflowExecution:
                         origin=(event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch),
                         released=released)
             else:
+                dispatch = not (self._cancelled or self._closed)
                 self._exchange.acknowledge(payload['delivery_id'], endpoint, **owner,
-                    consumed_rows=payload['consumed_rows'], admitted=payload['admitted'], released=payload['released'])
-                self._advance_parked_inputs()
+                    consumed_rows=payload['consumed_rows'], admitted=payload['admitted'],
+                    released=payload['released'], dispatch=dispatch)
+                if dispatch:
+                    self._advance_parked_inputs()
             return
         work = self._works.get(event.work_id)
         if work is None or self._phase_work_assignments.get(event.work_id) != (

@@ -15,7 +15,7 @@ The open_journal / read_run path entries guarantee:
 
 Paging, cursors, response budgets, permissions and error-code presentation stay
 with the host. Failures raise ``RunReadError``; its ``code`` is one of
-``invalid_request``, ``not_found``, ``resource_limit`` or ``None`` (rejected).
+``invalid_request``, ``not_found``, ``resource_limit``, ``conflict`` or ``None`` (rejected).
 
 The SQL was moved from ``workbench/runs/view.py``, ``storage.py``, ``domain.py``
 and ``requests.py`` without changing what it selects or how it is bounded.
@@ -107,11 +107,17 @@ def _read_projection(raw, maximum):
 
 
 class RunReadError(RecoveryContractError):
-    """A bounded journal read was refused. ``code`` tells the host how to present it."""
+    """A bounded journal read was refused; code selects host presentation.
 
-    def __init__(self, message, *, code=None):
+    requires_recovery identifies an abandoned SQLite rollback transaction.
+    Read-only inspection never repairs it; explicit control may use the
+    journal owner to recover readability before applying its usual checks.
+    """
+
+    def __init__(self, message, *, code=None, requires_recovery=False):
         super().__init__(message)
         self.code = code
+        self.requires_recovery = requires_recovery
 
 
 def _compact(value, maximum):
@@ -137,6 +143,14 @@ def _check_integer(value, minimum, maximum, name):
         raise RunReadError('Invalid ' + name, code='invalid_request')
 
 
+def _journal_rollback_required():
+    return RunReadError(
+        'Run journal has an interrupted transaction awaiting SQLite rollback. '
+        'Read-only inspection leaves it unchanged; use explicit run reconciliation '
+        'to recover journal readability before inspecting it again.',
+        code='conflict', requires_recovery=True)
+
+
 def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_statements=None):
     """Open ``<directory>/run.sqlite`` read-only under the host read policy.
 
@@ -158,8 +172,10 @@ def open_journal(directory, *, timeout=1.0, max_bytes=JOURNAL_BYTES, cached_stat
                 or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)
                 or any(part.is_symlink() for part in (path, *path.parents))):
             raise RunReadError('Run journal identity changed while opening')
-    except BaseException:
+    except BaseException as exc:
         db.close()
+        if getattr(exc, 'sqlite_errorname', None) == 'SQLITE_READONLY_ROLLBACK':
+            raise _journal_rollback_required() from exc
         raise
     return db
 
@@ -183,9 +199,14 @@ def read_run(directory, *, timeout=1.0, deadline=None, transaction=True, cached_
             raise RunReadError('Run journal identity changed while opening')
         if deadline is not None:
             db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
-        if transaction:
-            db.execute('BEGIN')
-        yield RunReader(db)
+        try:
+            if transaction:
+                db.execute('BEGIN')
+            yield RunReader(db)
+        except sqlite3.OperationalError as exc:
+            if getattr(exc, 'sqlite_errorname', None) == 'SQLITE_READONLY_ROLLBACK':
+                raise _journal_rollback_required() from exc
+            raise
         after = path.stat(follow_symlinks=False)
         if (not stat.S_ISREG(after.st_mode) or after.st_size > JOURNAL_BYTES
                 or (after.st_dev, after.st_ino) != (identity.st_dev, identity.st_ino)

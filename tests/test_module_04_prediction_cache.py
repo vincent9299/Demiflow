@@ -27,8 +27,9 @@ def test_cached_scalar_model_keeps_fixed_batch_class_program_and_manifest(tmp_pa
     assert config['batch_size'] == 3 and config['batch_semantics'] == 'batch_dependent'
     contract = config['execution_contract']
     assert node.kernel.state == 'adapter'
-    assert contract['lifecycle']['resolution'] == 'after_construct'
-    assert set(contract['lifecycle']['hooks'].values()) == {None}
+    assert contract['lifecycle']['resolution'] == 'static'
+    assert contract['lifecycle']['hooks'] == {
+        'start': False, 'astart': True, 'astop': True, 'close': False, 'aclose': True}
     assert contract['output_cardinality'] == 'one' and contract['batch_membership'] == 'fixed'
     assert not contract['row_local'] and contract['replay_equivalence'] == 'unproven'
     cache = config['prediction_cache']

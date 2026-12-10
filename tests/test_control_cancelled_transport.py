@@ -101,8 +101,9 @@ def test_cancelled_producer_closes_local_fd_but_original_pair_holds_remote_capac
             encoded_bytes=source.encoded_bytes, carriers=('shm',), deadline_ms=2000)
         parent.send(locator)
         assert parent.poll(5) and parent.recv() == ([1, 2], 0, [])
-        with pytest.raises(DataflowError, match='await original release'):
+        with pytest.raises(DataflowError, match='borrowed views or active transfers') as pending:
             producer.close(deadline_ms=2000)
+        assert pending.value.code == 'CAPACITY_PENDING'
         producer.close(deadline_ms=2000, cancelled=True)
         assert producer.retained_bytes == producer._files == 0
         assert all(not thread.is_alive() for thread in (producer._thread, *producer._threads))

@@ -227,7 +227,7 @@ class RunJournal:
         # Reading through a writable connection makes SQLite play the journal back.
         # No table or row is written, and a live writer's transaction is not touched:
         # its lock keeps the journal from being treated as abandoned.
-        db = sqlite3.connect(self.path, timeout=5)
+        db = sqlite3.connect(self.path.resolve().as_uri() + '?mode=rw', uri=True, timeout=5)
         try:
             db.execute('SELECT 1 FROM sqlite_master').fetchone()
         finally:

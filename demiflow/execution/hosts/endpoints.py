@@ -1429,6 +1429,14 @@ class _EndpointBase:
         self.begin_stop(reason=reason, cancel=True, deadline=deadline)
         self.finish_stop(deadline=deadline, progress=progress)
 
+    def transport_cleanup_confirmed(self) -> bool:
+        """Whether the original K3 receipt confirms transport cleanup.
+
+        This permits omitting a redundant notice to the closed transport. It
+        does not acknowledge consumption or prove physical allocation release.
+        """
+        return self._cleanup_completed and self._transport_close_receipt is not None
+
     def closed(self) -> bool:
         if self._scope_id is None:
             return self._closed_flag

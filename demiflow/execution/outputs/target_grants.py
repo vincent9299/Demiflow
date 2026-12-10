@@ -50,7 +50,9 @@ def describe_write_permission(arguments, *, action_id, permission_ref):
     from demiflow.data.plan import WriteOp
     from demiflow.lance.model import LanceWriteSpec
     from demiflow.lance.schema import build_schema
+    from demiflow.lance.flow_contract import normalize_dataset_write
     from demiflow.execution.compiler_support.dataflow_native import graph_write_configuration
+    arguments = normalize_dataset_write(arguments)
     declaration = arguments['target']
     if declaration.get('native_declaration') != 'lance_write_spec':
         raise DataflowError('UNSUPPORTED_CAPABILITY', 'Managed sequence target has no passive native declaration')

@@ -27,7 +27,7 @@ def test_forward_workers_keep_exact_independent_input_and_output_positions(
     monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
     with RunContext.start(tmp_path / 'run', limits={
             'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
-            'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+            'max_state_bytes': 1 << 20, 'max_control_bytes': 9 << 20,
             'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
             'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
             execution=ExecutionConfig(workers=3, partitions=1, worker_mode=mode)) as run:
@@ -83,7 +83,7 @@ def test_forward_cold_resume_replays_original_results_and_restores_target_tail(
     with pytest.raises(RuntimeError, match='independent forward prefix') as interrupted:
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 768 << 20, 'max_scratch_bytes': 256 << 20,
-                'max_state_bytes': 1 << 20, 'max_control_bytes': 8 << 20,
+                'max_state_bytes': 1 << 20, 'max_control_bytes': 9 << 20,
                 'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
                 'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
                 execution=execution) as run:

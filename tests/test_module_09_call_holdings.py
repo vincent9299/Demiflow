@@ -106,8 +106,10 @@ def test_returned_oversize_output_remains_charged_until_its_real_owner_closes():
     admitted.replace(('input',0),(small,))
     calls = ConcurrentCalls(1,check_stop=lambda:None,bounds=bounds,resident_limit=admitted.size)
     try:
-        list(calls.submit(lambda _: iter((rows[0],)),scope=lambda _:'a'*64,input=small))
         with pytest.raises(DataflowError, match='Actual invocation output'):
+            # A fast real producer can fail during submit's opportunistic poll.
+            # Both paths must retain the oversized native owner until close.
+            list(calls.submit(lambda _: iter((rows[0],)),scope=lambda _:'a'*64,input=small))
             list(calls.poll(wait_for=True))
         assert calls.retained_bytes > calls._holdings.limit
         assert calls._holdings.roots[('producer',0)][0] is rows[0]

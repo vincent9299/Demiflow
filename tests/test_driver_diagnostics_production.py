@@ -16,10 +16,14 @@ def slow_identity(row):
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_real_sdk_exports_partial_and_reuses_same_control_account(tmp_path, mode):
-    config = ExecutionConfig(workers=2, worker_mode=mode, memory_bytes=512 << 20,
+    # Two independent workers need elastic space above both sealed business
+    # minima for the optional ring. A minimal business-only placement may
+    # correctly report diagnostics unavailable instead of borrowing that space.
+    config = ExecutionConfig(workers=2, worker_mode=mode, memory_bytes=640 << 20,
         diagnostics=(('callback_timing', 1.),), diagnostic_buffer_bytes=65536)
     with RunContext.start(tmp_path/'run', execution=config,
-            limits={'memory_bytes': 512 << 20, 'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
+            limits={'memory_bytes': 640 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 8192,
+                    'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
         result = data.range(12).map(slow_identity).run()
         assert result.committed_output_rows == 12
         report = run.report(detail='full')['diagnostics']
@@ -105,7 +109,8 @@ def test_blocked_original_exporter_cannot_escape_next_unknown_native_reply_with_
     config = ExecutionConfig(worker_mode='thread', memory_bytes=512 << 20, diagnostics=(('callback_timing', 1.),),
                              diagnostic_buffer_bytes=65536)
     with RunContext.start(tmp_path/'run', execution=config,
-            limits={'memory_bytes': 512 << 20, 'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
+            limits={'memory_bytes': 512 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 8192,
+                    'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
         try:
             assert data.range(8).map(slow_identity).run().committed_output_rows == 8
             assert entered.is_set()

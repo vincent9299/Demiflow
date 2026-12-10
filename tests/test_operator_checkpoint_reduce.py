@@ -43,7 +43,7 @@ def test_original_finite_reducer_keeps_its_declared_spool_and_computation_budget
     original = dataflow.compile_physical_dataflow
     def finite(*args, **kwargs):
         kwargs['policy'] = replace(kwargs['policy'], durability='durable', fusion=False)
-        plan = original(*args, **kwargs)
+        plan = original(*args, **kwargs, _operator_checkpoints=False)
         assert plan.operator_checkpoint is None
         return plan
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', finite)

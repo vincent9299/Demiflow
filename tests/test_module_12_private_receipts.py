@@ -119,7 +119,9 @@ def native_batch(tmp_path_factory, request):
                 rows.append((dict(row), commit, scopes[commit['action_id']]))
         assert any(row['path'].endswith('.arrow') for row, _, _ in rows)
         assert any(row['path'].endswith('.receipt.json') for row, _, _ in rows)
-        yield run.directory, bounds, rows
+    # Shared history is inspected after its producing run has closed. Keeping
+    # a module-scoped active RunContext would nest unrelated function fixtures.
+    yield run.directory, bounds, rows
 
 
 def test_native_batch_private_proofs_match_original_ipc_and_marker_bytes(native_batch):

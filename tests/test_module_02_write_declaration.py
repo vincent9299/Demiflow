@@ -93,7 +93,7 @@ def test_target_conflict_propagates_without_mutating_the_original_declaration(tm
     monkeypatch.setattr(sinks, 'check_write_declaration', check, raising=False)
     source = data.from_iter(forbidden_source)
     with pytest.raises(DataflowError) as caught:
-        source.write(target, mode='merge', on='id')
+        source.write(target, mode='merge', on='id', when_not_matched='error')
     assert caught.value is original and target.when_not_matched == 'insert'
     assert source._plan.is_empty
 

@@ -267,7 +267,7 @@ first = data.from_items([
 target = LanceWriteSpec(uri, mode="merge", on="case_id", update_columns=["score"],
                         expected_version=committed_version(first))
 reviewed = data.from_items([{"case_id": "c02", "score": 0.9}]).write(
-    target, mode="merge", on="case_id").run()
+    target, mode="merge").run()
 
 for version in (committed_version(first), committed_version(reviewed)):
     (row,) = data.read_lance(uri, version=version).take_all(max_rows=10, max_bytes=1 << 20)
@@ -326,6 +326,8 @@ result = flow.run(resume="runs/newsletter")
 ```
 
 `directory` 新开运行；`resume` 接受原目录、`RunRef` 或 `RunResult`，保留运行标识和总预算。准入后的异常提供 `error.run_ref`。执行配置通过 `flow.run(execution=ExecutionConfig(...))` 传入；`report_run(result)` 只读取已有运行记录，不启动计算。`Dataset.run()` 是公开的显式启动／继续入口；`take`、`take_all`、`materialize`、`iter_rows`、`iter_batches` 仍可直接消费。
+
+旧 `collect_summary` 改为有界的 `take_all(max_rows=..., max_bytes=...)`，两个上限都必须填写，不再接受旧 `limit=` 参数。抽样使用 `take(n)`；旧 `take_batch` 改用 `take(n, format="pyarrow")` 或 `format="pandas"`。摘要应先在 Dataset 内聚合，再收集结果。
 
 独立运行在确认 worker 失联并完成清理后，可以自动继续一次。取消、业务异常和结果未明的外部调用不触发这次重试。调用进程退出后，需要重新启动并显式继续原运行；已完成的运行不能再开启一次尝试。
 

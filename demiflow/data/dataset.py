@@ -101,6 +101,18 @@ class Dataset:
         # 惰性路径不带 stages，终结动作收尾为空操作）
         self._stages = tuple(stages)
 
+    def __getattr__(self, name):
+        if name == 'collect_summary':
+            raise AttributeError(
+                'Dataset.collect_summary was retired. Collect a bounded aggregate with '
+                'dataset.take_all(max_rows=..., max_bytes=...); both limits are required '
+                'and exceeding either raises instead of truncating the result.')
+        if name == 'take_batch':
+            raise AttributeError(
+                "Dataset.take_batch was retired. Use dataset.take(n, format='pyarrow') "
+                "or format='pandas' to collect at most n rows.")
+        raise AttributeError(f"{type(self).__name__!r} object has no attribute {name!r}")
+
     def _replace_plan(self, source: SourcePlan, plan: LogicalPlan) -> "Dataset":
         """Replace a checked plan view without starting execution or copying rows."""
         return Dataset(source, plan, self._executor, self._stages)
@@ -1424,7 +1436,13 @@ class Dataset:
 
     @_flow_api('take_all', datasets=('self',), role='query', execution='action')
     def take_all(self, *, max_rows: int, max_bytes: int) -> list[object]:
-        """Collect a complete bounded result, or raise if either limit is exceeded."""
+        """Collect a complete bounded result, or raise if either limit is exceeded.
+
+        Both max_rows and max_bytes are required. max_bytes includes retained
+        rows and read/conversion workspace. The former limit argument and
+        collect_summary method are retired; use these explicit bounds instead.
+        Use take(n) when a truncated sample is intended.
+        """
         return self._executor.execute(_actions.TakeAll(self._source, self._plan, max_rows, max_bytes))
 
 
@@ -1668,7 +1686,7 @@ class Dataset:
     @_flow_api("write", datasets=("self",), effects=("write_table",),
                callable_ports=({'name': 'when', 'role': 'predicate', 'optional': True},))
     def write(self, target, *, mode: str, request_policy: str | None = None,
-              on: str | Sequence[str] | None = None, when_not_matched: str = "error",
+              on: str | Sequence[str] | None = None, when_not_matched: str | None = None,
               backend_options=None, when=None, output_ref: str | None = None) -> Dataset:
         """Declare a write barrier and continue with its original Dataset rows.
 
@@ -1676,8 +1694,10 @@ class Dataset:
         A custom Datasink uses mode='append' and whole scope: its callback owns
         destination semantics and does not gain CAS or safe retry by adaptation.
         The target declares its commit scope. ``merge`` requires distinct ``on``
-        columns; ``when_not_matched`` selects the unmatched-row policy. Values held
-        by the target must agree. Backend options describe execution resources.
+        columns; ``when_not_matched`` selects the unmatched-row policy. Omitted
+        matching options use the Lance target declaration; explicit values must
+        agree with it. Other targets default to error for unmatched rows.
+        Backend options describe execution resources.
         ``when`` selects target rows while every original row continues downstream.
         ``output_ref`` adds the confirmed target reference to selected rows; it
         must not collide with an input field or belong to the target schema.
@@ -1689,6 +1709,14 @@ class Dataset:
         from .plan import WriteOp
 
         _require_graph_write_target(target)
+        from demiflow.lance.model import LanceWriteSpec
+        if mode == 'merge' and type(target) is LanceWriteSpec:
+            if on is None:
+                on = target.on
+            if when_not_matched is None:
+                when_not_matched = target.when_not_matched
+        if when_not_matched is None:
+            when_not_matched = 'error'
         if on is not None:
             if mode != 'merge':
                 raise ValueError('Dataset.write matching options require mode=merge')
@@ -1702,7 +1730,6 @@ class Dataset:
         from demiflow.execution.outputs.sinks import check_write_declaration
         check_write_declaration(target, mode=operation.mode, on=operation.on,
                                 when_not_matched=operation.when_not_matched)
-        from demiflow.lance.model import LanceWriteSpec
         if (output_ref is not None and type(target) is LanceWriteSpec
                 and output_ref in getattr(target.schema, 'names', ())):
             raise ValueError('Dataset.write output_ref must be outside the target schema')

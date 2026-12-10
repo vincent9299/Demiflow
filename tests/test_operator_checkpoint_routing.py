@@ -166,7 +166,7 @@ def test_routed_demand_rejects_an_undersized_receive_lane_before_dispatch(
     with pytest.raises(DataflowError, match='Original control reservation|Independent control requests') as refused:
         with RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 2048 << 20, 'max_scratch_bytes': 2048 << 20,
-                'max_state_bytes': 1 << 20, 'max_control_bytes': 96 << 20,
+                'max_state_bytes': 1 << 20, 'max_control_bytes': 16 << 20,
                 'max_row_bytes': 4096, 'max_batch_bytes': 8192, 'timeout_s': 90,
                 'checkpoint_unconfirmed_rows': 2, 'checkpoint_unconfirmed_bytes': 8192},
                 execution=ExecutionConfig(workers=6, partitions=2, worker_mode='thread')):

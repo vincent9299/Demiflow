@@ -1,6 +1,6 @@
 # Image generation
 
-Image generation uses `Dataset.map_prompt_async`; there is no separate API. Set `response_format` to `image` in the prompt pack: each call produces one image, writes it to an object directory, and the row receives a reference `{uri, sha256}` to it.
+Image generation uses `Dataset.map_prompt`; there is no separate API. Set `response_format` to `image` in the prompt pack: each call produces one image, writes it to an object directory, and the row receives a reference `{uri, sha256}` to it.
 
 ## Quick start
 
@@ -27,7 +27,7 @@ Image generation uses `Dataset.map_prompt_async`; there is no separate API. Set 
 ```
 
 ```python
-images = rows.map_prompt_async(
+images = rows.map_prompt(
     "generate", config="flows/images.json",
     inputs={"instruction": "instruction", "references": "references"},
     output="image", call_output="call", error_output="error",
@@ -44,7 +44,7 @@ images = rows.map_prompt_async(
         },
     },
 )
-images.write_lance("/data/generated.lance", mode="create")
+images.write_lance("/data/generated.lance", mode="create").run()
 ```
 
 The `references` column is a list of reference image bytes (`list[bytes]`); order and duplicates are kept. Without reference images, simply leave the placeholder out of the template.

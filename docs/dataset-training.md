@@ -15,7 +15,7 @@ scores = (
     .predict(on=holdout, inputs={"prompt": "question"})
     .map(score_sample)
 )
-scores.write_lance(scores_uri, mode="create")
+scores.write_lance(scores_uri, mode="create").run()
 ```
 
 上例中的 URI、数据版本、行函数及 recipe 由项目提供。每个选定模型都读完整的 holdout。训练内的 validation 会改变训练身份。只换下游 holdout、评分函数或选取步数时，已提交的训练结果可以复用。

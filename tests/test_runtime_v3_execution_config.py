@@ -208,7 +208,7 @@ def test_ever_authorized_sender_keeps_recovered_admission_unknown_without_exact_
 
 def test_unused_request_policy_has_no_second_ledger_and_applying_it_does_not_bypass_transport(tmp_path, monkeypatch):
     # Keep the HTTP-only fixture's runtime dependencies local to this scenario.
-    from test_runtime_v3_native_execution import PACK, native_server
+    from runtime_native_http_fixture import PACK, native_server
     from contextlib import contextmanager
     with contextmanager(native_server.__wrapped__)(monkeypatch) as requests:
         _check_unused_request_policy(tmp_path, requests, PACK)
@@ -219,13 +219,15 @@ def _check_unused_request_policy(tmp_path, native_server, pack):
     with pytest.raises(RecoveryContractError, match='unconfirmed'), RunContext.start(tmp_path / 'run', execution=cfg) as run:
         assert request_state(run) is None
         assert data.range(1).take(20) == [{'id': 0}]
-        with pytest.raises(DataflowError, match='no bound request control sender'):
+        with pytest.raises(DataflowError, match='undeclared credential or physical egress'):
             data.from_items([{'item': 'value'}]).map_prompt('enrich',
                 config=parse_prompt_pack(pack), inputs={'payload': 'item'}, output='answer',
                 request_policy='declared').take(20)
         assert len(native_server) == 0
         assert run.journal.execution_commits('action-2') == []
-        assert run.journal.source_binding('action-2-dataflow-sealed') is None
+        # The current graph is sealed before dispatch. A named policy alone
+        # still grants neither a credential nor physical network access.
+        assert run.journal.source_binding('action-2-dataflow-sealed') is not None
 
 
 def test_preconfiguration_run_does_not_gain_new_computation_settings_on_resume(tmp_path):

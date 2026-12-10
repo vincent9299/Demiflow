@@ -18,6 +18,12 @@ class InterruptedCapture(RuntimeError):
     pass
 
 
+@pytest.fixture(autouse=True)
+def original_cut_protocol(monkeypatch):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
+
+
 def test_interrupted_real_capture_requires_exact_physical_exit_and_retires_once(tmp_path, monkeypatch):
     register = RunJournal.register_checkpoint_capture
     cleanup = RunJournal.cleanup_checkpoint_storage

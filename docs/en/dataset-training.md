@@ -15,7 +15,7 @@ scores = (
     .predict(on=holdout, inputs={"prompt": "question"})
     .map(score_sample)
 )
-scores.write_lance(scores_uri, mode="create")
+scores.write_lance(scores_uri, mode="create").run()
 ```
 
 The URIs, data versions, row functions and the recipe in this example come from the project. Every selected model reads the whole holdout. The validation set used inside training changes the training identity. When only the downstream holdout, the scoring function or the selected steps change, a committed training result can be reused.

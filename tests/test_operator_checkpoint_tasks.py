@@ -20,7 +20,7 @@ def task_map(dataset, callback):
     return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
 
 
-def test_private_task_proof_rejects_overlapping_calls_and_shared_owners(tmp_path):
+def test_private_task_proof_rejects_overlapping_calls_and_allows_shared_image_sizing(tmp_path):
     from dataclasses import replace
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.execution.kernels.operator_image_budget import measured_operator_state
@@ -28,8 +28,12 @@ def test_private_task_proof_rejects_overlapping_calls_and_shared_owners(tmp_path
     with prepared(tmp_path, task_map(data.range(7), RunningTotal)) as (execution, _):
         spec = next(node.kernel for node in execution._graph.nodes if node.kind == 'transform')
         assert measured_operator_state(spec)
+        # Image sizing applies to the shared semantic owner too. Placement and
+        # capture enforce its atomic group; this predicate does not authorize it.
+        shared = replace(spec, configuration={**thaw_json(spec.configuration), 'shared_binding': 'other'})
+        assert measured_operator_state(shared)
         for change in ({'concurrency': 2}, {'concurrency': True}, {'streaming_map': True},
-                       {'shared_binding': 'other'}, {'callable_scope': 'worker'},
+                       {'callable_scope': 'worker'},
                        {'task_batch_rows': True}, {'task_batch_rows': 0}, {'task_batch_rows': 2**63}):
             changed = replace(spec, configuration={**thaw_json(spec.configuration), **change})
             assert not measured_operator_state(changed)

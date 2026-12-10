@@ -61,12 +61,21 @@ def normalize_dataset_write(arguments):
         fields['schema'] = build_schema(fields['schema']['schema_declaration'])
     target_spec = LanceWriteSpec(**fields)
     on = result.get('on')
+    unmatched = result.get('when_not_matched')
+    if result['mode'] == 'merge':
+        if on is None:
+            on = target_spec.on
+        if unmatched is None:
+            unmatched = target_spec.when_not_matched
+    if unmatched is None:
+        unmatched = 'error'
     keys = (on,) if type(on) is str else tuple(on or ())
     check_write_declaration(target_spec, mode=result['mode'], on=keys,
-                            when_not_matched=result.get('when_not_matched', 'error'))
+                            when_not_matched=unmatched)
     if result['request_policy'] is not None:
         raise ValueError('Lance graph write cannot control each native request attempt')
     result['on'] = list(keys)
+    result['when_not_matched'] = unmatched
     return result
 
 

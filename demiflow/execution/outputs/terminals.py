@@ -121,8 +121,13 @@ def collect_rows(handle: "ActionHandle", *, limit: "int | None", bounds: "Bounds
     conversion_reserve = getattr(handle, 'conversion_reserve', lambda: 0)
 
     def admit_bytes(workspace):
-        if getsizeof(rows) + retained_bytes + workspace > maximum_bytes:
-            raise _error("BUDGET_EXCEEDED", "collected bytes exceed the bounded terminal window")
+        required = getsizeof(rows) + retained_bytes + workspace
+        if required > maximum_bytes:
+            raise _error("BUDGET_EXCEEDED",
+                f"collected bytes exceed the bounded terminal window: observed requirement "
+                f"is at least {required} bytes (retained rows and read/conversion workspace), "
+                f"effective max_bytes={maximum_bytes}. Increase max_bytes within the run's "
+                "memory budget, project fewer columns, or aggregate before collecting.")
 
     def admit_read(size, pending_rows, pending_bytes):
         admit_bytes(size + pending_bytes + read_buffer())

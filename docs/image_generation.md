@@ -1,6 +1,6 @@
 # 图片生成
 
-图片生成沿用 `Dataset.map_prompt_async`，没有单独的 API：在 prompt pack 里把 `response_format` 设为 `image`，每次调用产出一张图片，写入对象目录，行里得到这张图片的引用 `{uri, sha256}`。
+图片生成沿用 `Dataset.map_prompt`，没有单独的 API：在 prompt pack 里把 `response_format` 设为 `image`，每次调用产出一张图片，写入对象目录，行里得到这张图片的引用 `{uri, sha256}`。
 
 ## 快速开始
 
@@ -27,7 +27,7 @@
 ```
 
 ```python
-images = rows.map_prompt_async(
+images = rows.map_prompt(
     "generate", config="flows/images.json",
     inputs={"instruction": "instruction", "references": "references"},
     output="image", call_output="call", error_output="error",
@@ -44,7 +44,7 @@ images = rows.map_prompt_async(
         },
     },
 )
-images.write_lance("/data/generated.lance", mode="create")
+images.write_lance("/data/generated.lance", mode="create").run()
 ```
 
 `references` 列是参考图的字节列表（`list[bytes]`），顺序和重复都会保留；没有参考图时模板里去掉这个占位符即可。

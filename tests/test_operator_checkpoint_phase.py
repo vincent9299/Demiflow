@@ -386,6 +386,8 @@ def test_original_global_cut_phase_retirement_keeps_its_existing_protocol(
         tmp_path, monkeypatch, operator_store_capability):
     from demiflow.execution.action_driver import dataflow
     from test_checkpoint_window_sdk import separated
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     separated(monkeypatch, 'durable')
     retire, phases = dataflow.DataflowExecution._retire_phase_workers, []
     def observed(owner, keep, *, parked_images):

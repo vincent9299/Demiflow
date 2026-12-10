@@ -75,7 +75,8 @@ def test_cleanup_without_returned_observation_keeps_original_crash_lease(local_e
     assert pool.reservation_view('worker')['state'] == 'BOUND'
     # Complete the same claimed operation through its real owner, not a fake
     # exit record or an altered lease. Confirmed physical exit is still needed.
-    entry = manager._reconcile_operation(operations[0])
+    entry = manager._reconcile_operation(operations[0], deadline=time.monotonic() +
+        operations[0]['document']['terminate_deadline_ms'] / 1000)
     state.record_observations(run.fence, [entry])
     assert entry['cleanup'] == 'CONFIRMED'
     assert pool.reservation_view('worker')['state'] == 'RELEASED'
