@@ -36,7 +36,7 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 - **Durable recovery that never pays twice**: Runs seal code, execution plans, and input versions up front; asynchronous, unaligned operator checkpoints persist progress in the background without pausing the pipeline. Resume replays only the gap—strictly exactly-once inside a Dataset, reusing every confirmed model response.
 - **No Ray lock-in, bounded-memory streaming at scale**: Built-in shared-memory zero-copy and direct worker-to-worker network exchange mean zero cluster ops to start, with optional SSH or Ray Core scale-out. End-to-end backpressure and out-of-core spilling keep massive multimodal workloads inside a strict memory ceiling.
 - **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
-- **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → predict` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
+- **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → map_prompt` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
 
 ---
 

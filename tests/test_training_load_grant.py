@@ -19,7 +19,7 @@ from demiflow.execution.contracts.dataflow_codec import artifact_reference_field
 from test_runtime_v3_artifact_accounting import store_fixture
 from test_training_dataset_action import recipe
 from test_training_domain import setup_request
-from training_action_programs import managed_trainer
+from training_action_programs import answer_steps, managed_trainer
 from training_capacity import managed_training_domain
 
 
@@ -60,7 +60,7 @@ def _prepare(tmp_path, options=None):
 def _run(tmp_path, source, binding, trainer=managed_trainer):
     with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding)):
         fitted = data.read_lance(str(source), version=1).fit(recipe=replace(recipe(), trainer=trainer))
-        rows = data.from_items([{'x': 9}]).map_batches(fitted.select(steps=[1, 3]))
+        rows = answer_steps(data.from_items([{'x': 9}]), fitted.select(steps=[1, 3]))
         assert rows.count().take_all(max_rows=1, max_bytes=65536) == [{'count': 2}]
 
 

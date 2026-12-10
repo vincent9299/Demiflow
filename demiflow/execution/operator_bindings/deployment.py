@@ -81,7 +81,10 @@ def declaration_distributions(spec, *, depth=0) -> tuple[str, ...]:
         budget = budget_declaration(settings.get('token_budget'))
         # Same native optional dependencies as the owner's authoring facts;
         # only the consumed prompt and its actual constructor settings count.
-        return tuple(sorted({'httpx', 'requests'}
+        # A prompt answered by a fitted model sends no request and imports no HTTP library.
+        from demiflow.operator_llm.model import MANAGED_MODEL_TRANSPORT
+        http = set() if prompt.model.transport == MANAGED_MODEL_TRANSPORT else {'httpx', 'requests'}
+        return tuple(sorted(http
             | ({'pillow'} if prompt.response_format == 'image' else set())
             | ({'tiktoken'} if budget and budget['unit'] == 'tokens' else set())))
     if spec.target is EmbeddingFactory:

@@ -55,33 +55,32 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
         'ManagedFitContext', 'FitContext', 'TrainerContext',
         'FitRequest', 'FitResult', 'TrainingSnapshotRef',
         'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
-        'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
+        'TrainingRecipe', 'ResponderSpec', 'FitRef', 'ModelSelection',
     ),
     'MaterializedDataset.fit': (
         'ManagedFitContext', 'FitContext', 'TrainerContext',
         'FitRequest', 'FitResult', 'TrainingSnapshotRef',
         'FixedDatasetRef', 'ProjectObject', 'CheckpointSpec',
-        'TrainingRecipe', 'PredictorSpec', 'FitRef', 'ModelSelection',
+        'TrainingRecipe', 'ResponderSpec', 'FitRef', 'ModelSelection',
     ),
-    **{name: (
-        'PredictorSpec', 'PredictorContext', 'ModelSnapshot',
-        'TrainingSnapshotRef', 'ProjectObject', 'ModelSelection', 'FitRef',
-    ) for name in ('Dataset.map', 'Dataset.map_batches', 'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
     'Dataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
     'MaterializedDataset.reduce_by_key': (
         'ReducerContext', 'ReduceSpec', 'AggregateFnV2',
     ),
+    # map_prompt(model=...) lets a fitted model answer: its selection and responder contract belong here.
     'Dataset.map_prompt': (
         'PromptPack', 'PromptDefinition', 'PromptModel',
         'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
         'VLLMService', 'ManagedHTTPService',
+        'ResponderSpec', 'ModelSelection', 'FitRef', 'TrainingSnapshotRef', 'ProjectObject',
     ),
     'MaterializedDataset.map_prompt': (
         'PromptPack', 'PromptDefinition', 'PromptModel',
         'OperatorLLMRequest', 'OperatorLLMResponse', 'ObjectRef',
         'VLLMService', 'ManagedHTTPService',
+        'ResponderSpec', 'ModelSelection', 'FitRef', 'TrainingSnapshotRef', 'ProjectObject',
     ),
     'Dataset.aggregate': (
         'AggregateFnV2', 'Count', 'Sum', 'Mean', 'Min', 'Max', 'Std', 'AbsMax',
@@ -92,8 +91,7 @@ _RELATED_CONTRACT_SEEDS: dict[str, tuple[str, ...]] = {
 _RELATED_PUBLIC_DOMAIN_MODULES: dict[str, tuple[str, ...]] = {
     'Dataset.fit': ('demiflow.training',),
     'MaterializedDataset.fit': ('demiflow.training',),
-    **{name: ('demiflow.training',) for name in ('Dataset.map', 'Dataset.map_batches',
-        'MaterializedDataset.map', 'MaterializedDataset.map_batches')},
+    **{name: ('demiflow.training',) for name in ('Dataset.map_prompt', 'MaterializedDataset.map_prompt')},
 }
 
 _CALLBACK_PORT_HINTS: dict[tuple[str, str], str] = {

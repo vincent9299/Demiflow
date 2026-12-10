@@ -12,7 +12,7 @@ from typing import Any, Mapping
 
 from .errors import PromptProviderUnavailableError
 from .model import (
-    ImagePart, OperatorLLMRequest, OperatorLLMRequestUsage,
+    ImagePart, MANAGED_MODEL_TRANSPORT, OperatorLLMRequest, OperatorLLMRequestUsage,
     OperatorLLMResponse, PromptModel, TextPart,
 )
 
@@ -54,6 +54,11 @@ from .response_records import record_response, record_failure, drain_records, op
 @dataclass(frozen=True)
 class _PreparedCall:
     source: dict
+
+
+class _LocalAnswer:
+    """The outcome of an answer produced in this process: complete, and never an HTTP exchange."""
+    status_code = 200
 
 
 def _response_body(chunks):
@@ -271,11 +276,18 @@ class _BatchCapabilityNeeded(Exception):
 class AsyncOperatorLLMClient:
     """Async HTTP with optional durable request/response journaling."""
     def __init__(self, model: PromptModel, options=None, max_requests=None, *, native_journal=None,
-                 retain_call_output: bool = True, create_task=None) -> None:
-        """Keep the original task factory for owned batching work; None is standalone."""
+                 retain_call_output: bool = True, create_task=None, native_transport=None) -> None:
+        """Keep the original task factory for owned batching work; None is standalone.
+
+        ``native_transport`` is the bound model of a prompt answered by a fitted
+        model selection; every other transport constructs its own sender.
+        """
         if create_task is not None and not callable(create_task):
             raise TypeError('create_task must be the original callable task owner or None')
-        import httpx
+        if model.transport != MANAGED_MODEL_TRANSPORT:
+            # An HTTP client fails here, before any request, when the library is missing. A model that
+            # answers in this process sends nothing and needs no HTTP library.
+            import httpx
         from urllib.parse import quote
         from .journal import PromptJournal
         from .http_options import validate_http_options, request_options, gateway_credentials
@@ -311,6 +323,12 @@ class AsyncOperatorLLMClient:
         if model.transport == 'diffusers':
             from .diffusers_transport import DiffusersTransport
             self._native = DiffusersTransport(model.provider, self.options)
+        elif model.transport == MANAGED_MODEL_TRANSPORT:
+            if native_transport is None:
+                raise PromptProviderUnavailableError('Managed model prompt has no bound model selection')
+            self._native = native_transport
+        if native_transport is not None and self._native is not native_transport:
+            raise ValueError('A bound model selection answers only a managed model prompt')
         self._gateway_credentials = gateway_credentials(self.options)
         self._verification_lock = asyncio.Lock()
         revision = self.options.get('model_revision')
@@ -358,7 +376,7 @@ class AsyncOperatorLLMClient:
             if (not verified or journal.read_only
                     or type(journal.limit) is not int or journal.limit < 0):
                 raise ValueError('HTTP error retry requires a writable SQLite journal with finite nonnegative max_requests')
-        names=(() if model.transport == 'diffusers' else
+        names=(() if model.transport in ('diffusers', MANAGED_MODEL_TRANSPORT) else
                tuple(name for name in (model.base_url_env,model.api_key_env) if name))
         values=required_environment(names)
         self.base=(model.base_url or values.get(model.base_url_env, '')).rstrip('/')
@@ -374,8 +392,8 @@ class AsyncOperatorLLMClient:
                 raise ValueError('SystemOne requires stream=False')
             self.url=f'{self.base}/systemone';self.params=None
             headers={'Authorization':f'Bearer {key}'} if key else {}
-        elif model.transport == 'diffusers':
-            self.url='diffusers';self.params=None;headers={}
+        elif model.transport in ('diffusers', MANAGED_MODEL_TRANSPORT):
+            self.url=model.transport;self.params=None;headers={}
         else:raise PromptProviderUnavailableError(f'unsupported Operator LLM transport: {model.transport}')
         self._headers = headers
         if model.provider:self._headers['Accept-Encoding']='identity'
@@ -417,6 +435,9 @@ class AsyncOperatorLLMClient:
     def record(self,request):
         if isinstance(request, _PreparedCall):
             return request.source
+        if self.model.transport == MANAGED_MODEL_TRANSPORT:
+            from .managed_model import request_record
+            return request_record(request, self.model, self.options, self._native.identity)
         if request.response_format == 'image':
             from .media import request_record
             from .journal import RequestRecord
@@ -610,7 +631,9 @@ class AsyncOperatorLLMClient:
         return await drain_on_service_stop(self._execute(retry.request, retry=retry), enabled=True)
 
     async def _execute(self,request, *, retry=None):
-        import httpx
+        managed = self.model.transport == MANAGED_MODEL_TRANSPORT
+        if not managed:
+            import httpx
         from demiflow.services.contracts import served_model_names, bounded_metadata_get
         if getattr(self.journal, 'read_only', False):
             raise PermissionError('Read-only prompt replay cannot send provider requests')
@@ -649,6 +672,9 @@ class AsyncOperatorLLMClient:
             retain_call_output=bool(self._retain_call_output or self.options.get('stream_log_dir'))
         ) if self.options.get('stream') else None
         metadata = {'transport': 'sse' if assembler else 'json'}
+        if self.model.transport == MANAGED_MODEL_TRANSPORT:
+            metadata = {'transport': MANAGED_MODEL_TRANSPORT,
+                        'model_revision': self._native.identity['manifest_digest']}
         raw_log_path = None
         image_bytes = None
         try:
@@ -691,13 +717,19 @@ class AsyncOperatorLLMClient:
                             self.checked = True
                 if self._native is not None:
                     from .media import store_image
-                    raw = await self._native.execute(source)
-                    image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
-                    body = {'image': image}
-                    if optional_records(self.journal):
-                        image_bytes = raw
-                    response = httpx.Response(200, json=body,
-                        request=httpx.Request('POST', 'http://local.invalid/diffusers'))
+                    raw = (await self._native.execute(source, self.options)
+                           if self.model.transport == MANAGED_MODEL_TRANSPORT
+                           else await self._native.execute(source))
+                    if self.model.provider:
+                        image = await self._response_pool.run(store_image, raw, self.options,store=self.artifact_store)
+                        body = {'image': image}
+                        if optional_records(self.journal):
+                            image_bytes = raw
+                    else:
+                        # A managed text/JSON answer already has the chat body shape decode() reads.
+                        body = raw
+                    response = _LocalAnswer() if managed else httpx.Response(200, json=body,
+                        request=httpx.Request('POST', 'http://local.invalid/' + self.url))
                 else:
                     url = None
                     if self.model.deployment is not None and self._request_sender is None:
@@ -726,7 +758,7 @@ class AsyncOperatorLLMClient:
                 metadata.update(assembler.snapshot())
                 metadata.update(assembler.failure_details())
                 metadata['stream_complete'] = False
-            if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
+            if isinstance(exc, (TimeoutError,) if managed else (httpx.TimeoutException, TimeoutError)):
                 metadata['timeout_phase'] = {'ReadTimeout': 'read_idle', 'ConnectTimeout': 'connect',
                     'PoolTimeout': 'pool', 'WriteTimeout': 'write'}.get(type(exc).__name__, 'total')
             elapsed = time.monotonic() - started if started is not None else None
@@ -751,7 +783,7 @@ class AsyncOperatorLLMClient:
         refs = await record_response(self.journal, source, record, self._journal_pool.run,
                                      image_bytes=image_bytes)
         # Without a journal preserve the public HTTP error type/catch contract.
-        if not self.journal:
+        if not self.journal and not managed:
             try:response.raise_for_status()
             except httpx.HTTPStatusError as exc:
                 exc.call = {**metadata, 'reused':False}
@@ -762,7 +794,8 @@ class AsyncOperatorLLMClient:
         try:
             return await self._response_pool.run(self.decode, request, record, False, refs)
         except Exception as error:
-            if self.journal is not None and (not records_enabled(self.journal) or optional_records(self.journal)):
+            if (not managed and self.journal is not None
+                    and (not records_enabled(self.journal) or optional_records(self.journal))):
                 # Only this completed HTTP exchange, after actual stream close,
                 # grants a live retry. Timeout/partial-body paths never reach here.
                 from .http_retry import bind_completed_http_error
@@ -1100,10 +1133,13 @@ class AsyncOperatorLLMClient:
 
 
 def create_async_operator_llm_client(model: PromptModel, options=None, max_requests=None, *, native_journal=None,
-                                     retain_call_output: bool = True, create_task=None):
+                                     retain_call_output: bool = True, create_task=None, native_transport=None):
     """Construct the selected client, passing its original task owner to HTTP batching."""
     if create_task is not None and not callable(create_task):
         raise TypeError('create_task must be the original callable task owner or None')
+    if model.transport == MANAGED_MODEL_TRANSPORT and options and any(
+            key in options for key in ('cli', 'codex_exec', 'codex_agent', 'offline_store', 'offline_dir')):
+        raise ValueError('A managed model prompt is answered by its bound model; remove CLI/offline transports')
     from .http_options import validate_prompt_options
     validate_prompt_options(options)
     from .response_records import response_record_policy
@@ -1135,4 +1171,5 @@ def create_async_operator_llm_client(model: PromptModel, options=None, max_reque
         from .offline import OfflinePromptClient
         return OfflinePromptClient(model, options)
     return AsyncOperatorLLMClient(model,options,max_requests, native_journal=native_journal,
-                                  retain_call_output=retain_call_output, create_task=create_task)
+                                  retain_call_output=retain_call_output, create_task=create_task,
+                                  native_transport=native_transport)

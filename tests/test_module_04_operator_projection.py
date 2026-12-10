@@ -76,7 +76,7 @@ def test_original_native_read_roots_reach_sealed_kernel(tmp_path, kind):
     assert tuple(kernel.configuration.get('local_read_roots', ())) == expected
 
 
-@pytest.mark.parametrize('case', ['join', 'union', 'exclude_keys', 'fit_predict'])
+@pytest.mark.parametrize('case', ['join', 'union', 'exclude_keys', 'fit_prompt_model'])
 def test_relational_source_uses_owner_lifecycle_before_program_staging(tmp_path, case):
     from compile_contract_corpus import Context
     from test_dataflow_configuration import lower_case

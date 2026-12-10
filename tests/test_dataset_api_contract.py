@@ -25,7 +25,7 @@ DATA_EXPORTS = {
     'MaterializedDataset', 'BlockMetadata', 'Datasource', 'ReadTask', 'Datasink', 'FileWriteTarget',
     'WriteResult', 'AbsMax', 'AggregateFnV2', 'Count', 'Max', 'Mean', 'Min',
     'Std', 'Sum', 'schema',
-    'FitRef', 'ModelSelection', 'TrainingRecipe', 'PredictorSpec',
+    'FitRef', 'ModelSelection', 'TrainingRecipe', 'ResponderSpec',
 }
 PIPELINE_EXPORTS = {
     'PipelineProgram', 'ResourceAPI',

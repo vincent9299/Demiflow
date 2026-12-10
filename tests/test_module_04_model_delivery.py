@@ -4,7 +4,7 @@ from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource
 from demiflow.execution.scheduler.residency import finite_phases, value_predecessors
-from test_training_dataflow_plan import capture, recipe
+from test_training_dataflow_plan import capture, recipe, scored
 
 
 def placed(dataset):
@@ -43,7 +43,7 @@ def test_independent_prediction_rows_can_stream_after_exact_model_dependency():
     owner = object()
     train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
-    graph, physical = placed(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
+    graph, physical = placed(scored(holdout, train.fit(recipe=recipe()).select(steps=[2])))
     prediction = next(n.occurrence_id for n in graph.nodes if 'predict_step' in n.kernel.configuration)
     incoming = {e.edge_id for e in graph.edges if e.consumer == prediction}
     # Model readiness permits the independent input to stream. The output
@@ -58,7 +58,7 @@ def test_independent_prediction_rows_can_stream_after_exact_model_dependency():
 def test_shared_training_source_cannot_wait_for_its_own_model_in_memory_cohort():
     owner = object()
     train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
-    graph, physical = placed(train.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
+    graph, physical = placed(scored(train, train.fit(recipe=recipe()).select(steps=[2])))
     prediction = next(n.occurrence_id for n in graph.nodes if 'predict_step' in n.kernel.configuration)
     incoming = {e.edge_id for e in graph.edges if e.consumer == prediction}
     outgoing = {e.edge_id for e in graph.edges if e.producer == prediction}
@@ -74,8 +74,8 @@ def test_model_relaxation_preserves_ordered_branch_material_and_full_cohort_prog
     train = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
     fit = train.fit(recipe=recipe())
-    first = holdout.map_batches(fit.select(steps=[2]))
-    second = holdout.map_batches(fit.select(steps=[4]))
+    first = scored(holdout, fit.select(steps=[2]))
+    second = scored(holdout, fit.select(steps=[4]))
     graph, physical = placed(first.union(second, ordered=True))
     required = _ordered_union_material_edges(graph, physical.sources)
     ordered = [e for e in physical.exchanges if e.edge_id in required]
@@ -95,7 +95,7 @@ def test_fixed_training_reference_keeps_zero_row_participants_and_completion_pro
     owner = object()
     train = Dataset(LanceSource(LanceScanSpec(path, version=fixed.version)), LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({'x': 'holdout'},)), LogicalPlan(), owner)
-    graph, physical = placed(holdout.map_batches(train.fit(recipe=recipe()).select(steps=[2])))
+    graph, physical = placed(scored(holdout, train.fit(recipe=recipe()).select(steps=[2])))
     references = reference_only_sources(graph)
     assert len(references) == 1
     assert not references.intersection(occ for stage in physical.stages for occ in stage.occurrences)

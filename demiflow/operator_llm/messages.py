@@ -95,6 +95,9 @@ def render_input(prompt, values):
         if missing:
             raise PromptArgumentMissingError(f'missing prompt arguments: {sorted(missing)}')
         raise PromptArgumentUnexpectedError(f'unexpected prompt arguments: {sorted(set(values) - set(prompt.arguments))}')
+    if prompt.input_mode == 'fields':
+        # Named inputs are not rendered: the request carries them by name (managed_model.bound_fields).
+        return (), None
     return render_template(prompt.template, {key: values[key] for key in prompt.template.arguments}), None
 
 

@@ -95,7 +95,6 @@ def test_registry_and_runtime_disagree_only_in_these_known_ways():
     # These are the names a direct NativeOperation would use; the SDK reaches the
     # same features through typed operations instead (see the entries test).
     assert DIFFERENCES['registered_operators_not_admitted_by_runtime'] == {
-        'PredictOp',  # lowered to one model-bound MapBatchesOp per selected step
         'deduplicate', 'group_batches', 'lance_lookup',
         'search_vectors', 'map_search_web'}
     # Historical read-only kinds remain in runtime, but no new registry entry emits them.

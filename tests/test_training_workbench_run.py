@@ -74,12 +74,11 @@ def managed_trainer(request, context):
         snapshots.append(snapshot)
     return FitResult(request.instance_id, request.fit_key, tuple(snapshots), step)
 
-class StepPredictor:
-    def __init__(self, *, model, inputs, parameters):
+class StepResponder:
+    def __init__(self, *, model, parameters):
         self.step = model['step']
-    def __call__(self, batch):
-        import pyarrow as pa
-        return batch.append_column('step', pa.array([self.step]*len(batch)))
+    def __call__(self, request):
+        return {'x': request.fields['x']}
 ''')
     if reconcile:
         (root / 'operators' / 'training.py').write_text('''import os
@@ -104,27 +103,27 @@ def managed_trainer(request, context):
 
 managed_trainer.reconcile = inspect_step
 
-class StepPredictor:
-    def __init__(self, *, model, inputs, parameters):
+class StepResponder:
+    def __init__(self, *, model, parameters):
         self.step = model['step']
-    def __call__(self, batch):
-        import pyarrow as pa
-        return batch.append_column('step', pa.array([self.step]*len(batch)))
+    def __call__(self, request):
+        return {'x': request.fields['x']}
 ''')
     flow = '''from demiflow import data
 from demiflow.lance import LanceWriteSpec
-from operators.training import managed_trainer, StepPredictor
+from operators.training import managed_trainer, StepResponder
 
 def run(*, digest, target):
-    predictor = data.PredictorSpec(factory=StepPredictor, inputs={'x':'x'}, input_schema={'x':'int64'},
-        output_schema={'x':'int64','step':'int64'}, batch_format='pyarrow')
-    recipe = data.TrainingRecipe(trainer=managed_trainer, predictor=predictor,
+    responder = data.ResponderSpec(factory=StepResponder)
+    recipe = data.TrainingRecipe(trainer=managed_trainer, responder=responder,
         train_schema={'x':'int64'}, base_model_digest=digest, environment_digest=digest,
         model_format='native.test', budget={'optimizer_updates':800}, save_steps=[400,800],
         topology={'nodes':1,'world_size':1,'gpus_per_node':0})
     fitted = data.from_items([{'x':1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x':5},{'x':7}])
-    scores = holdout.map_batches(fitted.select(steps=[400,800]))
+    scores = holdout.map_prompt('echo', config='prompts/echo.yaml', inputs={'x':'x'}, outputs={'x':'x'},
+        model=fitted.select(steps=[400,800]), model_output='step', max_requests=8,
+        options={'timeout_s':60,'max_request_bytes':1048576,'max_response_bytes':1048576})
     return scores.write(LanceWriteSpec(target['uri'], mode='create'), mode='create').run()
 '''
     if gpu:
@@ -140,6 +139,9 @@ def run(*, digest, target):
         flow = flow.replace('from demiflow import data', 'from demiflow import data\nimport pyarrow as pa').replace(
             "LanceWriteSpec(target['uri'], mode='create')", "LanceWriteSpec(target['uri'], mode='create', schema=pa.schema([('x', pa.int64()), ('step', pa.int64())]))")
     (root / 'flows' / 'train.py').write_text(flow)
+    from training_action_programs import STEP_PACK
+    (root / 'prompts').mkdir(exist_ok=True)
+    (root / 'prompts' / 'echo.yaml').write_text(STEP_PACK)
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     deployment = tmp_path / 'deployment.json'

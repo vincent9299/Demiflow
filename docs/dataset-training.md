@@ -1,6 +1,6 @@
 # 在 Dataset 图中训练与评测
 
-训练数据和留出集可以各自经过 Dataset 变换。调用 `fit` 建立训练结果引用，`select` 指定要使用的模型步数，再把选中的模型交给留出集上的 `map_batches`，模型引用由此与留出集连入同一张图并返回 Dataset。执行由已有的 Dataset action 触发。
+训练数据和留出集可以各自经过 Dataset 变换。调用 `fit` 建立训练结果引用，`select` 指定要使用的模型步数，再把选中的模型交给留出集上的 `map_prompt(model=...)`：每一行渲染成一条请求，由选中的模型回答。模型引用由此与留出集连入同一张图并返回 Dataset。执行由已有的 Dataset action 触发，训练随这个动作一起提交。
 
 ```python
 from demiflow import data
@@ -11,23 +11,28 @@ holdout = data.read_lance(holdout_uri, version=holdout_version).filter(is_scored
 
 fitted = train.fit(recipe=recipe, monitors={"validation": validation})
 scores = (
-    holdout.map_batches(fitted.select(steps=[400, 800]))
+    holdout.map_prompt(
+        "answer", config="prompts.yaml",
+        inputs={"question": "question"}, output="answer",
+        model=fitted.select(steps=[400, 800]), model_output="step",
+        error_output="error", max_requests=10_000,
+    )
     .map(score_sample)
     .write_lance(scores_uri, mode="create")
 )
 scores.run()
 ```
 
-上例中的 URI、数据版本、行函数及 recipe 由项目提供。每个选定模型都读完整的 holdout。训练内的 validation 会改变训练身份。只换下游 holdout、评分函数或选取步数时，已提交的训练结果可以复用。
+上例中的 URI、数据版本、行函数、提示词文件及 recipe 由项目提供。每一行由每个选定的模型各回答一次，`model_output` 指定的列写入回答这一行的模型步数；选了多个步数时必须给出这一列。提示词的版本、输入绑定、返回格式校验、失败列、请求上限和调用回执与调用 API 模型时相同，见[调用大模型](llm.md)。训练内的 validation 会改变训练身份。只换下游 holdout、评分函数或选取步数时，已提交的训练结果可以复用。
 
 ## 项目作者提供什么
 
 | 接口 | 合同 |
 |---|---|
-| `data.TrainingRecipe(...)` | 指定 `trainer`、`train_schema`、具名 `monitor_schemas`、有效参数及其 JSON Schema、基础模型与环境内容摘要、优化器更新预算、保存步数、数值拓扑、模型格式和默认 predictor。训练输入及监控输入在领取作业前固定到版本。只在明确声明的 `media_fields` 上验证外部文件内容，部署提供允许访问的根目录。 |
+| `data.TrainingRecipe(...)` | 指定 `trainer`、`train_schema`、具名 `monitor_schemas`、有效参数及其 JSON Schema、基础模型与环境内容摘要、优化器更新预算、保存步数、数值拓扑、模型格式和回答器（`responder`）。训练输入及监控输入在领取作业前固定到版本。只在明确声明的 `media_fields` 上验证外部文件内容，部署提供允许访问的根目录。 |
 | `trainer(request, context)` | 无需导入任何引擎内部契约类。`request.inputs` 含固定数据版本与证明，训练权重写到 `context.model_dir`，临时工作文件写到 `context.work_dir`，用 `context.check_cancelled()` 响应停止，需要进程组时用 `context.run_group(...)`。交付 checkpoint 的公开方式：<br>1. **函数返回**：返回 `{step: {文件名: 路径}}`（单步也显式写整数 `step`；需同时提交续训状态时该步写 `{"files": {...}, "resume_files": {...}}`），或返回 `{"checkpoints": {step: ...}, "metrics": {...}}`。<br>2. **中途上报（可选）**：对声明在 `save_steps` 内的步数，可调用 `context.report_snapshot(step, files={...}, resume_files={...})` 原子落盘恢复凭据；仅当本次作业的最终步（`budget["optimizer_updates"]`）在 `save_steps` 内并已上报时，才可直接 `return None` 或 `return {"metrics": {...}}`，否则须在返回值中补交最终步。已上报的文件在作业结束前须保留原内容不变（建议按步独立命名），供引擎校验和导入。仅符合条件的 `interrupted` 作业会自动续训，主动取消仍走终止流程。<br>3. **原生快照对账（可选）**：`trainer.reconcile(request, *, model_dir, work_dir)` 可直接返回 `{"step": int, "files": {...}, "resume_files": {...}}` 或 `None`，所有路径须位于该次启动的 `model_dir` 内。 |
-| `data.PredictorSpec(...)` | 声明 actor 工厂、具名输入到列名的映射、`input_schema`、输出 schema、兼容模型格式、参数、batch 和资源。actor 构造函数接受 `model`、`inputs`、`parameters`。在 worker 内加载清单所指的模型并实现 `__call__(batch)`。 |
-| 预测批输出 | 每个输入按原顺序返回一行。设置 `batch_size > 1` 时，批输入还包含 `__demiflow_prediction_input_id`，actor 必须逐行原样带回，worker 校验后移除。多 seed 可每行返回结果列表，再用 Dataset.flat_map 展开。项目用明细行保留每个失败样本和原因。 |
+| `data.ResponderSpec(...)` | 声明训练出的模型怎么加载、怎么回答一条请求：`factory` 类、兼容的模型格式、参数及其 JSON Schema、节点资源。worker 在第一条需要回答的请求到来时构造 `factory(model=..., parameters=...)`，随后逐条调用实例。`model` 是一个映射：`model["step"]`、`model["model_format"]`、`model["manifest_digest"]` 和 `model["files"]`（`{逻辑名: {"uri", "sha256", "size_bytes"}}`，指向模型库里已封存的文件）。可选的 `close()` 在节点结束时释放模型。 |
+| 一条请求与回答 | 实例收到 `request.prompt`（渲染后的模板文本）、`request.images`（模板里的图片输入，已编码的字节，按模板顺序）、`request.fields`（`input_mode: fields` 的提示词按名字给出的输入）、`request.response_format`、`request.response_schema` 和 `request.feedback`（上一次回答未通过校验时的说明）。`text` 提示词返回字符串，`json` 提示词返回映射或 JSON 文本，`image` 提示词返回已编码的图片字节。回答由平台校验并写回这一行；需要一行多结果时返回列表字段，再用 Dataset.flat_map 展开。 |
 | 模型产物 | 引擎自动校验文件位于本次启动的 `model_dir` 内、流式计算 SHA-256 与字节数、封装并去重导入项目持久模型库。续训时父快照仅用于读取续训输入，已验证的历史步由引擎自动合并。评分表用 Lance 的实际发布回执固定所用模型版本。 |
 
 最小零内部导入 `trainer` 示例：
@@ -46,7 +51,7 @@ def train_model(request, context):
     # 若最终步在 save_steps 内且均已 report_snapshot，也可直接 return None 或 return {"metrics": {...}}
 ```
 
-具体构造及可执行示例见[公开声明](../demiflow/data/training.py)与[通过公开 action 写表的测试](../tests/test_training_dataset_action.py)。
+具体构造及可执行示例见[公开声明](../demiflow/data/training.py)、[通过公开 action 写表的测试](../tests/test_training_dataset_action.py)与[模型回答提示词的测试](../tests/test_model_prompt_map.py)。
 
 ## 运行在哪里
 
@@ -93,6 +98,6 @@ deployment.apply_project_quotas()
 ## 复用、重训与恢复
 
 - 同一项目内，由固定训练/监控数据、配方代码、环境、基础模型、有效训练参数、预算、保存步数、数值拓扑以及显式父快照确定训练身份。并发消费者共用一个生产者，只有生产者申请训练资源。选取未保存步数会报错。显式重训使用稳定的 `retrain_id`，显式续训传 `resume_from` 并在配方中声明新的总更新预算。
-- driver 在第一条预测行提交前退出时，从工作台恢复**原 run**。引擎沿原 action 接回已受理的 fit。显式 `create` 在原目标缺失已登记、恢复时仍可证明目标未被外部写入时，可以继续。尚无行提交的默认 `append` 或目标已有外来表时，引擎拒绝回放。可对已受理作业执行原 run 授权的对账；继续评测需满足原终端的恢复条件。
-- 一旦有行恢复点，预测、普通行处理和写表共用已有的行恢复协议。权重引用须与该预测算子已确认的进度和模型身份一致；不要求全图同步制作 cut。actor 的可恢复性沿用普通批算子的状态检查。含模型张量或其他不可自动保存状态的 actor 应提供成对的 snapshot_state / restore_state；可重建的 Qwen actor 只保存并复核模型和 predictor 的身份。训练框架管理优化器/RNG 快照。旧训练组退出得到确认后，才可用已校验快照恢复，次数受部署上限约束。
+- driver 在第一条回答行提交前退出时，从工作台恢复**原 run**。引擎沿原 action 接回已受理的 fit。显式 `create` 在原目标缺失已登记、恢复时仍可证明目标未被外部写入时，可以继续。尚无行提交的默认 `append` 或目标已有外来表时，引擎拒绝回放。可对已受理作业执行原 run 授权的对账；继续评测需满足原终端的恢复条件。
+- 一旦有行恢复点，模型回答、普通行处理和写表共用已有的行恢复协议。权重引用须与该提示词节点已确认的进度和模型身份一致；不要求全图同步制作 cut。已确认的回答在恢复后直接沿用，不再请求模型；中断时尚未确认的请求会重新回答，并计入同一个累计的 `max_requests`。回答器不需要保存状态：模型在恢复后的第一条新请求到来时重新加载。训练框架管理优化器/RNG 快照。旧训练组退出得到确认后，才可用已校验快照恢复，次数受部署上限约束。
 - 训练预算可指定 `optimizer_updates` 和 `max_epochs`。声明 epoch 上限时同时提供 `topology.effective_batch`；默认以固定训练表行数估计每 epoch 可用样本，项目有经校验的遍历规则时可提供 `budget.examples_per_epoch`。不可达的更新数会在训练资源分配前拒绝。

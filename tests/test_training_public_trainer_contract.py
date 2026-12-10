@@ -12,7 +12,7 @@ import pyarrow as pa
 import pytest
 
 from demiflow import data
-from demiflow.data.training import PredictorSpec, TrainingRecipe
+from demiflow.data.training import ResponderSpec, TrainingRecipe
 from demiflow.execution.contracts.training import FitRequest, FitResult, TrainingSnapshotRef
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
@@ -25,7 +25,8 @@ from demiflow.forge.runs import manager as runs
 from test_forge_runs import execute, rows
 from test_training_domain import setup_request
 from training_action_programs import (
-    SealedWeightReaderPredictor,
+    SealedWeightReaderResponder,
+    read_weights,
     public_final_step_outside_save_steps_trainer,
     public_reconcile_crash_trainer,
     public_report_and_resume_trainer,
@@ -36,13 +37,7 @@ from training_action_programs import (
 def _public_recipe(trainer, *, save_steps=(1, 3), optimizer_updates=3, parameters=None):
     return TrainingRecipe(
         trainer=trainer,
-        predictor=PredictorSpec(
-            factory=SealedWeightReaderPredictor,
-            inputs={'x': 'x'},
-            input_schema={'x': 'int64'},
-            output_schema={'x': 'int64', 'step': 'int64', 'weight': 'string'},
-            batch_format='pyarrow',
-        ),
+        responder=ResponderSpec(factory=SealedWeightReaderResponder),
         train_schema={'x': 'int64'},
         base_model_digest='a' * 64,
         environment_digest='b' * 64,
@@ -58,7 +53,7 @@ def _public_recipe(trainer, *, save_steps=(1, 3), optimizer_updates=3, parameter
 @pytest.mark.parametrize('sequential', [False, True], ids=['same-action', 'later-action'])
 def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sealed_weights(tmp_path, monkeypatch, sequential):
     """Acceptance chain #1: zero-internal-import trainer passes full DF-02 Forge check,
-    runs through native workbench execution, and Predictor reads sealed weights from ModelStore."""
+    runs through native workbench execution, and the responder reads sealed weights from ModelStore."""
     monkeypatch.setenv('DEMIFLOW_FORGE_DOMAIN', str(tmp_path / 'runtime-domain'))
     monkeypatch.setenv('DEMIFLOW_RESOURCE_ROOT', str(tmp_path / 'private-resources'))
     proj = tmp_path / 'clean_train_proj'
@@ -67,10 +62,9 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         (proj / d).mkdir(exist_ok=True)
 
     (proj / 'operators' / 'training.py').write_text(
-        '"""公开零内部导入训练与预测算子。"""\n'
-        'from pathlib import Path\n'
-        'import pyarrow as pa\n\n'
-        '__demiflow_operators__ = ["public_trainer", "SealedPredictor"]\n\n\n'
+        '"""公开零内部导入训练算子与模型回答器。"""\n'
+        'from pathlib import Path\n\n'
+        '__demiflow_operators__ = ["public_trainer", "SealedResponder"]\n\n\n'
         'def public_trainer(request, context):\n'
         '    """按声明步数写入权重到 model_dir 并直接返回路径映射。\n\n'
         '    Args:\n'
@@ -88,30 +82,22 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '        context.report_snapshot(step, files={"weights": path})\n'
         '        checkpoints[step] = {"weights": path}\n'
         '    return {"checkpoints": checkpoints, "metrics": {"steps": step}}\n\n\n'
-        'class SealedPredictor:\n'
-        '    """从受管模型库读取封存后的真实权重文件内容参与推理。\n\n'
+        'class SealedResponder:\n'
+        '    """从受管模型库读取封存后的真实权重文件内容来回答一条请求。\n\n'
         '    Args:\n'
-        '        model: 引擎注入的已封存模型元数据与文件路径清单。\n'
-        '        inputs: 输入列名映射。\n'
-        '        parameters: 预测参数。\n\n'
+        '        model: 引擎注入的已封存模型：步数、格式与文件清单。\n'
+        '        parameters: 回答器参数。\n\n'
         '    Example:\n'
-        '        输入: {"x": 5}\n'
-        '        输出: {"x": 5, "step": 400, "weight": "sealed-weights-400", "from_store": True}\n'
+        '        输入: 一条请求，fields 为 {"x": 5}\n'
+        '        输出: {"weight": "sealed-weights-400", "from_store": True}\n'
         '    """\n\n'
-        '    def __init__(self, *, model, inputs, parameters):\n'
+        '    def __init__(self, *, model, parameters):\n'
         '        self.step = model["step"]\n'
-        '        self.column = inputs["x"]\n'
-        '        uri = model["snapshot"]["files"]["weights"]["uri"]\n'
+        '        uri = model["files"]["weights"]["uri"]\n'
         '        self.from_store = "/objects/" in uri\n'
         '        self.weight_text = Path(uri).read_text(encoding="utf-8")\n\n'
-        '    def __call__(self, batch):\n'
-        '        values = batch[self.column].to_pylist()\n'
-        '        return pa.table({\n'
-        '            "x": values,\n'
-        '            "step": [self.step] * len(values),\n'
-        '            "weight": [self.weight_text] * len(values),\n'
-        '            "from_store": [self.from_store] * len(values),\n'
-        '        })\n',
+        '    def __call__(self, request):\n'
+        '        return {"weight": self.weight_text, "from_store": self.from_store}\n',
         encoding='utf-8',
     )
 
@@ -119,18 +105,12 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '"""零内部导入的原生训练与封存权重评测流程。"""\n'
         'from demiflow import data\n'
         'from demiflow.lance import LanceWriteSpec\n'
-        'from operators.training import SealedPredictor, public_trainer\n\n\n'
+        'from operators.training import SealedResponder, public_trainer\n\n\n'
         'def run(digest: str, target: dict):\n'
-        '    predictor = data.PredictorSpec(\n'
-        '        factory=SealedPredictor,\n'
-        '        inputs={"x": "x"},\n'
-        '        input_schema={"x": "int64"},\n'
-        '        output_schema={"x": "int64", "step": "int64", "weight": "string", "from_store": "bool"},\n'
-        '        batch_format="pyarrow",\n'
-        '    )\n'
+        '    responder = data.ResponderSpec(factory=SealedResponder)\n'
         '    recipe = data.TrainingRecipe(\n'
         '        trainer=public_trainer,\n'
-        '        predictor=predictor,\n'
+        '        responder=responder,\n'
         '        train_schema={"x": "int64"},\n'
         '        base_model_digest=digest,\n'
         '        environment_digest=digest,\n'
@@ -141,8 +121,22 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
         '    )\n'
         '    fitted = data.from_items([{"x": 1}]).fit(recipe=recipe)\n'
         '    holdout = data.from_items([{"x": 5}, {"x": 7}])\n'
-        '    scores = holdout.map_batches(fitted.select(steps=[400, 800]))\n'
+        '    scores = holdout.map_prompt(\n'
+        '        "weight", config="prompts/weights.yaml", inputs={"x": "x"},\n'
+        '        outputs={"weight": "weight", "from_store": "from_store"},\n'
+        '        model=fitted.select(steps=[400, 800]), model_output="step", max_requests=8,\n'
+        '        options={"timeout_s": 60, "max_request_bytes": 1048576, "max_response_bytes": 1048576},\n'
+        '    )\n'
         '    return scores.write(LanceWriteSpec(target["uri"], mode="create"), mode="create").run()\n',
+        encoding='utf-8',
+    )
+
+    (proj / 'prompts').mkdir(exist_ok=True)
+    (proj / 'prompts' / 'weights.yaml').write_text(
+        'schema_version: demiflow_prompt_pack_v2\n'
+        'prompts:\n  weight:\n    version: v1\n    input_mode: fields\n    fields: [x]\n'
+        '    response_schema:\n      type: object\n      required: [weight, from_store]\n'
+        '      properties:\n        weight: {type: string}\n        from_store: {type: boolean}\n',
         encoding='utf-8',
     )
 
@@ -168,7 +162,7 @@ def test_zero_internal_import_trainer_passes_forge_check_and_predictor_reads_sea
     assert report['project_layout']['status'] == 'passed'
     assert report['diagnostic_count'] == 0
 
-    # Execute through real native Workbench run and verify Predictor actually read sealed weights from ModelStore.
+    # Execute through real native Workbench run and verify the responder actually read sealed weights from ModelStore.
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     deployment = tmp_path / 'deployment.json'
@@ -208,7 +202,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_a = replace(binding_a, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_a / 'run', training=TrainingDeployment('project', binding_a)):
         train = data.read_lance(str(source), version=1)
-        scores = (data.from_items([{'x': 9}])).map_batches(train.fit(recipe=_public_recipe(public_return_only_trainer)).select(
+        scores = read_weights(data.from_items([{'x': 9}]), train.fit(recipe=_public_recipe(public_return_only_trainer)).select(
             steps=[1, 3]))
         observed = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed) == [
@@ -223,7 +217,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_b = replace(binding_b, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_b / 'run', training=TrainingDeployment('project', binding_b)):
         train = data.read_lance(str(source), version=1)
-        scores = (data.from_items([{'x': 4}])).map_batches(train.fit(recipe=_public_recipe(public_report_and_resume_trainer)).select(
+        scores = read_weights(data.from_items([{'x': 4}]), train.fit(recipe=_public_recipe(public_report_and_resume_trainer)).select(
             steps=[1, 3]))
         observed_b = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_b) == [
@@ -238,7 +232,7 @@ def test_public_return_only_without_report_snapshot_and_interrupted_resume_chain
     binding_c = replace(binding_c, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_c / 'run', training=TrainingDeployment('project', binding_c)):
         train = data.read_lance(str(source), version=1)
-        scores = (data.from_items([{'x': 6}])).map_batches(train.fit(recipe=_public_recipe(public_reconcile_crash_trainer)).select(
+        scores = read_weights(data.from_items([{'x': 6}]), train.fit(recipe=_public_recipe(public_reconcile_crash_trainer)).select(
             steps=[1, 3]))
         observed_c = scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert sorted((r['step'], r['x'], r['weight']) for r in observed_c) == [
@@ -261,7 +255,7 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
     with pytest.raises(Exception):
         with RunContext.start(run_fail / 'run', training=TrainingDeployment('project', binding_fail)):
             train = data.read_lance(str(source), version=1)
-            (data.from_items([{'x': 2}])).map_batches(train.fit(
+            read_weights(data.from_items([{'x': 2}]), train.fit(
                 recipe=_public_recipe(
                     public_final_step_outside_save_steps_trainer,
                     save_steps=(1,),
@@ -277,7 +271,7 @@ def test_final_step_outside_save_steps_requires_explicit_return_and_succeeds_whe
     binding_ok = replace(binding_ok, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(run_ok / 'run', training=TrainingDeployment('project', binding_ok)):
         train = data.read_lance(str(source), version=1)
-        observed = (data.from_items([{'x': 2}])).map_batches(train.fit(
+        observed = read_weights(data.from_items([{'x': 2}]), train.fit(
             recipe=_public_recipe(
                 public_final_step_outside_save_steps_trainer,
                 save_steps=(1,),

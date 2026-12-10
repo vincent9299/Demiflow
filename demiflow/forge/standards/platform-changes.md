@@ -60,3 +60,11 @@
 - **并发的行函数**：`map_async` 并入 `map`（`concurrency=`），`batch_map` 并入 `map_batches`。
 
 其余已退役的方法不在 `--topic sdk` 的目录里；需要的能力在目录里按名称查找对应的算子。
+
+## PC-014 · 2026-12-11 · main-20261211-2
+训练出的模型统一通过 `map_prompt` 回答，`map`、`map_batches` 不再接受模型，调用处报 `TypeError`。PC-013“训练与预测”一条的写法随之失效。写代码前用 `demiflow forge context --root . --api demiflow.data:Dataset.map_prompt --api demiflow.data:ResponderSpec` 查当前签名。
+- **调用**：`目标.map_batches(fitted.select(steps=[...]))`（或 `map`）改为 `目标.map_prompt("提示词名", config="prompts/文件.yaml", inputs={...}, output=..., model=fitted.select(steps=[...]), max_requests=...)`。每一行由每个选中的步数各回答一次；选了多个步数时用 `model_output="列名"` 写入回答这一行的模型步数。
+- **训练配方**：`TrainingRecipe(predictor=PredictorSpec(...))` 改为 `TrainingRecipe(responder=ResponderSpec(factory=类, parameters=...))`。这个类用 `__init__(self, *, model, parameters)` 加载模型，用 `__call__(self, request)` 回答一条请求；模型文件从 `model["files"][名称]["uri"]` 读取。输入列和输出列不再写在配方里，由 `map_prompt` 的 `inputs`、`output`/`outputs` 和提示词的返回格式声明。
+- **提示词文件**：由 `model=` 回答的提示词可以不写 `model` 块。模型读渲染后的文本和图片时照常写 `template`；模型按名字读取输入时写 `input_mode: fields` 和 `fields: [...]`，不写模板。
+- **回答与失败**：`text` 提示词返回字符串，`json` 提示词返回映射，`image` 提示词返回已编码的图片字节，由平台校验后写回这一行。失败行用 `error_output` 保留；`max_requests` 对每个选中的步数分别计数。
+- **不再提供**：按批调用模型、模型结果缓存（`map(模型, cache=...)`）和批参数。一个模型一次回答一条请求，`concurrency` 保持 1。
