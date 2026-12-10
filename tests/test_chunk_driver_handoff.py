@@ -219,7 +219,17 @@ def test_private_source_saver_retains_accepted_body_under_real_capture_p(tmp_pat
 @pytest.mark.parametrize('completed_prefix', [False, True])
 def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(tmp_path, monkeypatch, completed_prefix):
     from demiflow.execution.contracts.local_boundary import decode_local_boundary
+    from demiflow.execution.sources.chunk_reader import SourceChunkReader
     candidate_compile(monkeypatch)
+    original_next_chunk = SourceChunkReader.next_chunk
+    def multirow_source(reader, **kwargs):
+        # This capture case needs an unfinished multirow chunk. The normal
+        # 10 ms latency flush may legitimately seal one row on a busy host.
+        # Disable only that age trigger here; keep real source reads, row/byte
+        # caps, custody and explicit capture flushes unchanged.
+        reader._building_started_ms = None
+        return original_next_chunk(reader, **kwargs)
+    monkeypatch.setattr(SourceChunkReader, 'next_chunk', multirow_source)
     from demiflow.execution.worker.chunk_input import ChunkInput
     original_step = ChunkInput.step
     paused = []
@@ -242,6 +252,7 @@ def test_private_active_compute_saves_its_own_nonzero_input_and_partial_output(t
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
         cp, = ex._physical.chunk_policies.values()
         assert cp.max_pending_chunks == 2
+        assert cp.max_rows > 1
         ex.start()
         terminal_stage[0] = ex._chunk_domains[cp.domain_id]['stages'][-1]
         deadline = time.monotonic() + 12
