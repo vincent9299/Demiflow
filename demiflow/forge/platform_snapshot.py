@@ -193,7 +193,13 @@ def load_snapshot(path):
                 raise ForgeError("Invalid snapshot semantic facts")
             if version >= 2:
                 from ..data.flow_contract import validate_semantics
-                validate_semantics(item["native_semantics"], signature.get("parameters", []), historical=version == 2)
+                semantics = item["native_semantics"]
+                # Every persisted catalogue is historical, including v3-v5.
+                # Reading retired facts never authorizes their current use.
+                # Keep the original catalogue/declaration format boundary.
+                if version >= 3 and isinstance(semantics, dict) and semantics.get("format") == "demiflow_api_flow_v1":
+                    raise ForgeError("Snapshot catalogue requires native flow v2")
+                validate_semantics(semantics, signature.get("parameters", []), historical=True)
         files = value["platform"]["files"]
         if not isinstance(files, list) or len(files) > limits["entries"]:
             raise ForgeError("Invalid platform file inventory")
