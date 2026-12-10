@@ -26,7 +26,7 @@
 
 ### DF-03
 
-在 Flow 内用原生 Dataset API 串联数据的来源、转换、模型节点和输出。普通函数或 Actor 只承担本地业务逻辑。模型调用和表写入在入口显式编排。跨 Flow 共用逻辑提取为算子，独立入口之间用已提交的表版本与受管模型交付衔接：训练通过 `Dataset.fit` 交付受管模型，图内用 `checkpoints.select(...).predict(...)` 预测，拆成多条 Flow 时用 `workflows/*.json` 的 `$from` 传递上游 `outputs` 表版本与 `models` 交付（详见 `--topic workflow`），不要自建散落的临时 JSONL/清单文件做跨 Flow 协议，也不要手工拼接运行目录下的裸权重路径。
+在 Flow 内用原生 Dataset API 串联数据的来源、转换、模型节点和输出。普通函数或 Actor 只承担本地业务逻辑。模型调用和表写入在入口显式编排。跨 Flow 共用逻辑提取为算子，独立入口之间用已提交的表版本与受管模型交付衔接：训练通过 `Dataset.fit` 交付受管模型，图内用 `fit(...).select(steps=...)` 选定模型，再交给 `map_batches`（或 `map`）预测，拆成多条 Flow 时用 `workflows/*.json` 的 `$from` 传递上游 `outputs` 表版本与 `models` 交付（详见 `--topic workflow`），不要自建散落的临时 JSONL/清单文件做跨 Flow 协议，也不要手工拼接运行目录下的裸权重路径。
 
 **算子自包含与语义充血规范（`DF-02` 静态门禁强制校验，MECE 三维七条）**：
 1. **模块分层（Layering）**
@@ -167,7 +167,7 @@ CLI、可选 Notebook 和后台使用同一入口、同一份实际参数。参�
 
 `projects` 将别名映射到对方项目的路径：绝对路径，或相对本项目根目录的路径，写哪种由用户决定。相对路径随目录布局一起移动，换机器或共享仓库时只要相对位置不变即可使用；绝对路径只在本机有效。路径不能经过符号链接、进入隐藏目录或指向系统目录，解析后必须是一个 Forge 项目（有 `workspace.json`）；编排图与运行记录同时显示对方项目自己的 `name`，便于核对。项目移动后编排会明确报告找不到项目，不会指向别的项目。别名只是节点使用的简称，可以与项目名相同。省略节点的 `project` 表示当前项目。跨项目前可运行 `demiflow forge projects --root .` 查看宿主登记的项目、入口和相对本项目的路径。`demiflow forge check` 只核对路径写法；`demiflow forge workflow validate --root . --path workflows/<name>.json` 还会解析每个项目路径，并报告能否运行。输入声明支持 `type`、`required`、`default`、`description`，类型可选 string、integer、number、boolean、object、array、any。用 `{"$input":"scale"}` 引用已声明输入，这个对象只放一个键。
 
-训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `checkpoints.select(...).predict(on=holdout)` 选择模型并预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
+训练和预测优先按公开 Dataset 契约接线。`Dataset.fit(recipe=TrainingRecipe(...))` 把训练交给项目的 trainer，回调上报各步权重文件。图内用 `fitted.select(steps=[...])` 选择模型，再把它交给留出集的 `map_batches`（一对一输出也可用 `map`）预测，业务推理由 `PredictorSpec` 描述。拆成多个 Flow 时，通过编排引用训练交付的模型及上游提交的表版本，保留模型身份和数据来源。
 
 `after` 是上游节点 ID 数组，用于表达控制顺序。`$from` 自动形成数据依赖。表引用为 `node.outputs.name` 或追加 `uri`、`version`、`row_count`、`schema_hash`、`dataset_id` 字段。输出名取自上游参数文件里声明输出的键：`{"output_table": {"kind": "output", ...}}` 的输出名是 `output_table`，嵌套的键用 `_` 连接；上游只有一个输出时也可写 `default`。上游参数文件没有声明输出、由 Flow 自己的写表目标决定时，以执行计划为准。模型文件引用为 `train.models.default.files.adapter.safetensors.uri`，指定步骤可写 `train.models.default.steps.1000.files.adapter.safetensors.sha256`，文件字段支持 `uri`、`sha256`、`size_bytes`。模型本身可取 `manifest_uri`、`manifest_digest`、`final_step`、`instance_id`、`fit_key`。并发组限制组内同时运行数，`policy.max_parallel` 限制整个编排。`on_failure` 取字符串 `fail_fast` 或 `continue_independent`。
 
