@@ -100,8 +100,8 @@ def take_one(*, source, target):
                                     'plan-node-detail', 'plan-pipeline-source'}:
                         pending_reads.add(request)
                 context.on('request', requested)
-                context.on('requestfinished', pending_reads.discard)
-                context.on('requestfailed', pending_reads.discard)
+                context.on('requestfinished', lambda request: pending_reads.discard(request))
+                context.on('requestfailed', lambda request: pending_reads.discard(request))
             observe_reads(context)
             page = context.new_page()
             page.set_default_timeout(90000)
