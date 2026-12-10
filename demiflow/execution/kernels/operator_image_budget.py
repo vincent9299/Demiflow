@@ -260,7 +260,7 @@ def finite_spool_state(spec):
 
 def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
                                  record_bytes, record_memory_bytes, input_rows, borrowed_ports=None,
-                                 format_capacity_bytes=None):
+                                 format_capacity_bytes=None, borrowed_metadata_proof=False):
     """Bound the original finite spool image using a proved complete row count.
 
     Every row may coexist with its own spill descriptor; accounting both is
@@ -305,6 +305,7 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         if error.code != 'BUDGET_EXCEEDED':
             raise
         return None
+    metadata_encoded, metadata_workspace = encoded, workspace
     if spec.kind == 'WriteOp' and spec.state == 'adapter':
         # A predicate's JSON/hook state has no static shape. Its existing
         # snapshot codec admits the whole image inside this measured window,
@@ -315,6 +316,12 @@ def finite_operator_image_memory(spec, *, occurrence_id, partition_id, bounds,
         workspace += semantic_image_workspace(spec, bounds=bounds)
     encoded, workspace = _image_capacity(encoded, workspace, bounds=bounds,
         format_capacity_bytes=format_capacity_bytes)
+    if borrowed_metadata_proof:
+        # The finite descriptors/selection cursor have a complete fixed
+        # bound even when the predicate needs a measured JSON state window.
+        # Keep that metadata floor; a small codec trial cannot shrink it.
+        encoded = max(encoded, metadata_encoded)
+        workspace = max(workspace, metadata_workspace)
     if encoded > bounds.max_state_bytes or workspace > bounds.max_resident_bytes:
         return None
     return OperatorImageMemory(encoded, workspace, 0)

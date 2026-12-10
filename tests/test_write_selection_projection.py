@@ -80,22 +80,43 @@ def test_zero_selection_keeps_rows_but_true_eoi_creates_required_empty_target(tm
 
 
 @pytest.mark.parametrize('scope', ['batch', 'whole'])
-def test_mutable_predicate_confirmed_recovery_keeps_exact_selection(tmp_path, scope):
+@pytest.mark.parametrize('worker_mode', ['thread', 'process'])
+def test_mutable_predicate_confirmed_recovery_keeps_exact_selection(tmp_path, scope, worker_mode, *, execution=None):
     path = str(tmp_path / 'selected.lance')
     target = LanceWriteSpec(path, mode='create', schema=SCHEMA, commit_scope=scope)
+    config = execution or ExecutionConfig(workers=2, worker_mode=worker_mode, batch_rows=1)
     def execute():
         return data.range(5).write(target, mode='create',
             when=Alternating(), output_ref='snapshot').take_all(max_rows=5, max_bytes=65536)
     with pytest.raises(RuntimeError, match='later'):
-        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)) as run:
+        with RunContext.start(tmp_path / 'run', execution=config) as run:
             reference = run.ref
             before = execute()
             raise RuntimeError('later')
-    with RunContext.resume(reference, execution=ExecutionConfig(workers=2, worker_mode='thread', batch_rows=1)):
+    with RunContext.resume(reference, execution=config):
         after = execute()
     assert before == after
     assert lance.dataset(path).to_table().to_pylist() == [{'id': 0}, {'id': 2}, {'id': 4}]
     assert lance.dataset(path).version == (3 if scope == 'batch' else 1)
+
+
+def test_mutable_whole_image_keeps_complete_borrowed_metadata_floor(tmp_path):
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+    from demiflow.execution.kernels.operator_image_budget import finite_operator_image_memory
+    target = LanceWriteSpec(str(tmp_path / 'untouched.lance'), mode='create', schema=SCHEMA)
+    captured = capture_pipeline(lambda: data.range(5).write(target, mode='create',
+        when=Alternating()).run(), {})
+    node, = [node for node in captured.compiled.graph.nodes if node.kernel.kind == 'WriteOp']
+    proof = finite_operator_image_memory(node.kernel, occurrence_id=node.occurrence_id,
+        partition_id='part-0', bounds=captured.bounds, record_bytes=1024,
+        record_memory_bytes=4096, input_rows=0, borrowed_ports={'main': 32},
+        format_capacity_bytes=4096, borrowed_metadata_proof=True)
+    assert proof is not None
+    # Thirty-two original finite descriptors cannot be reduced to the tiny
+    # predicate codec trial. The actual bounded image owns both components.
+    assert 4096 < proof.image_bytes <= captured.bounds.max_state_bytes
+    assert 4096 < proof.workspace_bytes <= captured.bounds.max_resident_bytes
+    assert not Path(target.uri).exists()
 
 
 def test_custom_callback_selection_uses_same_whole_barrier(tmp_path):

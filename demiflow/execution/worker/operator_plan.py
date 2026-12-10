@@ -468,9 +468,13 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 ports = {edge.input_port: len(exchange.producer_partitions)
                     for edge in incoming_edges[occurrence] for exchange in input_exchanges[occurrence]
                     if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}
+                complete_borrowed = (value_dependency_proof or progress_revision >= 5) and borrowed_only
+                measured_state = progress_revision >= 5 and node.kernel.state != 'none'
                 arguments.update(input_rows=0 if borrowed_only else finite_counts[occurrence],
                     format_capacity_bytes=format_capacity_bytes if image_capacity_proof
-                        and not ((value_dependency_proof or progress_revision >= 5) and borrowed_only) else None)
+                        and (not complete_borrowed or measured_state) else None)
+                if progress_revision >= 5 and complete_borrowed:
+                    arguments['borrowed_metadata_proof'] = True
             else:
                 ports = {}
                 arguments['format_capacity_bytes'] = (format_capacity_bytes if image_capacity_proof

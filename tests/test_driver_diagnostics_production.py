@@ -106,14 +106,16 @@ def test_blocked_original_exporter_cannot_escape_next_unknown_native_reply_with_
         assert release.wait()  # The test finally block releases the actual blocked writer.
         return write(store, value)
     monkeypatch.setattr(Telemetry, 'write', blocked)
-    config = ExecutionConfig(worker_mode='thread', memory_bytes=512 << 20, diagnostics=(('callback_timing', 1.),),
+    # As in the export test above, retain room for the optional ring beside
+    # both original business owners; an unavailable exporter is not blocked.
+    config = ExecutionConfig(worker_mode='thread', memory_bytes=640 << 20, diagnostics=(('callback_timing', 1.),),
                              diagnostic_buffer_bytes=65536)
     with RunContext.start(tmp_path/'run', execution=config,
-            limits={'memory_bytes': 512 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 8192,
+            limits={'memory_bytes': 640 << 20, 'max_row_bytes': 4096, 'max_batch_bytes': 8192,
                     'checkpoint_rows': 2, 'checkpoint_unconfirmed_rows': 4}) as run:
         try:
             assert data.range(8).map(slow_identity).run().committed_output_rows == 8
-            assert entered.is_set()
+            assert entered.wait(3)
             owner, budget = run._diagnostic_owner, run._driver_control_budget
             assert owner.telemetry._exporter.thread.is_alive() and not owner.hold.released
             assert budget.usage()['optional'] == 65536

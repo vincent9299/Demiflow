@@ -76,7 +76,9 @@ def test_batch_policy_rejects_shapes_and_unsupported_actual_sender_before_execut
             source.map_batches(lambda batch: batch, **arguments)
     with pytest.raises(DataflowError, match='explicit controlled RequestClient'):
         with RunContext.start(tmp_path / 'run'):
-            source.map_batches(lambda batch: batch, request_policy='shared-service').run()
+            # The private host must own this declaration's configuration;
+            # the assertion concerns the actual sender, not cross-run borrowing.
+            data.range(1).map_batches(lambda batch: batch, request_policy='shared-service').run()
 
 
 @pytest.mark.parametrize('batch_format', ['rows', 'default'])

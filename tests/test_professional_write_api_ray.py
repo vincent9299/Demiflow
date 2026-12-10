@@ -25,3 +25,9 @@ def test_professional_batch_lance_uses_ray(tmp_path, monkeypatch, ray_store):
 @pytest.mark.parametrize('kind', ['parquet', 'datasink'])
 def test_professional_write_recovers_original_publication_with_ray(tmp_path, monkeypatch, ray_store, kind):
     resume_write(tmp_path, monkeypatch, None, kind, execution=enable(monkeypatch))
+
+
+def test_mutable_whole_selection_recovers_original_publication_with_ray(tmp_path, monkeypatch, ray_store):
+    from test_write_selection_projection import test_mutable_predicate_confirmed_recovery_keeps_exact_selection
+    test_mutable_predicate_confirmed_recovery_keeps_exact_selection(tmp_path, 'whole', None,
+        execution=enable(monkeypatch))
