@@ -14,7 +14,7 @@ from demiflow.execution.journal.run_reader import _ReadonlyJournal
 from demiflow.execution.outputs.write_operator import WRITE_SCHEMA, write_scope_id, _invocation
 from demiflow.execution.pipeline.run_context import RunAction
 from demiflow.execution.seal.program_identity import describe
-from test_checkpoint_work_window import prepared
+from test_module_14_runtime_fixture import prepared
 
 
 @pytest.mark.parametrize('target_kind', ['file', 'lance'])
@@ -26,7 +26,12 @@ def test_selected_child_uses_original_parent_and_reads_without_publish(tmp_path,
     from demiflow.lance.model import LanceWriteSpec
     target = (FileWriteTarget('json', str(tmp_path / 'output.json')) if target_kind == 'file'
               else LanceWriteSpec(str(tmp_path / 'output.lance'), mode='create'))
-    with prepared(tmp_path, data.range(1).write(target, mode='create')) as execution:
+    # Receipt inspection needs an admitted write parent. Its checkpoint,
+    # terminal spool and native publication share the same storage ceiling;
+    # the historical 64 MiB fixture cannot contain all three reservations.
+    with prepared(tmp_path, data.range(1).write(target, mode='create'),
+                  limits={'max_scratch_bytes': 128 << 20, 'max_control_bytes': 9 << 20},
+                  options={'max_active_workers': 2, 'fusion': True}) as execution:
         parent = execution._action
         run, journal = parent.context, parent.context.journal
         occurrence, = (node.occurrence_id for node in execution._graph.nodes if node.kernel.kind == 'WriteOp')

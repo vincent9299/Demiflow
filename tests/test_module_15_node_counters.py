@@ -43,7 +43,8 @@ def test_actual_worker_driver_and_journal_agree_on_live_counters(tracked):
     runner._track_input_progress = tracked
     execution = DataflowExecution.__new__(DataflowExecution)
     stage = Value(occurrences=('source', 'map'))
-    execution._endpoints = {'allocation': Value(_assignment=Value(stages=(stage,), track_input_progress=tracked))}
+    assignment = Value(stages=(stage,), track_input_progress=tracked)
+    execution._endpoints = {'allocation': Value(execution_view=lambda: Value(assignment=assignment))}
     execution._scheduler = Value(leases={'allocation': Value(stage_id='stage')})
     execution._node_metrics, execution._chunk_metric_origins = {}, {}
     execution._graph_finished, execution._report_keys = {}, {}

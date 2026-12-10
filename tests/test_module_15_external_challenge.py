@@ -22,10 +22,10 @@ def sealed_before_external_publication(tmp_path, dataset):
     The normal driver now publishes during prepare. Stop at that exact call;
     this component fixture does not substitute a successful provider proof.
     """
-    from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
+    from demiflow.execution.executors.dataflow_api import make_action_request, declare_action_v3
     from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.action_driver.services import make_driver_services
+    from demiflow.execution.action_driver.services import make_driver_services, admitted_worker_host
     from demiflow.execution.storage import owned_content
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
     from test_runtime_v3_real_seams import PreparationOnly
@@ -34,32 +34,37 @@ def sealed_before_external_publication(tmp_path, dataset):
         raise _BeforeExternalPublication()
 
     with pytest.raises(PreparationOnly):
-        with RunContext.start(tmp_path / 'run', limits={'checkpoint_rows': 2,
+        config = ExecutionConfig(workers=1, partitions=1, worker_mode='thread')
+        with RunContext.start(tmp_path / 'run', execution=config, limits={'checkpoint_rows': 2,
                 'max_scratch_bytes': 64 * 1024**2, 'max_state_bytes': 1024**2,
-                'max_control_bytes': 1024**2, 'max_row_bytes': 4096,
-                'max_batch_bytes': 4096}) as run:
-            request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
-            policy, bounds = resolve_runtime_policy({'fusion': False, 'max_active_workers': 1},
-                run.limits, provider='local')
-            services = make_driver_services(request.action, policy=policy, bounds=bounds)
-            execution = DataflowExecution(request, services=services)
-            try:
-                with pytest.MonkeyPatch.context() as patch:
-                    patch.setattr(owned_content, 'prepare_external_bindings', stop_before_publication)
-                    with pytest.raises(_BeforeExternalPublication):
-                        execution.prepare()
-                assert execution._sealed is not None and not execution._prepared
-                # Admit a real original P so the capacity test includes another
-                # reservation; no fake charge or altered sealed plan is needed.
-                if execution._physical.checkpoint_storage_bytes is not None:
-                    request.action.context.journal.reserve_checkpoint_plan(
-                        request.action.context.fence, request.action.action_id,
-                        physical_digest=execution._physical.plan_id)
-                yield execution
-            finally:
-                execution.close()
-            raise PreparationOnly()
+                'max_control_bytes': 8*1024**2, 'max_row_bytes': 8192,
+                'max_batch_bytes': 8192}) as run:
+            declaration = declare_action_v3(dataset._source, dataset._plan, kind='take_all',
+                arguments={'max_rows': 100, 'max_bytes': 1048576}, sink_declaration=None)
+            with run.action(declaration):
+                request = make_action_request(dataset._executor, dataset._source, dataset._plan,
+                    kind='take_all', arguments={'max_rows': 100, 'max_bytes': 1048576})
+                policy, bounds = resolve_runtime_policy({'fusion': True, 'max_active_workers': 1},
+                    run.limits, provider='local')
+                services = make_driver_services(request.action, policy=policy, bounds=bounds,
+                    deployment=admitted_worker_host(request).control,
+                    exchange_shared_min_bytes=config.exchange_shared_min_bytes)
+                execution = DataflowExecution(request, services=services)
+                try:
+                    with pytest.MonkeyPatch.context() as patch:
+                        patch.setattr(owned_content, 'prepare_external_bindings', stop_before_publication)
+                        with pytest.raises(_BeforeExternalPublication):
+                            execution.prepare()
+                    assert execution._sealed is not None and not execution._prepared
+                    # Admit the actual original P; no synthetic provider proof.
+                    if execution._physical.checkpoint_storage_bytes is not None:
+                        request.action.context.journal.reserve_checkpoint_plan(
+                            request.action.context.fence, request.action.action_id,
+                            physical_digest=execution._physical.plan_id)
+                    yield execution
+                finally:
+                    execution.close()
+                raise PreparationOnly()
 
 
 def external_reader(root):

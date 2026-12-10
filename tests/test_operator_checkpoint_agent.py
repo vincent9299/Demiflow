@@ -195,7 +195,7 @@ def test_agent_unknown_response_does_not_authorize_another_request(
             finalizer.join(10)
             assert not finalizer.is_alive()
         assert len(requests) == 1 and run._lease is None
-        with pytest.raises(DataflowError, match='UNKNOWN_EFFECT|disconnected'):
+        with pytest.raises(DataflowError, match='INCOMPATIBLE_HISTORY.*no complete independent result'):
             with RunContext.resume(reference, execution=execution):
                 pipeline()
         assert len(requests) == 1

@@ -432,15 +432,21 @@ def bind_external_content(store, *, spec, services, occurrence):
     from collections.abc import Mapping
     from demiflow.objects import (LocalObjectStore, ObjectRef, local_content_declaration,
                                   inspect_local_content)
-    from ..contracts.dataflow import (KernelSpec, RuntimeServices, NativeJournalCommand,
-                                      NativeJournalReply, DomainProof, ExternalContent, thaw_json)
+    from ..contracts.dataflow import (KernelSpec, RuntimeServices, PartitionWork, WorkerAssignment,
+                                      NativeJournalCommand, NativeJournalReply, DomainProof, ExternalContent, thaw_json)
     from ..contracts.recovery_contract import identity
     from ..contracts.record_codec import admit_workspace, metadata_bytes
     from ..hosts.store_capabilities import external_content_namespace
     if (type(store) is not LocalObjectStore or type(spec) is not KernelSpec
-            or type(services) is not RuntimeServices or services.work is None
-            or services.assignment_epoch is None):
+            or type(getattr(services, 'work', None)) is not PartitionWork
+            or type(getattr(services, 'assignment', None)) is not WorkerAssignment
+            or type(getattr(services, 'assignment_epoch', None)) is not int
+            or not 0 < services.assignment_epoch < 2**63):
         raise DataflowError('FENCED', 'External reader requires its original admitted work')
+    # Kernels borrow authenticated ports through a lightweight view. Reuse
+    # the contract's complete work/epoch/bounds validation without rebuilding
+    # RuntimeServices or copying its programs and constants into another owner.
+    RuntimeServices._validate_work_view(services)
     bounds = services.bounds
     stages = tuple(stage for stage in services.assignment.stages
                    if stage.stage_id == services.work.stage_id)

@@ -11,6 +11,18 @@ from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import UNIT_SCHEMA
 
 
+def _startup_workspace(execution, size, *, deadline):
+    """Wait before dispatch on the run's existing serial operation lane."""
+    from ..hosts.endpoints import _startup_remaining
+    while True:
+        execution._check_stop()
+        remaining = _startup_remaining(deadline) / 1000
+        hold = execution._control_residency.acquire(size, lane='operation')
+        if hold is not None:
+            return hold
+        execution._control_residency.budget.wait_for_workspace('operation', timeout=min(.05, remaining))
+
+
 def activate(execution):
     """Bind the original journal service before any original worker dispatch."""
     from ..journal.operator_checkpoints import OperatorCheckpointJournal
@@ -20,9 +32,7 @@ def activate(execution):
     from .work_satisfaction import require_original_operator_demand
     specification = execution._physical.operator_checkpoint
     size = specification['driver_workspace_bytes']
-    hold = execution._control_residency.acquire(size, lane='operation')
-    if hold is None:
-        raise DataflowError('CAPACITY_PENDING', 'Checkpoint startup workspace is still occupied', retryable=True)
+    hold = _startup_workspace(execution, size, deadline=execution._preparation_deadline)
     try:
         # These serial reads precede worker dispatch and use the already
         # admitted operation lane, including its original startup deadline.
@@ -318,9 +328,7 @@ def require_final_live_result(execution):
     from ..checkpoint.operator_workspace import OperatorVerificationWorkspace
     from ..checkpoint.operator_publication import validate_final_inputs
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
-    hold = execution._control_residency.acquire(size, lane='operation')
-    if hold is None:
-        raise DataflowError('CAPACITY_PENDING', 'Final live-result proof awaits its original operation workspace')
+    hold = _startup_workspace(execution, size, deadline=execution._preparation_deadline)
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds,
                 deadline=execution._preparation_deadline).scope() as memory:
@@ -350,9 +358,7 @@ def prepare_recovery(execution):
     ledger.retire_exited_candidates(deadline=deadline)
     ledger.retire_exited_transports(deadline=deadline)
     size = execution._physical.operator_checkpoint['driver_workspace_bytes']
-    hold = execution._control_residency.acquire(size, lane='operation')
-    if hold is None:
-        raise DataflowError('CAPACITY_PENDING', 'Independent recovery awaits its original operation workspace')
+    hold = _startup_workspace(execution, size, deadline=deadline)
     try:
         with OperatorVerificationWorkspace(capacity=size, bounds=execution._bounds, deadline=deadline).scope() as memory:
             if execution._action.record['result'] is not None:

@@ -56,6 +56,14 @@ def test_sort_cold_restore_keeps_original_partial_input_and_output_cursor(
     from demiflow.execution.kernels.operator import OperatorKernel
     from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    if phase == 'output':
+        # A real finite window forces a nonfinal confirmed output version;
+        # ordinary small sorts can finish inside one background save batch.
+        from demiflow.execution.worker import operator_plan
+        limits_for = operator_plan.operator_checkpoint_limits
+        def narrow(*args, **kwargs):
+            return limits_for(*args, **{**kwargs, 'output_rows': 1})
+        monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', narrow)
     pump, selected = dataflow.DataflowExecution._pump_once, []
     def interrupt(owner, **kwargs):
         result = pump(owner, **kwargs)

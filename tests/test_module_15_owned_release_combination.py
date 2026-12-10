@@ -22,7 +22,7 @@ def test_exact_result_release_deletes_body_once_and_keeps_another_hold(tmp_path)
         first,second=identity('first'),identity('second')
         for owner,op in (('first',first),('second',second)):
             journal.retain_artifact_closure(execution._action.context.fence,root,owner=owner,operation_id=op,bounds=bounds)
-    journal.release_execution(execution._action.context.fence)
+    # The original prepared fixture closes and releases its actual Run owner.
     body = Path(unquote(urlsplit(typed.object_ref['uri']).path))
     with journal._connection() as db:
         assert db.execute('SELECT count(*) FROM runtime_owner').fetchone()==(0,)

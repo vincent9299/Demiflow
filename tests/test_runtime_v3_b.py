@@ -41,8 +41,7 @@ def _assert_tree_binding():
     assert Path(demiflow.__file__).resolve().is_relative_to(TREE)
 
 
-def _increment(row):
-    return {'x': row['x'] + 1}
+from runtime_business_rows import increment as _increment
 
 
 class DirectTransport:
@@ -88,6 +87,7 @@ def _manual_worker_env(tmp_path, *, rows=None, queue_depth=None, store_capabilit
         return original_step_ready(runner)
     with patch.object(WorkerGraphRunner, '_step_ready', scheduled_step), prepared(
             tmp_path, ds, store_capabilities=store_capabilities,
+            limits={'max_row_bytes': 4096, 'max_batch_bytes': 4096},
             options={'fusion': False}) as (execution, driver):
         deliveries = DeliveryExchange(bounds=driver.bounds, physical=execution._physical, store=driver.store)
         def make(kind='source', *, load=True, _automatic=False):

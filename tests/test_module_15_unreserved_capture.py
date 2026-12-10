@@ -1,5 +1,6 @@
 """Ordinary capture keeps its original purpose while spending only actual run U."""
 from dataclasses import replace
+from contextlib import contextmanager
 
 import pytest
 
@@ -12,11 +13,16 @@ from test_checkpoint_work_window import prepared as prepare_window
 from test_checkpoint_plan_storage import root_for
 
 
+@contextmanager
 def prepared(tmp_path, dataset, *, limits=None, options=None):
     # Keep the original 64 MiB spill ceiling for no-P cases. Current mandatory
     # whole-work control envelopes need their complete control/state budget.
-    return prepare_window(tmp_path, dataset, limits={
-        'max_control_bytes': 64 << 20, 'max_state_bytes': 8 << 20, **(limits or {})}, options=options)
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    with pytest.MonkeyPatch.context() as patch:
+        select_legacy_checkpoint(patch)
+        with prepare_window(tmp_path, dataset, limits={
+                'max_control_bytes': 64 << 20, 'max_state_bytes': 8 << 20, **(limits or {})}, options=options) as value:
+            yield value
 
 
 def ordinary_root(ex, suffix='ordinary'):
@@ -136,7 +142,7 @@ def test_planned_p_returns_actual_u_to_original_plan_only_after_real_staging_rel
     from dataclasses import replace
     from demiflow.execution.contracts.dataflow import ArtifactCommand
     from demiflow.execution.storage.staging import StagingLease, staging_paths
-    from test_checkpoint_plan_storage import prepared as planned
+    from _checkpoint_protocol_fixtures import prepared_cut_storage as planned
     with planned(tmp_path, data.range(3)) as (ex, _):
         action, bounds, physical = ex._action, ex._bounds, ex._physical
         journal, fence = action.context.journal, action.context.fence

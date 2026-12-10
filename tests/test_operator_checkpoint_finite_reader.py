@@ -276,7 +276,7 @@ def test_finite_take_recovers_confirmed_stop_without_consuming_unused_material(
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     def pipeline():
         return data.range(7).select_columns(['id']).take(3)
-    with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+    with pytest.raises(RuntimeError, match='lost finite stop confirmation'):
         with RunContext.start(tmp_path/'run', limits=declared, execution=execution) as run:
             reference = run.ref
             pipeline()
@@ -342,7 +342,7 @@ def test_stopping_an_active_expansion_keeps_its_original_finite_input_pending(
         with monkeypatch.context() as fault:
             fault.setattr(OperatorCheckpointJournal, 'saved', saved_reply)
             fault.setattr(OperatorCheckpointJournal, 'confirm', confirm_reply)
-            with pytest.raises(DataflowError, match='UNKNOWN_EFFECT: Original operator checkpoint request'):
+            with pytest.raises(RuntimeError, match='lost finite expansion stop reply'):
                 with RunContext.start(tmp_path/'run', limits=declared, execution=execution) as run:
                     reference = run.ref
                     pipeline()

@@ -124,7 +124,7 @@ def test_r4_nested_frontier_cut_image_event_and_prefix_require_wire14():
 
 
 def test_q13_supported_versions_are_immutable_actual_set():
-    assert wire.RUNTIME_WIRE_SCHEMAS==frozenset(f'demiflow.runtime_wire.v{i}' for i in range(3,15))
+    assert wire.RUNTIME_WIRE_SCHEMAS==frozenset(f'demiflow.runtime_wire.v{i}' for i in range(3,20))
     with pytest.raises(AttributeError):wire.RUNTIME_WIRE_SCHEMAS.add('demiflow.runtime_wire.v999')
 
 

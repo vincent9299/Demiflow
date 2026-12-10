@@ -18,9 +18,9 @@ def test_actual_worker_authenticates_sealed_external_reader_before_material_outp
     body = b'original external worker material'
     reference = LocalObjectStore(root, store_id='external').put(body)
     dataset = data.from_items([{'ref': asdict(reference)}]).map(external_reader(root))
-    # All three original whole-completion proofs coexist (about 25 MiB).
-    # C is capped by memory/8, so both finite limits must admit that lane.
-    with prepared(tmp_path, dataset, limits={'max_control_bytes': 128 << 20, 'memory_bytes': 1 << 30,
+    # Keep all three physical workers inside the original RAM and scratch
+    # grants, with finite metadata sized for these small documents.
+    with prepared(tmp_path, dataset, limits={'max_control_bytes': 9 << 20, 'memory_bytes': 1 << 30,
             'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': worker_mode}) as ex:
         ex.start()
@@ -47,7 +47,7 @@ def test_actual_worker_authenticates_sealed_external_reader_before_material_outp
             del record, records
 
 
-@pytest.mark.parametrize('fault', ('declaration', 'occurrence'))
+@pytest.mark.parametrize('fault', ('declaration', 'occurrence', 'work', 'epoch'))
 def test_real_worker_rejects_changed_external_binding_before_business_read(tmp_path, monkeypatch, fault):
     from dataclasses import replace
     from demiflow.execution.storage import owned_content
@@ -62,16 +62,23 @@ def test_real_worker_rejects_changed_external_binding_before_business_read(tmp_p
         entered.append((services.work.work_id, services.assignment_epoch))
         if fault == 'declaration':
             spec = replace(spec, configuration={**thaw_json(spec.configuration), 'material_output': False})
-        else:
+        elif fault == 'occurrence':
             occurrence = 'f' * 64
+        else:
+            from types import SimpleNamespace
+            if fault == 'work':
+                services = SimpleNamespace(work=None)
+            else:
+                services = SimpleNamespace(work=services.work, assignment=services.assignment,
+                                           assignment_epoch=0)
         return original(store, spec=spec, services=services, occurrence=occurrence)
     monkeypatch.setattr(owned_content, 'bind_external_content', changed)
     monkeypatch.setattr(demiflow.objects, '_read_bound_local_object',
                         lambda *a, **kw: pytest.fail('Changed original binding reached business content read'))
-    with prepared(tmp_path, dataset, limits={'max_control_bytes': 128 << 20, 'memory_bytes': 1 << 30,
+    with prepared(tmp_path, dataset, limits={'max_control_bytes': 9 << 20, 'memory_bytes': 1 << 30,
             'checkpoint_rows': 1000, 'checkpoint_interval_ms': 60000},
             options={'max_active_workers': 3, 'default_partitions': 1, 'worker_mode': 'thread'}) as ex:
-        with pytest.raises(DataflowError, match='original work occurrence|exact sealed provider declaration'):
+        with pytest.raises(DataflowError, match='original work occurrence|exact sealed provider declaration|original admitted work'):
             ex.start()
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:

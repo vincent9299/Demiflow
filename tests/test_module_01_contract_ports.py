@@ -367,7 +367,7 @@ def test_C01_3_normal_implicit_exhaustion_finishes_once_without_false_failure():
     iterator = bind_iteration(source())
     assert list(iterator) == [1]
     run = runs[0]
-    run._drain_finalizer.join(5)
+    assert getattr(run, '_drain_finalizer', None) is None
     assert run._lease is None and run._drain_failure is None
     assert run.journal.execution_status()['status'] == 'succeeded'
 
@@ -379,7 +379,7 @@ def test_C01_3_implicit_drain_start_failure_keeps_reachable_original_retry(monke
             raise RuntimeError('cannot start original drain follower')
         return original_start(thread)
     monkeypatch.setattr(threading.Thread, 'start', start)
-    release = threading.Event();release.set()
+    release = threading.Event()
     class ImplicitRows(Rows):
         def __next__(self):
             self.scope = execution_scope()
@@ -387,16 +387,23 @@ def test_C01_3_implicit_drain_start_failure_keeps_reachable_original_retry(monke
             self.exited = False
             return super().__next__()
         def close(self):
+            # Fail while the original implicit scope is still active, so
+            # its follower really attempts to start and must remain retryable.
+            super().close()
             if not self.exited:
                 self.exited = True
                 self.scope.__exit__(None, None, None)
-            super().close()
     rows = ImplicitRows(release)
     iterator = bind_iteration(rows)
     assert next(iterator) == 1
-    with pytest.raises(RuntimeError, match='drain follower'):
+    try:
+        with pytest.raises(OSError, match='original reader') as failure:
+            iterator.close()
+        assert failure.value is rows.failure
+        assert any('drain follower' in note for note in getattr(failure.value, '__notes__', ()))
+        run = rows.run
+        assert iterator._rows is not None and run._lease is not None
+    finally:
+        release.set()
         iterator.close()
-    run = rows.run
-    assert iterator._rows is not None and run._lease is not None
-    iterator.close()
     assert run._lease is None and not run._cleanup_owners

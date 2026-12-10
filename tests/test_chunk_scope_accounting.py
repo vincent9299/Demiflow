@@ -41,7 +41,8 @@ def original_source(tmp_path, monkeypatch):
     # Two admitted workers let the actual planner prove a chunk pipeline; a
     # one-worker tie correctly keeps whole and cannot exercise scoped custody.
     with local_capacity_domain(str(tmp_path/'capacity'), store_capabilities=declaration(tmp_path)), \
-            prepared(tmp_path, data.range(8).select_columns(['id']), limits=LIMITS,
+            prepared(tmp_path, data.range(8).select_columns(['id']),
+                  limits={**LIMITS, 'max_state_bytes': 32 << 20, 'max_control_bytes': 64 << 20},
                   options={'max_active_workers': 2, 'default_partitions': 1, 'durability': 'durable'}) as execution:
         p = execution._physical
         assert execution.services.store.reclamation_binding is not None

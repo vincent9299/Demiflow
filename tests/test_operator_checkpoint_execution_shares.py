@@ -21,6 +21,14 @@ def test_reusable_grants_remain_bounded_and_fair_across_real_actions(
         tmp_path, monkeypatch, operator_store_capability, mode, shared_node, cap):
     from demiflow.execution.action_driver import dataflow
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', compile_operator_checkpoint_dataflow)
+    from demiflow.execution.worker import operator_plan
+    limits_for = operator_plan.operator_checkpoint_limits
+    def concurrent_windows(*args, **kwargs):
+        # Both original candidate reservations must fit the shared 512 MiB
+        # storage ceiling. Keep the complete real proof, with smaller windows;
+        # this test exercises cross-action slots, not overcommitted disk space.
+        return limits_for(*args, **{**kwargs, 'output_rows': min(kwargs.get('output_rows', 16), 16)})
+    monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', concurrent_windows)
     path, release = tmp_path/'callbacks.jsonl', tmp_path/'release'
     config = ExecutionConfig(workers=4, partitions=1, worker_mode=mode,
         node_groups={} if shared_node else {'shared': cap})

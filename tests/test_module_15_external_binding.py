@@ -11,7 +11,7 @@ from demiflow.execution.journal.artifact_domains import worker_external_binding,
 from demiflow.execution.journal.control_decode import ControlDecode
 from demiflow.execution.scheduler.control_budget import ControlBudget
 from demiflow.execution.storage.owned_content import publish_external_challenge
-from test_checkpoint_work_window import prepared
+from test_module_14_runtime_fixture import prepared
 from test_module_15_external_challenge import external_reader, original
 
 
@@ -20,7 +20,7 @@ def test_original_publication_and_actual_host_proof_bind_only_sealed_occurrences
     root.mkdir()
     reader = external_reader(root)
     with prepared(tmp_path, data.range(1).map(reader).map(external_reader(root)),
-                  options={'max_active_workers': 1}) as ex:
+                  options={'max_active_workers': 1, 'fusion': True}) as ex:
         journal, fence, args = ex._action.context.journal, ex._action.context.fence, original(ex)
         nodes = [n for n in ex._graph.nodes if n.kernel.configuration.get('external_content_stores')]
         assert len(nodes) == 2

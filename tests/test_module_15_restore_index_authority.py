@@ -436,7 +436,8 @@ def test_parked_contract_through_driver_install_and_retire(tmp_path,monkeypatch,
             return store.put(iter((raw,)),max_bytes=len(raw),media_type='application/x-demiflow-cut-contribution-v4')
         driver=NS(_restore_image=image,_restore_indexes={},_bounds=bounds,_physical=physical,_checkpoint=owner,
             _store=store,_action=action,_attempt=lambda:run.attempt,_prepare_work_restore=restore_ref,
-            _control_residency=NS(reserve_retained=retained),_services=NS(journal_service=service),_endpoints={})
+            _control_residency=NS(reserve_retained=retained, finish_control_step=lambda: None),
+            _services=NS(journal_service=service),_endpoints={})
         binding=driver_index.prepare(driver)
         assert binding['schema']=='demiflow.participant_restore_binding.v3'
         state=driver._restore_indexes[image.commit_id]

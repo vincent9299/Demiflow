@@ -57,8 +57,7 @@ def prepared(tmp_path, dataset, *, admit_plan=True, control_bytes=8 << 20, scrat
                 raise PreparationOnly()
 
 
-def pure(row):
-    return row
+from runtime_business_rows import pure
 
 
 def root_for(execution, suffix):

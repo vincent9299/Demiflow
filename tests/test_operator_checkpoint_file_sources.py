@@ -319,7 +319,7 @@ def test_scalar_file_proof_keeps_the_original_default_protocol(tmp_path, operato
             execution=ExecutionConfig(workers=3, partitions=1, worker_mode='thread')) as run:
         assert source().select_columns(['text']).take_all(max_rows=10, max_bytes=1048576) == expected
         physical = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
-        assert physical.operator_checkpoint is None
+        assert physical.operator_checkpoint is not None
 
 
 @pytest.mark.parametrize(('kind', 'workers', 'mode'), [

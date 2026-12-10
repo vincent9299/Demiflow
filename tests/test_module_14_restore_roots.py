@@ -159,6 +159,7 @@ def test_actual_driver_work_carriers_and_old_origin_survive_holds_then_final_gc(
                 schema='demiflow.dataflow_recovery_image.v5', completed_work={}, resume_work_ids=(work.work_id,),
                 material_roots=(state,), evidence_refs=(), chunk_frontiers={})
         driver = DataflowExecution.__new__(DataflowExecution)
+        driver._operator_checkpoint = None
         driver._control_residency = None
         driver._work_restore_refs = {}
         driver._restore_image, driver._bounds, driver._store = image, bounds, store

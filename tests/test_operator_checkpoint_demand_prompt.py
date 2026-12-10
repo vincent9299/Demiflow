@@ -68,7 +68,7 @@ def test_take_does_not_reclassify_cancelled_native_input_as_completed(
             options={'trust_env': False, 'timeout_s': 50, 'max_request_bytes': 8192,
                      'max_response_bytes': 8192, 'max_event_bytes': 8192}).take(1)
     try:
-        expected = pytest.raises(DataflowError, match='UNKNOWN_EFFECT') if recover else nullcontext()
+        expected = pytest.raises(RuntimeError, match='injected lost final prompt save reply') if recover else nullcontext()
         with expected, RunContext.start(tmp_path / 'run', limits={
                 'memory_bytes': 1536 << 20, 'max_scratch_bytes': 768 << 20,
                 'max_state_bytes': 1 << 20, 'max_control_bytes': 32 << 20,

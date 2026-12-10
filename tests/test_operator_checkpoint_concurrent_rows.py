@@ -50,6 +50,8 @@ def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, 
             raise RuntimeError('interrupt after concurrent row confirmation')
         return value
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+    from test_operator_checkpoint_state import hold_source_after
+    release_source = hold_source_after(monkeypatch, 9, max_grant_rows=3)
     execution = ExecutionConfig(workers=1, partitions=1, worker_mode=mode)
     with pytest.raises(RuntimeError, match='interrupt after concurrent row confirmation'):
         with RunContext.start(tmp_path / 'run', execution=execution, limits={
@@ -64,6 +66,7 @@ def test_concurrent_row_calls_resume_confirmed_originals(tmp_path, monkeypatch, 
         finalizer.join(timeout=10)
         assert not finalizer.is_alive()
     assert selected and run._lease is None
+    release_source()
     before = [json.loads(line) for line in Path(audit).read_text().splitlines()]
     monkeypatch.setattr(dataflow.DataflowExecution, '_pump_once', original)
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
