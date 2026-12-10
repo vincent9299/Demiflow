@@ -129,10 +129,19 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                     saving += reduction
             additional = sum(operator_checkpoint_stage_memory([limits[occ] for occ in stage.occurrences],
                 groups=_stage_group_indices(stage, groups)).values())
-            memory = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) - saving + additional
-            proposed.append(replace(stage, resident_bytes=memory,
-                work_buffer_bytes=stage.work_buffer_bytes - saving + additional,
-                kernel_memory_bytes=windows or stage.kernel_memory_bytes,
+            candidate = replace(stage, kernel_memory_bytes=windows or stage.kernel_memory_bytes)
+            work = stage.work_buffer_bytes - saving + additional
+            # A shared business stage can retain one state allowance while a
+            # complete nominal checkpoint format still proves per-occurrence
+            # ownership. Admit that same declaration floor here, before the
+            # residency solver, instead of rejecting its later declaration.
+            business = _operator_business_bytes({node.occurrence_id: node for node in floor_graph.nodes},
+                candidate, bounds=bounds,
+                shared_state=all('input_resident_bytes' in limits[occ] for occ in stage.occurrences))
+            missing = max(0, business + additional - work)
+            memory = max(stage.resident_bytes, stage.profile.requests['memory_bytes']) - saving + additional + missing
+            proposed.append(replace(candidate, resident_bytes=memory,
+                work_buffer_bytes=work + missing,
                 profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': memory})))
         proposed = tuple(proposed)
         try:

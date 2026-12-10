@@ -52,8 +52,10 @@ def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path,
                 raise RuntimeError('after original expanding input saved')
         return result
 
+    # Keep real memory pressure: wider nominal windows may now fit at 256 MiB.
+    # This case must exercise the bounded append index and its old-grant fence.
     config = ExecutionConfig(workers=4, partitions=1, worker_mode=mode,
-        memory_bytes=256 << 20, batch_rows=4, block_size=2, node_groups={'chain': 3 if nested else 2})
+        memory_bytes=160 << 20, batch_rows=4, block_size=2, node_groups={'chain': 3 if nested else 2})
     limits = dict(timeout_s=45, cancel_grace_s=3, max_row_bytes=8192, max_batch_bytes=65536)
     with pytest.raises(RuntimeError, match='original expanding input saved'):
         with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:

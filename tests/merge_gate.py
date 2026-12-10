@@ -41,6 +41,7 @@ GUARDS = (
     'tests/test_public_run_report.py',
     'tests/test_operator_checkpoint_default.py',
     'tests/test_operator_checkpoint_fused_expansion.py',
+    'tests/test_operator_checkpoint_shared.py',
     'tests/test_resource_passive_mapping.py',
     'tests/test_passive_operator_identity.py',
     'tests/test_package_dependency_ratchet.py',
