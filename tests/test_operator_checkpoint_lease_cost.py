@@ -123,8 +123,8 @@ def test_overlapping_readers_keep_the_root_until_the_last_actual_exit(tmp_path, 
         finally:
             first.close()
             second.close()
-        assert not shared_here(store.root, store._lease_identity)
-        # The live Run retains its separate root lease; these readers must
+        assert shared_here(store.root, store._lease_identity)
+        # The live Run retains its own share; these readers must
         # release their content leases and the slots they actually acquired.
         assert _exclusive_probe(store._object_path(ref))
         assert store.open_file_slots == before
@@ -201,3 +201,69 @@ def test_content_access_checks_its_path_once_and_still_rejects_symlink_parent(tm
         finally:
             path.parent.unlink()
             moved.rename(path.parent)
+
+
+@pytest.mark.parametrize('close_on_other_thread', [False, True])
+def test_writer_shares_live_identity_without_closing_an_overlapping_reader(tmp_path, monkeypatch, close_on_other_thread):
+    import threading
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_runtime_v3_published_gc import put
+    from test_artifact_object_leases import _exclusive_probe
+    from demiflow.execution.storage.lease import shared_here
+    with store_fixture(tmp_path) as (_, store, _):
+        ref = put(store, b'abcdef')
+        original = store._writer_lease
+        before = store.open_file_slots
+        stream = store.read(ref, max_bytes=6, chunk_bytes=2)
+        try:
+            def unavailable(*args):
+                raise AssertionError('A live writer must reuse its authenticated filesystem')
+            with monkeypatch.context() as changed:
+                changed.setattr(os, 'fstatvfs', unavailable)
+                changed.setattr(os, 'statvfs', unavailable)
+                assert next(stream) == b'ab'
+                store.retain(ref, owner='writer-borrow')
+                store.release(ref, owner='writer-borrow')
+            if close_on_other_thread:
+                closer = threading.Thread(target=store.close)
+                closer.start()
+                closer.join(timeout=3)
+                assert not closer.is_alive()
+            else:
+                store.close()
+            assert original.fd is not None
+            assert shared_here(store.root, store._lease_identity)
+            assert not _exclusive_probe(store.root / NAME)
+            assert b''.join(stream) == b'cdef'
+        finally:
+            stream.close()
+            store.close()
+        assert original.fd is None
+        assert not shared_here(store.root, store._lease_identity)
+        assert _exclusive_probe(store.root / NAME)
+        assert store.open_file_slots == before - 1
+
+
+def test_second_writer_and_pause_keep_independent_physical_ownership(tmp_path):
+    from test_runtime_v3_artifact_accounting import store_fixture
+    from test_artifact_object_leases import _exclusive_probe
+    from demiflow.execution.storage.objects import RunArtifactStore
+    from demiflow.execution.contracts.recovery_contract import identity
+    with store_fixture(tmp_path) as (_, store, port):
+        other = RunArtifactStore(root=store.root, store_id=store.store_id,
+                                 journal=port, bounds=store._bounds)
+        try:
+            original = store._writer_lease
+            assert other._writer_lease is original
+            store.pause_checkpoint_storage(identity('shared-writer-pause'))
+            assert other._writer_lease.fd is not None
+            assert not _exclusive_probe(store.root / NAME)
+            other.close()
+            assert original.fd is None
+            assert _exclusive_probe(store.root / NAME)
+            store.resume_checkpoint_storage(identity('shared-writer-pause'))
+            assert store._writer_lease.fd is not None
+            assert not _exclusive_probe(store.root / NAME)
+        finally:
+            other.close()
+            store.close()

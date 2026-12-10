@@ -147,6 +147,7 @@ class RunArtifactStore:
         self._file_state = _open_files(root)
         self._writer_slot = False
         self._writer_lease = None
+        self._writer_access = None
         self._writer_closed = False
         # Initial writer lease plus header/directory fsync; readonly bootstrap
         # only authenticates the header. Transfer the surviving writer slot.
@@ -185,6 +186,7 @@ class RunArtifactStore:
         self._journal = journal
         self._bounds = bounds
         self._writer_lease = None
+        self._writer_access = None
         self._writer_closed = False
         from .lease import protocol_identity, journal_identity
         self._lease_identity = protocol_identity(root)
@@ -244,6 +246,7 @@ class RunArtifactStore:
                     self.close()
                     raise DataflowError('FENCED', 'Published object lease identity changed')
                 self._lease_identity = self._writer_lease.identity
+                self._share_writer_lease()
         self._objects = root / store_id / _OBJECTS
         self._staging = root / store_id / _STAGING
         try:
@@ -280,6 +283,7 @@ class RunArtifactStore:
         view._journal = journal
         view._writer_parent = self
         view._writer_lease = None
+        view._writer_access = None
         view._writer_slot = False
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
@@ -336,8 +340,7 @@ class RunArtifactStore:
             lease = self._writer_lease
             if lease is not None:
                 lease.check()
-                lease.close()
-                self._writer_lease = None
+                self._release_writer_lease()
                 if self._writer_slot:
                     self._writer_slot = False
                     _release_files(self._file_state, 1, self._writer_limit)
@@ -375,6 +378,13 @@ class RunArtifactStore:
                     _release_files(self._file_state, 1, limit)
                     raise
                 self._writer_lease, self._writer_slot, self._writer_limit = lease, True, limit
+                try:
+                    self._share_writer_lease()
+                except BaseException:
+                    self._release_writer_lease()
+                    self._writer_slot = False
+                    _release_files(self._file_state, 1, limit)
+                    raise
             self._writer_lease.check()
             staging = sorted((scratch.checkpoint_pause_identity() for scratch in list(gate.scratches.values())),
                              key=lambda item: item['reservation_id'])
@@ -430,6 +440,7 @@ class RunArtifactStore:
         view._allocation_scope_id = allocation_scope_id
         view._writer_parent = getattr(self, '_writer_parent', self)
         view._writer_lease, view._writer_slot = None, False
+        view._writer_access = None
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
 
@@ -457,6 +468,7 @@ class RunArtifactStore:
         view._bounds, view._kernel_scope = bounds, value
         view._writer_parent = getattr(self, '_writer_parent', self)
         view._writer_lease, view._writer_slot = None, False
+        view._writer_access = None
         view.__dict__.pop('_arrow_payload_cache', None)
         return view
 
@@ -1099,6 +1111,23 @@ class RunArtifactStore:
         self._object_path(ref)
         self._journal.release_materialized_closure(ref, owner=owner)
 
+    def _share_writer_lease(self):
+        # Bootstrap/resume acquired a real SH descriptor. Let transactions and
+        # reads on this thread borrow it instead of rediscovering the remote
+        # filesystem for every operation. Existing scopes keep their own shares.
+        from .lease import retain_shared_lease
+        access = retain_shared_lease(self._writer_lease)
+        self._writer_lease = access.__enter__()
+        self._writer_access = access
+
+    def _release_writer_lease(self):
+        lease, self._writer_lease = self._writer_lease, None
+        access, self._writer_access = self._writer_access, None
+        if access is not None:
+            access.__exit__(None, None, None)
+        elif lease is not None:
+            lease.close()
+
     def close(self):
         # Seal publication before cleanup: a failing cache must not leave a
         # live writer or prevent release of its original lease/file charge.
@@ -1112,10 +1141,8 @@ class RunArtifactStore:
                 error = exc
         # Read-only/result handles may still read explicitly rooted history.
         # New publications require a new active store owner.
-        lease, self._writer_lease = self._writer_lease, None
         try:
-            if lease is not None:
-                lease.close()
+            self._release_writer_lease()
         except BaseException as exc:
             if error is None:
                 error = exc

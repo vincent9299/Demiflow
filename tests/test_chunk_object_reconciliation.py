@@ -204,6 +204,8 @@ def test_root_sh_witness_is_current_thread_actual_lifetime_and_restores_nested_o
     from demiflow.execution.storage.lease import shared_here
     with store_fixture(tmp_path) as (run, store, port):
         expected = store._lease_identity
+        assert shared_here(store.root, expected)
+        store.close()  # Exercise reader lifetimes after the writer's real exit.
         assert not shared_here(store.root, expected)
         with shared_access(store.root, expected) as outer:
             assert shared_here(store.root, expected)

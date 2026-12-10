@@ -68,7 +68,7 @@ def test_original_driver_preparation_proves_collector_and_holds_actual_root(tmp_
                 collector_fact_here(store.root, store_id=store.store_id, host_id='other')
         with pytest.raises(DataflowError, match='No original collector'):
             collector_fact_here(store.root, store_id=store.store_id, host_id='local')
-        assert not shared_here(store.root, original)
+        assert shared_here(store.root, original)  # The original writer is still held.
         assert consumed(run) == before and store.open_file_slots == slots
 
 

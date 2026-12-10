@@ -597,10 +597,38 @@ def shared_access(root, expected=None, *, require_protocol=False, wait_ms=0):
                                   and current == lease.identity)
             if current != physical and not first_registration:
                 raise DataflowError('FENCED', 'Published object protocol changed while waiting')
+    except BaseException:
+        lease.close()
+        raise
+    with retain_shared_lease(lease) as shared:
+        yield shared
+
+
+@contextmanager
+def retain_shared_lease(lease):
+    """Transfer an already acquired SH descriptor into the existing owners.
+
+    The caller must first finish EX bootstrap and downgrade to SH. Every owner
+    retains a reference, so closing a writer cannot close an active reader's
+    descriptor, including when its finalizer runs on another thread.
+    """
+    if not hasattr(_LOCAL, 'shared'):
+        _LOCAL.shared = ({}, threading.RLock())
+    leases, lock = _LOCAL.shared
+    key, entry = str(lease.path.parent), None
+    try:
+        lease.check()
         with lock:
-            entry = [lease, 1]
-            leases[key] = entry
-        yield lease
+            previous = leases.get(key)
+            if previous is not None and previous[0].identity == lease.identity:
+                previous[0].check()
+                previous[1] += 1
+                entry = previous
+                lease.close()
+            else:
+                entry = [lease, 1]
+                leases[key] = entry
+        yield entry[0]
     finally:
         if entry is None:
             lease.close()
