@@ -151,27 +151,32 @@ def test_v3_current_wrapper_does_not_certify_old_rows_or_retained_output():
     assert selected_state(payload)['tone'] == 'neutral'
 
 
-@pytest.mark.parametrize('version', ['v3', 'v4'])
-def test_occurrence_scoped_endpoint_validation_remains_strict(version):
+@pytest.mark.parametrize('version,seal', [('v3', 'v3'), ('v4', 'v4'), ('v5', 'v3'), ('v5', 'v4')])
+def test_occurrence_scoped_endpoint_validation_remains_strict(version, seal):
     payload = v3_payload()
     entry = payload['graph']['logical']['actions'][0]
     assert len(project(payload, MODEL)['nodes']) == len(entry['dag']['nodes'])
-    entry['version'] = version
+    entry['version'] = seal
     entry['dag']['schema_version'] = 'demiflow.dataflow_graph.' + version
     payload['graph']['logical']['actions'].insert(0, {'status': 'projected', 'action_id': 'earlier'})
     rendered = project(payload, MODEL)
     assert rendered['execution']['format'] == version
     assert rendered['execution']['actionId'] == entry['action_id']
+    if version == 'v5':
+        entry['version'] = 'v5'  # There is no v5 seal format.
+        assert project(payload, MODEL)['choice']['reason'] == 'identity_mismatch'
+        entry['version'] = seal
     del entry['dag']['edges'][0]['from']['occurrence_id']
     model = project(payload, MODEL)
     assert model['nodes'] == []
     assert model['choice']['reason'] == 'v3_endpoint_identity_missing'
 
 
-def test_fit_control_node_in_v4_preview_has_no_row_traits():
+@pytest.mark.parametrize('version', ['v4', 'v5'])
+def test_fit_control_node_in_v4_preview_has_no_row_traits(version):
     payload = v3_payload()['graph']
     dag = payload['logical']['actions'][0]['dag']
-    dag['schema_version'] = 'demiflow.dataflow_graph.v4'
+    dag['schema_version'] = 'demiflow.dataflow_graph.' + version
     node = dag['nodes'][1]
     node.pop('traits', None)
     preview = dict(format='demiflow.plan_preview.v1', available=True, scope='first_action',
@@ -188,11 +193,12 @@ catch (error) { console.log(JSON.stringify(error.message)); }
 
 @pytest.mark.parametrize('edge_fields', [{'step': 4}, {'kind': 'model_manifest', 'step': 0},
                                          {'kind': 'fixed_dataset', 'step': 1}])
-def test_v4_projection_rejects_invalid_step_edges(edge_fields):
+@pytest.mark.parametrize('version', ['v4', 'v5'])
+def test_v4_projection_rejects_invalid_step_edges(edge_fields, version):
     payload = v3_payload()
     entry = payload['graph']['logical']['actions'][0]
-    entry['version'] = 'v4'
-    entry['dag']['schema_version'] = 'demiflow.dataflow_graph.v4'
+    entry['version'] = 'v4' if version == 'v5' else version
+    entry['dag']['schema_version'] = 'demiflow.dataflow_graph.' + version
     entry['dag']['edges'][0].update(edge_fields)
     rendered = project(payload, MODEL)
     assert not rendered['nodes'] and rendered['choice']['reason'] == 'invalid_topology'
@@ -214,3 +220,31 @@ def test_bridge_requires_the_original_report_digest(digest):
     details = project(dict(payload, selection=card['selection']),
                       'console.log(JSON.stringify(P.buildNodeDetails(payload.graph, payload.selection)));')
     assert details['sourceAvailable'] is False
+
+
+@pytest.mark.parametrize('seal', ['v3', 'v4'])
+def test_v5_graph_identity_survives_state_and_url(seal):
+    payload = v3_payload()
+    payload['graph']['binding']['run_id'] = 'r' + '1' * 24
+    entry = payload['graph']['logical']['actions'][0]
+    entry['version'] = seal
+    entry['dag']['schema_version'] = 'demiflow.dataflow_graph.v5'
+    actual = project(payload, """
+const path = require('node:path'), assert = require('node:assert/strict');
+for (const name of ['workbench-state.js', 'view.js'])
+  vm.runInThisContext(fs.readFileSync(path.join(path.dirname(process.argv[1]), name), 'utf8'));
+const model = P.buildGraphModel(payload.graph, {choice: P.chooseGraphView(payload.graph)});
+const e = model.execution, selection = model.nodes[0].selection;
+const state = ForgeWorkbenchState.create(e.project);
+state.setGraphView({preference:'auto', actionId:e.actionId, execution:e});
+const ref = {v:2, kind:'run', workspace:e.project, run_id:e.runId, attempt:e.attempt,
+  action_id:e.actionId, logical_node_id:selection.logicalNodeId, occurrence_id:selection.occurrenceId,
+  dag_id:e.dagId, plan_id:e.planId, plan_revision:e.planRevision, plan_format:e.format};
+assert.deepEqual(ForgeView.decodeView(ForgeView.encodeView(ref)), ref);
+const missing = {...ref}; delete missing.occurrence_id;
+assert.throws(() => ForgeView.encodeView(missing));
+assert.throws(() => state.setGraphView({preference:'auto', actionId:e.actionId,
+  execution:{...e, project:'w'+'f'.repeat(32)}}));
+console.log(JSON.stringify({format:state.current().execution.format, nodes:model.nodes.length}));
+""")
+    assert actual == dict(format='v5', nodes=len(entry['dag']['nodes']))

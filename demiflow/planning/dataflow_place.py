@@ -1197,7 +1197,7 @@ def _prefer_completion_feasible(graph, current, candidate, *, preferred, executi
 
 def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, residency, *,
         snapshots, splits, policy, hosts, bounds, constants_ref, jobs, values, capability,
-        finite_spool_bound, source_domains, execution=None):
+        finite_spool_bound, source_domains, execution=None, checkpoint_fit=None):
     """Fit owner-proved completion floors before optional checkpoint/codec room.
 
     A tentative whole layout is also the input to chunk search. If its full
@@ -1212,10 +1212,19 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
     # at most one such change per edge plus the final unchanged layout.
     for _ in range(len(exchanges) + 2):
         stages, exchanges = bind_layouts(graph, stages, exchanges, seal_windows=False)
+        proof_stages, proof_exchanges, proof_residency = stages, exchanges, residency
+        operator = None
+        if checkpoint_fit is not None:
+            from .operator_checkpoints import operator_checkpoint_declaration
+            proof_stages, proof_exchanges, proof_residency, units, workspace, _ = checkpoint_fit(stages, exchanges)
+            operator = operator_checkpoint_declaration(floor_graph, stages=proof_stages,
+                chunk_policies={}, unit_limits=units, driver_workspace_bytes=workspace, bounds=bounds,
+                run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes))
         from demiflow.execution.contracts.dataflow_kinds import NATIVE_WORK_SCOPE_SCHEMA
         physical = PhysicalDataflow(schema='demiflow.physical_dataflow.v8', native_call_schema=NATIVE_WORK_SCOPE_SCHEMA,
             dag_id=graph.dag_id, plan_id='0' * 64, plan_revision=0,
-            stages=stages, exchanges=exchanges, residency=residency,
+            stages=proof_stages, exchanges=proof_exchanges, residency=proof_residency,
+            operator_checkpoint=operator,
             scopes=tuple(FiniteScope(scope_id=edge.scope_id, generation=0,
                 membership=edge.producer_partitions, completion_condition='input_eoi')
                 for edge in exchanges if edge.mode == 'finite_sealed'),
@@ -1223,9 +1232,14 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
             policy=policy, bounds=bounds, constants_ref=constants_ref,
             recovery=capability.recovery, limitations=capability.reasons, jobs=jobs, value_edges=values)
         floors = {stage.stage_id: stage.work_buffer_bytes for stage in stages}
+        original_floors = dict(floors)
         for stage, work, proof in _whole_completion_proofs(graph, physical):
             if proof is not None:
-                floors[stage.stage_id] = max(floors[stage.stage_id], proof.peak_bytes)
+                # Independent owner windows already belong to this work.
+                # Grow only a missing completion floor, using that protocol's
+                # actual work grammar instead of a legacy common-cut image.
+                floors[stage.stage_id] = max(floors[stage.stage_id], original_floors[stage.stage_id]
+                    + max(0, proof.peak_bytes - stage.work_buffer_bytes))
         if all(floors[stage.stage_id] == stage.work_buffer_bytes for stage in stages):
             return stages, exchanges, residency
         grown = tuple(replace(stage, work_buffer_bytes=floors[stage.stage_id],
@@ -1236,7 +1250,8 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
             stages, exchanges, residency = _select_budgeted_residency(
                 floor_graph, snapshots, grown, exchanges, hosts=hosts, bounds=bounds, policy=policy,
                 finite_spool_bound=finite_spool_bound, source_domains=source_domains,
-                constants_ref=constants_ref if execution is not None else None, composition_graph=graph)
+                constants_ref=constants_ref if execution is not None else None, composition_graph=graph,
+                checkpoint_fit=checkpoint_fit)
         except DataflowError as error:
             if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
@@ -2018,7 +2033,9 @@ def compile_physical_dataflow(
     New plans use independent operator checkpoints. The private legacy switch
     exists for historical-protocol verification; recovery loads the sealed plan.
     ``node_groups`` is the frozen run table supplied by the driver. A failed
-    execution proof never retries with fewer partitions or a different handoff.
+    progress proof never retries with fewer partitions or a different handoff.
+    A control-capacity refusal can reduce physical concurrency and reselect
+    its required cohorts before the new candidate passes every original proof.
     """
     from demiflow.execution.pipeline.execution_config import ExecutionConfig
     if type(execution) is not ExecutionConfig:
@@ -2060,8 +2077,25 @@ def compile_physical_dataflow(
                                if any(set(stage.occurrences).intersection(chunk.occurrences)
                                       for chunk in physical.chunk_policies.values())})
     from .dataflow_control import seal_execution_proofs
-    return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
-        source_domains=source_domains, node_groups=execution.node_groups)
+    try:
+        return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
+            source_domains=source_domains, node_groups=execution.node_groups)
+    except DataflowError as error:
+        width = policy.max_active_workers or sum(stage.replica_max for stage in physical.stages)
+        if (not _operator_checkpoints or error.code != 'RESOURCE_INFEASIBLE'
+                or error.context.get('resource_scope') != 'driver_control_layout'
+                or width <= 1):
+            raise
+        # A smaller worker ceiling cannot retain an earlier, wider memory
+        # cohort. Reselect it through the original pure compiler instead of
+        # rejecting a legal staged layout. The finite halving search changes
+        # no partitions, resource ceiling, source identity or group declaration.
+        return compile_physical_dataflow(graph, snapshots, splits,
+            policy=replace(policy, max_active_workers=max(1, width // 2)),
+            hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+            finite_spool_bound=finite_spool_bound, node_groups=node_groups,
+            source_domains=source_domains, execution=execution,
+            _operator_checkpoints=_operator_checkpoints)
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
@@ -2710,7 +2744,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         declared_graph, graph, stages, exchanges, residency,
         snapshots=snapshots, splits=splits, policy=policy, hosts=hosts, bounds=bounds,
         constants_ref=constants_ref, jobs=jobs, values=values, capability=capability,
-        finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution)
+        finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
+        checkpoint_fit=checkpoint_fit)
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.

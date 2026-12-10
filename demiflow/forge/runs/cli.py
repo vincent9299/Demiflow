@@ -28,6 +28,27 @@ def _local_authority(root: Path, python: Path | None, read_roots: tuple[Path, ..
     return LocalAuthority(str(Path(root).absolute()), python=py, read_roots=rr)
 
 
+def _wait_for_run(root, run_id, result, *, authority):
+    attempt = result.get('attempt')
+    deadline = time.monotonic() + result['limits']['timeout_s'] + 60
+    while result['status'] in runs.ACTIVE and time.monotonic() < deadline:
+        time.sleep(0.5)
+        result = run_operations.perform('show', root, authority=authority,
+                                        run_id=run_id, attempt=attempt)
+        if result.get('supervisor_alive') is False:
+            # The journal snapshot precedes the process probe. A supervisor
+            # can publish its terminal state and exit between those reads.
+            # Refresh before treating the same, known process as lost; an
+            # identity not yet registered during launch is not proof of death.
+            identity = result.get('state', {}).get('supervisor')
+            result = run_operations.perform('show', root, authority=authority,
+                                            run_id=run_id, attempt=attempt)
+            if (identity and result.get('supervisor_alive') is False
+                    and result.get('state', {}).get('supervisor') == identity):
+                break
+    return result
+
+
 def register(parent_group, *, group_name='run', authority_factory=None):
     make_authority = authority_factory or _local_authority
     root_arg = click.argument('root', type=click.Path(path_type=Path, file_okay=False))
@@ -104,14 +125,7 @@ def register(parent_group, *, group_name='run', authority_factory=None):
                 'start', root, authority=auth, run_id=run_id, expected=expected,
                 **({'expected_attempt': expected_attempt} if expected_attempt is not None else {}),
             )
-            selected_attempt = result.get('attempt')
-            deadline = time.monotonic() + result['limits']['timeout_s'] + 60
-            while wait_for_run and result['status'] in runs.ACTIVE and time.monotonic() < deadline:
-                time.sleep(0.5)
-                result = run_operations.perform('show', root, authority=auth, run_id=run_id, attempt=selected_attempt)
-                if result.get('supervisor_alive') is False:
-                    break
-            return result
+            return _wait_for_run(root, run_id, result, authority=auth) if wait_for_run else result
 
         emit(perform, pretty)
 
@@ -138,14 +152,7 @@ def register(parent_group, *, group_name='run', authority_factory=None):
             result = run_operations.perform(
                 'resume', root, authority=auth, run_id=run_id, expected=expected, expected_attempt=expected_attempt,
             )
-            selected_attempt = result.get('attempt')
-            deadline = time.monotonic() + result['limits']['timeout_s'] + 60
-            while wait_for_run and result['status'] in runs.ACTIVE and time.monotonic() < deadline:
-                time.sleep(0.5)
-                result = run_operations.perform('show', root, run_id=run_id, attempt=selected_attempt)
-                if result.get('supervisor_alive') is False:
-                    break
-            return result
+            return _wait_for_run(root, run_id, result, authority=auth) if wait_for_run else result
 
         emit(perform, pretty)
 

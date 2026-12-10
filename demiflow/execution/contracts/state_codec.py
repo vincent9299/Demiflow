@@ -147,7 +147,8 @@ def measure(value, *, max_bytes, workspace_bytes, _record_documents=None):
         native += held
         tree += temporary
         if wire > max_bytes:
-            raise DataflowError('BUDGET_EXCEEDED', 'kernel image exceeds state byte budget')
+            raise size_error('kernel image exceeds state byte budget', max_bytes, actual=wire,
+                occurrence=value.get('occurrence_id') if isinstance(value, Mapping) else None)
         _admit(peak(), workspace_bytes, native_basis=tuple(basis.values()))
 
     def visit(item, depth):

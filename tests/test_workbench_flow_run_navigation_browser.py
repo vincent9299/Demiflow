@@ -13,7 +13,7 @@ from playwright.sync_api import expect
 from demiflow.forge.platform import content_digest
 from demiflow.workbench.projects import workspace as ws
 from test_forge_markdown_reading import browser
-from test_forge_public_api import service
+from test_workbench_run_module import service
 from test_forge_runs import base, root, prepared
 from test_forge_workbench_browser import page_for, screenshot
 

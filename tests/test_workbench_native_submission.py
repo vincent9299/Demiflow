@@ -44,9 +44,9 @@ from demiflow.lance.model import LanceWriteSpec
 ''' + imports + f'''
 def run(*, target, stage):
     schema = pa.schema([('x', pa.int64())])
-    return data.from_items([{{'x': {value}}}, {{'x': 2}}]){transform}.write(
-        LanceWriteSpec(stage, schema=schema, mode='create'), mode='create', commit_scope='batch'
-    ).write(LanceWriteSpec(target, schema=schema, mode='create'), mode='create').run()
+    return data.from_items([{{'x': {value}}}, {{'x': 2}}]){transform}.write_lance(
+        stage, schema=schema, mode='create', commit_scope='batch'
+    ).write_lance(target, schema=schema, mode='create').run()
 ''')
     arguments = dict(target=str(root / 'native-output.lance'), stage=str(root / 'native-stage.lance'))
     (root / 'flows/native.json').write_text(json.dumps(dict(format='demiflow_forge_flow_parameters_v1', arguments=arguments)))
@@ -212,7 +212,7 @@ def slow(row):
 ''' + (extra or '    return row\n') + '''def run(*, directory):
     schema = pa.schema([('x', pa.int64())])
     rows = data.from_items([{'x': i} for i in range(8)])
-    rows = rows.write(LanceWriteSpec(directory+'/stage.lance', schema=schema, mode='create'),
+    rows = rows.write_lance(directory+'/stage.lance', schema=schema,
         mode='create', commit_scope='batch')
     return rows.map(slow).write(LanceWriteSpec(directory+'/final.lance', schema=schema, mode='create'),
         mode='create').run()
@@ -468,9 +468,8 @@ def never(row):
     return False
 
 def run(*, target, scope):
-    spec = LanceWriteSpec(target, mode='append', expected_version=1,
-                         schema=pa.schema([('id', pa.int64())]))
-    return data.range(3).write(spec, mode='append', commit_scope=scope, when=never).run()
+    return data.range(3).write_lance(target, mode='append', expected_version=1,
+        schema=pa.schema([('id', pa.int64())]), commit_scope=scope, when=never).run()
 """, {'target': uri, 'scope': scope})
     result = execute(root, prepared)
     output, = result['outputs']

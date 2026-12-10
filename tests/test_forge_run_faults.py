@@ -92,6 +92,18 @@ def test_partial_commit_cancel_and_workspace_admission(root):
     second = prepared(root)
     try:
         result = _first_committed(root, first)
+        from demiflow.forge.runs.context import snapshot
+        projected = snapshot(root, first['run_id'])
+        # The bounded observer must see a completed first action while the
+        # next action remains running; full show() must not be the only view.
+        deadline = time.monotonic() + 20
+        while not any(o['result'] for o in projected['outputs']) and time.monotonic() < deadline:
+            time.sleep(.1)
+            projected = snapshot(root, first['run_id'])
+        committed = next(o for o in result['outputs'] if o['result'])
+        observed = next(o for o in projected['outputs'] if o['name'] == committed['name'])
+        assert projected['status'] in runs.ACTIVE
+        assert observed['status'] == 'committed' and observed['result']['ref'] == committed['result']['ref']
         with pytest.raises(ValueError, match='owns|active'):
             runs.start(root, second['run_id'], expected=second['digest'])
         assert runs.start(root, first['run_id'], expected=first['digest'])['run_id'] == first['run_id']

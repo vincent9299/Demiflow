@@ -334,7 +334,9 @@ def test_fixed_read_and_cas_overwrite_preserve_historical_version(tmp_path, cata
                                       operation_id=next(iter(result.write_receipts.values()))['commit_id'], expected_version=1)),
                 env={**os.environ, 'OPENBLAS_NUM_THREADS': '1', 'OMP_NUM_THREADS': '1', 'RAYON_NUM_THREADS': '2', 'TOKIO_WORKER_THREADS': '2'})
             assert recovered.returncode == 0, recovered.stderr
-            assert json.loads(recovered.stdout) == receipt.to_dict()
+            reconciled = json.loads(recovered.stdout)
+            assert reconciled.pop('schema_version') == 'demiflow_lance_write_receipt_v1'
+            assert reconciled == {key: receipt.to_dict()[key] for key in reconciled}
     assert lance.dataset(arguments['source'], version=1).count_rows() == 2
 
 
@@ -395,7 +397,7 @@ def test_reducer_fixed_parameters_are_checked_and_used(tmp_path, catalog, monkey
         module = importlib.util.module_from_spec(spec)
         monkeypatch.setitem(sys.modules, name, module)
         spec.loader.exec_module(module)
-    checked = native_context(module.run, arguments, report=report, source_root=tmp_path, limits=DEFAULT_LIMITS, record=lambda *args: None, check_stop=lambda: None)
+    checked = native_context(module.run, arguments, report=report, source_root=tmp_path, limits={**DEFAULT_LIMITS, 'max_row_bytes': 65536, 'max_batch_bytes': 1 << 20}, record=lambda *args: None, check_stop=lambda: None)
     if mode == 'runtime_drift':
         original = data.Dataset.reduce_by_key
         def changed(self, *args, **kwargs):

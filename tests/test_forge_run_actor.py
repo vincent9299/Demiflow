@@ -9,7 +9,7 @@ from operators.custom import Prefix
 def run(*, source, target):
     return data.read_lance(source['uri'], version=source['version']).map(Prefix,
         inputs={'text': 'question'}, output='prefixed', fn_constructor_args=['p:']).write_lance(
-        target['uri'], mode='create', return_receipt=True)
+        target['uri'], mode='create').run()
 '''
     operator = '''class Prefix:
     def __init__(self, prefix: str):

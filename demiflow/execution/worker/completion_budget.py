@@ -41,12 +41,16 @@ def work_completion_member_limits(graph, physical, *, stage, work):
             in CLOSE_SCHEMAS,
         run_close=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema') in RUN_CLOSE_SCHEMAS,
         delivery_blocks=(getattr(physical, 'operator_checkpoint', None) or {}).get('schema')
-            not in CAPACITY_SCHEMAS)
+            not in CAPACITY_SCHEMAS,
+        independent_work=physical.operator_checkpoint is not None and all(
+            unit['limits'].get('progress_revision', 0) >= 5
+            for unit in physical.operator_checkpoint['units'].values()))
 
 
 def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
                    partition, source_split_ids=None, policy=None, chunk_policies=None, snapshot=None,
-                   independent=False, finite_extents=False, consumer_close=False, run_close=False, delivery_blocks=True):
+                   independent=False, finite_extents=False, consumer_close=False, run_close=False, delivery_blocks=True,
+                   independent_work=False):
     """Pure member grammar shared by candidate capture and sealed admission."""
     from demiflow.execution.contracts.completion_bounds import CompletionMemberLimit as Limit
     from demiflow.execution.contracts.execution_shares import source_window_usage_bounds
@@ -128,7 +132,8 @@ def _member_limits(graph, *, stages, exchanges, sources, splits, bounds, stage,
         return None
     satisfaction = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
         sources=sources, splits=all_splits, bounds=bounds, stage=stage, policy=policy,
-        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers, consumer_close=consumer_close, run_close=run_close)
+        chunk_policies=chunk_policies, snapshot=snapshot, _snapshots=frontiers, consumer_close=consumer_close,
+        run_close=run_close, independent_work=independent_work)
     if satisfaction is None:
         return None
     limits = dict(
@@ -289,7 +294,8 @@ def _natural_frontier_bounds(graph, stages, exchanges, sources, splits, *, bound
 
 
 def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bounds,
-                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None, consumer_close=False, run_close=False):
+                              stage, policy, chunk_policies=None, snapshot=None, _snapshots=None, consumer_close=False,
+                              run_close=False, independent_work=False):
     """Complete v2/v3 provenance widths from the finite original sealed graph.
 
     Every possible origin and directed consumer edge is included. Work and
@@ -426,10 +432,19 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
     # A whole input may retain multiple original durable carriers. Chunk work
     # adds its complete two-cursor/input-body descriptor, never a source count.
     from ..contracts.whole_registration import whole_input_reference_limit
+    owners = {occ: member.stage_id for member in stages for occ in member.occurrences}
+    edge_by_id = {edge.edge_id: edge for edge in graph.edges}
+    def belongs(spec, member):
+        return (not independent_work or
+            owners[edge_by_id[spec.edge_id].consumer] == member.stage_id
+            and owners[edge_by_id[spec.edge_id].producer] != member.stage_id)
+    # Independent work registration carries finite input seals only. Durable
+    # replay is selected through operator heads in the existing O lane; it is
+    # not a legacy pending-cut carrier copied into every demand origin.
     input_refs = max((whole_input_reference_limit(
         finite_channels=sum(spec.mode == 'finite_sealed' for spec in exchanges
-                            if partition in spec.consumer_partitions),
-        durable_producers=sum(len(spec.producer_partitions) for spec in exchanges
+                            if partition in spec.consumer_partitions and belongs(spec, member)),
+        durable_producers=0 if independent_work else sum(len(spec.producer_partitions) for spec in exchanges
             if spec.mode == 'durable_incremental' and partition in spec.consumer_partitions),
         max_pending_events=bounds.max_pending_events)
         for member in stages for partition in member.partitions), default=0)
@@ -462,15 +477,27 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
             transfer_nodes = max(transfer_nodes, proof[1] // 16)
         work_wire += 4096 + 2 * cursor_wire + max(ref_wire, transfer_wire)
         work_nodes += 128 + 2 * cursor_nodes + max(ref_nodes, transfer_nodes)
+    work_formats = {}
+    if independent_work and not chunk_policies:
+        for member in stages:
+            references = max((whole_input_reference_limit(
+                finite_channels=sum(spec.mode == 'finite_sealed' and belongs(spec, member)
+                    and partition in spec.consumer_partitions for spec in exchanges),
+                durable_producers=0, max_pending_events=bounds.max_pending_events)
+                for partition in member.partitions), default=0)
+            assigned = sum(split.source_id in member.occurrences for split in splits)
+            work_formats[member.stage_id] = (1024 + assigned * 68 + references * (ref_wire + 128),
+                16 + assigned + references * (ref_nodes + 8))
     origin_wire = origin_nodes = 0
     for s in stages:
         if not any(n.kernel.kind == 'LimitOp' and n.occurrence_id in s.occurrences and n.occurrence_id in reachable for n in limits):
             continue
         point = snapshots[s.stage_id]
         point_wire, point_nodes = frontier_limit(point, s)
-        origin_wire = max(origin_wire, 1024 + work_wire + point_wire)
+        own_wire, own_nodes = work_formats.get(s.stage_id, (work_wire, work_nodes))
+        origin_wire = max(origin_wire, 1024 + own_wire + point_wire)
         # Origin has three IDs plus its work and local fact (five fields).
-        origin_nodes = max(origin_nodes, 8 + work_nodes + point_nodes)
+        origin_nodes = max(origin_nodes, 8 + own_nodes + point_nodes)
     ancestors = {node.occurrence_id for node in limits
                  if node.kernel.kind == 'LimitOp' and node.occurrence_id in reachable}
     pending = list(ancestors)
@@ -490,6 +517,17 @@ def _satisfaction_member_limit(graph, *, stages, exchanges, sources, splits, bou
                        + routes * (1024 + work_wire + 68 * origins))
     downstream_nodes = (local_nodes + origins * origin_nodes
                         + routes * (16 + work_nodes + origins))
+    if work_formats:
+        route_wire = route_nodes = 0
+        for spec in exchanges:
+            if spec.edge_id not in route_ids:
+                continue
+            own_wire, own_nodes = work_formats[owners[edge_by_id[spec.edge_id].consumer]]
+            count = sum(len(exchange_stream_targets(spec, producer)) for producer in spec.producer_partitions)
+            route_wire += count * (1024 + own_wire + 68 * origins)
+            route_nodes += count * (16 + own_nodes + origins)
+        downstream_wire = local_wire + origins * origin_wire + route_wire
+        downstream_nodes = local_nodes + origins * origin_nodes + route_nodes
     return Limit(local_count + len(ports), max(local_wire, downstream_wire), max(local_nodes, downstream_nodes))
 
 

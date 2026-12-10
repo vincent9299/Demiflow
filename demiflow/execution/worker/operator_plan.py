@@ -197,7 +197,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
         streaming_groups=True, source_counts=materialized_source_counts(sources)
             if value_dependency_proof or progress_revision >= 3 else None,
-        fixed_predictions=value_dependency_proof)
+        fixed_predictions=value_dependency_proof or progress_revision >= 5)
     from ..contracts.operator_replay_index import MAX_ROOTS
     # Replay intervals are disjoint, nonempty output selections. There cannot
     # be more intervals than original output ordinals. A binary forest has
@@ -286,7 +286,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         # carries no global-cut replay or pending kernel image; use that
         # original format proof, independently of retired cut trigger limits.
         member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
-            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers, consumer_close=close_proof, run_close=run_close_proof)
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers,
+            consumer_close=close_proof, run_close=run_close_proof, independent_work=progress_revision >= 5)
         if member is None:
             return None
         # One flat original output-demand table can coexist with this work's
@@ -460,7 +461,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # A complete borrowed-input image holds fixed descriptors and a
             # finish cursor, with no inline business rows. Its original full
             # metadata proof must fit even when Record blocks are tiny. v14
-            # charges that proof before placement; old sealed limits stay exact.
+            # charged this for value jobs; progress revision 5 also charges
+            # ordinary finite stages. Old sealed limits stay exact.
             finite = finite_spool_state(node.kernel)
             if finite:
                 ports = {edge.input_port: len(exchange.producer_partitions)
@@ -468,7 +470,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}
                 arguments.update(input_rows=0 if borrowed_only else finite_counts[occurrence],
                     format_capacity_bytes=format_capacity_bytes if image_capacity_proof
-                        and not (value_dependency_proof and borrowed_only) else None)
+                        and not ((value_dependency_proof or progress_revision >= 5) and borrowed_only) else None)
             else:
                 ports = {}
                 arguments['format_capacity_bytes'] = (format_capacity_bytes if image_capacity_proof
@@ -544,7 +546,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                     if finite_replay_proof else None,
                 metadata_copies=5 if input_capacity_proof else 6,
                 dense_output_metadata=streaming_group_state(node.kernel) or occurrence in indexed
-                    or (value_dependency_proof or opaque) and dense,
+                    or (value_dependency_proof or opaque or progress_revision >= 5) and dense,
                 indexed_replay=occurrence in indexed or any(producer in indexed
                     for producer in remote_inputs[occurrence]), progress_revision=progress_revision)
             if indexed or value_dependency_proof or opaque or run_close_proof and format_capacity_bytes is not None:

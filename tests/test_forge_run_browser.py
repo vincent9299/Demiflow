@@ -8,6 +8,7 @@ import shutil
 import socket
 import socketserver
 import threading
+import sys
 
 import pytest
 
@@ -25,6 +26,7 @@ def private_domain(tmp_path,monkeypatch):
 def test_browser_prepare_run_reconnect_compare_and_continue(root, tmp_path):
     playwright = pytest.importorskip('playwright.sync_api')
     expect = playwright.expect
+    expect.set_options(timeout=65000)
     executable = Path(os.environ.get('FORGE_CHROMIUM', '/yzp/zhaozy/yangzepeng/0905/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'))
     if not executable.is_file():
         pytest.skip('Set FORGE_CHROMIUM to an installed Chromium binary')
@@ -36,7 +38,7 @@ def test_browser_prepare_run_reconnect_compare_and_continue(root, tmp_path):
 
 def take_one(*, source, target):
     """从固定版本输入中取一个 case，另存为新的实验结果。"""
-    return data.read_lance(source['uri'], version=source['version']).limit(1).write_lance(target['uri'], mode='create', return_receipt=True)
+    return data.read_lance(source['uri'], version=source['version']).limit(1).write_lance(target['uri'], mode='create').run()
 ''')
     (root / 'flows/continue_result.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v1', 'arguments': {
@@ -52,7 +54,12 @@ def take_one(*, source, target):
         declare_existing_flow(root, f'flows/questions.py:select_{variant}', params=path)
     output_dir = Path(os.environ.get('FORGE_ACCEPTANCE_DIR', str(tmp_path)))
     output_dir.mkdir(parents=True, exist_ok=True)
-    server = WorkspaceServer(root, enable_runs=True)
+    from demiflow.workbench.projects import registry
+    registry_path = tmp_path / 'project-python.json'
+    key = registry.add(registry_path, root, allow_runs=True)['workspace_id']
+    registry.set_python(registry_path, key, python=sys.executable,
+        expected=registry.projects(registry.load_registry(registry_path))['digest'])
+    server = WorkspaceServer(None, registry=registry_path, enable_runs=True)
     server_thread = threading.Thread(target=server.serve_forever, daemon=True)
     server_thread.start()
 
@@ -91,9 +98,13 @@ def take_one(*, source, target):
             def nav(label):
                 page.get_by_role('navigation', name='项目功能').get_by_role('button', name=label, exact=True).click()
             def select_entry(entry):
-                nav('管道')
-                page.locator('.wb-flow-record[data-entry="' + entry + '"]').click()
+                nav('管线')
+                back = page.locator('.wb-actions').get_by_role('button', name='返回当前配置', exact=True)
+                if back.is_visible():
+                    back.click()
+                page.get_by_role('complementary', name='管线导航').get_by_role('button', name=entry, exact=True).click()
                 expect(page.locator('.wb-node').first).to_be_visible(timeout=65000)
+                expect(page.locator('.wb-actions').get_by_role('button', name='运行', exact=True)).to_be_enabled()
             def submit():
                 page.locator('.wb-actions').get_by_role('button', name='运行', exact=True).click()
             def run(variant, paused=False):
@@ -110,15 +121,15 @@ def take_one(*, source, target):
                 expect(page.locator('.wb-run-bar > .wb-tag')).to_have_text('待启动' if paused else '已完成',timeout=90000)
                 return identity, held
             def pick(identity):
-                nav('运行')
                 entry=runs.show(root,identity)['entry']
-                page.locator(f'.wb-run-flow[data-entry="{entry}"]').click()
+                select_entry(entry)
+                page.locator('.wb-actions').get_by_role('button', name='运行记录', exact=True).click()
                 page.get_by_label('运行记录',exact=True).select_option(identity)
                 expect(page.locator('.wb-run-bar')).to_contain_text(identity[-10:])
             def output():
                 page.get_by_role('button',name='输出结果',exact=True).click()
             def get(endpoint, **params):
-                response = context.request.get(origin + '/api/' + endpoint, params=params,
+                response = context.request.get(origin + '/api/workspaces/' + key + '/' + endpoint, params=params,
                                                headers={'X-Forge-Token': server.token})
                 assert response.ok, response.status
                 return response
@@ -140,7 +151,7 @@ def take_one(*, source, target):
             page.goto(origin+'/#token='+server.token)
             pick(a)
             expect(page.locator('.wb-run-bar > .wb-tag')).to_have_text('已完成',timeout=90000)
-            output();page.get_by_role('button',name='查看固定结果',exact=True).click()
+            output()
             expect(page.locator('.wb-result-preview tbody tr')).to_have_count(2)
             def sample(alias, case_id):
                 binding = get('table', alias=alias).json()['binding']['digest']
@@ -162,19 +173,25 @@ def take_one(*, source, target):
             page.reload();page.get_by_role('heading',name='两次运行对比',exact=True).wait_for()
             assert '2 行' in page.locator('.wb-results').inner_text() and '1 行' in page.locator('.wb-results').inner_text()
             page.screenshot(path=str(output_dir/'03-actual-ab-results.png'),full_page=True)
-            pick(a);output();page.get_by_role('button',name='查看固定结果',exact=True).click()
+            pick(a);output()
             alias_b = 'run:' + b + ':target:1'
             assert [len(sample(alias_b, case)[1]) for case in ('c01','c02')] == [1,0]
-            page.get_by_role('button',name='作为输入继续加工',exact=True).click()
-            select_entry('flows/continue_result.py:take_one')
-            page.locator('.wb-more > summary').click()
-            page.get_by_role('button',name='整图配置',exact=True).click()
-            page.get_by_text('本次运行设置',exact=True).click()
-            page.get_by_label('本次输入 source',exact=True).select_option('run:'+a+':target:1')
-            submit()
+            # Current main previews results automatically and exposes the
+            # continuation/alias contracts through HTTP; their old buttons
+            # no longer exist. Verify those contracts and reopen the real run.
+            def post(endpoint, body):
+                response = context.request.post(origin + '/api/workspaces/' + key + '/' + endpoint,
+                    data=body, headers={'X-Forge-Token': server.token}, timeout=90000)
+                assert response.ok, response.text()
+                return response.json()
+            prepared = post('run-prepare', dict(entry='flows/continue_result.py:take_one',
+                params='flows/continue_result.json', inputs={'source':'run:'+a+':target:1'}, new_outputs=True))
+            post('run-start', dict(run_id=prepared['run_id'], expected=prepared['digest'],
+                                  expected_attempt=prepared['attempt']))
+            c = prepared['run_id']
+            assert wait(root, c)['status'] == 'succeeded'
+            pick(c)
             expect(page.locator('.wb-run-bar > .wb-tag')).to_have_text('已完成',timeout=90000)
-            page.wait_for_function('prior=>{const id=ForgeView.decodeView(location.hash)?.run_id;return id&&!prior.includes(id)}',arg=[a,b])
-            c=page.evaluate('ForgeView.decodeView(location.hash).run_id')
             continued=runs.show(root,c,include_report=True)
             assert continued['report']['binding']['tables']['run:'+a+':target:1']['reference']['ref']==runs.show(root,a)['outputs'][0]['result']['ref']
             selected = page.locator('.wb-node').last
@@ -186,9 +203,9 @@ def take_one(*, source, target):
             page.reload()
             expect(page.locator('.wb-node[aria-pressed="true"]')).to_have_attribute('aria-label', label)
             assert page.evaluate('ForgeView.decodeView(location.hash)') == reference
-            output();page.get_by_label('结果别名 target',exact=True).fill('continued_case')
-            page.get_by_role('button',name='保留为输入表',exact=True).click()
-            page.get_by_text('已保留固定版本引用：continued_case',exact=True).wait_for()
+            output()
+            post('run-attach', dict(run_id=c, attempt=continued['attempt'], output='target',
+                alias='continued_case', expected_result=continued['outputs'][0]['result_digest']))
             page.reload()
             retained = get('table', alias='continued_case').json()
             assert retained['binding']['reference']['ref'] == runs.show(root,c)['outputs'][0]['result']['ref']
@@ -196,7 +213,7 @@ def take_one(*, source, target):
             evidence.update(runs={'a':a,'b':b,'continued':c},browser_errors=errors,
                 checks=['prepare has not executed while start delivery held','actual TCP forward',
                         'browser disconnect','native A/B results','fixed input and Case image',
-                        'explicit business key/missing match','fixed result continuation','node URL reload','result alias'])
+                        'explicit business key/missing match','fixed result continuation via HTTP','node URL reload','result alias via HTTP'])
             browser.close()
         (output_dir / 'browser-evidence.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + '\n')
     finally:
@@ -212,11 +229,17 @@ def test_prepared_view_observes_external_start_and_partial_cancel(root, tmp_path
     from test_forge_run_faults import _slow
     playwright = pytest.importorskip('playwright.sync_api')
     expect = playwright.expect
+    expect.set_options(timeout=65000)
     executable = Path(os.environ.get('FORGE_CHROMIUM', '/yzp/zhaozy/yangzepeng/0905/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome'))
     if not executable.is_file():
         pytest.skip('Set FORGE_CHROMIUM to an installed Chromium binary')
     value = _slow(root)
-    server = WorkspaceServer(root, enable_runs=True)
+    from demiflow.workbench.projects import registry
+    registry_path = tmp_path / 'project-python.json'
+    key = registry.add(registry_path, root, allow_runs=True)['workspace_id']
+    registry.set_python(registry_path, key, python=sys.executable,
+        expected=registry.projects(registry.load_registry(registry_path))['digest'])
+    server = WorkspaceServer(None, registry=registry_path, enable_runs=True)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
@@ -226,19 +249,22 @@ def test_prepared_view_observes_external_start_and_partial_cancel(root, tmp_path
             page = browser.new_page(viewport={'width': 1600, 'height': 1050})
             page.set_default_timeout(90000)
             page.goto(server.origin + '/#token=' + server.token)
-            page.get_by_role('navigation',name='项目功能').get_by_role('button',name='运行',exact=True).click()
-            page.locator(f'.wb-run-flow[data-entry="{value["entry"]}"]').click()
+            page.get_by_role('navigation',name='项目功能').get_by_role('button',name='管线',exact=True).click()
+            page.get_by_role('complementary', name='管线导航').get_by_role('button', name=value['entry'], exact=True).click()
+            expect(page.locator('.wb-node').first).to_be_visible()
+            page.locator('.wb-actions').get_by_role('button', name='运行记录', exact=True).click()
             expect(page.get_by_label('运行记录',exact=True)).to_have_value(value['run_id'], timeout=90000)
             page.get_by_role('button',name='开始这次运行',exact=True).wait_for()
             runs.start(root,value['run_id'],expected=value['digest'])
             page.locator('.wb-partial').wait_for()
             page.get_by_role('button',name='输出结果',exact=True).click()
-            alias=page.get_by_label('结果别名 target',exact=True);alias.fill('keep_partial')
+            expect(page.locator('.wb-result-preview tbody tr')).to_have_count(3)
+            fixed_version = page.locator('.wb-result-preview').get_attribute('data-version')
             page.get_by_role('button',name='停止',exact=True).click()
             page.get_by_role('button', name='确认停止', exact=True).click()
-            alias.fill('keep_after_cancel')
             expect(page.locator('.wb-run-bar > .wb-tag')).to_have_text('已停止',timeout=90000)
-            assert page.get_by_label('结果别名 target',exact=True).input_value()=='keep_after_cancel'
+            expect(page.locator('.wb-result-preview')).to_have_attribute('data-version', fixed_version)
+            expect(page.locator('.wb-result-preview tbody tr')).to_have_count(3)
             page.locator('.wb-monitor-tabs').get_by_role('button', name='执行图', exact=True).click()
             expect(page.locator('.wb-partial')).to_contain_text('部分输出已提交')
             assert sum(o['result'] is not None for o in runs.show(root,value['run_id'])['outputs'])==1

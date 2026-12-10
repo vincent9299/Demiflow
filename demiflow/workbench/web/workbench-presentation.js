@@ -8,7 +8,8 @@
   const LEGACY_SCHEMA = 'demiflow.logical_dag.v1';
   const V3_SCHEMA = 'demiflow.dataflow_graph.v3';
   const V4_SCHEMA = 'demiflow.dataflow_graph.v4';
-  const hasOccurrenceIds = format => format === 'v3' || format === 'v4';
+  const V5_SCHEMA = 'demiflow.dataflow_graph.v5';
+  const hasOccurrenceIds = format => format === 'v3' || format === 'v4' || format === 'v5';
   const SHA = /^[0-9a-f]{64}$/;
   const ID = /^[A-Za-z0-9_-]{1,128}$/;
   const PROJECT = /^[wl][0-9a-f]{32}$/;
@@ -140,7 +141,7 @@
     return ports;
   }
   function valueEdgeFacts(edge, format) {
-    if (format !== 'v4' || (edge.kind == null && edge.step == null)) return {};
+    if (!['v4', 'v5'].includes(format) || (edge.kind == null && edge.step == null)) return {};
     if (edge.kind === 'fixed_dataset' && edge.step == null) return {kind: edge.kind};
     if (edge.kind === 'model_manifest' && isInt(edge.step) && edge.step > 0) return {kind: edge.kind, step: edge.step};
     raise('invalid_topology', '训练依赖的类型或模型步数无效');
@@ -220,9 +221,12 @@
       if (!isRecord(dag)) return fail('unsupported_plan_schema', '缺少 dag');
       const schema = dag.schema_version, version = entry.version;
       let format;
-      if (schema === V3_SCHEMA || schema === V4_SCHEMA) {
-        format = schema === V3_SCHEMA ? 'v3' : 'v4';
-        if (version !== format) return fail('identity_mismatch', 'dag 与 version 标记不一致');
+      if (schema === V3_SCHEMA || schema === V4_SCHEMA || schema === V5_SCHEMA) {
+        format = schema === V3_SCHEMA ? 'v3' : schema === V4_SCHEMA ? 'v4' : 'v5';
+        // version identifies the seal envelope: v3 for ordinary execution,
+        // v4 for training/value dependencies. Both may contain graph v5.
+        if (format === 'v5' ? !['v3', 'v4'].includes(version) : version !== format)
+          return fail('identity_mismatch', 'dag 与 version 标记不一致');
       } else if (schema === LEGACY_SCHEMA) {
         if (version === undefined || version === null || version === 'v1' || version === 'v2') format = 'legacy';
         else if (hasOccurrenceIds(version)) return fail('identity_mismatch', 'version 与 dag schema 冲突');
@@ -915,7 +919,7 @@
         || !isRecord(value.basis) || !isSha(value.basis.digest) || !isRecord(value.dag))
       reject('响应缺少明确的编译依据或动作范围');
     const dag = value.dag;
-    if ((dag.schema_version !== V3_SCHEMA && dag.schema_version !== V4_SCHEMA) || !text(dag.dag_id) || !text(dag.action_id)
+    if (![V3_SCHEMA, V4_SCHEMA, V5_SCHEMA].includes(dag.schema_version) || !text(dag.dag_id) || !text(dag.action_id)
         || !Array.isArray(dag.nodes) || !dag.nodes.length || dag.nodes.length > MAX_NODES
         || !Array.isArray(dag.edges) || dag.edges.length > MAX_EDGES)
       reject('计划格式或展示预算不受支持');
@@ -923,7 +927,7 @@
     for (const node of dag.nodes) {
       if (!isRecord(node) || !text(node.logical_node_id) || !text(node.occurrence_id)
           || !text(node.op_kind) || !ports(node.input_ports) || !ports(node.output_ports)
-          || !(isRecord(node.traits) || (dag.schema_version === V4_SCHEMA
+          || !(isRecord(node.traits) || ([V4_SCHEMA, V5_SCHEMA].includes(dag.schema_version)
                 && node.op_kind === 'fit' && node.traits == null)) || byId.has(node.occurrence_id))
         reject('节点身份、端口或声明无效');
       byId.set(node.occurrence_id, node);
@@ -946,7 +950,7 @@
       edgeIds.add(edge.edge_id);incoming.set(to.occurrence_id, incoming.get(to.occurrence_id) + 1);
       outgoing.get(from.occurrence_id).push(to.occurrence_id);
       return {edgeId: edge.edge_id, from: keys.get(from.occurrence_id), to: keys.get(to.occurrence_id),
-        kind: 'data', ...valueEdgeFacts(edge, dag.schema_version === V4_SCHEMA ? 'v4' : 'v3'),
+        kind: 'data', ...valueEdgeFacts(edge, dag.schema_version === V5_SCHEMA ? 'v5' : dag.schema_version === V4_SCHEMA ? 'v4' : 'v3'),
         fromPort: edge.from.port, toPort: edge.to.port,
         exchangeMode: isPreviewBarrier(to, edge.to.port) ? 'finite_sealed' : 'memory_incremental'};
     });

@@ -94,7 +94,12 @@ class OperatorUnitBinding:
         complete_continuation = (limits.get('output_payload_bytes')
             or self.kernel is not None and self.kernel.spec.kind == 'StreamGroupBatchesOp')
         if complete_continuation and (spool.outputs or pending):
-            return False  # Capture the prior expansion/group before starting another.
+            # Normally preserve the prior invocation's capture boundary. A
+            # funded fused consumer must keep draining when that capture would
+            # wait for its own still-expanding producer; its append index bounds
+            # the additional windows without retaining their row payloads.
+            if self.slot.capture_ready is None or self.slot.capture_ready():
+                return False
         # A widest next result can require a fresh segment even when the
         # current buffer is only partly full. Both that live partial window
         # and already saved/in-flight windows belong to this same candidate.

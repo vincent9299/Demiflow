@@ -10,7 +10,8 @@ from demiflow.execution.pipeline.run_context import RunContext
 
 
 @pytest.mark.parametrize('mode', ['thread', 'process'])
-def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize('nested', [False, True])
+def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path, monkeypatch, mode, nested):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.seal.sealed_plans import load_execution_plan
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -28,15 +29,19 @@ def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path,
             yield result
     def scalar(row):
         return row
+    def expand_again(row):
+        for child in range(2):
+            yield {**row, 'id': row['id'] * 2 + child}
     def pipeline():
-        return (data.range(2).flat_map(expand, concurrency_group='chain')
-            .map(scalar, concurrency_group='chain').map(scalar, concurrency_group='chain')
-            .take_all(max_rows=16, max_bytes=1 << 20))
+        first = data.range(2).flat_map(expand, concurrency_group='chain')
+        second = (first.flat_map(expand_again, concurrency_group='chain') if nested
+                  else first.map(scalar, concurrency_group='chain'))
+        return second.map(scalar, concurrency_group='chain').take_all(max_rows=32, max_bytes=1 << 20)
 
     pump, saved = dataflow.DataflowExecution._pump_once, []
     def interrupt(owner, **kwargs):
         result = pump(owner, **kwargs)
-        occurrence, = [node.occurrence_id for node in owner._graph.nodes if node.kernel.kind == 'FlatMapOp']
+        occurrence = next(node.occurrence_id for node in owner._graph.nodes if node.kernel.kind == 'FlatMapOp')
         with owner._action.context.journal._connection() as db:
             heads = [json.loads(row[0]) for row in db.execute(
                 'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
@@ -48,7 +53,7 @@ def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path,
         return result
 
     config = ExecutionConfig(workers=4, partitions=1, worker_mode=mode,
-        memory_bytes=256 << 20, batch_rows=4, block_size=2, node_groups={'chain': 2})
+        memory_bytes=256 << 20, batch_rows=4, block_size=2, node_groups={'chain': 3 if nested else 2})
     limits = dict(timeout_s=45, cancel_grace_s=3, max_row_bytes=8192, max_batch_bytes=65536)
     with pytest.raises(RuntimeError, match='original expanding input saved'):
         with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
@@ -60,13 +65,16 @@ def test_fused_expansion_recovers_original_answers_after_upstream_save(tmp_path,
     with RunContext.resume(reference, execution=config):
         result = pipeline()
     after = [json.loads(line) for line in Path(audit).read_text().splitlines()]
-    assert [row['id'] for row in result] == list(range(16))
+    factor = 2 if nested else 1
+    assert [row['id'] for row in result] == list(range(16 * factor))
     for start, end in saved[0]['inputs'][0]['completed']:
         for parent in range(start, end):
             original = [row for row in before if row['id'] // 8 == parent]
             assert len(original) == 8
             assert [row for row in after if row['id'] // 8 == parent] == original
-            assert result[parent * 8:(parent + 1) * 8] == original
+            expected = ([{**row, 'id': row['id'] * 2 + child} for row in original for child in range(2)]
+                        if nested else original)
+            assert result[parent * 8 * factor:(parent + 1) * 8 * factor] == expected
     sealed = load_execution_plan(tmp_path / 'run', 'action-1')
     operators = [node.occurrence_id for node in sealed['graph'].nodes
                  if node.kernel.kind in ('FlatMapOp', 'MapOp')]

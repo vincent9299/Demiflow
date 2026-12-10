@@ -55,7 +55,7 @@ def program_prompt_materials(declaration: ProgramDeclaration, *, max_depth=4, ma
     from demiflow.data.plan import CallableSpec
     from demiflow.operator_llm.declaration import PromptCallSpec
     from demiflow.operator_llm.model import PromptPack, PromptDefinition
-    from demiflow.execution.compiler_support.dataflow_native import model_variant, CACHE, ROUTED_PROMPT, PROMPT
+    from .declaration_facts import model_variant, CACHE, ROUTED_PROMPT, PROMPT
 
     if type(declaration) is not ProgramDeclaration:
         raise TypeError('program_prompt_materials requires a compiled ProgramDeclaration')

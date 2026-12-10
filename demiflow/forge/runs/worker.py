@@ -130,7 +130,11 @@ def _execute(root, run_id, run, attempt=None):
         work.mkdir(parents=True, exist_ok=True)
         def record(action_id, kind, fact):
             run.action_event(action_id, kind, fact)
-            if kind == 'stage_commit' or kind == 'receipt' and fact['status'] == 'committed':
+            # Native graph writes publish their original ACKs inside the
+            # action. Register those fixed results at its consumption boundary,
+            # before a later action can keep the Flow running for a long time.
+            # Registration verifies the ACK; consumed is never publication proof.
+            if kind in {'stage_commit', 'consumed', 'materialized'} or kind == 'receipt' and fact['status'] == 'committed':
                 errors = runs.register_results(root, run_id, attempt=attempt)
                 if errors:
                     registration_failed[0] = True

@@ -660,8 +660,9 @@ class Dataset:
         selection belongs to that host. Outside it, failures after admission
         retain their original exception type and expose ``error.run_ref``.
         """
-        from demiflow.planning.dataflow_compile import validate_run_plan
-        validate_run_plan(self._plan, source=self._source)
+        # The selected executor compiles with the owning run/capture's actual
+        # configuration. A second preflight with default local bounds would
+        # reject valid explicit budgets before that owner can inspect them.
         return self._executor.execute(_actions.Run(
             self._source, self._plan, on_progress, on_drain, log_every,
             cancellation, stall_timeout, stop_file, execution, directory, resume))

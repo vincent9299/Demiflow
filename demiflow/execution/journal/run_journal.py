@@ -484,12 +484,20 @@ class RunJournal:
             return
         node_count, node_bytes = db.execute(
             'SELECT count(*),coalesce(sum(length(CAST(document AS BLOB))),0) FROM node_observations').fetchone()
-        action_count = db.execute('SELECT count(*) FROM forge_action_reservations').fetchone()[0] + actions
+        current = json.loads(db.execute('SELECT document FROM execution_state').fetchone()[0])['attempt']
+        action_count = db.execute('SELECT count(*) FROM forge_action_reservations WHERE attempt=?',
+                                  (current,)).fetchone()[0] + actions
+        historical_bytes = db.execute(
+            'SELECT coalesce(sum(length(CAST(document AS BLOB))),0) FROM action_events WHERE attempt<>?',
+            (current,)).fetchone()[0]
         manifest = db.execute('SELECT length(CAST(document AS BLOB)) FROM manifest').fetchone()[0]
         # Reserve reliable action facts, but charge optional historical node
         # observations only for bytes already present. New execution does not
         # promise or reserve future diagnostic reports.
-        action_bytes = action_count * 8 * 256*1024
+        # Prior attempts are write-fenced by _transaction. Their immutable
+        # facts still consume capacity, but their unused future slots cannot
+        # grow. Reserve the new attempt beside those actual historical bytes.
+        action_bytes = historical_bytes + action_count * 8 * 256*1024
         if action_bytes > 16*1024**2 or node_bytes > 32*1024**2:
             raise ValueError('Cumulative reliable fact reservation exceeds budget')
         if manifest + node_bytes + node_count*1024 + action_bytes + 8*1024**2 > 60*1024**2:

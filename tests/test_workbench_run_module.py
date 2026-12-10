@@ -13,10 +13,29 @@ from demiflow.workbench.projects import registry
 from demiflow.workbench.projects import workspace as ws
 from demiflow.forge.platform import content_digest
 from test_forge_runs import base, root, wait, custom
-from test_forge_public_api import service
+from test_forge_public_api import service as unconfigured_service
+from contextlib import contextmanager
 from test_forge_markdown_reading import browser
 from test_forge_workbench_browser import page_for, screenshot
 from test_forge_resume import stopped
+
+
+@contextmanager
+def service(root, **options):
+    if root is None:
+        with unconfigured_service(None, **options) as app:
+            yield app
+        return
+    path = root.parent / 'explicit-python-registry.json'
+    key = registry.add(path, root, allow_runs=options.get('enable_runs', False))['workspace_id']
+    registry.set_python(path, key, python=sys.executable,
+        expected=registry.projects(registry.load_registry(path))['digest'])
+    if options.pop('workspace_config_write', False):
+        from _forge_project_fixtures import grant_config_write
+        grant_config_write(path, key)
+    with unconfigured_service(None, registry=path, **options) as app:
+        app.test_api_prefix = '/api/workspaces/' + key + '/'
+        yield app
 
 
 def single_flow(root):
@@ -42,16 +61,16 @@ def test_submit_history_snapshot_and_result(root, browser):
         result = runs.show(root, records[0]['run_id'], include_report=True)
         assert result['status'] == 'succeeded', result
         expect(page.get_by_label('运行记录', exact=True).locator('option')).to_have_count(1)
-        expect(page.locator('.wb-flow-navigation')).to_be_visible()
+        expect(page.get_by_role('complementary', name='管线导航')).to_be_visible()
         page.get_by_role('button', name='本次参数与版本', exact=True).click()
-        expect(page.get_by_label('封存业务参数')).to_contain_text('0.8')
-        assert page.get_by_label('封存业务参数').inner_text() == json.dumps(
+        expect(page.get_by_label('封存参数', exact=True)).to_contain_text('0.8')
+        assert page.get_by_label('封存参数', exact=True).inner_text() == json.dumps(
             result['original_parameters']['arguments'], ensure_ascii=False, indent=2)
         page.locator('.wb-monitor-tabs').get_by_role('button', name='执行图', exact=True).click()
         expect(page.locator('.wb-node').first).to_be_visible()
         page.locator('.wb-node').first.click()
         expect(page.locator('.wb-inspector')).not_to_be_visible()
-        expect(page.locator('.wb-node-panel-tools')).not_to_be_visible()
+        expect(page.locator('.wb-node-panel-tools').get_by_role('button', name='查看本次输出')).to_be_visible()
         page.get_by_role('button', name='定义与接线', exact=True).click()
         expect(page.locator('.wb-source')).to_be_visible()
         page.get_by_role('button', name='日志', exact=True).click()
@@ -100,8 +119,8 @@ def test_stop_resume_and_historical_result_use_same_run(root, browser):
 from operators.custom import slow
 def run(*, source, target, other):
     d = data.read_lance(source['uri'], version=source['version'])
-    first = d.write_lance(target['uri'], mode='create', return_receipt=True)
-    second = d.map(slow, inputs={'text': 'question'}, output='waiting').write_lance(other['uri'], mode='create', return_receipt=True)
+    first = d.write_lance(target['uri'], mode='create').run()
+    second = d.map(slow, inputs={'text': 'question'}, output='waiting').write_lance(other['uri'], mode='create').run()
     return first, second
 ''', operators='''def slow(text: str | None) -> str | None:
     total = 0
@@ -197,23 +216,23 @@ def test_late_parameter_response_does_not_replace_selected_run(root, browser):
         assert held
         page.get_by_label('运行记录',exact=True).select_option(b['run_id'])
         page.get_by_role('button', name='本次参数与版本', exact=True).click()
-        expect(page.get_by_label('封存业务参数')).to_contain_text('0.9')
+        expect(page.get_by_label('封存参数', exact=True)).to_contain_text('0.9')
         # Deliver the real old response late; never fabricate execution facts.
-        status, response = request(app, '/api/run?run_id='+a['run_id']+'&attempt=1&report=1')
+        status, response = request(app, app.test_api_prefix+'run?run_id='+a['run_id']+'&attempt=1&report=1')
         assert status == 200
         for route in held:
             route.fulfill(status=200, content_type='application/json', body=json.dumps(response))
-        expect(page.get_by_label('封存业务参数')).to_contain_text('0.9')
+        expect(page.get_by_label('封存参数', exact=True)).to_contain_text('0.9')
         expect(page.get_by_label('运行记录',exact=True)).to_have_value(b['run_id'])
         page.reload()
         expect(page.get_by_label('运行记录',exact=True)).to_have_value(b['run_id'])
         assert not errors, errors
 
 
-def test_native_entry_without_create_schema_contract_does_not_create_run(root, browser):
+def test_native_entry_infers_schema_for_default_append(root, browser):
     (root/'flows/native.py').write_text('''from demiflow import data
 def run(*, directory):
-    return data.from_items([{'value': 1}]).write_lance(directory + '/product.lance')
+    return data.from_items([{'value': 1}]).write_lance(directory + '/product.lance').run()
 ''')
     (root/'flows/native.json').write_text(json.dumps({
         'format': 'demiflow_forge_flow_parameters_v1',
@@ -226,11 +245,21 @@ def run(*, directory):
                         expected=registry.projects(registry.load_registry(registry_path))['digest'])
     with service(None, registry=registry_path, enable_runs=True) as app, page_for(browser, app) as (page, errors):
         page.locator('.function-nav').get_by_role('button', name='管线', exact=True).click()
-        page.locator('.wb-flow-record[data-entry="flows/native.py:run"]').click()
+        page.get_by_role('complementary', name='管线导航').get_by_role('button', name='flows/native.py:run', exact=True).click()
         button = page.locator('.wb-actions').get_by_role('button', name='运行', exact=True)
         expect(button).to_be_enabled()
-        button.click()
-        expect(page.locator('.wb-notice')).to_contain_text('requires create')
+        # Preview is pure; the standard append API infers a nonempty schema.
         assert runs.list_runs(root)['total'] == 0
         assert not (root/'never-created').exists()
+        button.click()
+        expect(page.locator('.wb-run-bar')).to_contain_text('已完成', timeout=90000)
+        records = runs.list_runs(root)['runs']
+        assert len(records) == 1
+        result = runs.show(root, records[0]['run_id'])
+        assert result['status'] == 'succeeded', result
+        output, = result['outputs']
+        reference = output['result']['ref']
+        assert reference['row_count'] == 1 and reference['lance_version'] == 1
+        import lance
+        assert lance.dataset(output['uri'], version=reference['lance_version']).to_table().to_pylist() == [{'value': 1}]
         assert not errors, errors

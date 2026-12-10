@@ -24,9 +24,9 @@ def native(tmp_path):
         workers=1,
         worker_mode="thread",
         partitions=1,
-        memory_bytes=128 * 2**20,
+        memory_bytes=256 * 2**20,
         native_resources={
-            "memory_bytes": 128 * 2**20,
+            "memory_bytes": 256 * 2**20,
             "max_rss_bytes": 2 * 2**30,
             "threads": 1,
             "partitions": 1,

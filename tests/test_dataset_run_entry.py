@@ -243,3 +243,26 @@ def test_managed_actions_keep_their_original_owner_and_sequence(tmp_path, indepe
         assert run.position == 2 and not (tmp_path/'wrong').exists()
     with pytest.raises(RecoveryContractError, match='owning managed entry'):
         data.range(2).run(resume=first)
+def test_run_capture_uses_declared_memory_without_starting_image_work(tmp_path, monkeypatch):
+    from demiflow.collect.image_resize import EncodeImage
+    from demiflow.execution.host.inspection import capture_managed_pipeline
+    from demiflow.execution.host.control import DEFAULT_LIMITS, host_native_limits
+    from demiflow.execution.pipeline.run_context import RunContext
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('Pure capture started a run or image computation')
+    monkeypatch.setattr(RunContext, 'start', forbidden)
+    monkeypatch.setattr(EncodeImage, '__call__', forbidden)
+    target = tmp_path / 'uncreated.lance'
+    def entry():
+        return (data.from_items([{'raw': b'unread'}])
+            .map(EncodeImage(column='raw', output='image', profile='oriented_white_bicubic_v1',
+                max_side=17, max_bytes=65536, memory_bytes=256 << 20), execution='thread')
+            .select_columns(['image']).write_lance(str(target), mode='create').run())
+    limits = {**DEFAULT_LIMITS, 'memory_bytes': 1 << 30}
+    captured = capture_managed_pipeline(entry, {}, limits=limits,
+        inherited_native_resources=host_native_limits(limits))
+    assert captured.compiled.graph.nodes and not target.exists()
+    with pytest.raises(ValueError, match='RESOURCE_INFEASIBLE'):
+        capture_managed_pipeline(entry, {}, limits=DEFAULT_LIMITS,
+            inherited_native_resources=host_native_limits(DEFAULT_LIMITS))

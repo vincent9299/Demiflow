@@ -28,18 +28,18 @@ def test_cancel_resume_reuses_owned_commit_and_retains_attempt_history(root):
     previous = stopped(root, first['run_id'])
     assert previous['state']['usage_complete'] is True
     committed = next(o for o in previous['outputs'] if o['result'])
-    version = committed['receipt']['committed_version']
+    version = committed['result']['ref']['lance_version']
     try:
         resumed = runs.resume(root, first['run_id'], expected=first['digest'], expected_attempt=1)
         assert resumed['attempt'] == 2
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             resumed = runs.show(root, first['run_id'])
-            if resumed['actions'].get(committed['action_id'], {}).get('receipt'):
+            if resumed['actions'].get(committed['action_id'], {}).get('result'):
                 break
             assert resumed['status'] not in runs.TERMINAL, (resumed, runs.logs(root, first['run_id']))
             time.sleep(.1)
-        assert resumed['actions'][committed['action_id']]['intent']['reused_from_attempt'] == 1
+        assert resumed['actions'][committed['action_id']]['result'] == committed['result']
         assert lance.dataset(committed['uri']).version == version
         assert runs.show(root, first['run_id'], attempt=1) == previous
         with pytest.raises(ValueError, match='attempt changed|owns this workspace'):
@@ -54,7 +54,7 @@ def test_cancel_resume_reuses_owned_commit_and_retains_attempt_history(root):
     assert runs.show(root, first['run_id'], attempt=1) == previous
 
 
-@pytest.mark.parametrize('failure,needle', [('unknown', 'accounting'), ('exhausted', 'exhausted'), ('changed', 'stale')])
+@pytest.mark.parametrize('failure,needle', [('unknown', 'accounting'), ('exhausted', 'exhausted'), ('changed', 'Native prepared source changed')])
 def test_resume_never_grants_unknown_reset_or_changed_binding(root, failure, needle):
     value = execute(root, prepared(root))
     assert value['status'] == 'succeeded', value

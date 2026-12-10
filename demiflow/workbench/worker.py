@@ -469,7 +469,14 @@ def main():
     from demiflow.forge.platform import bounded_json
     if sys.argv[1:]==["--reader"]:
         from demiflow.workbench.reader import serve
-        serve(prepare_native,dispatch)
+        from demiflow.forge.runs.inspector import register_host_operation
+        # Forge stays host-independent. In this bounded reader, its nested
+        # fixed-version metadata query uses the existing inline dispatch path.
+        register_host_operation(operation)
+        try:
+            serve(prepare_native,dispatch)
+        finally:
+            register_host_operation(None)
         return
     raw=sys.stdin.buffer.read(1024**2+1)
     if len(raw)>1024**2:raise ValueError("Workspace request exceeds budget")
