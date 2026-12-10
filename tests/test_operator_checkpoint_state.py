@@ -9,7 +9,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from test_operator_checkpoint_execution import operator_store_capability
 from operator_checkpoint_state_fixture import (RunningTotal, WideTotal, HookTotal, TypedHookTotal,
-    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal, WorkerTotal)
+    ConcurrentHookTotal, total_function, BatchTotal, SilentFirstBatchTotal, ConcurrentBatchTotal, WorkerTotal, BoundTotal)
 
 
 def hold_source_after(monkeypatch, rows, *, max_grant_rows=None):
@@ -45,6 +45,7 @@ def hold_source_after(monkeypatch, rows, *, max_grant_rows=None):
     ('process', False, HookTotal, False), ('thread', False, TypedHookTotal, False),
     ('thread', False, ConcurrentHookTotal, False), ('process', False, total_function, False),
     ('process', False, WorkerTotal, False), ('process', False, WorkerTotal, True),
+    ('thread', False, BoundTotal, True), ('process', False, BoundTotal, True),
 ])
 def test_plain_state_and_consumed_prefix_restore_together(
         tmp_path, monkeypatch, operator_store_capability, mode, phases, actor, default_resources):
@@ -92,6 +93,9 @@ def test_plain_state_and_consumed_prefix_restore_together(
     # non-final state boundary without relying on per-row saves or sleeps.
     count = 65 if phases else 11
     def pipeline():
+        if actor is BoundTotal:
+            return data.range(count).map(actor, inputs={'value': 'id'},
+                outputs={'total': 'total', 'count': 'count'})
         concurrency = 10 if actor is ConcurrentHookTotal else 2 if actor is WorkerTotal else 1
         return data.range(count).map(actor() if actor is total_function else actor,
             concurrency=concurrency, node_concurrency=concurrency,

@@ -12,6 +12,11 @@ class RunningTotal:
         return dict(id=row['id'], total=self.total, count=len(self.seen))
 
 
+class BoundTotal(RunningTotal):
+    def __call__(self, value):
+        return super().__call__({'id': value})
+
+
 def slow_finite_expansion(row):
     import time
     for index in range(8):

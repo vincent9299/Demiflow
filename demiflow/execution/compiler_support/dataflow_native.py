@@ -266,9 +266,11 @@ def _field_lineage(spec):
 
 
 def _cardinality(spec, ordinary_fetch):
-    if spec.kind == 'MapOp' and spec.configuration.get('streaming_map'):
+    # Field binding projects the callable result into one mapping too.
+    # Its ordinary catch policy can discard that row, but cannot expand it.
+    if spec.kind in {'MapOp', 'BoundMapOp'} and spec.configuration.get('streaming_map'):
         return 'at_most_one'
-    if ordinary_fetch or spec.kind in {'MapOp', 'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp',
+    if ordinary_fetch or spec.kind in {'MapOp', 'BoundMapOp', 'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp',
                                       'WriteOp', 'union', 'SearchWebOp', 'DeduplicateOp'}:
         return 'one'
     if spec.kind in {'FilterOp', 'RandomSampleOp', 'LimitOp', 'exclude_keys'}:

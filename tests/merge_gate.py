@@ -75,6 +75,7 @@ GUARDS = (
     'tests/test_runtime_v3_ray_polling.py',
     'tests/test_graph_custom_write.py',
     'tests/test_forge_explicit_write_submission.py',
+    'tests/test_forge_run_actor.py',
     'tests/test_driver_control_budget.py',
     'tests/test_control_frame_admission.py',
     'tests/test_allocation_program_scratch.py',
