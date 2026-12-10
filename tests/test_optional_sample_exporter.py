@@ -29,11 +29,21 @@ def wait_for(check, seconds=4):
     assert check()
 
 
-def test_real_export_uses_original_samples_without_resource_minute_rows(tmp_path):
+def test_real_export_uses_original_samples_without_resource_minute_rows(tmp_path, monkeypatch):
+    written = Event()
+    original_write = Telemetry.write
+    def committed(store, sample):
+        result = original_write(store, sample)
+        written.set()
+        return result
+    monkeypatch.setattr(Telemetry, 'write', committed)
     store = exporter(tmp_path)
     try:
         assert submit(store, SAMPLE.pack(1, 1, 10, 1, 0, 1) + SAMPLE.pack(1, 1, 20, 1, 1, 1))
-        wait_for(lambda: latest(tmp_path)['availability'] == 'available')
+        # Observe the actual commit before reading; a competing SQLite read
+        # may legitimately disable this optional zero-wait exporter.
+        assert written.wait(4)
+        assert latest(tmp_path)['availability'] == 'available'
         value = latest(tmp_path)['sample']
         assert value['kind'] == 'engine_sample' and value['occurrence_id'] == 'node-b'
         assert (value['count'], value['total_ns'], value['min_ns'], value['max_ns'], value['error_count']) == (2, 30, 10, 20, 1)

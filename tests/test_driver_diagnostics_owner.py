@@ -68,7 +68,14 @@ def test_same_run_cannot_stack_a_second_writer_or_refund_first_before_exit(tmp_p
         wait_for(second.reap)
 
 
-def test_authenticated_samples_cannot_cross_stage_or_epoch(tmp_path):
+def test_authenticated_samples_cannot_cross_stage_or_epoch(tmp_path, monkeypatch):
+    written = Event()
+    original_write = Telemetry.write
+    def committed(store, value):
+        result = original_write(store, value)
+        written.set()
+        return result
+    monkeypatch.setattr(Telemetry, 'write', committed)
     with RunContext.start(tmp_path / 'run') as run:
         owner = start(run, budget())
         try:
@@ -78,7 +85,11 @@ def test_authenticated_samples_cannot_cross_stage_or_epoch(tmp_path):
             assert not owner.submit(replace(good, payload={**thaw_json(good.payload), 'diagnostic_samples': '?'}),
                                     occurrences={'node-a'})
             assert owner.submit(good, occurrences={'node-a'})
-            wait_for(lambda: latest(run.directory)['availability'] == 'available')
+            # Polling SQLite while its zero-wait optional writer commits can
+            # itself disable export. This case checks authentication, so wait
+            # for the real commit without opening competing read connections.
+            assert written.wait(4)
+            assert latest(run.directory)['availability'] == 'available'
             sample = latest(run.directory)['sample']
             assert (sample['occurrence_id'], sample['count'], sample['coverage']) == ('node-a', 1, 'partial')
         finally:
