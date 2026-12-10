@@ -312,3 +312,47 @@ def test_v1_snapshot_retains_its_catalog_and_standard_version(tmp_path):
     assert loaded['standard']['version']=='1.0.0'
     assert all(x['native_semantics']=={'status':'unknown'} for x in loaded['catalog']['objects'])
     assert snapshots.check_snapshot(path)['status']=='current'
+
+
+@pytest.mark.parametrize('version', [3, 4, 5])
+@pytest.mark.parametrize('kind,mode,callable_port', [('batch_map', 'stream', 'fn'),
+                                                   ('async_map', 'stream', 'fn'),
+                                                   ('count', 'action', None)])
+def test_saved_catalogue_retains_retired_facts_without_authorizing_new_calls(small_platform, tmp_path, version, kind, mode, callable_port):
+    from demiflow.data.flow_contract import flow_api, validate_semantics
+    _, catalog = small_platform
+    @flow_api(kind, datasets=('self',), callable=callable_port, execution=mode)
+    def retired(self, fn):
+        raise AssertionError('Reading catalogue facts must not execute a callable')
+    semantics = retired.__demiflow_flow__
+    parameters = [{'name': 'self'}, *([{'name': 'fn'}] if callable_port else [])]
+    item = catalog['objects'][0]
+    item['signature'] = dict(status='available', text='(self, fn)', parameters=parameters)
+    item['native_semantics'] = semantics
+    value = snapshots.build_snapshot(['demiflow'], version=version)
+    path = tmp_path / 'saved.json'
+    snapshots.write_snapshot(path, value)
+    original = path.read_bytes()
+    assert snapshots.load_snapshot(path) == value
+    assert path.read_bytes() == original
+    with pytest.raises(ValueError, match='Retired callable declaration|Native execution mode'):
+        validate_semantics(semantics, parameters)
+
+
+@pytest.mark.parametrize('version', [2, 3, 4, 5])
+def test_saved_catalogue_keeps_legacy_declaration_version_boundary(small_platform, tmp_path, version):
+    _, catalog = small_platform
+    catalog['format'] = f'demiflow_forge_platform_catalog_v{min(version, 3)}'
+    item = catalog['objects'][0]
+    item['signature'] = dict(status='available', text='(self, fn)',
+                             parameters=[{'name': 'self'}, {'name': 'fn'}])
+    item['native_semantics'] = dict(format='demiflow_api_flow_v1', kind='batch_map',
+                                    datasets=['self'], callable='fn', effects=[], execution='lazy')
+    value = snapshots.build_snapshot(['demiflow'], version=version)
+    path = tmp_path / 'saved.json'
+    snapshots.write_snapshot(path, value)
+    if version == 2:
+        assert snapshots.load_snapshot(path) == value
+    else:
+        with pytest.raises(ForgeError, match='requires native flow v2'):
+            snapshots.load_snapshot(path)
