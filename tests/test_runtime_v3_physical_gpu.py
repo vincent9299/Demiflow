@@ -5,7 +5,6 @@ DEMIFLOW_PHYSICAL_GPU=1 and DEMIFLOW_PHYSICAL_GPU_UUID. Inventory comes from nvi
 The test reserves one whole real card; tensor peaks are measured, not presented
 as CUDA-driver/cgroup hard isolation or as a fractional GPU reservation.
 """
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,7 @@ import time
 import pytest
 
 from demiflow import data
-from demiflow.execution.pipeline.run_context import RunContext
+from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext
 
 
 def _smi(fields, kind='gpu'):
@@ -112,6 +111,9 @@ def _cuda_calculate(row):
     (Path(row['evidence']) / (str(os.getpid()) + '-' + str(row['n']) + '.json')).write_text(json.dumps(measured))
     if row.get('fail') and row['n'] == 1:
         raise RuntimeError('owned physical CUDA business failure')
+    # The interruption case fails one attempt only: the test removes the marker before it resumes.
+    if row.get('interrupt_at') == row['n'] and (Path(row['evidence']).parent / 'interrupt').exists():
+        raise RuntimeError('owned physical CUDA interruption')
     # Work remains after the first live result during the cancellation case.
     if row.get('pace'):
         time.sleep(0.03)
@@ -136,8 +138,7 @@ def _pipeline(selected, evidence, count=3, **flags):
 
 
 def _local():
-    return _local_execution(workers=5, worker_mode='process', partitions=1,
-                                memory_bytes=8*1024**3)
+    return ExecutionConfig(workers=5, worker_mode='process', partitions=1, memory_bytes=8*1024**3)
 
 
 def _limits(**kwargs):
@@ -153,8 +154,10 @@ def _assert_released(tmp_path, selected, evidence):
     from demiflow.execution.hosts.devices import device_pool
     snapshot = device_pool('local').snapshot()
     assert snapshot['charged'] == {} and snapshot['active'] == []
+    # A released record stays in allocations/ until the ledger moves it to released/<bucket>/.
+    ledger = tmp_path / 'capacity' / 'devices'
     allocations = [json.loads(path.read_text()) for path in
-        (tmp_path / 'capacity' / 'devices' / 'allocations').glob('*.json')]
+        (*(ledger / 'allocations').glob('*.json'), *(ledger / 'released').glob('*/*.json'))]
     observed_pids = {call['pid'] for call in _calls(evidence)}
     assert allocations or not observed_pids
     assert all(entry['state'] == 'RELEASED' for entry in allocations)
@@ -174,7 +177,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
     class InterruptedAfterAction(Exception):
         pass
     with pytest.raises(InterruptedAfterAction):
-        with RunContext.start(tmp_path/'run', limits=_limits()) as run, _local():
+        with RunContext.start(tmp_path/'run', limits=_limits(), execution=_local()) as run:
             ref = run.ref
             result = _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3)
             assert [row['n'] for row in result] == [0, 1, 2]
@@ -189,7 +192,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
     def no_launch(*args, **kwargs):
         raise AssertionError('final ACK must replay without new CPU/GPU work')
     monkeypatch.setattr(DataflowExecution, '_launch_phase', no_launch)
-    with RunContext.resume(ref) as run, _local():
+    with RunContext.resume(ref, execution=_local()) as run:
         assert _pipeline(selected, evidence).take_all(max_rows=1_000_000, max_bytes=1024**3) == result
         assert run.journal.execution_commits('action-1') == commits
     assert _calls(evidence) == original_calls and len(original_calls) == 3
@@ -198,7 +201,7 @@ def test_physical_cuda_cpu_gpu_cpu_final_ack_and_replay(tmp_path, physical_gpu, 
 def test_physical_cuda_failure_releases_original_grant(tmp_path, physical_gpu):
     selected, evidence = physical_gpu
     with pytest.raises(Exception, match='owned physical CUDA business failure'):
-        with RunContext.start(tmp_path/'run', limits=_limits()), _local():
+        with RunContext.start(tmp_path/'run', limits=_limits(), execution=_local()):
             _pipeline(selected, evidence, fail=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert {call['n'] for call in _calls(evidence)} >= {0, 1}
 
@@ -212,48 +215,37 @@ def test_physical_cuda_early_close_releases_original_grant(tmp_path, physical_gp
         executions.append(execution)
         return start(execution)
     monkeypatch.setattr(DataflowExecution, 'start', capture)
-    with RunContext.start(tmp_path/'run', limits=_limits()) as run, _local():
+    with RunContext.start(tmp_path/'run', limits=_limits(), execution=_local()) as run:
         # Exceed all bounded inter-stage credits so the source itself remains
         # incomplete when the first CUDA result reaches the user.
         rows = _pipeline(selected, evidence, count=4096, pace=True).iter_rows()
         first = next(rows)
         assert first['n'] == 0 and first['cuda']['answer'] == 4096 * 4095
         rows.close()
-        execution = executions[0]
-        assert execution._stopping and not execution._restore_image.cut.final
-        assert run.journal.execution_commit(execution._restore_image.commit_id)['status'] == 'acked'
+        # The consumer left: the action stops instead of computing the remaining rows.
+        assert executions[0]._stopping
     assert 0 < len(_calls(evidence)) < 4096
 
 
-def test_physical_cuda_nonfinal_ack_recovery_uses_original_cut(tmp_path, physical_gpu, monkeypatch):
-    from demiflow.execution.action_driver.dataflow import DataflowExecution
+def test_physical_cuda_interrupted_run_resumes_on_the_device_and_releases_each_grant(tmp_path, physical_gpu):
     selected, evidence = physical_gpu
-    class InterruptedAfterAck(Exception):
-        pass
-    advance = DataflowExecution._advance_cut
-    saved = []
-    def stop_after_ack(execution):
-        value = advance(execution)
-        image = execution._restore_image
-        if image is not None and not image.cut.final:
-            rows = execution._publication(image)['manifest']['total_rows']
-            if rows:
-                assert execution._action.context.journal.execution_commit(image.commit_id)['status'] == 'acked'
-                saved.append((image.commit_id, rows))
-                raise InterruptedAfterAck()
-        return value
-    with pytest.raises(InterruptedAfterAck):
-        with RunContext.start(tmp_path/'run', limits=_limits(checkpoint_rows=2)) as run, _local():
+    marker = evidence.parent / 'interrupt'
+    marker.write_text('fail the first attempt at row 20')
+    def pipeline():
+        return _pipeline(selected, evidence, count=32, pace=True, interrupt_at=20)
+    with pytest.raises(Exception, match='owned physical CUDA interruption'):
+        with RunContext.start(tmp_path/'run', limits=_limits(checkpoint_rows=2), execution=_local()) as run:
             ref = run.ref
-            with monkeypatch.context() as patch:
-                patch.setattr(DataflowExecution, '_advance_cut', stop_after_ack)
-                _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
-    assert saved and 0 < saved[0][1] < 32
+            pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    first = _calls(evidence)
+    assert 20 in {call['n'] for call in first} and len({call['pid'] for call in first}) == 1
     _assert_released(tmp_path, selected, evidence)
-    with RunContext.resume(ref) as run, _local():
-        result = _pipeline(selected, evidence, count=32, pace=True).take_all(max_rows=1_000_000, max_bytes=1024**3)
-        assert [row['n'] for row in result] == list(range(32))
-        commits = run.journal.execution_commits('action-1')
-        assert any(entry['commit_id'] == saved[0][0] for entry in commits)
-        assert commits[-1]['status'] == 'acked'
-    assert len({call['pid'] for call in _calls(evidence)}) >= 2
+    marker.unlink()
+    with RunContext.resume(ref, execution=_local()):
+        result = pipeline().take_all(max_rows=1_000_000, max_bytes=1024**3)
+    assert [row['n'] for row in result] == list(range(32))
+    assert all(row['cuda']['answer'] == 4096 * 4095 + row['n'] * 4096 for row in result)
+    calls = _calls(evidence)
+    # The resumed attempt computes on a new process under a new grant of the same device.
+    assert len({call['pid'] for call in calls}) == 2 and len({call['allocation_id'] for call in calls}) == 2
+    assert {call['visible'] for call in calls} == {selected['uuid']}

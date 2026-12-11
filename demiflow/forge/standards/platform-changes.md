@@ -68,3 +68,8 @@
 - **提示词文件**：由 `model=` 回答的提示词可以不写 `model` 块。模型读渲染后的文本和图片时照常写 `template`；模型按名字读取输入时写 `input_mode: fields` 和 `fields: [...]`，不写模板。
 - **回答与失败**：`text` 提示词返回字符串，`json` 提示词返回映射，`image` 提示词返回已编码的图片字节，由平台校验后写回这一行。失败行用 `error_output` 保留；`max_requests` 对每个选中的步数分别计数。
 - **不再提供**：按批调用模型、模型结果缓存（`map(模型, cache=...)`）和批参数。一个模型一次回答一条请求，`concurrency` 保持 1。
+
+## PC-015 · 2026-12-11 · main-20261211-3
+- 声明了 GPU 的节点在本机部署上可以取得设备并运行。此前这类节点（包括用 GPU 回答的模型）启动后一直等到 `CAPACITY_PENDING: Worker admission deadline exceeded before business activation`：这是平台缺陷，已修复，不是 Flow、算子或回答器代码的问题。
+- 节点资源的写法是 `backend_options={"ray": {"worker_resources": {...}}}`，可声明 `cpu`、`gpu`、`memory_bytes`；`ResponderSpec(native_options=...)` 用同一写法。接口说明里出现过的 `{"num_gpus": 1}` 不被接受，声明时报 `ValueError`。
+- 图片提示词的节点不再在日志里报 `key material_output is not admitted on this node`：这是平台自检清单的遗漏，与提示词配置无关。
