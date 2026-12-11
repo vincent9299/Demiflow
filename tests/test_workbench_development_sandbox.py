@@ -666,3 +666,119 @@ def test_fd_observer_rejects_unconfirmed_exit_and_live_thread_group(monkeypatch,
     monkeypatch.setattr(observer.os, 'scandir', denied)
     with pytest.raises(PermissionError):
         observer._open_process_fds(123, proc_stat, time.monotonic())
+
+
+class _Stat:
+    """A process's stat file as successive looks show it; the last view repeats."""
+
+    def __init__(self, *views):
+        self._views, self.looks = [], 0
+        for state, exiting, threads in views:
+            fields = ['0'] * 22
+            fields[0], fields[6], fields[17] = state, '4' if exiting else '0', str(threads)
+            self._views.append(('123 (worker) ' + ' '.join(fields)).encode())
+
+    def seek(self, offset):
+        self.looks += 1
+
+    def read(self, size=-1):
+        return self._views[min(self.looks, len(self._views)) - 1]
+
+
+def _denied(path):
+    raise PermissionError(errno.EACCES, 'Permission denied', path)
+
+
+def test_fd_observer_confirms_a_thread_group_that_finishes_exiting(monkeypatch, observer):
+    # The leader has left its address space while its other threads are still being torn down: the descriptors
+    # are released once the whole group has gone, and a group that is exiting has until the deadline for that.
+    proc_stat = _Stat(('R', True, 3), ('Z', True, 2), ('Z', True, 1))
+    monkeypatch.setattr(observer.os, 'scandir', _denied)
+    assert observer._open_process_fds(123, proc_stat, time.monotonic() + 1) is None
+    assert proc_stat.looks == 3
+
+
+def test_fd_observer_rejects_a_thread_that_outlives_its_leader_at_the_deadline(monkeypatch, observer):
+    proc_stat = _Stat(('Z', True, 2))
+    monkeypatch.setattr(observer.os, 'scandir', _denied)
+    started = time.monotonic()
+    with pytest.raises(PermissionError):
+        observer._open_process_fds(123, proc_stat, started + .05)
+    assert .04 <= time.monotonic() - started < 1 and proc_stat.looks > 1
+
+
+def test_fd_observer_rejects_running_threads_whose_leader_has_exited(observer, tmp_path):
+    # The main thread leaves; another thread stays alive and keeps an unlinked file open. The leader is a zombie
+    # that no longer shows the descriptors, so the process must be refused, not taken for an exit.
+    code = (
+        "import ctypes, os, sys, threading, time\n"
+        "fd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600); os.unlink(sys.argv[1]); os.write(fd, b'x' * 4096)\n"
+        "threading.Thread(target=lambda: (print('ready', flush=True), time.sleep(30))).start()\n"
+        "ctypes.CDLL(None).pthread_exit(None)\n"
+    )
+    child = subprocess.Popen([sys.executable, '-I', '-B', '-c', code, str(tmp_path / 'unlinked')], stdout=subprocess.PIPE)
+    try:
+        assert child.stdout.readline() == b'ready\n'
+        end = time.monotonic() + 5
+        while Path(f'/proc/{child.pid}/stat').read_text().rsplit(')', 1)[1].split()[0] != 'Z':
+            assert time.monotonic() < end
+            time.sleep(.01)
+        try:
+            with os.scandir(f'/proc/{child.pid}/fd'):
+                pytest.skip('privileged observer may inspect a task that has no address space')
+        except PermissionError:
+            pass
+        with pytest.raises(PermissionError):
+            observer.sample(child.pid, 1, files=True, deadline=time.monotonic() + 1)
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait()
+        child.stdout.close()
+
+
+class _RefusedEntries:
+    """A descriptor directory that opens and then refuses its entries, as when the process leaves mid-scan."""
+
+    def __init__(self, path):
+        self._path = path
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *failure):
+        return False
+
+    def __iter__(self):
+        return iter([self])
+
+    def stat(self):
+        raise PermissionError(errno.EACCES, 'Permission denied', self._path + '/0')
+
+
+def _refuse_descriptor_entries(monkeypatch, observer, pid):
+    real = observer.os.scandir
+    monkeypatch.setattr(observer.os, 'scandir',
+                        lambda path: _RefusedEntries(path) if path == f'/proc/{pid}/fd' else real(path))
+
+
+def test_fd_observer_confirms_an_exit_that_interrupts_the_descriptor_scan(monkeypatch, observer):
+    with subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import sys; sys.stdin.read(1)'],
+                          stdin=subprocess.PIPE) as child:
+        child.stdin.close()
+        os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOWAIT)
+        _refuse_descriptor_entries(monkeypatch, observer, child.pid)
+        _, unlinked_bytes = observer.sample(child.pid, 1, files=True, deadline=time.monotonic() + 1)
+        assert unlinked_bytes == 0
+
+
+def test_fd_observer_rejects_a_running_process_that_refuses_during_the_scan(monkeypatch, observer):
+    with subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import sys; sys.stdin.read(1)'],
+                          stdin=subprocess.PIPE) as child:
+        try:
+            _refuse_descriptor_entries(monkeypatch, observer, child.pid)
+            with pytest.raises(PermissionError):
+                observer.sample(child.pid, 1, files=True, deadline=time.monotonic() + 1)
+            assert child.poll() is None
+        finally:
+            child.stdin.close()

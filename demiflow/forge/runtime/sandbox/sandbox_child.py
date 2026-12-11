@@ -39,24 +39,36 @@ def _process_fields(proc_stat):
     return bounded_contents(proc_stat).decode().rsplit(')', 1)[1].split()
 
 
+def _confirm_exit(pid, proc_stat, deadline):
+    """Return once the process has exited; call it while handling the PermissionError for its descriptors.
+
+    A task that has left its address space refuses its descriptor directory, and so does a running process that
+    hides it. Only the first is an exit, and the descriptors are released only when the whole thread group has
+    gone: a zombie leader says nothing about the threads it leaves behind. A process that is exiting has until
+    the deadline to finish. Everything else re-raises the refusal: a running process, a thread that outlives
+    its leader, an exit that the deadline cannot confirm.
+    """
+    while True:
+        try:
+            proc_stat.seek(0)
+            fields = _process_fields(proc_stat)
+        except (FileNotFoundError, ProcessLookupError):
+            return
+        gone = fields[0] in ('Z', 'X', 'x')
+        if gone and int(fields[17]) == 1:
+            return
+        remaining = deadline - time.monotonic()
+        if not (gone or int(fields[6]) & 0x4) or remaining <= 0:
+            raise
+        time.sleep(min(.005, remaining))
+
+
 def _open_process_fds(pid, proc_stat, deadline):
     try:
         return os.scandir(f'/proc/{pid}/fd')
     except PermissionError:
-        while True:
-            try:
-                proc_stat.seek(0)
-                fields = _process_fields(proc_stat)
-            except (FileNotFoundError, ProcessLookupError):
-                return None
-            if int(fields[17]) != 1:
-                raise
-            if fields[0] in ('Z', 'X', 'x'):
-                return None
-            remaining = deadline - time.monotonic()
-            if not (int(fields[6]) & 0x4) or remaining <= 0:
-                raise
-            time.sleep(min(.005, remaining))
+        _confirm_exit(pid, proc_stat, deadline)
+        return None
 
 
 def _children():
@@ -137,20 +149,24 @@ def sample(owner, maximum, *, files, deadline, include_owner=True):
                 if count_this:
                     rss += int(fields[21]) * os.sysconf('SC_PAGE_SIZE')
                 entries = _open_process_fds(pid, proc_stat, exit_deadline) if (files and count_this) else None
-            if entries is not None:
-                with entries:
-                    for entry in entries:
-                        descriptors += 1
-                        if descriptors > 8192:
-                            raise RuntimeError('Sandbox observed descriptor budget exceeded')
-                        try:
-                            info = entry.stat()
-                        except (FileNotFoundError, ProcessLookupError):
-                            continue
-                        identity = info.st_dev, info.st_ino
-                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and identity not in seen_files:
-                            seen_files.add(identity)
-                            anonymous += info.st_size
+                if entries is not None:
+                    try:
+                        with entries:
+                            for entry in entries:
+                                descriptors += 1
+                                if descriptors > 8192:
+                                    raise RuntimeError('Sandbox observed descriptor budget exceeded')
+                                try:
+                                    info = entry.stat()
+                                except (FileNotFoundError, ProcessLookupError):
+                                    continue
+                                identity = info.st_dev, info.st_ino
+                                if stat.S_ISREG(info.st_mode) and info.st_nlink == 0 and identity not in seen_files:
+                                    seen_files.add(identity)
+                                    anonymous += info.st_size
+                    except PermissionError:
+                        # The process left its address space while its descriptors were being read.
+                        _confirm_exit(pid, proc_stat, exit_deadline)
             with os.scandir(f'/proc/{pid}/task') as tasks:
                 for index, task in enumerate(tasks):
                     if index >= 4096:
