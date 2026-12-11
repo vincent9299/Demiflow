@@ -81,3 +81,8 @@
 ## PC-017 · 2026-12-11 · main-20261211-5
 - 命令被沙箱终止并报 `[sandbox] terminated (125): process/resource limit ([Errno 13] Permission denied: '/proc/<pid>/fd…')` 的，是平台在多线程进程退出瞬间的误判，已修复，不是命令超出了进程数或资源限制。重新运行即可。
 - 因为这个报错而减少并发或线程数、拆分命令的，可以恢复原来的做法。括号里是别的内容的 `process/resource limit`（进程数、描述符数等预算）仍然表示确实超出了限制。
+
+## PC-018 · 2026-12-11 · main-20261211-6
+- 排序（`sort`）、重分区（`repartition`）、随机打乱（`random_shuffle`）之后接 `limit` 或 `take`，取满时不再报 `CAPACITY_PENDING: Borrowed finite input awaits its original business finish`：这是平台缺陷，已修复，不是 Flow 的写法问题。
+- 因为这个报错而改成"全量取出再在 Python 里切片"或去掉 `limit` 的，可以改回原来的写法。
+- 连接（`join`）之后直接接 `take` 仍会遇到同一个报错，尚未修复；可以先在连接之后加一个排序再取。

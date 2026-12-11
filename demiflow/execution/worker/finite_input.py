@@ -234,16 +234,28 @@ class FiniteInputDrain:
         rows. A replayable partial finish keeps the complete original manifest
         as a gap with zero consumed rows. Only actual semantic completion can
         advance that input boundary; neither case constructs another reader.
+        A finish that satisfied demand ended is over as well: the kernel has
+        absorbed its inputs and will never read them again.
         """
         runner = self.runner
         edge, actual = self._edge(spec.edge_id)
         kernel = runner.e._kernels.get((edge.consumer, runner.partition))
-        if (actual != spec or kernel is None or not kernel.accepts_finite_reference(edge.input_port)
-                or edge.edge_id in runner._closed_inputs):
+        if actual != spec or kernel is None or not kernel.accepts_finite_reference(edge.input_port):
             raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
         port = kernel._ports[edge.input_port]
-        complete = edge.consumer in runner._finished and edge.edge_id in runner._finished_ports
         cursor = kernel._finish_cursor
+        # Satisfied demand can end the consumer in the middle of its replayable finish: every output is closed
+        # and nothing more will be emitted. The kernel absorbed each of its inputs whole and will never read
+        # them again, so they are complete although the cursor of the abandoned finish remains.
+        stopped = (edge.consumer in runner._finished and cursor is not None
+            and cursor.get('port') in kernel._ports and type(cursor.get('emitted')) is int
+            and all(item.eoi for item in kernel._ports.values())
+            and kernel.finish_replayable and kernel.checkpoint_ready
+            and bool(runner._outgoing.get(edge.consumer))
+            and all(item.edge_id in runner._closed_outputs for item in runner._outgoing[edge.consumer]))
+        if edge.edge_id in runner._closed_inputs and not stopped:
+            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
+        complete = edge.consumer in runner._finished and (edge.edge_id in runner._finished_ports or stopped)
         partial = (not complete and edge.consumer not in runner._finished
             and edge.edge_id not in runner._finished_ports and cursor is not None
             and cursor.get('port') == edge.input_port
@@ -251,7 +263,7 @@ class FiniteInputDrain:
             and kernel.finish_replayable and kernel.checkpoint_ready)
         if not complete and not partial:
             raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
-        if not port.eoi or complete and cursor is not None:
+        if not port.eoi or complete and cursor is not None and not stopped:
             raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input still has an original live owner')
         seal = runner.e._channels.seal_ref(spec.channel_id)
         if seal is None:
