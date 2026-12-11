@@ -1721,9 +1721,9 @@ class RunJournal:
             physical(self, db, item, physical_proof, phase='finish')
         elif physical_proof is not None or not exclusive_here(self.directory / '.dataflow-store'):
             raise RecoveryContractError('GC refund requires exclusive physical reconciliation')
-        from demiflow.execution.storage.gc import gc_paths
+        from demiflow.execution.storage.gc import gc_paths, gc_sibling
         target, quarantine = gc_paths(self, item)
-        if target.exists() or quarantine.exists():
+        if target.exists() or quarantine.exists() or gc_sibling(target, item['gc_id']).exists():
             raise RecoveryContractError('GC physical removal is not confirmed')
         store_id, digest, size, charge_id = (item[name] for name in ('store_id', 'digest', 'bytes', 'charge_id'))
         require_unowned(db, store_id, digest)

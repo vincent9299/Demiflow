@@ -6,6 +6,7 @@ not an unrestricted collector for active actions. A generation-bound pause can
 reclaim only retired checkpoint allocations under the same physical protocol.
 """
 from contextlib import contextmanager, closing, ExitStack
+import errno
 import hashlib
 import json
 import os
@@ -39,6 +40,19 @@ def gc_paths(journal, item):
     _no_symlink(target)
     _no_symlink(quarantine)
     return target, quarantine
+
+
+def gc_sibling(target, gc_id):
+    """The quarantine beside the object, used where the move into gc/ is refused (Landlock before ABI 2)."""
+    sibling = target.with_name('.gc-' + gc_id)
+    _no_symlink(sibling)
+    return sibling
+
+
+def _quarantined(quarantine, sibling):
+    if quarantine.exists() and sibling.exists():
+        raise UnprovenGC('GC object has two quarantine paths')
+    return quarantine if quarantine.exists() else sibling if sibling.exists() else None
 
 
 def _check_time(deadline):
@@ -230,20 +244,30 @@ def _verify_physical(journal, path, item, *, deadline, object_lease):
 def _quarantine_physical(journal, item, *, deadline, object_lease):
     """Move only an already prepared object, retaining its original EX."""
     target, quarantine = gc_paths(journal, item)
+    sibling = gc_sibling(target, item['gc_id'])
     if target.exists():
-        if quarantine.exists():
+        if quarantine.exists() or sibling.exists():
             raise UnprovenGC('GC target and quarantine both exist')
         _verify_physical(journal, target, item, deadline=deadline, object_lease=object_lease)
         quarantine.parent.mkdir(exist_ok=True)
         _no_symlink(quarantine.parent)
-        os.rename(target, quarantine)
+        try:
+            os.rename(target, quarantine)
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            # The move into gc/ is refused here. The same inode moves within objects/ instead,
+            # so the physical proof below is unchanged.
+            os.rename(target, sibling)
+        else:
+            _sync_directory(quarantine.parent)
         _sync_directory(target.parent)
-        _sync_directory(quarantine.parent)
         _fault('after_rename')
-    if not quarantine.exists():
+    held = _quarantined(quarantine, sibling)
+    if held is None:
         # No verified quarantine fact: absence alone grants no refund.
         raise UnprovenGC('Prepared GC object is missing without physical proof')
-    _verify_physical(journal, quarantine, item, deadline=deadline, object_lease=object_lease)
+    _verify_physical(journal, held, item, deadline=deadline, object_lease=object_lease)
 
 
 def _remove_quarantined(journal, fence, item, *, deadline, object_lease, physical_proof,
@@ -253,10 +277,11 @@ def _remove_quarantined(journal, fence, item, *, deadline, object_lease, physica
     options = {} if physical_proof is None else {'physical_proof': physical_proof}
     if target.exists():
         raise UnprovenGC('Quarantined GC object was republished')
-    if quarantine.exists():
-        _verify_physical(journal, quarantine, item, deadline=deadline, object_lease=object_lease)
-        quarantine.unlink()
-        _sync_directory(quarantine.parent)
+    held = _quarantined(quarantine, gc_sibling(target, item['gc_id']))
+    if held is not None:
+        _verify_physical(journal, held, item, deadline=deadline, object_lease=object_lease)
+        held.unlink()
+        _sync_directory(held.parent)
     if object_lease is not None:
         # An unlinked open FD still retains storage (and some shared filesystems
         # retain a physical link until close). End that actual lifetime before
