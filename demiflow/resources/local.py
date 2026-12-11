@@ -80,7 +80,7 @@ class LocalResourceProvider(WorkerAuthorityFacts):
         self._work_authorities = {}
 
     def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
-        """Check the original process, capacity binding and inherited control peer."""
+        """Check the original process, capacity and device bindings and inherited control peer."""
         identifier(scope_id)
         if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):
             return False
@@ -89,14 +89,31 @@ class LocalResourceProvider(WorkerAuthorityFacts):
         # Capacity records are atomically replaced and bounded on read. A
         # passive placement query must not wait for a writer's ledger lock.
         reservation = self.pool._read(allocation_id)
-        if (reservation is None or reservation['state'] != 'BOUND'
-                or reservation['effective'] != observation['effective_resources']):
+        if reservation is None or reservation['state'] != 'BOUND':
+            return False
+        # The capacity ledger records CPU, memory and scratch only. Devices are
+        # held by the device ledger, so each part is checked against its owner.
+        observed = dict(observation['effective_resources'])
+        accelerators = observed.pop('accelerators', None)
+        if reservation['effective'] != observed or not self._holds_devices(allocation_id, accelerators):
             return False
         verifier = getattr(self._control, 'verifies_running_observation', None)
         if verifier is None or not verifier(self, scope_id, allocation_id, boot_id, observation,
                                             work_authority=work_authority):
             return False
         return not work_authority or self._work_authorized(scope_id, allocation_id, boot_id, observation)
+
+    def _holds_devices(self, allocation_id, accelerators):
+        """Whether the device ledger still holds exactly the observed device demand."""
+        record = None if self._device_pool is None else self._device_pool._read(allocation_id)
+        held = {}
+        if record is not None and record['state'] != 'RELEASED':
+            for device in record['devices']:
+                held[device['type']] = held.get(device['type'], 0) + 1
+        observed = {}
+        for item in accelerators or ():
+            observed[item['type']] = observed.get(item['type'], 0) + item['count']
+        return held == observed
 
     def device_authority(self):
         if self._device_pool is None:

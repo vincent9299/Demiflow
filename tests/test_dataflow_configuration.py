@@ -72,7 +72,36 @@ def graphs(context):
         lambda: context.rows([{'request': 'https://example.test/object'}]).map_fetch(
             request_policy='shared').take_all(max_rows=1, max_bytes=65536), {})
     compiled['captured map_fetch with request policy'] = map_fetch.compiled.graph
+    compiled['captured image prompt'] = _capture_image_prompt(context).compiled.graph
     return compiled
+
+
+def _capture_image_prompt(context):
+    """An image prompt stores its answers as objects; the corpus has no such case."""
+    import json
+    from demiflow.execution.pipeline.managed_native import capture_pipeline
+    from demiflow.operator_llm import parse_prompt_pack
+    from image_http_fixture import definition
+    pack = parse_prompt_pack(json.dumps(definition('http://127.0.0.1:1/v1', template='{{ instruction }}')))
+    options = {'object_store': context.path('image-objects'), 'io_workers': 1, 'prepare_workers': 1,
+               'response_workers': 1, 'limits': {'max_images': 1, 'max_image_bytes': 4096, 'max_text_bytes': 1024,
+                                                 'max_pixels': 64, 'max_total_pixels': 64,
+                                                 'max_request_bytes': 8192, 'max_response_bytes': 8192}}
+    return capture_pipeline(
+        lambda: context.rows([{'instruction': 'paint'}]).map_prompt(
+            'generate', config=pack, inputs={'instruction': 'instruction'}, output='image', call_output='call',
+            error_output='error', max_requests=1, options=options).take_all(max_rows=1, max_bytes=65536), {})
+
+
+def test_an_image_prompt_node_carries_the_material_output_key_and_fits_the_schema(graphs):
+    graph = graphs['captured image prompt']
+    prompt, = (node for node in graph.nodes if node.kernel.kind == 'prompt')
+    assert prompt.kernel.configuration['response_format'] == 'image'
+    assert prompt.kernel.configuration['material_output'] is True
+    assert configuration_findings(graph) == ()
+    # Only an image prompt carries it; test_a_defect_is_reported pins the report on a text prompt.
+    text, = (node for node in graphs['case map_prompt'].nodes if node.kernel.kind == 'prompt')
+    assert 'material_output' not in text.kernel.configuration
 
 
 def test_every_compiled_graph_of_the_corpus_fits_the_schema(graphs):
@@ -249,6 +278,7 @@ def _set(name, value):
     ('case join', 'join', _set('output_carrier', 'stored_typed_row.v1'), 'output_carrier has no matching consumer'),
     ('case source_range', 'range', _set('rows', 5), 'key rows is not admitted'),
     ('case map_prompt', 'prompt', _set('max_batch', 4), 'key max_batch is not admitted'),
+    ('case map_prompt', 'prompt', _set('material_output', True), 'key material_output is not admitted'),
 ])
 def test_a_defect_is_reported(graphs, case, kind, change, expected):
     assert configuration_findings(graphs[case]) == ()

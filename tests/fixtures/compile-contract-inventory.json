@@ -633,7 +633,8 @@
    ],
    "response_format": [
     "execution/compiler_support/dataflow_native.py",
-    "execution/operator_bindings/dataflow_models.py"
+    "execution/operator_bindings/dataflow_models.py",
+    "planning/dataflow_configuration.py"
    ],
    "right_on": [
     "execution/kernels/operator.py",

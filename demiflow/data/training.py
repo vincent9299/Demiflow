@@ -155,9 +155,11 @@ class ResponderSpec:
         model_formats: Optional tuple of compatible model format identifiers.
         parameter_schema: Optional JSON Schema (object) validating ``parameters``.
         parameters: Finite JSON parameters passed to the constructor.
-        native_options: Optional resource declaration of the answering node
-            (for example ``{"num_gpus": 1}``); ``map_prompt(backend_options=...)``
-            overrides it.
+        native_options: Optional resource declaration of the answering node, in
+            the form of ``backend_options``: ``{"ray": {"worker_resources": {...}}}``
+            with ``cpu``, ``gpu``, ``memory_bytes`` and ``custom_resources`` (for
+            example ``{"ray": {"worker_resources": {"gpu": 1}}}``);
+            ``map_prompt(backend_options=...)`` overrides it.
     """
     factory: type
     model_formats: tuple[str, ...] = ()
