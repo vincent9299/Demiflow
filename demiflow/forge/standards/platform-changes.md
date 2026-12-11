@@ -73,3 +73,7 @@
 - 声明了 GPU 的节点在本机部署上可以取得设备并运行。此前这类节点（包括用 GPU 回答的模型）启动后一直等到 `CAPACITY_PENDING: Worker admission deadline exceeded before business activation`：这是平台缺陷，已修复，不是 Flow、算子或回答器代码的问题。
 - 节点资源的写法是 `backend_options={"ray": {"worker_resources": {...}}}`，可声明 `cpu`、`gpu`、`memory_bytes`；`ResponderSpec(native_options=...)` 用同一写法。接口说明里出现过的 `{"num_gpus": 1}` 不被接受，声明时报 `ValueError`。
 - 图片提示词的节点不再在日志里报 `key material_output is not admitted on this node`：这是平台自检清单的遗漏，与提示词配置无关。
+
+## PC-016 · 2026-12-11 · main-20261211-4
+- 在开发会话里运行 Flow（测试里执行 `run(**bind(...))`、写文件、写表、写对象）不再报 `Invalid cross-device link`（EXDEV）：这是平台缺陷，已修复，不是 Flow 代码的问题。PC-009 修过同一问题，执行引擎升级（PC-013）之后它重新出现。
+- 因为这个报错而加的跳过（如 `pytest.skip`）或绕行应当去掉，恢复原来的断言，再完整运行一次测试。

@@ -4,6 +4,7 @@ release only on exit evidence. Unknown cleanup keeps charging.
 This is physical admission for one machine domain, not the RunJournal
 cumulative cost ledger. Ray placement is charged by Ray Core, never here.
 """
+import errno
 import fcntl
 import hashlib
 from contextvars import ContextVar
@@ -209,6 +210,8 @@ class AllocationRecords:
         Link before unlink preserves the original inode and byte-for-byte exit
         evidence. A crash can leave both names, but cannot lose the only durable
         name. Differing duplicates fail closed instead of overwriting history.
+        Where links into another directory are refused (Landlock before ABI 2),
+        history receives the same bytes under a new inode.
         """
         source = self._records / (allocation_id + ".json")
         current = self._read_file(source, allocation_id)
@@ -227,9 +230,31 @@ class AllocationRecords:
             archived = self._read_file(destination, allocation_id)
             if archived is None or current[1] != archived[1]:
                 raise ResourceError("INVALID_SPEC", "capacity archive conflicts with original record")
+        except OSError as error:
+            if error.errno != errno.EXDEV:
+                raise
+            self._copy_released(source, current[1], destination, allocation_id)
         self._sync_directory(destination.parent)
         source.unlink()
         self._sync_directory(self._records)
+
+    def _copy_released(self, source, raw, destination, allocation_id):
+        pending = destination.with_name("." + destination.name + "." + os.urandom(8).hex() + ".tmp")
+        mode = stat.S_IMODE(os.stat(source, follow_symlinks=False).st_mode)
+        descriptor = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(raw)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(pending, destination, follow_symlinks=False)
+            except FileExistsError:
+                archived = self._read_file(destination, allocation_id)
+                if archived is None or raw != archived[1]:
+                    raise ResourceError("INVALID_SPEC", "capacity archive conflicts with original record")
+        finally:
+            pending.unlink(missing_ok=True)
 
     def _active(self, *, deadline=None):
         # At most two bounded pages per call, independent of total history.

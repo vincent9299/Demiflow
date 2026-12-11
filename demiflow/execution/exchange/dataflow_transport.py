@@ -43,6 +43,8 @@ _CAPABILITY_CACHE = {}
 _ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 _GET_SEALS = getattr(fcntl, "F_GET_SEALS", 1034)
 _SEALS = 0x0008 | 0x0004 | 0x0002 | 0x0001
+# AF_UNIX names have a small kernel limit, so the descriptor rendezvous lives in the short OS directory.
+_RENDEZVOUS_ROOT = '/tmp'
 
 
 def _memfd(name):
@@ -68,6 +70,10 @@ def _probe_shared_memory():
 
     This capability is not pair authorization; 08 still performs the two-ended
     descriptor transfer under the original capacity reader record.
+
+    Descriptors travel over a private AF_UNIX rendezvous in the short OS
+    directory. A sandbox may deny that socket family or that directory (the
+    development sandbox does both); such a process offers TCP only.
     """
     fd = mapping = None
     try:
@@ -78,7 +84,15 @@ def _probe_shared_memory():
         mapping.close(); mapping = None
         fcntl.fcntl(fd, _ADD_SEALS, _SEALS)
         mapping = mmap.mmap(fd, 1, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ)
-        return mapping[0] == 17 and fcntl.fcntl(fd, _GET_SEALS) & _SEALS == _SEALS
+        if not (mapping[0] == 17 and fcntl.fcntl(fd, _GET_SEALS) & _SEALS == _SEALS):
+            return False
+        with tempfile.TemporaryDirectory(prefix='demiflow-peer-', dir=_RENDEZVOUS_ROOT) as directory:
+            rendezvous = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                rendezvous.bind(os.path.join(directory, 'probe.sock'))
+            finally:
+                rendezvous.close()
+        return True
     except OSError as error:
         if error.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM, errno.EACCES, errno.EINVAL):
             raise
@@ -692,11 +706,22 @@ class PeerBuffers:
         except BaseException:
             listener.close(); grant.__exit__(None, None, None)
             raise
+        if shared_memory_supported():
+            self._listen_descriptors()
+        # Otherwise this process has no descriptor carrier (see _probe_shared_memory):
+        # its endpoint offers no shm and peers reach it over TCP only.
+        self._threads = tuple(threading.Thread(target=self._serve_request, daemon=True,
+            name='dataflow-peer-io') for _ in range(min(4, self._bounds.max_open_files)))
+        for thread in self._threads: thread.start()
+        self._thread = threading.Thread(target=self._accept, daemon=True, name='dataflow-peer-accept')
+        self._thread.start()
+
+    def _listen_descriptors(self):
         # AF_UNIX names have a small kernel limit. A managed run may supply a
         # deeply nested TMPDIR for business scratch; only this private socket
         # rendezvous uses the short OS directory. Payload ownership stays with
         # the original store and peer buffers. TemporaryDirectory is mode 0700.
-        self._directory = tempfile.TemporaryDirectory(prefix='demiflow-peer-', dir='/tmp')
+        self._directory = tempfile.TemporaryDirectory(prefix='demiflow-peer-', dir=_RENDEZVOUS_ROOT)
         self._unix = os.path.join(self._directory.name, 'peer.sock')
         grant = self._new_grant()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -706,11 +731,6 @@ class PeerBuffers:
         except BaseException:
             listener.close(); grant.__exit__(None, None, None)
             raise
-        self._threads = tuple(threading.Thread(target=self._serve_request, daemon=True,
-            name='dataflow-peer-io') for _ in range(min(4, self._bounds.max_open_files)))
-        for thread in self._threads: thread.start()
-        self._thread = threading.Thread(target=self._accept, daemon=True, name='dataflow-peer-accept')
-        self._thread.start()
 
     def _accept(self):
         while not self._stopping.is_set():

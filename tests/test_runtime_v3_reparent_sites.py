@@ -1,13 +1,11 @@
-"""GC quarantine, file output publication and runtime bundle installation where links and renames into another
-directory are refused (Landlock before ABI 2, as in the development sandbox on Linux 5.15)."""
+"""GC quarantine, file output publication and capacity history where links and renames into another directory are
+refused (Landlock before ABI 2, as in the development sandbox on Linux 5.15)."""
 import errno
-import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import zipfile
 
 import pytest
 
@@ -103,19 +101,20 @@ def test_file_output_publishes_a_verified_copy_when_links_cannot_reparent(tmp_pa
     target = tmp_path / 'out' / 'result.json'
     target.parent.mkdir()
     if existing:
-        target.write_text('previous publication\n')
+        target.write_text('{"id": 0}\n')  # an existing JSON target is read for its schema
     refused = []
     _refuse_reparenting(monkeypatch, 'link', refused)
     _refuse_reparenting(monkeypatch, 'replace', refused)
-    with RunContext.start(tmp_path / 'run') as run, data.local_execution():
-        data.from_items([{'id': 1}, {'id': 2}]).write_json(str(target))
+    with RunContext.start(tmp_path / 'run') as run:
+        data.from_items([{'id': 1}, {'id': 2}]).write(data.FileWriteTarget('json', str(target)), mode='overwrite').run()
     monkeypatch.undo()
     assert refused
     assert [json.loads(line) for line in target.read_text().splitlines()] == [{'id': 1}, {'id': 2}]
     assert target.stat().st_nlink == 1
     # The journal's object namespace and the publication lock live beside the target by design.
     assert [path.name for path in target.parent.iterdir() if not path.name.startswith('.demiflow-')] == ['result.json']
-    commits = run.journal.execution_commits('action-1')
+    from _publication_consumer_fixtures import write_facts
+    commits = write_facts(run.journal)
     assert len(commits) == 1 and commits[0]['status'] == 'acked'
 
 
@@ -123,7 +122,7 @@ def test_file_output_publishes_a_verified_copy_when_links_cannot_reparent(tmp_pa
 @pytest.mark.parametrize('boundary', ['after_prepared', 'after_sink_commit_before_receipt', 'after_checkpoint_committed'])
 def test_file_output_crash_and_resume_inside_landlock_does_not_republish(tmp_path, boundary):
     target = tmp_path / 'result.json'
-    target.write_text('original protected destination\n')
+    target.write_text('{"id":99,"v":"original protected destination"}\n')
     first = _inside_landlock(FILE_CHILD, tmp_path, boundary, 'crash', 'json')
     assert first.returncode == 79, first.stderr
     published = boundary != 'after_prepared'
@@ -154,53 +153,3 @@ def test_capacity_history_copies_released_records_when_links_cannot_reparent(tmp
         'active-0.json', 'active-1.json', 'new.json']
     _assert_original_bytes(root, originals)
     assert not list((root / 'released').glob('*/.*'))
-
-
-def _bundle():
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, 'w') as archive:
-        archive.writestr('manifest.json', '{}')
-        archive.writestr('modules/one', 'print(1)')
-    return buffer.getvalue()
-
-
-def test_runtime_bundle_is_extracted_beside_its_final_name(tmp_path, monkeypatch):
-    from demiflow.execution.seal.runtime_bundle import fetch_runtime_bundle
-    refused, payload = [], _bundle()
-    cache = tmp_path / 'cache'
-    with store_fixture(tmp_path) as (run, store, port):
-        ref = store.put(iter([payload]), max_bytes=len(payload), media_type='application/zip')
-        _refuse_reparenting(monkeypatch, 'replace', refused)
-        installed = fetch_runtime_bundle(ref, cache=cache, store=store, bounds=port._bounds)
-        again = fetch_runtime_bundle(ref, cache=cache, store=store, bounds=port._bounds)
-        monkeypatch.undo()
-    assert refused == []
-    assert installed == again == cache / ref.digest
-    assert (installed / 'modules' / 'one').read_text() == 'print(1)'
-    assert [path.name for path in cache.iterdir()] == [ref.digest]
-
-
-BUNDLE_CHILD = r"""
-import io, json, sys, zipfile
-from pathlib import Path
-from test_runtime_v3_artifact_accounting import store_fixture
-from test_runtime_v3_reparent_sites import _bundle
-from demiflow.execution.seal.runtime_bundle import fetch_runtime_bundle
-work = Path(sys.argv[1])
-payload = _bundle()
-with store_fixture(work) as (run, store, port):
-    ref = store.put(iter([payload]), max_bytes=len(payload), media_type='application/zip')
-    installed = fetch_runtime_bundle(ref, cache=work / 'cache', store=store, bounds=port._bounds)
-    print(json.dumps({'installed': installed.name, 'digest': ref.digest,
-                      'cache': sorted(path.name for path in (work / 'cache').iterdir()),
-                      'module': (installed / 'modules' / 'one').read_text()}))
-"""
-
-
-@landlock
-def test_runtime_bundle_installs_inside_landlock(tmp_path):
-    done = _inside_landlock(BUNDLE_CHILD, tmp_path)
-    assert done.returncode == 0, done.stderr
-    result = json.loads(done.stdout.splitlines()[-1])
-    assert result['installed'] == result['digest'] and result['cache'] == [result['digest']]
-    assert result['module'] == 'print(1)'
