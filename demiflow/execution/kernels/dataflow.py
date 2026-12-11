@@ -744,14 +744,9 @@ def invoke_batch(
     if any(record.schema_ref != records[0].schema_ref for record in records):
         raise _err('INVALID_CONTRACT', 'one business batch cannot mix declared schemas')
     output_ref = [None]
-    expected = cfg.get("predict_output_schema")
     # Only the sealed common capability proves member correspondence; batch
     # size and an old parallel configuration field provide no such proof.
-    cardinality = cfg['execution_contract']['output_cardinality']
-    one_to_one = expected is not None and cardinality == 'one'
-    preserves_members = one_to_one or kind in ("embedding", "EmbeddingMapOp")
-    keyed = one_to_one
-    occurrence = spec.configuration.get("occurrence_id")
+    preserves_members = kind in ("embedding", "EmbeddingMapOp")
 
     from demiflow.execution.contracts.record_codec import admit_workspace, metadata_bytes
     # Record identities are already retained by the original input. Admit the
@@ -769,7 +764,7 @@ def invoke_batch(
         return _hash_id([RECORD_DOMAIN, 'batch', call_scope.occurrence, index]), records[0]
 
     if (kind == 'MapBatchesOp' and cfg.get('batch_format') == 'pyarrow' and records
-            and expected is None and not inherited_materials):
+            and not inherited_materials):
         from demiflow.execution.contracts.record_codec import is_arrow_record
         from demiflow.execution.contracts.buffer_layout import BufferRowRef
         if (all(is_arrow_record(record) for record in records)
@@ -790,27 +785,8 @@ def invoke_batch(
             rows.append(value)
     else:
         rows = [_materialize_row(record, store=services.store, bounds=services.bounds, assignment=getattr(services, 'assignment', None)) for record in records]
-    if expected is not None:
-        from demiflow.data.training_schema import PREDICTION_ROW_ID
-        from demiflow.operators.arrow_batches import (validate_prediction_input, correlate_prediction_input,
-            prediction_output_schema, validate_prediction_row, validate_prediction_row_schema,
-            validate_prediction_count)
-        required = cfg['predict_input_schema']
-        validate_prediction_input(rows, schema, required, keyed=keyed)
-        if keyed:
-            input_bytes += sum(len(record.record_id) + len(PREDICTION_ROW_ID) + 64 for record in records)
-            if input_bytes > services.bounds.max_batch_bytes:
-                raise _err('BUDGET_EXCEEDED', 'Prediction input identities exceed the batch budget')
-            # Union can deliver the same source record through two branches.
-            # Include its position in this call so both results have to echo
-            # their own occurrence even when their source identities match.
-            prediction_ids = tuple(_hash_id([call_scope.occurrence, rec.record_id, i])
-                                   for i, rec in enumerate(records))
-            rows, schema = correlate_prediction_input(rows, schema, prediction_ids)
 
     def output_schema(value):
-        if expected is not None and value is not None:
-            value = prediction_output_schema(value, expected, keyed=keyed)
         output_ref[0] = schemas.put(value)
 
     if kind == "MapBatchesOp":
@@ -849,20 +825,13 @@ def invoke_batch(
     try:
         for index, out_row in enumerate(out_rows):
             _check_stop(services)
-            if one_to_one:
-                validate_prediction_row(out_row, index, len(records),
-                    identities=prediction_ids if keyed else None)
             count += 1
             record_id, source = binding(index)
-            if expected is not None and output_ref[0] is None:
-                validate_prediction_row_schema(out_row, expected)
             out = _output_record(record_id, source.source_position, out_row, source.sequence, services,
                                  schema_ref=output_ref[0], retained=retained, material_refs=inherited_materials)
             budget.charge(out)
             yield out
-        if one_to_one:
-            validate_prediction_count(count, len(records))
-        elif preserves_members and count != len(records):
+        if preserves_members and count != len(records):
             raise _err("INVALID_CONTRACT", "One-to-one batch changed its original member count")
     finally:
         close = getattr(out_rows, 'close', None)

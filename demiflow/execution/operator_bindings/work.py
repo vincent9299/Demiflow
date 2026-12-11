@@ -157,10 +157,6 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_state(state_binding(), services.bounds.max_state_bytes)
 
     if isinstance(instance, CacheCall):
-        from demiflow.data.result_cache import CachedFixedBatch
-        if type(instance) is CachedFixedBatch:
-            from demiflow.execution.contracts.dataflow import stage_resident_bytes
-            instance.bind_runtime_window(services.bounds, stage_resident_bytes(services.assignment))
         state = state_binding()
         restriction = instance.validate_runtime_state(state.parallelism)
         if restriction is not None:
@@ -170,31 +166,12 @@ def bind_work(instance, spec: KernelSpec, *, occurrence: str, services: RuntimeS
         instance.bind_checkpoint_cache(record_identity(cache_identity),
             snapshot_function=state.snapshot_function, restore_function=state.restore_function,
             snapshot_instance=state.snapshot_instance, restore_instance=state.restore_instance,
-            program_digest=services.programs[spec.configuration.get('program') or spec.implementation_ref.key].digest,
-            model_identity=_cache_model_identity(spec, services=services, occurrence=occurrence))
+            program_digest=services.programs[spec.configuration.get('program') or spec.implementation_ref.key].digest)
         from demiflow.execution.operator_bindings.dataflow_models import bind_cached_model_services
 
         bind_cached_model_services(instance.fn, services=services, node_id=occurrence)
     return instance
 
-
-
-def _cache_model_identity(spec, *, services, occurrence):
-    """Use the already admitted assignment selector, never a model URI."""
-    if 'predict_step' not in spec.configuration:
-        return None
-    from collections.abc import Mapping
-    from demiflow.execution.contracts.dataflow_errors import DataflowError
-    bindings = services.assignment.model_bindings
-    model = bindings.get(occurrence) if isinstance(bindings, Mapping) else None
-    program = services.programs[spec.configuration.get('program') or spec.implementation_ref.key]
-    if (not isinstance(model, Mapping) or model.get('step') != spec.configuration['predict_step']
-            or model.get('predictor_digest') != program.digest):
-        raise DataflowError('FENCED', 'Cache model differs from the original sealed predictor selection')
-    required = ('manifest_digest', 'step', 'predictor_digest')
-    if not all(key in model for key in required):
-        raise DataflowError('FENCED', 'Cache model has no original fixed manifest identity')
-    return {key: model[key] for key in required}
 
 
 def bind_driver_services(nodes, *, action_id, limits, bind_request_budgets, request_workspace,

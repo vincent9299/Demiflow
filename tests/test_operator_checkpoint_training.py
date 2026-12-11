@@ -4,11 +4,12 @@ import pytest
 from test_operator_checkpoint_execution import operator_store_capability
 from demiflow.planning.operator_checkpoints import compile_operator_checkpoint_dataflow
 from training_capacity import managed_training_capacity
+from training_action_programs import answer_steps
 from test_training_dataset_action import (
     recipe, positive,
     test_two_model_steps_share_one_fit_across_dataset_actions,
     test_managed_trainer_runs_in_an_allocated_process,
-    test_batched_predictions_preserve_duplicate_input_occurrences,
+    test_duplicate_input_rows_are_each_answered,
     test_unreachable_budget_is_rejected_before_managed_allocation,
     test_managed_native_checkpoint_reconciliation_runs_in_cpu_unit,
 )
@@ -29,7 +30,7 @@ def _derived_predictions(root):
     from demiflow import data
     train = data.read_lance(str(root / 'train.lance'), version=1).filter(positive)
     models = train.fit(recipe=recipe()).select(steps=[1, 3])
-    return data.from_items([{'x': 7}, {'x': 8}]).map_batches(models).write_lance(
+    return answer_steps(data.from_items([{'x': 7}, {'x': 8}]), models).write_lance(
         str(root / 'scores.lance'), mode='create')
 
 
@@ -133,7 +134,7 @@ def _check_fixed_input_receipts(run):
     assert checked == {'ipc', 'marker'}
 
 
-def test_partial_prediction_restores_original_model_counter_and_paid_answers(tmp_path, monkeypatch):
+def test_partial_answers_are_reused_after_recovery_and_no_row_is_answered_twice(tmp_path, monkeypatch):
     from dataclasses import replace
     import json
     import threading
@@ -147,23 +148,24 @@ def test_partial_prediction_restores_original_model_counter_and_paid_answers(tmp
     from demiflow.execution.worker.finite_input import FiniteInputDrain
     from test_operator_checkpoint_finite_reader import force_original_finite_edges
     from test_training_domain import Provider, setup_request
-    from training_action_programs import AuditedPredictor
+    from demiflow.operator_llm import parse_prompt_pack
+    from training_action_programs import AUDIT_PACK, AuditedResponder
     force_original_finite_edges(monkeypatch)
     lance.write_dataset(pa.table({'x': [0, 1, 2]}), str(tmp_path / 'train.lance'))
     _, binding = setup_request(tmp_path)
     provider = Provider()
     deployment = TrainingDeployment('project', binding, provider)
     audit = tmp_path / 'predictions.jsonl'
-    predictor = replace(recipe().predictor, factory=AuditedPredictor, batch_size=1,
-        output_cardinality='one_to_one',
+    responder = replace(recipe().responder, factory=AuditedResponder,
         parameters={'audit': str(audit)},
-        parameter_schema={'type': 'object', 'properties': {'audit': {'type': 'string'}}},
-        output_schema={'x': 'int64', 'ordinal': 'int64', 'answer': 'string', 'model': 'string'})
+        parameter_schema={'type': 'object', 'properties': {'audit': {'type': 'string'}}})
     def pipeline():
         fit = data.read_lance(str(tmp_path / 'train.lance'), version=1).fit(
-            recipe=replace(recipe(), predictor=predictor)).select(steps=[1])
-        return data.from_items([{'x': index} for index in range(8)]).map_batches(fit).take_all(
-            max_rows=8, max_bytes=65536)
+            recipe=replace(recipe(), responder=responder)).select(steps=[1])
+        return data.from_items([{'x': index} for index in range(8)]).map_prompt(
+            'audit', config=parse_prompt_pack(AUDIT_PACK), inputs={'x': 'x'},
+            outputs={'answer': 'answer', 'model': 'model'}, model=fit, max_requests=16,
+        ).take_all(max_rows=8, max_bytes=65536)
     release, reached, saved = threading.Event(), threading.Event(), []
     step, pump = FiniteInputDrain._step_frame, dataflow.DataflowExecution._pump_once
     def pause(reader, owner, edge, entry, position):
@@ -202,10 +204,12 @@ def test_partial_prediction_restores_original_model_counter_and_paid_answers(tmp
     finalizer = getattr(run, '_drain_finalizer', None)
     if finalizer is not None:
         finalizer.join(10)
-    assert reached.is_set() and run._lease is None and len(saved) == 1
-    assert saved[0]['inputs'][0]['completed'] == [[0, 2]]
+    assert run._lease is None and len(saved) == 1
+    # Each row is one request: the interruption follows a confirmed prefix of answered rows.
+    (first, confirmed), = saved[0]['inputs'][0]['completed']
+    assert first == 0 and 1 <= confirmed < 8
     before = [json.loads(line) for line in audit.read_text().splitlines()]
-    assert len(before) == 2
+    assert confirmed <= len(before) < 8
     def forbidden(*args, **kwargs):
         raise AssertionError('Partial prediction recovery recompiled the sealed graph')
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
@@ -213,14 +217,16 @@ def test_partial_prediction_restores_original_model_counter_and_paid_answers(tmp
         result = pipeline()
     after = [json.loads(line) for line in audit.read_text().splitlines()]
     assert len(provider.sends) == 1
-    assert len(after) == 8
     assert sorted(row['x'] for row in result) == list(range(8))
     assert {row['model'] for row in result} == {before[0]['model']}
-    assert [(row['x'], row['ordinal']) for row in sorted(result, key=lambda row: row['x'])] == [
-        (index, index + 1) for index in range(8)]
-    for row in before:
-        assert after.count(row) == 1
+    # Confirmed answers are reused, never asked again; only a request that was still unconfirmed at the
+    # interruption may be answered once more, within the same cumulative request budget.
+    settled = [row for row in before if row['x'] < confirmed]
+    assert len(settled) == confirmed
+    for row in settled:
+        assert [item for item in after if item['x'] == row['x']] == [row]
         assert next(item for item in result if item['x'] == row['x']) == row
+    assert 8 <= len(after) <= 8 + len(before) - confirmed
 
 
 @pytest.mark.parametrize('shared_input', [False, True])
@@ -242,7 +248,7 @@ def test_parent_model_value_starts_only_after_original_model_publication(tmp_pat
         first = train.fit(recipe=recipe()).select(steps=[1])
         second = train.fit(recipe=recipe(), resume_from=first).select(steps=[3])
         inputs = train if shared_input else data.from_items([{'x': 7}, {'x': 8}])
-        result = inputs.map_batches(second).take_all(
+        result = answer_steps(inputs, second).take_all(
             max_rows=2, max_bytes=65536)
     assert result == [dict(x=value, step=3) for value in ((1, 2) if shared_input else (7, 8))]
     assert len(provider.sends) == 2

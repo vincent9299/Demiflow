@@ -9,11 +9,9 @@ from types import MappingProxyType
 from typing import Any, Callable, Mapping, Sequence
 
 from ..schema import compile_schema, validate_instance
-from .execution_contract import normalize_batch_format
-from .flow_contract import flow_api, field as flow_field, scalar, require_fields
+from .flow_contract import flow_api, require_fields
 from .native_options import parse_native_options, validate_stream_native_options
-from .plan import FitDeclaration, PredictOp
-from .training_schema import prediction_columns, validate_columns
+from .plan import FitDeclaration
 
 
 def _freeze(value):
@@ -66,27 +64,15 @@ def _parameters(arguments):
     return {"parameter_schema": _freeze(schema), "parameters": values}
 
 
-def predictor_values(arguments):
-    cardinality = arguments.get('output_cardinality', 'arbitrary')
-    if cardinality not in ('one_to_one', 'arbitrary'):
-        raise ValueError('predictor output_cardinality must be one_to_one or arbitrary')
-    if type(arguments["batch_size"]) is not int or arguments["batch_size"] < 1:
-        raise ValueError("batch_size must be positive")
-    fields = _schema(arguments["input_schema"], "predictor input schema")
-    if set(fields) != set(arguments["inputs"]):
-        raise ValueError("Every predictor input requires its declared Arrow type")
-    inputs = _schema(arguments["inputs"], "predictor inputs")
-    prediction_columns(inputs, fields)
+def responder_values(arguments):
     formats = tuple(arguments.get("model_formats", ()))
     if isinstance(arguments.get("model_formats"), str) or any(type(v) is not str or not v for v in formats):
         raise ValueError("model_formats requires a sequence of format names")
     options = arguments.get("native_options")
     if options is not None:
         options = _mapping(options, "native_options")
-        validate_stream_native_options(parse_native_options(training_json(options), family="batch_transform"))
-    return {**_parameters(arguments), "output_cardinality": cardinality, "input_schema": fields, "model_formats": formats, "inputs": inputs,
-            "output_schema": _schema(arguments["output_schema"], "predictor outputs"),
-            "batch_format": normalize_batch_format(arguments["batch_format"]), "native_options": options}
+        validate_stream_native_options(parse_native_options(training_json(options), family="row_transform"))
+    return {**_parameters(arguments), "model_formats": formats, "native_options": options}
 
 
 def recipe_values(arguments):
@@ -121,19 +107,6 @@ def recipe_values(arguments):
             "topology": _mapping(arguments["topology"], "topology")}
 
 
-def prediction_arguments(spec, inputs, parameters):
-    bindings = dict(spec["inputs"])
-    if inputs is not None:
-        overrides = _schema(inputs, "predict inputs")
-        if set(overrides) - bindings.keys():
-            raise ValueError("unknown predictor input")
-        bindings.update(overrides)
-    prediction_columns(bindings, spec["input_schema"])
-    effective = {**spec["parameters"], **_mapping({} if parameters is None else parameters, "parameters")}
-    validate_instance(training_json(effective), training_json(spec["parameter_schema"]), label="prediction parameters")
-    return bindings, effective
-
-
 # The static inspector calls these pure analyzers with source-level descriptors.
 # The inspector and runtime validate the same recipe parameters without importing project code.
 def analyze_fit(arguments, *, inputs, callables, resources):
@@ -147,63 +120,56 @@ def analyze_fit(arguments, *, inputs, callables, resources):
             "topology": recipe["topology"]}
 
 
-def analyze_prediction(arguments, *, inputs, callables, resources):
-    recipe = arguments["self"]["recipe"]
-    spec = recipe["predictor"]
-    bound, effective = prediction_arguments(spec, arguments["inputs"], arguments["parameters"])
-    require_fields(inputs[0], tuple(bound.values()))
-    types = {"string": "str", "double": "float", "float64": "float", "float32": "float",
-             "int64": "int", "int32": "int", "boolean": "bool", "binary": "bytes"}
-    outputs = {key: flow_field(scalar(types.get(kind, kind))) for key, kind in spec["output_schema"].items()}
-    return {"fields": outputs, "driver": "pull", "cardinality": "zero_or_more", "order": "unspecified",
-            "stream_arguments": {"steps": arguments["self"]["steps"], "inputs": bound,
-                                 "parameters": training_json(effective), "model_format": recipe["model_format"]}}
-
-
-@flow_api("predictor_spec", role="value")
+@flow_api("responder_spec", role="value")
 @dataclass(frozen=True, kw_only=True)
-class PredictorSpec:
-    """Declarative model processor used by Dataset.map and Dataset.map_batches.
+class ResponderSpec:
+    """How a fitted model is loaded and how it answers one request.
 
-    The worker instantiates ``factory(model=..., inputs=..., parameters=...)`` with its
-    sealed model binding and runs batched inference over the target Dataset.
-    ``model`` is a plain mapping with ``model["step"]`` (int), ``model["predictor_digest"]``,
-    and ``model["snapshot"]`` containing ``"step"``, ``"model_format"``, and
-    ``"files": {logical_name: {"uri": "file://...", "sha256": str, "size_bytes": int}}``
-    pointing to the sealed files in the managed model store.
+    ``Dataset.map_prompt(..., model=fit_ref.select(steps=...))`` renders each row
+    into a request and lets the selected model answer it. The platform keeps the
+    prompt version, input binding, response validation, error rows, request
+    budget, call receipts, image storage and recovery; this value declares only
+    the model's own code.
+
+    The worker instantiates ``factory(model=..., parameters=...)`` once per
+    selected model, on the first request that is not already answered, and calls
+    the instance with one request at a time. ``model`` is a plain mapping with
+    ``model["step"]`` (int), ``model["model_format"]``, ``model["manifest_digest"]``
+    and ``model["files"]``: ``{logical_name: {"uri": str, "sha256": str,
+    "size_bytes": int}}``, where ``uri`` is the local path of a sealed file in the
+    managed model store.
+    An optional ``close()`` method releases the model when the node ends.
+
+    ``instance(request)`` receives ``request.prompt`` (the rendered template
+    text), ``request.images`` (the template's image inputs as encoded bytes, in
+    order), ``request.fields`` (the bound inputs by name, for a prompt declared
+    with ``input_mode: fields``), ``request.response_format``,
+    ``request.response_schema`` and ``request.feedback`` (the validation message
+    when the platform asks again after an invalid answer). It returns a string
+    for a ``text`` prompt, a mapping or JSON text for a ``json`` prompt, and
+    encoded image bytes for an ``image`` prompt.
 
     Fields:
-        factory: Batch actor class whose constructor accepts ``(model, inputs, parameters)``.
-        inputs: Mapping ``{predictor_port: dataset_column}`` naming required input columns.
-        input_schema: Mapping ``{predictor_port: arrow_type}`` whose keys must equal ``inputs``.
-        output_schema: Mapping ``{output_column: arrow_type}`` (e.g. ``"string"``, ``"binary"``).
+        factory: Class whose constructor accepts ``(model, parameters)`` and whose
+            instances are callable with one request.
         model_formats: Optional tuple of compatible model format identifiers.
         parameter_schema: Optional JSON Schema (object) validating ``parameters``.
-        parameters: Default finite JSON prediction parameters.
-        batch_size: Positive integer inference batch size (default ``1``).
-        batch_format: Batch payload format passed to the actor (default ``"default"``).
-        native_options: Optional stream ``batch_transform`` execution options.
-        output_cardinality: ``arbitrary`` allows N-to-M batches. ``one_to_one``
-            requires exactly one result in original order for each input and
-            permits the Dataset.map row interface; actual results are checked.
+        parameters: Finite JSON parameters passed to the constructor.
+        native_options: Optional resource declaration of the answering node
+            (for example ``{"num_gpus": 1}``); ``map_prompt(backend_options=...)``
+            overrides it.
     """
     factory: type
-    inputs: Mapping[str, str]
-    input_schema: Mapping[str, str]
     model_formats: tuple[str, ...] = ()
-    output_schema: Mapping[str, str]
     parameter_schema: Mapping[str, Any] | None = None
     parameters: Mapping[str, Any] = field(default_factory=dict)
-    batch_size: int = 1
-    batch_format: str = "default"
     native_options: Mapping[str, Any] | None = None
-    output_cardinality: str = "arbitrary"
 
     def __post_init__(self):
         if not inspect.isclass(self.factory):
-            raise TypeError("predictor factory must be a batch actor class")
-        inspect.signature(self.factory).bind(model=None, inputs={}, parameters={})
-        for name, value in predictor_values(vars(self)).items():
+            raise TypeError("responder factory must be a class")
+        inspect.signature(self.factory).bind(model=None, parameters={})
+        for name, value in responder_values(vars(self)).items():
             object.__setattr__(self, name, value)
 
 
@@ -229,8 +195,9 @@ class TrainingRecipe:
         environment_digest: 64-char lowercase hex SHA-256 digest identifying the runtime environment.
         budget: Finite JSON mapping containing ``optimizer_updates`` (int ``>= max(save_steps)``).
         save_steps: Strictly increasing sequence of 1..1024 unique positive optimizer step ints.
-        model_format: Nonempty artifact format name compatible with ``predictor.model_formats``.
-        predictor: ``PredictorSpec`` used for downstream inference on checkpoints of this run.
+        model_format: Nonempty artifact format name compatible with ``responder.model_formats``.
+        responder: ``ResponderSpec`` declaring how checkpoints of this run answer
+            ``Dataset.map_prompt(model=...)`` requests.
         topology: Finite JSON mapping declaring training worker/device topology.
         media_fields: Optional mapping ``{role: (column_name, ...)}`` for media columns in train/monitors.
         monitor_schemas: Optional mapping of up to 63 named monitor Dataset schemas (excluding ``train``/``parent``).
@@ -244,7 +211,7 @@ class TrainingRecipe:
     budget: Mapping[str, Any]
     save_steps: tuple[int, ...]
     model_format: str
-    predictor: PredictorSpec
+    responder: ResponderSpec
     topology: Mapping[str, Any]
     media_fields: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     monitor_schemas: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
@@ -252,10 +219,10 @@ class TrainingRecipe:
     parameters: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
-        if isinstance(self.predictor, PredictorSpec) and self.predictor.model_formats and self.model_format not in self.predictor.model_formats:
-            raise ValueError("Predictor is incompatible with the training model format")
-        if not callable(self.trainer) or not isinstance(self.predictor, PredictorSpec):
-            raise TypeError("training needs a trainer and a PredictorSpec")
+        if isinstance(self.responder, ResponderSpec) and self.responder.model_formats and self.model_format not in self.responder.model_formats:
+            raise ValueError("Responder is incompatible with the training model format")
+        if not callable(self.trainer) or not isinstance(self.responder, ResponderSpec):
+            raise TypeError("training needs a trainer and a ResponderSpec")
         for name, value in recipe_values(vars(self)).items():
             object.__setattr__(self, name, value)
 
@@ -265,7 +232,7 @@ class FitRef:
     """Handle returned by ``Dataset.fit`` referencing a declared managed training job.
 
     Use ``fit_ref.select(steps=...)`` to bind one or more saved optimizer steps
-    into a ``ModelSelection`` for Dataset.map/map_batches or training resume.
+    into a ``ModelSelection`` for ``Dataset.map_prompt(model=...)`` or training resume.
     """
     declaration: FitDeclaration
 
@@ -280,122 +247,50 @@ class FitRef:
 
 @dataclass(frozen=True)
 class ModelSelection:
-    """One or more selected checkpoint steps from a ``FitRef`` ready for inference or resume.
+    """One or more selected checkpoint steps from a ``FitRef`` ready to answer or resume.
 
-    Pass this value to Dataset.map (explicit one_to_one capability required)
-    or Dataset.map_batches, or use a single step with Dataset.fit(resume_from=...).
-    This is a passive version selection; it never loads or invokes a model.
+    Pass this value as ``Dataset.map_prompt(..., model=...)``: every row is then
+    answered once by every selected step. Use a single step with
+    ``Dataset.fit(resume_from=...)``. This is a passive version selection; it
+    never loads or invokes a model.
     """
     declaration: FitDeclaration
     steps: tuple[int, ...]
 
 
-def model_transform_arguments(spec, steps, *, scalar, inputs=None, parameters=None,
-                              batch_size=None, batch_format='default'):
-    """Validate the same passive model contract for runtime and source inspection."""
-    if scalar and (len(steps) != 1 or spec.get('output_cardinality', 'arbitrary') != 'one_to_one'):
-        raise ValueError('map(ModelSelection) requires one selected step and explicit one_to_one output_cardinality')
-    if inputs is not None and not isinstance(inputs, Mapping):
-        raise TypeError('ModelSelection inputs must map predictor names to Dataset columns')
-    if batch_size is not None and (type(batch_size) is not int or batch_size != spec['batch_size']):
-        raise ValueError('ModelSelection batch_size must match its sealed PredictorSpec')
-    if batch_format not in ('default', spec['batch_format']):
-        raise ValueError('ModelSelection batch_format must match its sealed PredictorSpec')
-    return prediction_arguments(spec, inputs, parameters)
+RETIRED_MODEL_CALL = ('Dataset.map and Dataset.map_batches no longer accept a model selection; '
+                      'use Dataset.map_prompt(..., model=fit_ref.select(steps=[...]))')
 
 
-def validate_model_call_options(arguments, *, scalar, described_catch=False):
-    """Check model binding and execution options before source normalization."""
-    from .batch_options import batch_options
-    concurrency = 1 if arguments.get('concurrency') is None else arguments['concurrency']
-    values = {**arguments, 'concurrency': concurrency, 'catch': arguments.get('catch') or ()}
-    batch_options(values, described_catch=described_catch)
-    forbidden = ('output', 'outputs', 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs',
-                 'execution', 'callable_scope') if scalar else (
-                 'fn_args', 'fn_constructor_args', 'fn_constructor_kwargs')
-    defaults = {'execution': 'inline', 'callable_scope': 'stage'}
-    if any(arguments.get(name) is not None and arguments[name] != defaults.get(name)
-           for name in forbidden) or not scalar and arguments.get('zero_copy_batch'):
-        raise ValueError('ModelSelection retains its recipe binding and result schema')
+def prompt_model(dataset, selection, *, model_output, backend_options):
+    """Validate a model selection for one prompt node, without I/O.
 
-
-def analyze_managed_transform(arguments, *, scalar, inputs):
-    """Describe the original training value dependency without running the model."""
-    selection = arguments['model_selection']
-    spec = selection['recipe']['predictor']
-    validate_model_call_options(arguments, scalar=scalar, described_catch=True)
-    bound, parameters = model_transform_arguments(spec, selection['steps'], scalar=scalar,
-        inputs=arguments.get('inputs'), parameters=arguments.get('fn_kwargs'),
-        batch_size=arguments.get('batch_size'), batch_format=arguments.get('batch_format', 'default'))
-    result = analyze_prediction({'self': selection, 'inputs': bound, 'parameters': parameters},
-                               inputs=inputs, callables=[], resources={})
-    result.update(kind='predict', cardinality='one' if scalar else 'zero_or_more', input_driver='either')
-    result['stream_arguments'].update(batch_size=spec['batch_size'], concurrency=arguments.get('concurrency') or 1,
-        node_concurrency=arguments.get('node_concurrency'), concurrency_group=arguments.get('concurrency_group'),
-        batch_semantics=arguments.get('batch_semantics', 'batch_dependent'),
-        flush_interval=arguments.get('flush_interval'), queue_depth=arguments.get('queue_depth') or arguments.get('concurrency') or 1,
-        catch=arguments.get('catch') or [], label=arguments.get('label'), hard_timeout=arguments.get('hard_timeout'),
-        request_policy=arguments.get('request_policy'))
-    if arguments.get('cache') is not None:
-        if not scalar:
-            raise ValueError('ModelSelection cache requires scalar map')
-        result['stream_arguments']['cache'] = _described_model_cache(arguments['cache'])
-    return result
-
-
-def _described_model_cache(value):
-    """Normalize cache bounds while retaining source-owned callable facts."""
-    from .result_cache import normalize_cache_configuration
-    if not isinstance(value, Mapping):
-        return normalize_cache_configuration(value)
-    predicates = {key: value[key] for key in ('when', 'cache_when') if key in value}
-    for key, predicate in predicates.items():
-        if predicate is None:
-            continue
-        # These are the original source inspector's function/symbol/actor
-        # descriptions. They are evidence, never executable replacement UDFs.
-        if type(predicate) is not dict or not (
-                set(predicate) in ({'callable'}, {'symbol'})
-                and all(type(item) is str and item for item in predicate.values())
-                or set(predicate) == {'actor', 'construction_id', 'args', 'kwargs', 'state'}
-                and type(predicate['actor']) is str and predicate['actor']):
-            raise TypeError('cache ' + key + ' requires a source callable declaration')
-    result = normalize_cache_configuration({**value, **{key: None for key in predicates}})
-    result.update(predicates)
-    return result
-
-
-def managed_transform(dataset, selection, *, scalar, inputs=None, parameters=None,
-                      batch_size=None, batch_format="default", native_options=None,
-                      concurrency=1, node_concurrency=None, concurrency_group=None,
-                      batch_semantics='batch_dependent', flush_interval=None, queue_depth=None,
-                      catch=(), label=None, hard_timeout=None, request_policy=None, cache=None):
-    """Bind a model declaration to the original training value edge, without I/O."""
-    from .dataset import Dataset
-    from .plan import _validate_execution_limits
+    Return the responder declaration, its parameters and the node's resource
+    declaration. The selection keeps its original training value edge; nothing
+    is loaded here.
+    """
+    from .plan import CallableSpec
     if not isinstance(selection, ModelSelection) or not _same_scope(dataset._executor, selection.declaration.executor):
-        raise ValueError('ModelSelection requires the same training execution scope')
-    spec = selection.declaration.recipe.predictor
-    _validate_execution_limits(concurrency, node_concurrency, concurrency_group)
-    bound, effective = model_transform_arguments(vars(spec), selection.steps, scalar=scalar,
-        inputs=inputs, parameters=parameters, batch_size=batch_size, batch_format=batch_format)
-    from .result_cache import normalize_cache_configuration
-    if cache is not None and not scalar:
-        raise ValueError('ModelSelection cache requires scalar map')
-    cache = normalize_cache_configuration(cache)
-    if hard_timeout is not None:
-        from .plan import is_async_callable
-        if not is_async_callable(spec.factory):
-            raise ValueError('ModelSelection hard_timeout requires an asynchronous predictor')
-    options = spec.native_options if native_options is None else native_options
-    options = parse_native_options(training_json(options), family='batch_transform')
-    validate_stream_native_options(options)
-    operation = PredictOp(selection.declaration, selection.steps, _freeze(bound), _freeze(effective),
-        native_options=options, concurrency=concurrency, node_concurrency=node_concurrency,
-        concurrency_group=concurrency_group, batch_semantics=batch_semantics, flush_interval=flush_interval,
-        queue_depth=queue_depth, catch=catch, label=label, hard_timeout=hard_timeout,
-        request_policy=request_policy, cache=cache)
-    return Dataset(dataset._source, dataset._plan.append(operation), dataset._executor, dataset._stages)
+        raise ValueError('map_prompt model requires a ModelSelection from the same training execution scope')
+    if model_output is not None and (type(model_output) is not str or not model_output):
+        raise TypeError('model_output must be a nonempty column name')
+    if len(selection.steps) > 1 and model_output is None:
+        raise ValueError('map_prompt with several selected steps requires model_output to name the answering model')
+    spec = selection.declaration.recipe.responder
+    options = training_json(spec.native_options) if backend_options is None else backend_options
+    validate_stream_native_options(parse_native_options(options, family='row_transform'))
+    return CallableSpec.create(spec.factory), spec.parameters, options
+
+
+def prompt_model_selection(operation):
+    """The model selection bound to a native prompt map, or None for every other operation."""
+    from .plan import MapOp
+    from ..operator_llm.native_actor import is_native_prompt_actor
+    if type(operation) is not MapOp:
+        return None
+    target = operation.callable.target
+    target = getattr(target, '__self__', target)
+    return target.model_selection if is_native_prompt_actor(target) else None
 
 
 def declare_fit(dataset, recipe, monitors, retrain_id, resume_from):
@@ -429,18 +324,18 @@ def declare_fit(dataset, recipe, monitors, retrain_id, resume_from):
 def _passive_recipe(recipe):
     """Read original frozen fields and callable names, without construction."""
     from dataclasses import fields
-    if type(recipe) is not TrainingRecipe or type(recipe.predictor) is not PredictorSpec:
+    if type(recipe) is not TrainingRecipe or type(recipe.responder) is not ResponderSpec:
         raise TypeError('Unknown passive training recipe')
     def declared(value):
         if not (inspect.isfunction(value) or inspect.isclass(value)):
             raise TypeError('Passive training callable must be an original function or class')
         return {'callable': value.__module__ + ':' + value.__name__}
-    predictor = {f.name: getattr(recipe.predictor, f.name)
-                 for f in fields(PredictorSpec) if f.name != 'factory'}
-    predictor['factory'] = declared(recipe.predictor.factory)
+    responder = {f.name: getattr(recipe.responder, f.name)
+                 for f in fields(ResponderSpec) if f.name != 'factory'}
+    responder['factory'] = declared(recipe.responder.factory)
     result = {f.name: getattr(recipe, f.name)
-              for f in fields(TrainingRecipe) if f.name not in {'trainer', 'predictor'}}
-    return {**result, 'trainer': declared(recipe.trainer), 'predictor': predictor}
+              for f in fields(TrainingRecipe) if f.name not in {'trainer', 'responder'}}
+    return {**result, 'trainer': declared(recipe.trainer), 'responder': responder}
 
 
 def training_binding_facts(value):
@@ -451,9 +346,11 @@ def training_binding_facts(value):
     The host compares fields and traverses these data/value ports using the
     same bounded permission closure as other declarations.
     """
-    if type(value) is PredictOp:
-        return dict(kind='predict', arguments=dict(selection=dict(steps=list(value.steps),
-                    recipe=_passive_recipe(value.fit.recipe))), inputs=(), values=(value.fit,), callables=())
+    selection = prompt_model_selection(value)
+    if selection is not None:
+        return dict(kind='map', arguments=dict(selection=dict(steps=list(selection.steps),
+                    recipe=_passive_recipe(selection.declaration.recipe))), inputs=(),
+                    values=(selection.declaration,), callables=())
     if type(value) is not FitDeclaration:
         return None
     parent = value.parent
@@ -463,7 +360,7 @@ def training_binding_facts(value):
         parent = dict(steps=list(parent.steps), recipe=_passive_recipe(parent.declaration.recipe))
     return dict(kind='fit', arguments=dict(recipe=_passive_recipe(value.recipe),
         retrain_id=value.retrain_id, resume_from=parent), inputs=value.inputs,
-        values=dependencies, callables=(value.recipe.trainer, value.recipe.predictor.factory))
+        values=dependencies, callables=(value.recipe.trainer, value.recipe.responder.factory))
 
 
 def training_permission_facts(row):
@@ -483,10 +380,17 @@ def training_permission_facts(row):
         return dict(kind='fit', arguments=dict(recipe=recipe, retrain_id=raw['retrain_id'],
                     resume_from=parent), inputs=('train', *sorted(monitors)),
                     input_refs=row['inputs'], values=dependencies)
-    selection = raw.get('fn') if row['kind'] in {'map', 'map_batches'} else raw.get('self') if row['kind'] == 'predict' else None
+    selection = raw.get('model') if row['kind'] == 'prompt' else None
     if type(selection) is not dict or 'fit_node' not in selection:
         return None
     if set(selection) != {'fit_node', 'recipe', 'steps'}:
         raise ValueError('Invalid passive model selection')
-    return dict(kind='predict', arguments=dict(selection={key: selection[key] for key in ('recipe', 'steps')}),
+    return dict(kind='map', arguments=dict(selection={key: selection[key] for key in ('recipe', 'steps')}),
                 inputs=(), input_refs=(), values=(selection['fit_node'],))
+
+
+def __getattr__(name):
+    if name == 'PredictorSpec':
+        raise AttributeError('PredictorSpec is retired: declare TrainingRecipe(responder=ResponderSpec(...)) and call '
+                             'Dataset.map_prompt(..., model=fit_ref.select(steps=[...]))')
+    raise AttributeError(f'module {__name__!r} has no attribute {name!r}')

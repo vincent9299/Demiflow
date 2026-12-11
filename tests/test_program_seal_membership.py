@@ -96,7 +96,7 @@ def _compile_declaration_case(env, variant):
     from demiflow.data.aggregate import Count
     from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
     from demiflow.planning.dataflow_compile import lower_action
-    from test_training_dataflow_plan import recipe
+    from test_training_dataflow_plan import recipe, scored
     from demiflow.lance.model import LanceWriteSpec
     import pyarrow as pa
     ds = data.from_items([{'x': 'sample'}])
@@ -113,7 +113,7 @@ def _compile_declaration_case(env, variant):
             mode='create', schema=pa.schema([('x', pa.string())])), mode='create',
             when=_select_row if variant == 'selected_write' else None)
     elif variant == 'training':
-        ds = ds.map_batches(ds.fit(recipe=recipe()).select(steps=[2]))
+        ds = scored(ds, ds.fit(recipe=recipe()).select(steps=[2]))
     elif variant == 'builtin':
         ds = ds.select_columns(['x']).limit(1)
     elif variant == 'shared':

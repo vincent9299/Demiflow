@@ -64,7 +64,7 @@ rows = table.map_prompt(
 | 项 | 含义 |
 |---|---|
 | `version` | 这个 prompt 的版本标识，改了提示词就换一个 |
-| `model` | `name`、`transport`（`openai_compatible` 或 `azure_openai`）、`api_key_env`，以及 `base_url` 或 `base_url_env` 二选一。Azure 还需要 `api_version` |
+| `model` | `name`、`transport`（`openai_compatible` 或 `azure_openai`）、`api_key_env`，以及 `base_url` 或 `base_url_env` 二选一。Azure 还需要 `api_version`。可以不写：这时由 `map_prompt(model=...)` 指定回答的模型，见[让训练出的模型回答](#让训练出的模型回答model) |
 | `response_schema` | 返回的 JSON Schema，根必须是 object |
 | `schema_retries` | 返回不合格时重试的次数，0 或 1 |
 | `template` | 提示词模板，一个字符串 |
@@ -174,6 +174,42 @@ rows.map_prompt(
 需要完全控制对话内容（多轮历史、自定义系统提示）时，在 prompt 里用 `input_mode: messages` 代替 `template`，并绑定 `inputs={"messages": "列名"}`。该列是 `[{role, content}, ...]`，`content` 是字符串或文本/图片片段的列表。
 
 这种方式下平台原样发送消息，不加系统指令、不裁剪，也不支持 `schema_retries`；需要的输出要求请写进你自己的消息里。返回仍按 `response_schema` 校验。
+
+## 让训练出的模型回答：`model=`
+
+`map_prompt` 的 `model` 参数决定由谁回答。不传时，用提示词里 `model` 块声明的接口。传入 `fit(...).select(steps=[...])` 选出的模型时，由这个训练出的模型回答，提示词里可以不写 `model` 块。
+
+```python
+fitted = train.fit(recipe=recipe)
+answers = holdout.map_prompt(
+    "answer", config="prompts.yaml",
+    inputs={"question": "question"}, output="answer",
+    model=fitted.select(steps=[400, 800]), model_output="step",
+    call_output="call", error_output="error", max_requests=10_000,
+)
+```
+
+- 提示词的版本、输入绑定、返回校验、`error_output`、`call_output`、图片存储和恢复，都和调用接口模型时一样。训练随这个动作一起提交。
+- 每一行由每个选中的步数各回答一次。`model_output="列名"` 写入回答这一行的模型步数，选了多个步数时必须给出。`max_requests` 对每个步数分别计数。
+- 模型怎么加载、怎么回答一条请求，由训练配方里的 `ResponderSpec` 声明，见[在 Dataset 图中训练与评测](dataset-training.md)。
+- 一个模型一次回答一条请求，`concurrency` 保持 1；不接受 `routes`、`service`、`request_policy`、`token_budget` 和私有缓存 `sqlite_journal`。节点资源取自 `ResponderSpec.native_options`，可用 `backend_options` 覆盖。
+
+模型不读自然语言提示词时（分类器、打分器），提示词用 `input_mode: fields` 声明输入名，不写模板，绑定的输入按名字原样交给模型：
+
+```yaml
+prompts:
+  score:
+    version: score-v1
+    input_mode: fields
+    fields: [title, abstract]
+    response_schema:
+      type: object
+      required: [score]
+      properties:
+        score: {type: number}
+```
+
+`fields` 方式的输入必须是 JSON 值，返回格式为 `json` 或 `text`，并且只由 `model=` 指定的模型回答。
 
 ## 使用本地模型服务
 

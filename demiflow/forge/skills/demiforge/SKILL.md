@@ -17,7 +17,7 @@ description: 用 DemiFlow 公开 SDK 解读、新建或修改 Pipeline 项目中
 2. **查规则与 SDK**
    - 开发规则与平台机制：`demiflow forge context --root . --topic rules`，按角色查 `--topic flow|operator|prompt|workflow`。
    - 公开接口契约：`demiflow forge context --root . --api SYM1 --api SYM2`（一次可查多个，可省略模块前缀；带回调的接口会自动附带相关契约）；项目用到的接口与常用接口：`--topic sdk`。遇到 SDK 缺口直接报告。
-   - 规划训练、预测或拆成多条 Flow 时：先一次查齐 `demiflow forge context --root . --api demiflow.data:Dataset.fit --api demiflow.data:TrainingRecipe --api demiflow.data:PredictorSpec`；如何用受管模型和已提交的表版本衔接、怎样写 `workflows/*.json` 编排，见开发指南 DF-03 和 `--topic workflow`。
+   - 规划训练、预测或拆成多条 Flow 时：先一次查齐 `demiflow forge context --root . --api demiflow.data:Dataset.fit --api demiflow.data:TrainingRecipe --api demiflow.data:ResponderSpec --api demiflow.data:Dataset.map_prompt`；如何用受管模型和已提交的表版本衔接、怎样写 `workflows/*.json` 编排，见开发指南 DF-03 和 `--topic workflow`。
 3. **新建与登记**
    - 新项目：`demiflow forge init --root .`（接纳已有源码加 `--existing`）；新文件：`demiflow forge add flow|operator|prompt`；已有文件按需求直接修改。
    - 登记入口：`demiflow forge add flow --root . --register --entry REL.py:SYMBOL`（可加 `--params REL.json`）；登记编排：`demiflow forge add workflow --root . --register --path workflows/<name>.json`。已有入口修改沿用原登记。

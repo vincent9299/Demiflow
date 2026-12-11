@@ -2,8 +2,7 @@
 from dataclasses import replace
 from collections.abc import Mapping
 
-from ..data.native_options import parse_native_options
-from ..data.plan import CallableSpec, MapBatchesOp
+from ..data.plan import CallableSpec
 from ..execution.contracts.dataflow import FitJobNode, FitJobStage, InputPort, KernelSpec, ProgramDeclaration, ValueEdge, thaw_json
 from ..execution.contracts.dataflow_errors import DataflowError
 from ..execution.contracts.value_dependencies import reference_only_sources
@@ -92,42 +91,13 @@ def _fit(capture, decl, path):
         capture.active_fits.remove(decl)
 
 
-def _predictor_declaration(operation):
-    from demiflow.execution.operator_bindings.dataflow_model_factory import prediction_cache_declaration
-    predictor = operation.fit.recipe.predictor
-    if operation.cache is not None and predictor.output_cardinality != 'one_to_one':
-        raise DataflowError('INVALID_CONTRACT', 'Prediction cache requires the original fixed one-to-one batch')
-    return prediction_cache_declaration(CallableSpec.create(predictor.factory), operation.cache)
-
-
-def predict_batch_operation(operation):
-    """The one map_batches operation a PredictOp lowers to; constructs nothing.
-
-    Both graph capture and run preflight compile this same declaration, so a
-    preflight never rejects a predictor that capture would accept.
-    """
-    from .dataflow_compile import _plain
-    predictor = operation.fit.recipe.predictor
-    spec, _ = _predictor_declaration(operation)
-    return spec, MapBatchesOp(spec, predictor.batch_size, predictor.batch_format, False,
-                         operation.native_options or parse_native_options(_plain(predictor.native_options), family="batch_transform"),
-                         concurrency=operation.concurrency, node_concurrency=operation.node_concurrency,
-                         concurrency_group=operation.concurrency_group, _execution_token=operation._execution_token,
-                         batch_semantics=operation.batch_semantics, flush_interval=operation.flush_interval,
-                         queue_depth=operation.queue_depth, catch=operation.catch, label=operation.label,
-                         hard_timeout=operation.hard_timeout, request_policy=operation.request_policy)
-
-
-def validate_predict_declaration(operation, *, bounds, batch=None):
-    """Static run preflight of a PredictOp: its predictor batch kernel and step bound."""
-    from .dataflow_compile import compile_kernel_spec, _plain
-    if batch is None:
-        _, batch = predict_batch_operation(operation)
-    if len(operation.steps) > bounds.max_partitions:
-        raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
-    _validate_selected_steps(operation.steps, operation.fit.recipe.save_steps)
+def validate_model_selection(selection, *, bounds):
+    """Static checks of a model selection: its step bound, saved steps and training dependency chain."""
     from ..data.training import ModelSelection
-    declaration, visited = operation.fit, set()
+    if len(selection.steps) > bounds.max_partitions:
+        raise DataflowError("BUDGET_EXCEEDED", "selected model count exceeds partition bound")
+    _validate_selected_steps(selection.steps, selection.declaration.recipe.save_steps)
+    declaration, visited = selection.declaration, set()
     while isinstance(declaration.parent, ModelSelection):
         if id(declaration) in visited:
             raise DataflowError('INVALID_CONTRACT', 'Model selection has a training dependency cycle')
@@ -136,46 +106,28 @@ def validate_predict_declaration(operation, *, bounds, batch=None):
         visited.add(id(declaration))
         _validate_parent_selection(declaration.parent)
         declaration = declaration.parent.declaration
-    kernel = compile_kernel_spec(batch, program_ref=None, bounds=bounds)
-    _, cache_fields = _predictor_declaration(operation)
-    if cache_fields:
-        # The owner keeps callback predicates in this same original class
-        # program; only its passive normalized configuration enters JSON.
-        kernel = replace(kernel, configuration={**_plain(kernel.configuration), **cache_fields})
-    return kernel, batch
 
 
-def capture_predict(capture, operation, holdout, path):
-    from .dataflow_compile import _plain, _callable_code_identity
-    from ..data.training_schema import prediction_columns
-    job = _fit(capture, operation.fit, path + ("fit",))
-    recipe = operation.fit.recipe
-    predictor = recipe.predictor
-    spec, batch = predict_batch_operation(operation)
-    identity = _callable_code_identity(spec)
-    kernel, _ = validate_predict_declaration(operation, bounds=capture.bounds, batch=batch)
-    configuration = _plain(kernel.configuration)
-    # Cardinality is a distinct proof. A fixed predictor batch does not become
-    # row-local, replay-equivalent or reusable merely because it preserves N.
-    configuration['execution_contract']['output_cardinality'] = (
-        'one' if predictor.output_cardinality == 'one_to_one' else 'unknown')
+def capture_model_prompt(capture, operation, selection, holdout, path):
+    """A prompt answered by a fitted model: its fit job and one prompt node per selected step.
+
+    Each branch is the ordinary prompt node of this operation plus the model
+    facts of its step and the value edge from the fit job's manifest. Rows reach
+    every branch; their answers are unioned without order.
+    """
+    from .dataflow_compile import _plain
+    job = _fit(capture, selection.declaration, path + ("fit",))
+    validate_model_selection(selection, bounds=capture.bounds)
+    recipe = selection.declaration.recipe
+    actor = operation.callable.target
+    actor = getattr(actor, '__self__', actor)
     branches = []
-    for step in operation.steps:
-        facts = {"predict_step": step, "predict_inputs": _plain(operation.inputs),
-                 "predict_parameters": _plain(operation.parameters),
-                 "predict_input_schema": prediction_columns(operation.inputs, predictor.input_schema),
-                 "predict_model_format": recipe.model_format,
-                 "predict_output_schema": _plain(predictor.output_schema)}
-        member = replace(kernel, configuration={**configuration, **facts}, mergeable=False)
-        index = capture._add_node("transform", member, _plain(member.configuration), {}, identity, None)
-        if operation._execution_token is not None:
-            # All selected steps belong to the same public declaration. The
-            # original binder supplies one shared node cap across its branches.
-            capture.control_tokens[index] = operation._execution_token
-        capture._remember_codec_window(index, batch)
+    for step in selection.steps:
+        facts = {"predict_step": step, "predict_inputs": _plain(actor._operation.inputs),
+                 "predict_parameters": _plain(actor.model_parameters),
+                 "predict_model_format": recipe.model_format}
+        index = capture.capture_operation(operation, holdout, lowering_facts=facts, report=False)
         occurrence = capture.nodes[index].occurrence_id
-        capture.declarations.append((index, ProgramDeclaration(occurrence, spec, None, None, identity)))
-        capture._add_edge(holdout, "main", index, "main")
         capture.value_edges.append(ValueEdge(job, "manifest", occurrence, "model", "model_manifest", step))
         branches.append(index)
     if len(branches) == 1:
@@ -356,11 +308,9 @@ def validate_training_inputs(graph, physical, *, bounds):
             if schema is not None:
                 validate_columns(schema, required)
         elif edge.input_port == "model":
+            # The prompt node checks its own bound input fields; the holdout must still be a fixed finite dataset.
             holdout, = inputs[edge.consumer]
             roots.add(holdout)
-            schema = schemas.get(holdout)
-            if schema is not None:
-                validate_columns(schema, by_id[edge.consumer].kernel.configuration["predict_input_schema"])
     if physical is not None:
         visited = set()
         while roots:

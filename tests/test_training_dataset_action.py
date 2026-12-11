@@ -5,19 +5,18 @@ import pytest
 
 from demiflow import data
 from demiflow.lance.model import LanceWriteSpec
-from demiflow.data.training import PredictorSpec, TrainingRecipe
+from demiflow.data.training import ResponderSpec, TrainingRecipe
 from demiflow.execution.pipeline.run_context import RunContext
 from demiflow.execution.pipeline.training_deployment import TrainingDeployment
 from test_training_domain import Provider, setup_request
 
 
-from training_action_programs import StepPredictor, managed_trainer, trainer
+from training_action_programs import StepResponder, answer_steps, managed_trainer, trainer
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 
 
 def recipe():
-    return TrainingRecipe(trainer=trainer, predictor=PredictorSpec(factory=StepPredictor,
-             inputs={'x': 'x'}, input_schema={'x':'int64'}, output_schema={'x': 'int64', 'step': 'int64'}, batch_format='pyarrow'),
+    return TrainingRecipe(trainer=trainer, responder=ResponderSpec(factory=StepResponder),
         train_schema={'x': 'int64'}, base_model_digest='a'*64, environment_digest='b'*64,
         model_format='native.test', budget={'optimizer_updates': 3}, save_steps=(1, 3),
         topology={'nodes': 1, 'world_size': 1, 'gpus_per_node': 0})
@@ -40,7 +39,7 @@ def test_two_model_steps_share_one_fit_across_dataset_actions(tmp_path, derived)
         if derived:
             train = train.filter(positive)
         holdout = data.from_items([{'x': 7}, {'x': 8}])
-        predictions = (holdout).map_batches(train.fit(recipe=recipe()).select(steps=[1, 3]))
+        predictions = answer_steps(holdout, train.fit(recipe=recipe()).select(steps=[1, 3]))
         uri = str(tmp_path / 'scores.lance')
         predictions.write(LanceWriteSpec(uri, mode='create'), mode='create').run()
         assert predictions.count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 4
@@ -61,8 +60,8 @@ def test_managed_trainer_runs_in_an_allocated_process(tmp_path, managed_training
     deployment = TrainingDeployment('project', binding)
     with RunContext.start(tmp_path / 'run', training=deployment):
         train = data.read_lance(str(source), version=1)
-        scores = (data.from_items([{'x': 9}])).map_batches(train.fit(recipe=replace(recipe(), trainer=managed_trainer)).select(
-            steps=[1, 3]))
+        scores = answer_steps(data.from_items([{'x': 9}]),
+                              train.fit(recipe=replace(recipe(), trainer=managed_trainer)).select(steps=[1, 3]))
         assert scores.count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 2
         assert scores.count().take_all(max_rows=1, max_bytes=65536)[0]['count'] == 2
     launch, = (tmp_path / 'run' / 'training').iterdir()
@@ -76,29 +75,16 @@ def test_managed_trainer_runs_in_an_allocated_process(tmp_path, managed_training
     assert all(proof[k] for k in ('birth_identity_gone', 'unit_stopped', 'descendants_empty'))
 
 
-@pytest.mark.parametrize('mode', ['valid', 'drop', 'reverse'])
-def test_batched_predictions_preserve_duplicate_input_occurrences(tmp_path, mode):
-    from dataclasses import replace
+def test_duplicate_input_rows_are_each_answered(tmp_path):
     import lance
-    from training_action_programs import BatchedPredictor
     source = tmp_path / 'train.lance'
     lance.write_dataset(pa.table({'x': [7]}), str(source))
     _, binding = setup_request(tmp_path)
     deployment = TrainingDeployment('project', binding, Provider())
-    spec = replace(recipe().predictor, factory=BatchedPredictor, batch_size=2, output_cardinality='one_to_one',
-                   output_schema={'x': 'int64'}, parameters={'mode': mode},
-                   parameter_schema={'type': 'object', 'properties': {'mode': {'type': 'string'}}})
-    def execute():
-        with RunContext.start(tmp_path / 'run', training=deployment):
-            fit = data.read_lance(str(source), version=1).fit(recipe=replace(recipe(), predictor=spec))
-            scores = (data.from_items([{'x': 4}, {'x': 4}])).map_batches(fit.select(steps=[1]))
-            return scores.take_all(max_rows=1_000_000, max_bytes=1024**3)
-
-    if mode == 'valid':
-        assert execute() == [{'x': 4}, {'x': 4}]
-    else:
-        with pytest.raises(DataflowError, match='Predictor'):
-            execute()
+    with RunContext.start(tmp_path / 'run', training=deployment):
+        fit = data.read_lance(str(source), version=1).fit(recipe=recipe())
+        scores = answer_steps(data.from_items([{'x': 4}, {'x': 4}]), fit.select(steps=[1]))
+        assert scores.take_all(max_rows=1_000_000, max_bytes=1024**3) == [{'x': 4, 'step': 1}, {'x': 4, 'step': 1}]
 
 
 def test_unreachable_budget_is_rejected_before_managed_allocation(tmp_path):
@@ -113,7 +99,7 @@ def test_unreachable_budget_is_rejected_before_managed_allocation(tmp_path):
         budget = {'optimizer_updates': 3, 'max_epochs': 1}
         fit = data.read_lance(str(source), version=1).fit(recipe=replace(recipe(), budget=budget,
                         topology={'nodes': 1, 'gpus_per_node': 1, 'effective_batch': 4}))
-        (data.from_items([{'x': 2}])).map_batches(fit.select(steps=[1])).count().take_all(max_rows=1, max_bytes=65536)
+        answer_steps(data.from_items([{'x': 2}]), fit.select(steps=[1])).count().take_all(max_rows=1, max_bytes=65536)
     assert not (tmp_path / 'run' / 'training').exists()
     assert not list((tmp_path / 'run-driver-resources' / 'units').glob('fit-*'))
 
@@ -130,8 +116,8 @@ def test_managed_native_checkpoint_reconciliation_runs_in_cpu_unit(tmp_path, man
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     with RunContext.start(tmp_path / 'run', training=TrainingDeployment('project', binding)):
         train = data.read_lance(str(source), version=1)
-        scores = (data.from_items([{'x': 9}])).map_batches(train.fit(recipe=replace(recipe(), trainer=native_checkpoint_crash)).select(
-            steps=[1, 3]))
+        scores = answer_steps(data.from_items([{'x': 9}]),
+                              train.fit(recipe=replace(recipe(), trainer=native_checkpoint_crash)).select(steps=[1, 3]))
         assert sorted(row['step'] for row in scores.take_all(max_rows=1_000_000, max_bytes=1024**3)) == [1, 3]
     launches = {p.parent: json.loads(p.read_bytes()) for p in (tmp_path / 'run' / 'training').glob('*/launch.json')}
     assert len(launches) == 3

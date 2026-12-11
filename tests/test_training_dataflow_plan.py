@@ -6,7 +6,7 @@ import pytest
 from demiflow.data.dataset import Dataset
 from demiflow.data.plan import LogicalPlan
 from demiflow.data.sources import ItemsSource, LanceSource
-from demiflow.data.training import PredictorSpec, TrainingRecipe
+from demiflow.data.training import ResponderSpec, TrainingRecipe
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef, HostDescriptor, SourceSnapshot,
@@ -30,19 +30,42 @@ def trainer(request, context):
     raise AssertionError("planning ran the trainer")
 
 
-class Predictor:
-    def __init__(self, *, model, inputs, parameters):
+class Responder:
+    def __init__(self, *, model, parameters):
         raise AssertionError("planning loaded a model")
 
-    def __call__(self, batch):
-        raise AssertionError("planning ran a batch")
+    def __call__(self, request):
+        raise AssertionError("planning ran a request")
+
+
+PACK = """schema_version: demiflow_prompt_pack_v2
+prompts:
+  score:
+    version: v1
+    template: "{{ text }}"
+    response_schema:
+      type: object
+      required: [score]
+      properties:
+        score: {type: number}
+"""
 
 
 def recipe(**kwargs):
-    return TrainingRecipe(trainer=trainer, predictor=PredictorSpec(factory=Predictor, inputs={"text": "x"}, input_schema={"text":"string"},
-        output_schema={"score": "float"}), train_schema={"x": "string"}, base_model_digest="a" * 64,
+    kwargs.setdefault('responder', ResponderSpec(factory=Responder))
+    return TrainingRecipe(trainer=trainer, train_schema={"x": "string"}, base_model_digest="a" * 64,
         environment_digest="b" * 64, model_format="test", budget={"optimizer_updates": 4},
         topology={"nodes": 1}, save_steps=(2, 4), **kwargs)
+
+
+def scored(holdout, selection, **options):
+    """The prompt answered by a model selection, as these plan tests declare it."""
+    from demiflow.operator_llm import parse_prompt_pack
+    options.setdefault('max_requests', 16)
+    if len(selection.steps) > 1:
+        options.setdefault('model_output', 'step')
+    return holdout.map_prompt('score', config=parse_prompt_pack(PACK), inputs={'text': 'x'}, output='score',
+                              model=selection, **options)
 
 
 def capture(ds):
@@ -73,12 +96,12 @@ def test_training_ports_and_model_ready_predict_branches(direct):
     source = LanceSource(LanceScanSpec("/sample", version=2)) if direct else ItemsSource(({"x": "s"},))
     training = Dataset(source, LogicalPlan(), owner)
     holdout = Dataset(ItemsSource(({"x": "test"},)), LogicalPlan(), owner)
-    scores = (holdout).map_batches(training.fit(recipe=recipe()).select(steps=[4, 2]))
-    # A model dependency and its fit job belong to graph capture. The ordinary
-    # kernel compiler cannot represent that dependency in a standalone KernelSpec.
-    with pytest.raises(DataflowError, match='prediction requires graph capture'):
-        compile_kernel_spec(scores._plan.operations[-1], program_ref=None,
-                            bounds=resolve_runtime_policy({}, {}, provider="local")[1])
+    scores = scored(holdout, training.fit(recipe=recipe()).select(steps=[4, 2]))
+    # A model dependency and its fit job belong to graph capture: the standalone
+    # prompt kernel carries no selected step until capture adds one branch per step.
+    standalone = compile_kernel_spec(scores._plan.operations[-1], program_ref=None,
+                                     bounds=resolve_runtime_policy({}, {}, provider="local")[1])
+    assert standalone.kind == 'prompt' and 'predict_step' not in standalone.configuration
     compiled = capture(scores)
     graph = compiled.graph
     assert len(graph.jobs) == 1
@@ -135,28 +158,39 @@ def test_plain_graph_roundtrips_current_wire_with_empty_training_fields():
 def test_static_flow_resolves_training_and_selection_without_executing(tmp_path):
     from demiflow.forge.flow_check import FlowChecker
     from demiflow.forge.platform import discover_catalog
+    from demiflow.forge.project_bindings import resolve_flow_resources
     root = tmp_path
+    (root / "prompts.yaml").write_text(
+        'schema_version: demiflow_prompt_pack_v2\n'
+        'prompts:\n  score:\n    version: v1\n    input_mode: fields\n    fields: [x]\n'
+        '    response_schema:\n      type: object\n      required: [score]\n'
+        '      properties:\n        score: {type: integer}\n')
     (root / "flow.py").write_text(
         'from demiflow import data\n'
         'def trainer(request, context):\n    raise RuntimeError("training ran")\n'
-        'class Predictor:\n'
-        '    def __init__(self, *, model, inputs, parameters):\n        raise RuntimeError("factory ran")\n'
-        '    def __call__(self, batch):\n        return batch\n'
+        'class Responder:\n'
+        '    def __init__(self, *, model, parameters):\n        raise RuntimeError("factory ran")\n'
+        '    def __call__(self, request):\n        return {"score": 1}\n'
         'def evaluate(*, digest):\n'
         '    ds = data.range(5)\n'
-        '    predictor = data.PredictorSpec(factory=Predictor,inputs={"x":"id"},input_schema={"x":"int64"},output_schema={"score":"int"},native_options={"ray":{"worker_resources":{"gpu":1}}})\n'
-        '    recipe = data.TrainingRecipe(trainer=trainer,predictor=predictor,train_schema={"id":"int"},'
+        '    responder = data.ResponderSpec(factory=Responder,native_options={"ray":{"worker_resources":{"gpu":1}}})\n'
+        '    recipe = data.TrainingRecipe(trainer=trainer,responder=responder,train_schema={"id":"int"},'
         'base_model_digest=digest,environment_digest=digest,model_format="m",budget={"optimizer_updates":4},'
         'save_steps=[2,4],topology={"nodes":1})\n'
         '    fitted = ds.fit(recipe=recipe)\n'
-        '    return ds.map_batches(fitted.select(steps=[4,2])).count().take_all(max_rows=1,max_bytes=65536)\n')
+        '    answers = ds.map_prompt("score",config="prompts.yaml",inputs={"x":"id"},outputs={"score":"score"},'
+        'model=fitted.select(steps=[4,2]),model_output="step",max_requests=10,'
+        'options={"timeout_s":60,"max_request_bytes":1048576,"max_response_bytes":1048576})\n'
+        '    return answers.count().take_all(max_rows=1,max_bytes=65536)\n')
     catalog = discover_catalog(["demiflow.data"])
-    report = FlowChecker(root, catalog, {}, []).inspect("flow.py:evaluate", {"digest": "a" * 64})
+    report = FlowChecker(root, catalog, {}, [], resource_resolver=lambda tree, refs, bindings:
+        resolve_flow_resources(root, tree, refs, bindings)).inspect("flow.py:evaluate", {"digest": "a" * 64})
     assert report["status"] == "checked", report["diagnostics"]
-    assert [n["kind"] for n in report["nodes"]] == ["range", "fit", "map_batches", "count", "take_all"]
+    assert [n["kind"] for n in report["nodes"]] == ["range", "fit", "prompt", "count", "take_all"]
     assert report["value_edges"] == [{"from": report["nodes"][1]["id"], "to": report["nodes"][2]["id"]}]
     assert report["nodes"][1]["analysis"]["topology"] == {"nodes":1}
     assert report["nodes"][2]["capability_fact"]["resource_declaration"]["gpu"] == 1
+    assert report["nodes"][2]["fields"]["step"]["type"]["kind"] == "int"
     assert len(report["actions"]) == 1
 
 
@@ -166,7 +200,7 @@ def test_multiple_consumers_and_continuation_share_immutable_fit_occurrences():
     ds = Dataset(ItemsSource(({"x": "s"},)), LogicalPlan(), port)
     first = ds.fit(recipe=recipe()).select(steps=[2])
     second = ds.fit(recipe=recipe(), resume_from=first).select(steps=[4])
-    result = (ds).map_batches(first).union((ds).map_batches(second))
+    result = scored(ds, first).union(scored(ds, second))
     compiled = capture(result)
     graph = compiled.graph
     assert len(graph.jobs) == 2
@@ -190,44 +224,29 @@ def test_known_schema_rejects_missing_predict_input_and_mismatched_struct():
 def test_v4_seal_rejects_a_forged_fit_identity():
     from demiflow.execution.seal.plan import verify_fit_membership, SEAL_SCHEMA, TRAINING_SEAL_SCHEMA
     ds = Dataset(ItemsSource(({"x": "s"},)), LogicalPlan(), object())
-    graph = capture((ds).map_batches(ds.fit(recipe=recipe()).select(steps=[2]))).graph
+    graph = capture(scored(ds, ds.fit(recipe=recipe()).select(steps=[2]))).graph
     for marker in ({"schema": SEAL_SCHEMA}, {"schema": TRAINING_SEAL_SCHEMA, "fit_occurrences": [graph.sources[0]]}):
         with pytest.raises(DataflowError, match="seal"):
             verify_fit_membership(marker, graph)
     verify_fit_membership({"schema": TRAINING_SEAL_SCHEMA, "fit_occurrences": [graph.jobs[0].occurrence_id]}, graph)
 
 
-def test_predictor_input_aliases_keep_all_type_constraints():
-    from dataclasses import replace
-    spec = recipe().predictor
-    duplicate = {'left':'x', 'right':'x'}
-    compatible = replace(spec, inputs=duplicate, input_schema={'left':'str', 'right':'string'})
-    assert dict(compatible.inputs) == duplicate
-    with pytest.raises(ValueError, match='Conflicting predictor types for column x'):
-        replace(compatible, input_schema={'left':'int64', 'right':'string'})
-    valid = replace(compatible, output_cardinality='one_to_one', inputs={'left':'id', 'right':'x'},
-                    input_schema={'left':'int64', 'right':'string'})
-    owner = object()
-    rows = Dataset(ItemsSource(({'x':'yes','id':1},)), LogicalPlan(), owner)
-    selection = rows.fit(recipe=replace(recipe(), predictor=valid)).select(steps=[2])
-    with pytest.raises(ValueError, match='Conflicting predictor types for column x'):
-        (rows).map(selection, inputs={'left':'x'})
-
-def test_native_view_projects_fit_topology_and_predictor_gpu_without_running(tmp_path):
+def test_native_view_projects_fit_topology_and_responder_gpu_without_running(tmp_path):
     from dataclasses import replace
     import pyarrow as pa
     from demiflow import data
     from demiflow.execution.host.control import DEFAULT_LIMITS
     from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view
     config = recipe()
-    config = replace(config, topology={'nodes': 2, 'gpus_per_node': 4}, predictor=replace(
-        config.predictor, native_options={'ray': {'worker_resources': {'gpu': 1}}}))
+    config = replace(config, topology={'nodes': 2, 'gpus_per_node': 4}, responder=replace(
+        config.responder, native_options={'ray': {'worker_resources': {'gpu': 1}}}))
     def entry():
         rows = data.from_items([{'x':'text'}])
         fitted = rows.fit(recipe=config)
         from demiflow.lance.model import LanceWriteSpec
-        return rows.map_batches(fitted.select(steps=[2,4])).write(
-            LanceWriteSpec(str(tmp_path / 'scores.lance'), mode='create', schema=pa.schema([('score',pa.float64())])), mode='create').run()
+        return scored(rows, fitted.select(steps=[2,4])).write(
+            LanceWriteSpec(str(tmp_path / 'scores.lance'), mode='create', schema=pa.schema(
+                [('x', pa.string()), ('score', pa.float64()), ('step', pa.int64())])), mode='create').run()
     captured = capture_managed_pipeline(entry, {}, limits=DEFAULT_LIMITS)
     nodes = native_submission_view(captured)['nodes']
     job, = (n for n in nodes if n['kind'] == 'fit')

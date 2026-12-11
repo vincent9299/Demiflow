@@ -303,8 +303,6 @@ def compile_kernel_spec(
     operation: LogicalOp, *, program_ref: ArtifactRef | None, bounds: Bounds
 ) -> KernelSpec:
     """Translate a real operation into a KernelSpec without instantiating it."""
-    if type(operation) is ops.PredictOp:
-        raise _error("INVALID_CONTRACT", "prediction requires graph capture of its training dependency")
     registry = operator_registry()
     if type(operation) is NativeOperation:
         kind = operation.kind
@@ -823,140 +821,155 @@ class _Capture:
             if op_key in self.alias_op:
                 index = self.alias_op[op_key]
                 continue
-            if type(operation) is ops.PredictOp:
-                from .dataflow_training import capture_predict
-                index = capture_predict(self, operation, index, path)
+            from ..data.training import prompt_model_selection
+            selection = prompt_model_selection(operation)
+            if selection is not None:
+                # A prompt answered by a fitted model: its fit job and one branch per selected step.
+                from .dataflow_training import capture_model_prompt
+                index = capture_model_prompt(self, operation, selection, index, path)
                 if self.report is not None:
                     self._bind_report(index, self.report.operation(operation))
                 self.alias_op[op_key] = index
                 continue
-            kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
-            semantic = _operation_semantic_facts(operation)
-            if kernel.kind == 'AggregateOp':
-                if self.aggregate_batch_rows is not None:
-                    batch_rows = self.aggregate_batch_rows
-                elif type(self.request) is CompileAction:
-                    from .dataflow_policy import DEFAULT_LIMITS
-                    batch_rows = min(DEFAULT_LIMITS['batch_rows'],
-                                     self.defaults.block_size or DEFAULT_LIMITS['batch_rows'],
-                                     self.defaults.batch_rows or DEFAULT_LIMITS['batch_rows'])
-                elif self.request is None:
-                    batch_rows = self.defaults.task_batch_rows
-                else:
-                    execution = self.request.execution
-                    from .dataflow_policy import DEFAULT_LIMITS
-                    # Execution inputs freeze the admitted limit at the entry.
-                    # A standalone declaration uses versioned defaults, never
-                    # the mutable RunContext behind its action reference.
-                    limits = execution.limits if execution.limits is not None else DEFAULT_LIMITS
-                    batch_rows = limits['batch_rows']
-                    batch_rows = min(batch_rows, execution.block_size or batch_rows,
-                                     execution.batch_rows or batch_rows)
-                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
-                                 'aggregate_batch_rows': batch_rows})
-            if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
-                default_batch = self.defaults.map_batch_size
-                if default_batch is not None:
-                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
-                        'default_batch_size': int(default_batch)})
-            if (kernel.configuration.get('completion_barrier') == 'ordered_fixed_write'
-                    and 'fixed_input_batch_rows' not in kernel.configuration):
-                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
-                    'batch_size': int(self.defaults.map_batch_size or kernel.configuration['batch_size'])})
-            if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:
-                partitions = self.defaults.partitions
-                if partitions is not None:
-                    kernel = replace(kernel, configuration={**_plain(kernel.configuration),
-                        'num_blocks': int(partitions)})
-            if kernel.kind == 'RepartitionOp':
-                config = kernel.configuration
-                if (config.get('keys') or config.get('sort')) and not config.get('shuffle'):
-                    raise _error('INVALID_CONTRACT', 'repartition keys/sort require shuffle=True')
-                if config.get('sort') and not config.get('keys'):
-                    raise _error('INVALID_CONTRACT', 'sorted repartition requires keys')
-            if kernel.kind in ('RepartitionOp', 'RandomShuffleOp'):
-                count = kernel.configuration.get('num_blocks')
-                if count is not None and count > self.bounds.max_partitions:
-                    raise _error('BUDGET_EXCEEDED', 'logical block count exceeds max_partitions')
-            callable_spec = getattr(operation, "callable", None)
-            if type(operation) is ops.StreamGroupBatchesOp:
-                # pack_group describes the public row shape; the registered
-                # builtin owns grouping, materials and timers. It never calls
-                # that inherited MapBatches function in an executing Worker.
-                callable_spec = None
-            if type(operation) is ops.WriteOp:
-                from demiflow.execution.compiler_support.dataflow_native import graph_write_declaration
-                callable_spec = graph_write_declaration(operation, target_kind=kernel.configuration['target_kind'])
-            from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
-            native_declaration = native_model_declaration(operation)
-            if native_declaration is not None:
-                callable_spec = replace(native_declaration,
-                    runtime_contract=(None if getattr(operation, 'cache', None) is not None
-                                      else getattr(callable_spec, 'runtime_contract', None)))
-            if isinstance(operation, NativeOperation):
-                callable_spec = operation.factory
-            from .dataflow_configuration import task_scope_eligible
-            if task_scope_eligible(kernel.kind, kernel.configuration):
-                task_rows = self.defaults.task_batch_rows
-                state = kernel.state
-                group = self.nodes[index].kernel.configuration.get('task_group')
-                origin = group is None
-                if origin:
-                    group = _hash(['dataflow-task-group-v3', self.action_id, len(self.nodes)])
-                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
-                    'task_batch_rows': int(task_rows), 'task_group': group, 'task_origin': origin}, state=state,
-                    mergeable=kernel.mergeable and state == 'none')
-            elif kernel.kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'}:
-                group = self.nodes[index].kernel.configuration.get('task_group')
-                if group is not None:
-                    kernel = replace(kernel, configuration={**_plain(kernel.configuration), 'task_group': group})
-            code_identity = (
-                _callable_code_identity(callable_spec)
-                if isinstance(callable_spec, CallableSpec) else {}
-            )
-            new_index = self._add_node("transform", kernel, semantic, {}, code_identity, None)
-            control_token = getattr(operation, '_execution_token', None)
-            if control_token is not None:
-                self.control_tokens[new_index] = control_token
-            # The provenance check in codec_window compares the actual profile
-            # and retains specialized/fixed demands. A passive native factory
-            # can still use the generic kernel workspace (e.g. save_lance).
-            self._remember_codec_window(new_index, operation)
-            options = getattr(operation, 'stream_options', None)
-            base = (getattr(options, 'label', None) or getattr(operation, 'label', None)
-                    or getattr(callable_spec, 'name', None) or kernel.kind)
-            label, suffix = base, 1
-            used = set(self.observation_labels.values())
-            while label in used:
-                suffix += 1
-                label = base + '#' + str(suffix)
-            self.observation_labels[self.nodes[new_index].occurrence_id] = label
-            if self.report is not None:
-                self._bind_report(new_index, self.report.operation(operation))
-            self._add_edge(index, "main", new_index, "main")
-            if isinstance(callable_spec, CallableSpec):
-                self.declarations.append((new_index, ProgramDeclaration(
-                    occurrence_id=self.nodes[new_index].occurrence_id, callable_spec=callable_spec,
-                    source_spec=None, action_program=None,
-                    code_identity=_plain(_callable_code_identity(callable_spec)),
-                )))
-            elif type(operation) is ops.WriteOp and kernel.configuration['target_kind'] == 'datasink':
-                self.declarations.append((new_index, ProgramDeclaration(
-                    occurrence_id=self.nodes[new_index].occurrence_id,
-                    callable_spec=None, source_spec=None,
-                    action_program=ActionProgram(name='write_target', kind='sink', value=operation.target),
-                    code_identity={'program_kind': 'sink', 'name': 'write_target'},
-                )))
-            elif type(operation) is ops.AggregateOp:
-                self.declarations.append((new_index, ProgramDeclaration(
-                    occurrence_id=self.nodes[new_index].occurrence_id,
-                    callable_spec=None, source_spec=None,
-                    action_program=ActionProgram(name="aggregates", kind="aggregate", value=operation.aggregates),
-                    code_identity={"program_kind": "aggregate", "name": "aggregates"},
-                )))
+            new_index = self.capture_operation(operation, index)
             self.alias_op[op_key] = new_index
             index = new_index
         return index
+
+    def capture_operation(self, operation, index: int, *, lowering_facts=None, report=True) -> int:
+        """Capture one row operation after ``index`` and return its node.
+
+        ``lowering_facts`` are compiler-written configuration keys of this
+        occurrence (a model branch's selected step); they enter the kernel
+        before its node identity is computed.
+        """
+        kernel = compile_kernel_spec(operation, program_ref=None, bounds=self.bounds)
+        if lowering_facts:
+            kernel = replace(kernel, configuration={**_plain(kernel.configuration), **lowering_facts})
+        semantic = _operation_semantic_facts(operation)
+        if kernel.kind == 'AggregateOp':
+            if self.aggregate_batch_rows is not None:
+                batch_rows = self.aggregate_batch_rows
+            elif type(self.request) is CompileAction:
+                from .dataflow_policy import DEFAULT_LIMITS
+                batch_rows = min(DEFAULT_LIMITS['batch_rows'],
+                                 self.defaults.block_size or DEFAULT_LIMITS['batch_rows'],
+                                 self.defaults.batch_rows or DEFAULT_LIMITS['batch_rows'])
+            elif self.request is None:
+                batch_rows = self.defaults.task_batch_rows
+            else:
+                execution = self.request.execution
+                from .dataflow_policy import DEFAULT_LIMITS
+                # Execution inputs freeze the admitted limit at the entry.
+                # A standalone declaration uses versioned defaults, never
+                # the mutable RunContext behind its action reference.
+                limits = execution.limits if execution.limits is not None else DEFAULT_LIMITS
+                batch_rows = limits['batch_rows']
+                batch_rows = min(batch_rows, execution.block_size or batch_rows,
+                                 execution.batch_rows or batch_rows)
+            kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                             'aggregate_batch_rows': batch_rows})
+        if kernel.kind == 'MapBatchesOp' and not kernel.configuration.get('batch_size'):
+            default_batch = self.defaults.map_batch_size
+            if default_batch is not None:
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                    'default_batch_size': int(default_batch)})
+        if (kernel.configuration.get('completion_barrier') == 'ordered_fixed_write'
+                and 'fixed_input_batch_rows' not in kernel.configuration):
+            kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                'batch_size': int(self.defaults.map_batch_size or kernel.configuration['batch_size'])})
+        if kernel.kind == 'RandomShuffleOp' and kernel.configuration.get('num_blocks') is None:
+            partitions = self.defaults.partitions
+            if partitions is not None:
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                    'num_blocks': int(partitions)})
+        if kernel.kind == 'RepartitionOp':
+            config = kernel.configuration
+            if (config.get('keys') or config.get('sort')) and not config.get('shuffle'):
+                raise _error('INVALID_CONTRACT', 'repartition keys/sort require shuffle=True')
+            if config.get('sort') and not config.get('keys'):
+                raise _error('INVALID_CONTRACT', 'sorted repartition requires keys')
+        if kernel.kind in ('RepartitionOp', 'RandomShuffleOp'):
+            count = kernel.configuration.get('num_blocks')
+            if count is not None and count > self.bounds.max_partitions:
+                raise _error('BUDGET_EXCEEDED', 'logical block count exceeds max_partitions')
+        callable_spec = getattr(operation, "callable", None)
+        if type(operation) is ops.StreamGroupBatchesOp:
+            # pack_group describes the public row shape; the registered
+            # builtin owns grouping, materials and timers. It never calls
+            # that inherited MapBatches function in an executing Worker.
+            callable_spec = None
+        if type(operation) is ops.WriteOp:
+            from demiflow.execution.compiler_support.dataflow_native import graph_write_declaration
+            callable_spec = graph_write_declaration(operation, target_kind=kernel.configuration['target_kind'])
+        from demiflow.execution.operator_bindings.dataflow_model_factory import native_model_declaration
+        native_declaration = native_model_declaration(operation)
+        if native_declaration is not None:
+            callable_spec = replace(native_declaration,
+                runtime_contract=(None if getattr(operation, 'cache', None) is not None
+                                  else getattr(callable_spec, 'runtime_contract', None)))
+        if isinstance(operation, NativeOperation):
+            callable_spec = operation.factory
+        from .dataflow_configuration import task_scope_eligible
+        if task_scope_eligible(kernel.kind, kernel.configuration):
+            task_rows = self.defaults.task_batch_rows
+            state = kernel.state
+            group = self.nodes[index].kernel.configuration.get('task_group')
+            origin = group is None
+            if origin:
+                group = _hash(['dataflow-task-group-v3', self.action_id, len(self.nodes)])
+            kernel = replace(kernel, configuration={**_plain(kernel.configuration),
+                'task_batch_rows': int(task_rows), 'task_group': group, 'task_origin': origin}, state=state,
+                mergeable=kernel.mergeable and state == 'none')
+        elif kernel.kind in {'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'RandomSampleOp'}:
+            group = self.nodes[index].kernel.configuration.get('task_group')
+            if group is not None:
+                kernel = replace(kernel, configuration={**_plain(kernel.configuration), 'task_group': group})
+        code_identity = (
+            _callable_code_identity(callable_spec)
+            if isinstance(callable_spec, CallableSpec) else {}
+        )
+        new_index = self._add_node("transform", kernel, semantic, {}, code_identity, None)
+        control_token = getattr(operation, '_execution_token', None)
+        if control_token is not None:
+            self.control_tokens[new_index] = control_token
+        # The provenance check in codec_window compares the actual profile
+        # and retains specialized/fixed demands. A passive native factory
+        # can still use the generic kernel workspace (e.g. save_lance).
+        self._remember_codec_window(new_index, operation)
+        options = getattr(operation, 'stream_options', None)
+        base = (getattr(options, 'label', None) or getattr(operation, 'label', None)
+                or getattr(callable_spec, 'name', None) or kernel.kind)
+        label, suffix = base, 1
+        used = set(self.observation_labels.values())
+        while label in used:
+            suffix += 1
+            label = base + '#' + str(suffix)
+        self.observation_labels[self.nodes[new_index].occurrence_id] = label
+        if report and self.report is not None:
+            self._bind_report(new_index, self.report.operation(operation))
+        self._add_edge(index, "main", new_index, "main")
+        if isinstance(callable_spec, CallableSpec):
+            self.declarations.append((new_index, ProgramDeclaration(
+                occurrence_id=self.nodes[new_index].occurrence_id, callable_spec=callable_spec,
+                source_spec=None, action_program=None,
+                code_identity=_plain(_callable_code_identity(callable_spec)),
+            )))
+        elif type(operation) is ops.WriteOp and kernel.configuration['target_kind'] == 'datasink':
+            self.declarations.append((new_index, ProgramDeclaration(
+                occurrence_id=self.nodes[new_index].occurrence_id,
+                callable_spec=None, source_spec=None,
+                action_program=ActionProgram(name='write_target', kind='sink', value=operation.target),
+                code_identity={'program_kind': 'sink', 'name': 'write_target'},
+            )))
+        elif type(operation) is ops.AggregateOp:
+            self.declarations.append((new_index, ProgramDeclaration(
+                occurrence_id=self.nodes[new_index].occurrence_id,
+                callable_spec=None, source_spec=None,
+                action_program=ActionProgram(name="aggregates", kind="aggregate", value=operation.aggregates),
+                code_identity={"program_kind": "aggregate", "name": "aggregates"},
+            )))
+        return new_index
 
     def capture_terminal(self, producer: int) -> int:
         request = self.request
@@ -1287,12 +1300,13 @@ def validate_run_plan(plan, *, source=None):
         validate_stream_native_options(getattr(operation, 'native_options', None))
         if isinstance(operation, (ops.MapOp, ops.BoundMapOp)) and operation.stream_options is not None:
             operation.stream_options.validate_callable(operation.callable)
-        if type(operation) is ops.PredictOp:
-            # Use the same passive lowering as capture, including fit inputs.
-            from .dataflow_training import validate_predict_declaration
-            validate_predict_declaration(operation, bounds=bounds)
-        else:
-            compile_kernel_spec(operation, program_ref=None, bounds=bounds)
+        from ..data.training import prompt_model_selection
+        selection = prompt_model_selection(operation)
+        if selection is not None:
+            # Use the same passive checks as capture, including the training dependency chain.
+            from .dataflow_training import validate_model_selection
+            validate_model_selection(selection, bounds=bounds)
+        compile_kernel_spec(operation, program_ref=None, bounds=bounds)
 
 
 def iter_declared_operations(source, plan, *, bounds):
@@ -1339,8 +1353,9 @@ def iter_declared_operations(source, plan, *, bounds):
             operations = current_plan.operations
             children = [plan_entry(binding.source, binding.plan, binding.path) for binding in
                         expand_relational_inputs(current_source, path=path, bounds=bounds)]
-            children.extend(fit_entry(op.fit, path + ('fit',)) for op in operations
-                            if type(op) is ops.PredictOp)
+            from ..data.training import prompt_model_selection
+            children.extend(fit_entry(selection.declaration, path + ('fit',))
+                            for selection in map(prompt_model_selection, operations) if selection is not None)
             count += 1 + len(operations)
             edges += len(operations) + len(children)
         else:

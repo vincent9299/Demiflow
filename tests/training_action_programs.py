@@ -6,18 +6,36 @@ def trainer(request, context):
     raise AssertionError("The provider owns this training job")
 
 
-class StepPredictor:
-    def __init__(self, *, model, inputs, parameters):
-        self.step = model['step']
-        self.column = inputs['x']
+STEP_PACK = """schema_version: demiflow_prompt_pack_v2
+prompts:
+  echo:
+    version: v1
+    input_mode: fields
+    fields: [x]
+    response_schema:
+      type: object
+      required: [x]
+      properties:
+        x: {type: integer}
+"""
 
-    def __call__(self, batch):
-        values = batch[self.column].to_pylist()
-        result = pa.table({'x': values, 'step': [self.step] * len(values)})
-        from demiflow.data.training_schema import PREDICTION_ROW_ID
-        if PREDICTION_ROW_ID in batch.column_names:
-            result = result.append_column(PREDICTION_ROW_ID, batch[PREDICTION_ROW_ID])
-        return result
+
+class StepResponder:
+    """A fitted model that answers the ``echo`` prompt by returning its input."""
+
+    def __init__(self, *, model, parameters):
+        self.step = model['step']
+
+    def __call__(self, request):
+        return {'x': request.fields['x']}
+
+
+def answer_steps(holdout, selection, **options):
+    """Every row answered once by every selected step: rows keep ``x`` and gain the answering ``step``."""
+    from demiflow.operator_llm import parse_prompt_pack
+    options.setdefault('max_requests', 1000)
+    return holdout.map_prompt('echo', config=parse_prompt_pack(STEP_PACK), inputs={'x': 'x'}, outputs={'x': 'x'},
+                              model=selection, model_output='step', **options)
 
 
 def managed_trainer(request, context):
@@ -48,18 +66,6 @@ def waiting_trainer(request, context):
         context.check_cancelled()
         time.sleep(.05)
     return managed_trainer(request, context)
-
-
-class BatchedPredictor:
-    def __init__(self, *, model, inputs, parameters):
-        self.mode = parameters['mode']
-
-    def __call__(self, batch):
-        if self.mode == 'drop':
-            return batch.slice(0, 0)
-        if self.mode == 'reverse':
-            return batch.take(list(reversed(range(batch.num_rows))))
-        return batch
 
 
 def inspect_native_step(request, *, work_dir, model_dir):
@@ -94,24 +100,39 @@ def native_checkpoint_crash(request, context):
 native_checkpoint_crash.reconcile = inspect_native_step
 
 
-class SealedWeightReaderPredictor:
-    """Reads actual sealed weight bytes from the managed model store during prediction."""
+WEIGHT_PACK = """schema_version: demiflow_prompt_pack_v2
+prompts:
+  weight:
+    version: v1
+    input_mode: fields
+    fields: [x]
+    response_schema:
+      type: object
+      required: [weight]
+      properties:
+        weight: {type: string}
+"""
 
-    def __init__(self, *, model, inputs, parameters):
+
+class SealedWeightReaderResponder:
+    """Reads the sealed weight bytes of its model from the managed model store and answers with them."""
+
+    def __init__(self, *, model, parameters):
         from pathlib import Path
         self.step = model['step']
-        self.column = inputs['x']
-        weights_uri = model['snapshot']['files']['weights']['uri']
-        self.weights_uri = weights_uri
-        self.weight_text = Path(weights_uri).read_text(encoding='utf-8')
+        self.weights_uri = model['files']['weights']['uri']
+        self.weight_text = Path(self.weights_uri).read_text(encoding='utf-8')
 
-    def __call__(self, batch):
-        values = batch[self.column].to_pylist()
-        return pa.table({
-            'x': values,
-            'step': [self.step] * len(values),
-            'weight': [self.weight_text] * len(values),
-        })
+    def __call__(self, request):
+        return {'weight': self.weight_text}
+
+
+def read_weights(holdout, selection, **options):
+    """Rows keep ``x`` and gain the answering ``step`` and the sealed ``weight`` text its model read."""
+    from demiflow.operator_llm import parse_prompt_pack
+    options.setdefault('max_requests', 1000)
+    return holdout.map_prompt('weight', config=parse_prompt_pack(WEIGHT_PACK), inputs={'x': 'x'},
+                              outputs={'weight': 'weight'}, model=selection, model_output='step', **options)
 
 
 def public_return_only_trainer(request, context):
@@ -196,30 +217,32 @@ def public_final_step_outside_save_steps_trainer(request, context):
     return {3: {'weights': w3}}
 
 
-class AuditedPredictor:
-    """A nondeterministic model call with an explicit restorable counter."""
+AUDIT_PACK = """schema_version: demiflow_prompt_pack_v2
+prompts:
+  audit:
+    version: v1
+    input_mode: fields
+    fields: [x]
+    response_schema:
+      type: object
+      required: [answer, model]
+      properties:
+        answer: {type: string}
+        model: {type: string}
+"""
 
-    def __init__(self, *, model, inputs, parameters):
+
+class AuditedResponder:
+    """A nondeterministic model call: a recovered run must reuse the answers it already confirmed."""
+
+    def __init__(self, *, model, parameters):
         self.manifest = model['manifest_digest']
         self.audit = parameters['audit']
-        self.calls = 0
 
-    def snapshot_state(self):
-        return dict(manifest=self.manifest, calls=self.calls)
-
-    def restore_state(self, state):
-        if state['manifest'] != self.manifest:
-            raise ValueError('Recovery changed the original model')
-        self.calls = state['calls']
-
-    def __call__(self, batch):
+    def __call__(self, request):
         import json
         import uuid
-        import pyarrow as pa
-        self.calls += 1
-        value, = batch['x'].to_pylist()
-        row = dict(x=value, ordinal=self.calls, answer=uuid.uuid4().hex, model=self.manifest)
+        row = dict(x=request.fields['x'], answer=uuid.uuid4().hex, model=self.manifest)
         with open(self.audit, 'a') as stream:
             stream.write(json.dumps(row) + '\n')
-        return batch.append_column('ordinal', pa.array([row['ordinal']])).append_column(
-            'answer', pa.array([row['answer']])).append_column('model', pa.array([row['model']]))
+        return {'answer': row['answer'], 'model': row['model']}

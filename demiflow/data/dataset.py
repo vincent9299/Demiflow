@@ -121,14 +121,15 @@ class Dataset:
     def fit(self, *, recipe, monitors=None, retrain_id=None, resume_from=None):
         """Declare a managed training job on this Dataset and return a FitRef.
 
-        A downstream Dataset action (for example ``dataset.map_batches(fit_ref.select(steps=...)).run()``)
-        submits the captured training job and binds its sealed model checkpoints.
+        A downstream Dataset action (for example
+        ``dataset.map_prompt(..., model=fit_ref.select(steps=...)).run()``) submits the
+        captured training job and binds its sealed model checkpoints.
 
         Args:
             recipe: ``TrainingRecipe`` defining the synchronous trainer callable,
                 ``train_schema``, ``base_model_digest`` / ``environment_digest`` (64-hex SHA-256),
                 ``budget`` (with ``optimizer_updates >= max(save_steps)``), strictly increasing
-                ``save_steps``, ``model_format``, ``predictor`` (``PredictorSpec``), and ``topology``.
+                ``save_steps``, ``model_format``, ``responder`` (``ResponderSpec``), and ``topology``.
             monitors: Optional mapping of ``{monitor_name: Dataset}`` whose keys must exactly
                 match ``recipe.monitor_schemas`` and share the same execution port.
             retrain_id: Optional stable operation identifier matching ``[A-Za-z0-9_.-]{1,128}``.
@@ -312,7 +313,7 @@ class Dataset:
     ))
     def map(
         self,
-        fn: Callable[..., Any] | ModelSelection,
+        fn: Callable[..., Any],
         *,
         inputs: Optional[Mapping[str, str] | Sequence[str]] = None,
         output: Optional[str] = None,
@@ -346,14 +347,8 @@ class Dataset:
         ``cache`` declares a bounded result cache with required ``cache_dir``
         and ``version``. It stores the raw callable result; both a cache hit and
         a new result use the same input validation and output projection.
-        A ModelSelection is a passive managed model binding. It requires one
-        selected step and explicit PredictorSpec.output_cardinality='one_to_one'.
-        Its recipe owns batching, model loading and output schema; ``inputs``
-        remaps model input names and ``fn_kwargs`` overrides model parameters.
-        Model caching retains each complete ordered recipe batch, including the
-        tail batch, with the selected model identity and effective parameters.
-        One-to-one cardinality does not imply independently cacheable rows.
-        No ordinary constructor arguments or output patch is applied to models.
+        A fitted model answers rows through ``map_prompt(..., model=...)``, not
+        through this method.
         Demiflow plans worker resources and parallelism at action time.
 
         Local and Ray Core use the same dataflow runtime for lazy iteration and
@@ -386,19 +381,9 @@ class Dataset:
         ``request_policy`` names the run's actual request policy. Ordinary
         callbacks must explicitly receive a matching controlled RequestClient.
         """
-        from .training import managed_transform, validate_model_call_options
         if isinstance(fn, ModelSelection):
-            validate_model_call_options({'output': output, 'outputs': outputs, 'fn_args': fn_args,
-                'fn_constructor_args': fn_constructor_args, 'fn_constructor_kwargs': fn_constructor_kwargs,
-                'cache': cache, 'queue_depth': queue_depth, 'execution': execution, 'catch': catch,
-                'label': label, 'callable_scope': callable_scope, 'hard_timeout': hard_timeout,
-                'concurrency': concurrency, 'node_concurrency': node_concurrency,
-                'concurrency_group': concurrency_group, 'request_policy': request_policy}, scalar=True)
-            return managed_transform(self, fn, scalar=True, inputs=inputs, parameters=fn_kwargs,
-                native_options=backend_options, concurrency=1 if concurrency is None else concurrency,
-                node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-                queue_depth=queue_depth, catch=() if catch is None else catch, label=label,
-                hard_timeout=hard_timeout, request_policy=request_policy, cache=cache)
+            from .training import RETIRED_MODEL_CALL
+            raise TypeError(RETIRED_MODEL_CALL)
         from .result_cache import normalize_cache_configuration
         cache = normalize_cache_configuration(cache)
         spec = CallableSpec.create(
@@ -670,7 +655,7 @@ class Dataset:
 
     @_flow_api("map_batches", datasets=("self",), callable="fn")
     def map_batches(
-        self, fn: Callable[..., Any] | ModelSelection, *, batch_size: Optional[int] = None,
+        self, fn: Callable[..., Any], *, batch_size: Optional[int] = None,
         batch_format: Optional[str] = "default", zero_copy_batch: bool = False,
         batch_semantics: str = 'batch_dependent', flush_interval: float | None = None,
         queue_depth: int | None = None, catch: tuple = (), label: str | None = None,
@@ -686,11 +671,8 @@ class Dataset:
     ) -> "Dataset":
         """Append a lazy fixed-batch transform in the requested batch format.
 
-        A ModelSelection keeps its original training dependency, manifest and
-        selected steps. Its recipe provides batch format, size and output
-        schema; ``fn_kwargs`` overrides model parameters. Arbitrary models may
-        emit N-to-M rows, including zero; explicit one_to_one capability is
-        checked against actual output count and original row correspondence.
+        ``fn`` is the project's own batch function. A fitted model answers rows
+        through ``map_prompt(..., model=...)``, not through this method.
         ``batch_format='rows'`` supplies a row list; default/numpy supply column
         arrays, with pandas and pyarrow also supported. Sync and awaitable calls
         share the same instance and cancellation lifecycle. Empty input does not
@@ -712,17 +694,9 @@ class Dataset:
             flush_interval=flush_interval, queue_depth=queue_depth, catch=catch, label=label,
             hard_timeout=hard_timeout, request_policy=request_policy, concurrency=concurrency,
             node_concurrency=node_concurrency, concurrency_group=concurrency_group))
-        from .training import managed_transform, validate_model_call_options
         if isinstance(fn, ModelSelection):
-            validate_model_call_options({'fn_args': fn_args, 'fn_constructor_args': fn_constructor_args,
-                'fn_constructor_kwargs': fn_constructor_kwargs, 'zero_copy_batch': zero_copy_batch,
-                'concurrency': concurrency, 'node_concurrency': node_concurrency,
-                'concurrency_group': concurrency_group}, scalar=False)
-            return managed_transform(self, fn, scalar=False, parameters=fn_kwargs,
-                batch_size=batch_size, batch_format=_batch_format(batch_format), native_options=backend_options,
-                concurrency=concurrency, node_concurrency=node_concurrency, concurrency_group=concurrency_group,
-                batch_semantics=batch_semantics, flush_interval=flush_interval, queue_depth=queue_depth,
-                catch=catch, label=label, hard_timeout=hard_timeout, request_policy=request_policy)
+            from .training import RETIRED_MODEL_CALL
+            raise TypeError(RETIRED_MODEL_CALL)
         operation = MapBatchesOp(
             CallableSpec.create(
                 fn, fn_args=fn_args, fn_kwargs=fn_kwargs,
@@ -944,6 +918,7 @@ class Dataset:
         service=None, request_policy: str | None=None, token_budget=None,
         routes=None, route=None, isolate_route_failures=False, backend_options=None,
         node_concurrency: int | None = None, concurrency_group: str | None = None,
+        model: ModelSelection | None = None, model_output: Optional[str] = None,
     ) -> "Dataset":
         """Declare one prompt computation per row using the common worker contract.
 
@@ -975,6 +950,20 @@ class Dataset:
         rendered messages. request_policy names an ExecutionConfig request policy;
         adaptive settings belong to that declaration, not to an operator-local
         dictionary. Only the actual controlled HTTP transport consumes shares.
+
+        ``model`` chooses who answers. None uses the model the prompt declares.
+        A ``ModelSelection`` (``fit_ref.select(steps=[...])``) lets the selected
+        fitted model answer instead, through the recipe's ``ResponderSpec``; a
+        prompt without a ``model`` block requires it. The prompt version, input
+        binding, response validation, error rows, request budget, receipts,
+        image storage and recovery are unchanged; training is submitted with
+        this action. Every row is answered once by every selected step, and
+        ``max_requests`` bounds each step separately. ``model_output`` names a
+        column that receives the answering step; it is required when several
+        steps are selected. A fitted model answers one request at a time
+        (``concurrency`` stays 1) and takes no route, service, request policy,
+        token budget or private request cache. ``backend_options`` overrides the
+        responder's declared resources.
         """
         if 'journal_dir' in (options or {}):
             raise ValueError('map_prompt recovery is execution-owned; remove journal options')
@@ -985,6 +974,28 @@ class Dataset:
             config = load_prompt_pack(Path(getattr(self._executor, 'resource_root', Path.cwd())) / config)
         if not isinstance(config, PromptPack):
             raise TypeError('config must be a PromptPack or YAML path')
+        responder = None
+        if model is None:
+            if model_output is not None:
+                raise ValueError('model_output requires model')
+        else:
+            from .training import prompt_model
+            from ..operator_llm.managed_model import managed_prompt_pack
+            if (routes is not None or route is not None or isolate_route_failures or service is not None
+                    or request_policy is not None or token_budget is not None):
+                raise ValueError('map_prompt(model=...) is answered by the selected model; '
+                                 'remove routes, service, request_policy and token_budget')
+            if type(concurrency) is not int or concurrency != 1:
+                raise ValueError('map_prompt(model=...) concurrency must be 1: a fitted model answers one request at a time')
+            if any(key in (options or {}) for key in ('offline_dir', 'offline_store', 'codex_exec', 'codex_agent', 'cli')):
+                raise ValueError('map_prompt(model=...) is answered by the selected model; remove CLI/offline transports')
+            if 'sqlite_journal' in (options or {}):
+                # A private cache makes the node's state unrecoverable, which a model value edge cannot carry.
+                raise ValueError('map_prompt(model=...) does not take a private request cache; remove options.sqlite_journal')
+            responder, parameters, backend_options = prompt_model(
+                self, model, model_output=model_output, backend_options=backend_options)
+            config = managed_prompt_pack(config, str(prompt or '').strip(),
+                                         'fitted:' + model.declaration.recipe.model_format)
         definition = resolve_prompt(config, str(prompt or '').strip())
         if definition.response_format == 'image':
             from ..operator_llm.media import execution_options
@@ -1097,6 +1108,12 @@ class Dataset:
         actor._runtime.token_budget = token_budget
         actor._runtime.concurrency = concurrency
         actor.when=when;actor.call_output=call_output;actor.error_output=error_output
+        if model is not None:
+            if model_output is not None and (model_output in destinations or model_output in extra):
+                raise ValueError('Prompt output columns must be distinct')
+            # The selection stays a passive training value: capture adds its fit job and one branch per step.
+            actor.model_selection, actor.model_responder = model, responder
+            actor.model_parameters, actor.model_output = parameters, model_output
         validate_native_operation("prompt",
             configuration={"prompt_name": operation.prompt_name,
                            "inputs": dict(operation.inputs), "output": operation.output,

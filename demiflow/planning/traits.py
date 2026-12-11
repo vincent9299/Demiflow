@@ -112,7 +112,7 @@ def check_call(fact, *, backend="local", driver="pull"):
         'map': 'MapOp',
         'flat_map': 'FlatMapOp', 'filter': 'FilterOp', 'project': 'SelectColumnsOp',
         'drop': 'DropColumnsOp', 'rename': 'RenameColumnsOp', 'limit': 'LimitOp',
-        'map_batches': 'MapBatchesOp', 'predict': 'PredictOp',
+        'map_batches': 'MapBatchesOp',
         'sample': 'RandomSampleOp',
         'sort': 'SortOp', 'repartition': 'RepartitionOp',
         'shuffle': 'RandomShuffleOp', 'block_order': 'RandomizeBlockOrderOp',

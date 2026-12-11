@@ -1,8 +1,5 @@
-"""Compiler admission queries only prediction implementations that exist."""
+"""Compiler admission knows the one node that consumes a fitted model: a prompt answered by it."""
 from types import SimpleNamespace
-from dataclasses import replace
-
-import pytest
 
 from demiflow.data.plan import CallableSpec, MapBatchesOp, MapOp
 from demiflow.execution.operator_bindings.passive_facts import prediction_consumer_supported
@@ -10,47 +7,42 @@ from demiflow.planning.dataflow_compile import compile_kernel_spec
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 
 
-def test_registered_batch_bridge_is_independent_of_output_cardinality():
+def test_ordinary_maps_and_structural_lookalikes_do_not_claim_a_model():
     _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    operation = MapBatchesOp(CallableSpec(lambda rows: rows), 2, 'default', False, None)
-    spec = compile_kernel_spec(operation, program_ref=None, bounds=bounds)
-    assert prediction_consumer_supported(spec)
-    assert spec.configuration['execution_contract']['output_cardinality'] == 'unknown'
+    row = compile_kernel_spec(MapOp(CallableSpec(lambda row: row)), program_ref=None, bounds=bounds)
+    batch = compile_kernel_spec(MapBatchesOp(CallableSpec(lambda rows: rows), 2, 'default', False, None),
+                                program_ref=None, bounds=bounds)
+    assert not prediction_consumer_supported(row) and not prediction_consumer_supported(batch)
+    assert not prediction_consumer_supported(SimpleNamespace(kind='prompt', configuration={}))
 
 
-def test_ordinary_row_map_and_structural_lookalikes_do_not_claim_prediction():
-    _, bounds = resolve_runtime_policy({}, {}, provider='local')
-    spec = compile_kernel_spec(MapOp(CallableSpec(lambda row: row)), program_ref=None, bounds=bounds)
-    assert not prediction_consumer_supported(spec)
-    assert not prediction_consumer_supported(SimpleNamespace(kind='MapBatchesOp', configuration={}))
-
-
-def test_public_row_model_map_uses_original_bound_batch_bridge():
+def test_public_model_prompt_is_the_admitted_consumer_and_an_endpoint_prompt_is_not():
     from demiflow.data.dataset import Dataset
     from demiflow.data.plan import LogicalPlan
     from demiflow.data.sources import ItemsSource
-    from test_training_dataflow_plan import recipe, capture
-
-    declared = recipe()
-    declared = replace(declared, predictor=replace(declared.predictor,
-                        output_cardinality='one_to_one', batch_size=2))
-    executor = object()
-    training = Dataset(ItemsSource(({'x': 'train'},)), LogicalPlan(), executor)
-    holdout = Dataset(ItemsSource(({'x': 'test'},)), LogicalPlan(), executor)
-    selection = training.fit(recipe=declared).select(steps=[2])
-    compiled = capture(holdout.map(selection))
-    node, = (node for node in compiled.graph.nodes if 'predict_step' in node.kernel.configuration)
-    kernel = node.kernel
-    assert prediction_consumer_supported(kernel)
-    assert kernel.kind == 'MapBatchesOp' and kernel.configuration['batch_size'] == 2
-    facts = kernel.configuration['execution_contract']
-    assert facts['output_cardinality'] == 'one' and facts['batch_membership'] == 'fixed'
-    assert not facts['row_local']
-    model, = (edge for edge in compiled.graph.value_edges if edge.input_port == 'model')
-    assert model.consumer == node.occurrence_id and model.step == 2
-    assert model.producer in {job.occurrence_id for job in compiled.graph.jobs}
-    with pytest.raises(ValueError, match='one selected step'):
-        holdout.map(training.fit(recipe=declared).select(steps=[2, 4]))
-    arbitrary = replace(declared, predictor=replace(declared.predictor, output_cardinality='arbitrary'))
-    with pytest.raises(ValueError, match='explicit one_to_one'):
-        holdout.map(training.fit(recipe=arbitrary).select(steps=[2]))
+    from demiflow.operator_llm import parse_prompt_pack
+    from test_training_dataflow_plan import capture, recipe, scored
+    owner = object()
+    training = Dataset(ItemsSource(({'x': 's'},)), LogicalPlan(), owner)
+    holdout = Dataset(ItemsSource(({'x': 'test'},)), LogicalPlan(), owner)
+    compiled = capture(scored(holdout, training.fit(recipe=recipe()).select(steps=[2, 4])))
+    nodes = [node for node in compiled.graph.nodes if 'predict_step' in node.kernel.configuration]
+    assert len(nodes) == 2 and all(node.kernel.kind == 'prompt' for node in nodes)
+    assert all(prediction_consumer_supported(node.kernel) for node in nodes)
+    assert all(node.kernel.configuration['model']['transport'] == 'managed' for node in nodes)
+    pack = parse_prompt_pack('''schema_version: demiflow_prompt_pack_v2
+prompts:
+  score:
+    version: v1
+    template: "{{ text }}"
+    model: {name: m, transport: openai_compatible, api_key_env: TEST_KEY, base_url: "http://127.0.0.1:9/v1"}
+    response_schema:
+      type: object
+      required: [score]
+      properties:
+        score: {type: number}
+''')
+    endpoint = holdout.map_prompt('score', config=pack, inputs={'text': 'x'}, output='score', max_requests=1)
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    kernel = compile_kernel_spec(endpoint._plan.operations[-1], program_ref=None, bounds=bounds)
+    assert kernel.kind == 'prompt' and not prediction_consumer_supported(kernel)

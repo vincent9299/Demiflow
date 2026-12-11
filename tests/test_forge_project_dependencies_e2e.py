@@ -1,6 +1,6 @@
 """Batch 1 end-to-end acceptance tests for lock-free Forge project dependencies,
 static checking, redacted review, runtime/sandbox isolation, Workbench integration,
-and CPU trainer + Predictor B-class package regression.
+and CPU trainer + responder B-class package regression.
 """
 from __future__ import annotations
 
@@ -776,10 +776,10 @@ def test_notebook_old_kernel_keeps_frozen_bytes_while_new_kernel_gets_v2(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 7. CPU Regression: trainer (Dataset.fit) & Predictor importing B-class pkg
+# 7. CPU Regression: trainer (Dataset.fit) & responder importing B-class pkg
 # ---------------------------------------------------------------------------
 
-def test_cpu_trainer_and_predictor_import_b_class_package_and_read_weights(tmp_path, monkeypatch):
+def test_cpu_trainer_and_responder_import_b_class_package_and_read_weights(tmp_path, monkeypatch):
     from demiflow.workbench.projects import registry
     from demiflow.forge.runs import manager as runs
 
@@ -823,37 +823,42 @@ def managed_trainer(request, context):
         snapshots.append(snap)
     return FitResult(request.instance_id, request.fit_key, tuple(snapshots), step)
 
-class WeightPredictor:
-    def __init__(self, *, model, inputs, parameters):
-        weights_uri = model['snapshot']['files']['weights']['uri']
+class WeightResponder:
+    def __init__(self, *, model, parameters):
+        weights_uri = model['files']['weights']['uri']
         raw = Path(weights_uri).read_bytes()
         self.decoded = decode_weight(raw)
-    def __call__(self, batch):
-        import pyarrow as pa
-        return batch.append_column('decoded', pa.array([self.decoded] * len(batch)))
+    def __call__(self, request):
+        return {'decoded': self.decoded}
 ''', encoding='utf-8')
 
     (proj / 'flows/train.py').write_text('''import pyarrow as pa
 from demiflow import data
-from operators.training import managed_trainer, WeightPredictor
+from operators.training import managed_trainer, WeightResponder
 
 def run(*, digest, target):
-    predictor = data.PredictorSpec(
-        factory=WeightPredictor, inputs={'x': 'x'}, input_schema={'x': 'int64'},
-        output_schema={'x': 'int64', 'decoded': 'int64'}, batch_format='pyarrow',
-    )
+    responder = data.ResponderSpec(factory=WeightResponder)
     recipe = data.TrainingRecipe(
-        trainer=managed_trainer, predictor=predictor,
+        trainer=managed_trainer, responder=responder,
         train_schema={'x': 'int64'}, base_model_digest=digest, environment_digest=digest,
         model_format='native.test', budget={'optimizer_updates': 200}, save_steps=[100, 200],
         topology={'nodes': 1, 'world_size': 1, 'gpus_per_node': 0},
     )
     fitted = data.from_items([{'x': 1}]).fit(recipe=recipe)
     holdout = data.from_items([{'x': 5}])
-    scores = holdout.map_batches(fitted.select(steps=[100, 200]))
+    scores = holdout.map_prompt('decode', config='prompts/decode.yaml', inputs={'x': 'x'}, outputs={'decoded': 'decoded'},
+        model=fitted.select(steps=[100, 200]), model_output='step', max_requests=4,
+        options={'timeout_s': 60, 'max_request_bytes': 1048576, 'max_response_bytes': 1048576})
     from demiflow.lance import LanceWriteSpec
-    return scores.write(LanceWriteSpec(target, mode='create', schema=pa.schema([('x', pa.int64()), ('decoded', pa.int64())])), mode='create').run()
+    return scores.write(LanceWriteSpec(target, mode='create', schema=pa.schema(
+        [('x', pa.int64()), ('decoded', pa.int64()), ('step', pa.int64())])), mode='create').run()
 ''', encoding='utf-8')
+    (proj / 'prompts').mkdir(exist_ok=True)
+    (proj / 'prompts' / 'decode.yaml').write_text(
+        'schema_version: demiflow_prompt_pack_v2\n'
+        'prompts:\n  decode:\n    version: v1\n    input_mode: fields\n    fields: [x]\n'
+        '    response_schema:\n      type: object\n      required: [decoded]\n'
+        '      properties:\n        decoded: {type: integer}\n', encoding='utf-8')
 
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})

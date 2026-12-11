@@ -100,7 +100,12 @@ def embedding_residency_declared(declaration):
 
 
 class PromptFactory:
-    def __new__(cls, operation, settings):
+    def __new__(cls, operation, settings, *, model=None, inputs=None, parameters=None):
+        """Build the worker's prompt actor from its passive declaration.
+
+        ``model``/``inputs``/``parameters`` are the worker's sealed model binding
+        of a prompt answered by a fitted model selection, absent otherwise.
+        """
         from demiflow.operator_llm.runtime import PromptActor, InProcessOperatorLLMCoordinator
         service = None
         if settings.get('service') is not None:
@@ -120,6 +125,19 @@ class PromptFactory:
         if policy is not None:
             actor._request_policy = policy
         actor._resident_prompt_declared = supports_prompt_residency(operation, settings)
+        responder = settings.get('responder')
+        if (responder is None) != (model is None):
+            raise DataflowError('FENCED', 'Prompt model binding differs from its sealed declaration')
+        if responder is not None:
+            from demiflow.operator_llm.managed_model import ManagedModelTransport, model_identity, model_view
+            if type(responder) is not CallableSpec or not responder.is_class or dict(inputs or {}) != dict(operation.inputs):
+                raise DataflowError('FENCED', 'Prompt model binding differs from its sealed declaration')
+            bound = replace(responder, constructor_kwargs={'model': model_view(model), 'parameters': parameters})
+            prompt = operation.config.prompt_definitions[operation.prompt_name]
+            actor._runtime.model_transport = ManagedModelTransport(bound.instantiate, name=prompt.model.name,
+                identity=model_identity(model, parameters), step=model['step'])
+            actor.model_responder, actor.model_parameters = responder, parameters
+            actor.model_output, actor.model_step = settings.get('model_output'), model['step']
         return actor
 
 
@@ -217,8 +235,6 @@ def operator_owner_facts(declaration):
 
 def instantiate_operator_adapter(declaration, spec, *, shared=False):
     """Resolve the trusted raw-result adapter; None retains ordinary binding."""
-    if 'prediction_cache' in spec.configuration:
-        return _instantiate_prediction_cache(declaration, spec)
     if declaration.target is not CacheFactory:
         return None
     args = declaration.constructor_args
@@ -388,58 +404,3 @@ def native_environment_names(spec, *, depth=0):
     if len(names) > 128 or any(type(name) is not str or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]{0,255}', name) for name in names):
         raise DataflowError('INVALID_CONTRACT', 'Native environment names must be bounded identifiers')
     return tuple(sorted(set(names)))
-
-
-_PREDICTION_CACHE_ARGUMENT = '__demiflow_fixed_batch_cache__'
-
-
-def prediction_cache_declaration(declaration, cache):
-    """Keep the original predictor class; seal cache callbacks in its program.
-
-    Return (CallableSpec, JSON configuration fields). The worker's original
-    model binding replaces only constructor_kwargs; this existing call_kwargs
-    carrier survives that binding and is consumed by our trusted adapter before
-    ordinary callback argument forwarding. No callback enters KernelSpec JSON.
-    """
-    from demiflow.data.result_cache import normalize_cache_configuration
-    if cache is None:
-        return declaration, {}
-    if (type(declaration) is not CallableSpec or not declaration.is_class
-            or declaration.call_args or declaration.call_kwargs):
-        raise DataflowError('INVALID_CONTRACT', 'Fixed batch cache requires the original predictor class')
-    options = normalize_cache_configuration(cache)
-    predicates = {key: options.pop(key) for key in ('when', 'cache_when') if options.get(key) is not None}
-    options.pop('when', None)
-    options.pop('cache_when', None)
-    return replace(declaration, call_kwargs={_PREDICTION_CACHE_ARGUMENT: predicates}), {
-        'prediction_cache': {'schema': 'demiflow.fixed_batch_raw_cache.v1',
-                             'options': options, 'predicates': sorted(predicates)}}
-
-
-def _instantiate_prediction_cache(declaration, spec):
-    from collections.abc import Mapping
-    from demiflow.data.result_cache import CachedFixedBatch, normalize_cache_configuration
-    from demiflow.execution.contracts.dataflow import thaw_json
-    config = spec.configuration['prediction_cache']
-    if (spec.kind != 'MapBatchesOp' or 'predict_step' not in spec.configuration
-            or not declaration.is_class or declaration.call_args
-            or set(declaration.call_kwargs) != {_PREDICTION_CACHE_ARGUMENT}
-            or not isinstance(config, Mapping) or set(config) != {'schema', 'options', 'predicates'}
-            or config['schema'] != 'demiflow.fixed_batch_raw_cache.v1'
-            or spec.configuration['execution_contract']['batch_membership'] != 'fixed'
-            or spec.configuration['execution_contract']['output_cardinality'] != 'one'):
-        raise DataflowError('INVALID_CONTRACT', 'Cache requires its original complete fixed predictor batch')
-    predicates = declaration.call_kwargs[_PREDICTION_CACHE_ARGUMENT]
-    if (not isinstance(predicates, Mapping) or sorted(predicates) != list(config['predicates'])
-            or set(predicates) - {'when', 'cache_when'}
-            or any(not callable(value) for value in predicates.values())
-            or set(declaration.constructor_kwargs) != {'model', 'inputs', 'parameters'}):
-        raise DataflowError('FENCED', 'Prediction cache lost its original model or callback binding')
-    options = normalize_cache_configuration({**thaw_json(config['options']), **predicates})
-    directory, version = options.pop('cache_dir'), options.pop('version')
-    return CachedFixedBatch(declaration.instantiate(), directory, version, **options,
-        batch_format=spec.configuration.get('batch_format', 'default'),
-        parameters=declaration.constructor_kwargs['parameters'],
-        inputs=declaration.constructor_kwargs['inputs'],
-        expected_rows=spec.configuration['batch_size'],
-        output_schema=spec.configuration['predict_output_schema'])

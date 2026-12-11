@@ -153,7 +153,7 @@ def test_skill_and_guide_are_distinct_installable_resources():
     review = forge.joinpath('standards', 'pipeline-review.md').read_text()
     for command in ('context', 'init', 'add', 'check'):
         assert 'demiflow forge ' + command in skill
-    for symbol in ('Dataset.fit', 'TrainingRecipe', 'PredictorSpec'):
+    for symbol in ('Dataset.fit', 'TrainingRecipe', 'ResponderSpec', 'Dataset.map_prompt'):
         assert f'--api demiflow.data:{symbol}' in skill
     for doc in (skill, guide):
         assert 'demiflow forge context --root . --api SYM1 --api SYM2' in doc
@@ -272,8 +272,9 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
         'from demiflow import data\n'
         'def run(ds):\n'
         '    recipe = data.TrainingRecipe\n'
-        '    pred = data.PredictorSpec\n'
-        '    return ds.map_batches(ds.fit(recipe=recipe).select(steps=(1,)))\n',
+        '    responder = data.ResponderSpec\n'
+        '    return ds.map_prompt("answer", config="prompts.yaml", inputs={"x": "x"}, output="y",\n'
+        '                         model=ds.fit(recipe=recipe).select(steps=(1,)))\n',
         encoding='utf-8',
     )
     (proj / 'flows/embed.py').write_text(
@@ -290,10 +291,10 @@ def test_sdk_topic_dynamically_discovers_flow_apis_and_expands_project_used_symb
     expanded = {row['id']: row for row in sdk_ctx['sdk']['apis']}
     for expected in (
         'demiflow.data:TrainingRecipe',
-        'demiflow.data:PredictorSpec',
+        'demiflow.data:ResponderSpec',
         'demiflow.data:Dataset.fit',
         'demiflow.data:FitRef.select',
-        'demiflow.data:Dataset.map_batches',
+        'demiflow.data:Dataset.map_prompt',
         'demiflow.data:read_lance',
         'demiflow.data:Dataset.map_embeddings',
     ):
@@ -379,8 +380,8 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
     #    whether queried with or without module prefix.
     for query, expected_contract in (
         ('Dataset.fit', 'demiflow.data:TrainingRecipe'),
-        ('demiflow.data:Dataset.fit', 'demiflow.data:PredictorSpec'),
-        ('Dataset.map_batches', 'demiflow.data:PredictorSpec'),
+        ('demiflow.data:Dataset.fit', 'demiflow.data:ResponderSpec'),
+        ('demiflow.data:Dataset.map_prompt', 'demiflow.data:ResponderSpec'),
         ('Dataset.reduce_by_key', 'callable_port:reducer'),
         ('Dataset.map_prompt', 'demiflow.operator_llm:PromptPack'),
     ):
@@ -467,7 +468,7 @@ def test_multi_symbol_and_related_callback_contracts_reflection(tmp_path, refere
         'demiflow.training:TrainerProtocol',
         'demiflow.training:CheckpointArtifact',
         'demiflow.data:TrainingRecipe',
-        'demiflow.data:PredictorSpec',
+        'demiflow.data:ResponderSpec',
     ):
         assert pub_id in fit_related, fit_related.keys()
     assert any(m.startswith('report_snapshot(') for m in fit_related['demiflow.training:ManagedFitContext'].get('members', ()))

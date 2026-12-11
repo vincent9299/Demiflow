@@ -5,7 +5,7 @@ import pytest
 
 import demiflow
 from demiflow import RequestClient, data
-from demiflow.data.plan import CallableSpec, FilterOp, FlatMapOp, MapStreamOptions, PredictOp
+from demiflow.data.plan import CallableSpec, FilterOp, FlatMapOp, MapStreamOptions
 from demiflow.execution.pipeline.run_context import RunContext
 from test_request_client_kernel import config
 from test_request_client_resource import server
@@ -53,19 +53,17 @@ def test_static_normalization_uses_same_policy_contract(kind):
     assert normalize_arguments(kind, 'lazy', {'request_policy': 'policy'})['request_policy'] == 'policy'
 
 
-def test_policy_is_retained_by_bound_map_and_original_model_declaration():
-    from test_unified_model_map import recipe
+def test_policy_is_retained_by_bound_map_and_refused_for_a_fitted_model():
+    from test_model_prompt_map import PACK, recipe
 
     source = data.range(1)
     bound = source.map(forbidden_field, inputs={'x': 'id'}, output='value', request_policy='policy')
     assert bound._plan.operations[-1].stream_options.request_policy == 'policy'
-    model = source.fit(recipe=recipe(cardinality='one_to_one')).select(steps=[1])
-    predicted = source.map(model, inputs={'x': 'id'}, request_policy='policy')
-    operation = predicted._plan.operations[-1]
-    assert isinstance(operation, PredictOp)
-    assert operation.fit is model.declaration and operation.request_policy == 'policy'
+    # A fitted model answers inside its node: it sends no request for a policy to control.
+    model = source.fit(recipe=recipe()).select(steps=[1])
     with pytest.raises(ValueError, match='request_policy'):
-        source.map(model, inputs={'x': 'id'}, request_policy={})
+        source.map_prompt('score', config=PACK, inputs={'x': 'id'}, outputs={'score': 'score'}, model=model,
+                          request_policy='policy')
 
 
 async def fetch(row, *, client):

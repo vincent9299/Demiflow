@@ -645,12 +645,12 @@ def _finite_entry_counts(graph, *, bounds, stages=(), structural=False, streamin
             value = None if incoming is None or bound is None else incoming * bound[0]
             if fixed_predictions:
                 config = node.kernel.configuration
-                if (node.kernel.kind == 'union' or node.kernel.kind == 'MapBatchesOp'
-                        and config.get('predict_step') is not None
-                        and config.get('execution_contract', {}).get('output_cardinality') == 'one'):
-                    # The original predictor validates complete one-to-one
-                    # membership before yielding; the step union concatenates
-                    # those rows. Neither proof relies on a sampled callback.
+                if (node.kernel.kind == 'union' or node.kernel.kind == 'prompt'
+                        and config.get('predict_step') is not None):
+                    # A prompt answered by a fitted model emits at most one row
+                    # for each input row, answered or kept as an error; the step
+                    # union concatenates those rows. Neither proof relies on a
+                    # sampled callback.
                     value = incoming
             if streaming_groups:
                 from ..kernels.operator_image_budget import streaming_group_state

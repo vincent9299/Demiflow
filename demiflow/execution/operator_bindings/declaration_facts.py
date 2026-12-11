@@ -38,19 +38,6 @@ def cache_runtime_state(callable_spec):
     owner = getattr(callable_spec.target, '__self__', callable_spec.target)
     return owner.validate_runtime_state()
 
-def fixed_batch_cache_predicates(declaration):
-    from .dataflow_model_factory import _PREDICTION_CACHE_ARGUMENT
-    if (type(declaration) is not CallableSpec
-            or _PREDICTION_CACHE_ARGUMENT not in declaration.call_kwargs):
-        return None
-    predicates = declaration.call_kwargs[_PREDICTION_CACHE_ARGUMENT]
-    if (not declaration.is_class or declaration.call_args
-            or set(declaration.call_kwargs) != {_PREDICTION_CACHE_ARGUMENT}
-            or type(predicates) is not dict or set(predicates) - {'when', 'cache_when'}
-            or any(not callable(value) for value in predicates.values())):
-        raise DataflowError('INVALID_CONTRACT', 'Invalid fixed batch cache declaration')
-    return predicates
-
 def local_read_roots(operation):
     """The original sealed native read capabilities, without broadening roots."""
     fetch = _ordinary_fetch_declaration(operation)
@@ -305,12 +292,6 @@ def declaration_facts(operation, *, bounds, concurrency):
             state = 'nonrecoverable' if restriction is not None else 'adapter'
         else:
             state = 'adapter' if state != 'nonrecoverable' else state
-    predicates = fixed_batch_cache_predicates(callable_spec)
-    if predicates is not None:
-        from demiflow.data.result_cache import cache_state_restriction
-        restriction = cache_state_restriction(callable_spec.target,
-            predicates.get('when'), predicates.get('cache_when'), concurrency=concurrency)
-        state = 'nonrecoverable' if restriction is not None else 'adapter'
     from demiflow.execution.operator_bindings.dataflow_model_factory import prompt_residency_declared
     embedding_residency = False
     if model == 'embedding':

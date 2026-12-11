@@ -22,7 +22,7 @@ __all__ = [
     "FitRef",
     "ModelSelection",
     "TrainingRecipe",
-    "PredictorSpec",
+    "ResponderSpec",
     "Dataset",
     "MaterializedDataset",
     "BlockMetadata",
@@ -43,7 +43,7 @@ __all__ = [
 
 
 _EXPORTS = {
-    **{name: (".training", name) for name in ("TrainingRecipe", "PredictorSpec", "FitRef", "ModelSelection")},
+    **{name: (".training", name) for name in ("TrainingRecipe", "ResponderSpec", "FitRef", "ModelSelection")},
     **{name: (".dataset", name) for name in ("Dataset", "MaterializedDataset")},
     **{name: (".datasource", name) for name in ("BlockMetadata", "Datasource", "ReadTask")},
     **{name: (".datasink", name) for name in ("Datasink", "FileWriteTarget", "WriteResult")},
@@ -61,6 +61,9 @@ _EXPORTS = {
 
 
 def __getattr__(name):
+    if name == "PredictorSpec":
+        from . import training
+        return training.PredictorSpec  # raises the retirement hint
     if name not in _EXPORTS:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
     module_name, attribute = _EXPORTS[name]

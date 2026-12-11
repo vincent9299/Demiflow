@@ -87,7 +87,7 @@ def test_training_contract_docstrings_and_api_source_excerpt():
     for symbol in (
         'demiflow.data:Dataset.fit',
         'demiflow.data:TrainingRecipe',
-        'demiflow.data:PredictorSpec',
+        'demiflow.data:ResponderSpec',
         'demiflow.data:FitRef',
         'demiflow.data:FitRef.select',
         'demiflow.data:ModelSelection',
@@ -106,9 +106,10 @@ def test_training_contract_docstrings_and_api_source_excerpt():
     assert 'save_steps' in recipe_row['source_excerpt']
     assert '```python' in api_markdown([recipe_row])
 
-    pred_row = select_apis(reference, api='demiflow.data:PredictorSpec')[0]
-    assert 'model["snapshot"]' in pred_row['documentation']
-    assert 'model["step"]' in pred_row['documentation']
+    responder_row = select_apis(reference, api='demiflow.data:ResponderSpec')[0]
+    assert 'model["files"]' in responder_row['documentation']
+    assert 'model["step"]' in responder_row['documentation']
+    assert 'request.prompt' in responder_row['documentation']
 
     legacy_row = select_apis(reference, api='demiflow.objects:ObjectRef')[0]
     assert 'class ObjectRef' in legacy_row.get('source_excerpt', '')

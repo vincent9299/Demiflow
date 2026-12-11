@@ -1,50 +1,49 @@
-"""Run preflight checks a PredictOp exactly as graph capture lowers it, without running it."""
+"""Run preflight of a prompt answered by a fitted model: passive checks, nothing constructed."""
 from dataclasses import replace
 
 import pytest
 
 from demiflow import data
-from demiflow.data.plan import PredictOp
+from demiflow.data.training import prompt_model_selection
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import validate_run_plan
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
-from demiflow.planning.dataflow_training import validate_predict_declaration
-from test_training_dataflow_plan import recipe
+from demiflow.planning.dataflow_training import validate_model_selection
+from test_training_dataflow_plan import recipe, scored
 
 
-def _predicting(steps=(2, 4), **predictor):
+def _answering(steps=(2, 4), **responder):
     config = recipe()
-    if predictor:
-        config = replace(config, predictor=replace(config.predictor, **predictor))
+    if responder:
+        config = replace(config, responder=replace(config.responder, **responder))
     rows = data.from_items([{'x': 'text'}])
-    return rows.map_batches(rows.fit(recipe=config).select(steps=list(steps)))
+    return scored(rows, rows.fit(recipe=config).select(steps=list(steps)))
 
 
-def _predict(dataset):
-    op, = (op for op in dataset._plan.operations if type(op) is PredictOp)
-    return op
+def _selection(dataset):
+    selection = prompt_model_selection(dataset._plan.operations[-1])
+    assert selection is not None
+    return selection
 
 
-def test_preflight_accepts_selected_predictor_without_constructing_trainer_or_model(monkeypatch):
+def test_preflight_accepts_selected_model_without_constructing_trainer_or_responder(monkeypatch):
     import test_training_dataflow_plan as module
     def forbidden(*args, **kwargs):
-        raise AssertionError('preflight constructed a trainer or predictor')
-    monkeypatch.setattr(module.Predictor, '__init__', forbidden)
-    dataset = _predicting()
+        raise AssertionError('preflight constructed a trainer or responder')
+    monkeypatch.setattr(module.Responder, '__init__', forbidden)
+    dataset = _answering()
     validate_run_plan(dataset._plan, source=dataset._source)
-    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
-    kernel, batch = validate_predict_declaration(_predict(dataset), bounds=bounds)
-    assert batch.batch_size == recipe().predictor.batch_size and kernel.inputs
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    validate_model_selection(_selection(dataset), bounds=bounds)
 
 
 def test_preflight_keeps_the_selected_model_count_bound():
-    bounds = resolve_runtime_policy({}, {}, provider='local')[1]
-    with pytest.raises(DataflowError) as refused:
-        validate_predict_declaration(_predict(_predicting()), bounds=replace(bounds, max_partitions=1))
-    assert refused.value.code == 'BUDGET_EXCEEDED'
+    _, bounds = resolve_runtime_policy({}, {}, provider='local')
+    with pytest.raises(DataflowError, match='selected model count'):
+        validate_model_selection(_selection(_answering()), bounds=replace(bounds, max_partitions=1))
 
 
-def test_preflight_rejects_invalid_predictor_native_options():
-    with pytest.raises((DataflowError, ValueError, TypeError)):
-        dataset = _predicting(native_options={'ray': {'unknown_option': 1}})
+def test_preflight_rejects_invalid_responder_native_options():
+    with pytest.raises((ValueError, TypeError, DataflowError)):
+        dataset = _answering(native_options={'ray': {'unknown_option': 1}})
         validate_run_plan(dataset._plan, source=dataset._source)

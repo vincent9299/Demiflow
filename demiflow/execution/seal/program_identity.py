@@ -485,31 +485,6 @@ def operation_identity(operation):
             {"type": describe(type(a)), "configuration": describe(vars(a)),
              "methods": {name: describe(getattr(type(a), name)) for name in methods}}
             for a in operation.aggregates]}
-    if type(operation) is ops.PredictOp:
-        from demiflow.data.training import ModelSelection
-        def fit_identity(decl, ancestors):
-            if decl in ancestors or len(ancestors) >= 32:
-                raise RecoveryContractError("training declaration cycle or excessive depth")
-            parent = decl.parent
-            if isinstance(parent, ModelSelection):
-                parent = {"fit": fit_identity(parent.declaration, ancestors | {decl}), "step": parent.steps[0]}
-            return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
-                    "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
-        prediction = {"fit": fit_identity(operation.fit, set()), "steps": list(operation.steps),
-                               "inputs": describe(operation.inputs), "parameters": describe(operation.parameters),
-                               "native_options": describe(operation.native_options),
-                               "concurrency": operation.concurrency, "node_concurrency": operation.node_concurrency,
-                               "concurrency_group": operation.concurrency_group,
-                               "batch_semantics": operation.batch_semantics, "flush_interval": operation.flush_interval,
-                               "queue_depth": operation.queue_depth, "catch": describe(operation.catch),
-                               "hard_timeout": operation.hard_timeout, "request_policy": operation.request_policy}
-        # The SDK owns normalization; the operator's passive facts use this
-        # same descriptor. Include predicates as code, never invoke them.
-        # Absence preserves the exact pre-cache action and program identity.
-        cache = getattr(operation, 'cache', None)
-        if cache is not None:
-            prediction['cache'] = describe(cache)
-        return {"prediction": prediction}
     from demiflow.execution.seal.plan_facts import operation_facts
     specialized = type(operation) in {ops.EmbeddingMapOp, ops.VectorSearchOp,
         ops.StreamGroupBatchesOp, ops.DeduplicateOp}
@@ -534,7 +509,27 @@ def operation_identity(operation):
         policy['request_policy'] = describe(operation.request_policy)
     if getattr(operation, 'stream_options', None) is not None:
         policy['stream_options'] = describe(operation.stream_options)
+    from demiflow.data.training import prompt_model_selection
+    selection = prompt_model_selection(operation)
+    if selection is not None:
+        # A prompt answered by a fitted model also depends on which training job and steps answer it.
+        return {'native': native, 'policy': policy, 'model': _model_selection_identity(selection)}
     return {'native': native, 'policy': policy}
+
+
+def _model_selection_identity(selection):
+    from demiflow.data.training import ModelSelection
+
+    def fit_identity(decl, ancestors):
+        if decl in ancestors or len(ancestors) >= 32:
+            raise RecoveryContractError("training declaration cycle or excessive depth")
+        parent = decl.parent
+        if isinstance(parent, ModelSelection):
+            parent = {"fit": fit_identity(parent.declaration, ancestors | {decl}), "step": parent.steps[0]}
+        return {"inputs": {name: plan_identity("input", source, plan) for name, source, plan in decl.inputs},
+                "recipe": describe(decl.recipe), "retrain_id": decl.retrain_id, "parent": describe(parent)}
+
+    return {"fit": fit_identity(selection.declaration, set()), "steps": list(selection.steps)}
 
 def plan_identity(kind, source, plan, spec=None, arguments=None):
     operations = []

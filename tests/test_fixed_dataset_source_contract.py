@@ -30,7 +30,7 @@ from demiflow.planning.dataflow_configuration import configuration_findings
 from demiflow.planning.dataflow_policy import resolve_runtime_policy
 from demiflow.planning.dataflow_training import validate_fixed_dataset_sources
 from fixed_source_training_program import positive, train_fixed_source
-from training_action_programs import SealedWeightReaderPredictor
+from training_action_programs import SealedWeightReaderResponder, read_weights
 from test_training_domain import setup_request
 
 DESCRIPTOR = {'schema': 'demiflow.fixed_dataset_source.v1', 'reference_kind': 'lance'}
@@ -144,13 +144,13 @@ def test_sealed_graph_rejects_invalid_source_configuration(descriptor):
 
 @pytest.mark.parametrize('variant', ['complete', 'columns', 'projection', 'filter', 'limit', 'operation'])
 def test_only_complete_source_without_operations_is_a_direct_fit_input(variant):
-    from test_training_dataflow_plan import capture, recipe
+    from test_training_dataflow_plan import capture, recipe, scored
     options = {'columns': {'columns': ['x']}, 'projection': {'projection': {'x': 'x'}},
                'filter': {'filter': 'x > 0'}, 'limit': {'limit': 2}}.get(variant, {})
     source = data.read_lance('/not-opened', **options)
     if variant == 'operation':
         source = source.filter(positive)
-    prediction = data.from_items([{'x': 'holdout'}]).map_batches(source.fit(recipe=recipe()).select(steps=[2]))
+    prediction = scored(data.from_items([{'x': 'holdout'}]), source.fit(recipe=recipe()).select(steps=[2]))
     graph = capture(prediction).graph
     edge, = [edge for edge in graph.value_edges if edge.input_port == 'train']
     node = next(node for node in graph.nodes if node.occurrence_id == edge.producer)
@@ -216,16 +216,15 @@ def test_false_snapshot_capability_is_rejected_before_source_open(tmp_path, monk
 
 @pytest.mark.parametrize('variant', ['complete', 'filter', 'projection', 'operation'])
 def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_path, variant, managed_training_capacity):
-    from demiflow.data.training import PredictorSpec, TrainingRecipe
+    from demiflow.data.training import ResponderSpec, TrainingRecipe
     source = str(tmp_path / 'training.lance')
     values = list(range(12)) if variant == 'complete' else [-1, 0, 1, 2]
     lance.write_dataset(pa.table({'x': values, 'extra': ['kept'] * len(values)}), source)
     _, binding = setup_request(tmp_path, managed=True)
     binding = replace(binding, provider_options={'cpu_millis': 100, 'memory_bytes': 16 << 20})
     recipe = TrainingRecipe(trainer=train_fixed_source,
-        predictor=PredictorSpec(factory=SealedWeightReaderPredictor, inputs={'x': 'x'},
-            input_schema={'x': 'int64'}, output_schema={'x': 'int64', 'step': 'int64', 'weight': 'string'},
-            batch_format='pyarrow'), train_schema={'x': 'int64'}, base_model_digest='a' * 64,
+        responder=ResponderSpec(factory=SealedWeightReaderResponder),
+        train_schema={'x': 'int64'}, base_model_digest='a' * 64,
         environment_digest='b' * 64, model_format='native.test', budget={'optimizer_updates': 1},
         save_steps=(1,), topology={'nodes': 1, 'world_size': 1, 'gpus_per_node': 0})
     options = {'filter': {'filter': 'x > 0'}, 'projection': {'projection': {'x': 'x + 10'}}}.get(variant, {})
@@ -235,7 +234,7 @@ def test_real_managed_training_consumes_direct_or_materialized_fixed_input(tmp_p
         train = data.read_lance(source, **options)
         if variant == 'operation':
             train = train.filter(positive)
-        result = data.from_items([{'x': 7}]).map_batches(train.fit(recipe=recipe).select(steps=[1]))
+        result = read_weights(data.from_items([{'x': 7}]), train.fit(recipe=recipe).select(steps=[1]))
         row, = result.take_all(max_rows=1, max_bytes=65536)
     weight = json.loads(row['weight'])
     expected = [value for value in values if value > 0] if variant in ('filter', 'operation') else values

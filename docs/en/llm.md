@@ -64,7 +64,7 @@ Each prompt consists of:
 | Item | Meaning |
 |---|---|
 | `version` | Version label of this prompt; change it when the prompt changes |
-| `model` | `name`, `transport` (`openai_compatible` or `azure_openai`), `api_key_env`, and exactly one of `base_url` and `base_url_env`. Azure also needs `api_version` |
+| `model` | `name`, `transport` (`openai_compatible` or `azure_openai`), `api_key_env`, and exactly one of `base_url` and `base_url_env`. Azure also needs `api_version`. May be omitted: `map_prompt(model=...)` then names the model that answers, see [Letting a trained model answer](#letting-a-trained-model-answer-model) |
 | `response_schema` | JSON Schema of the reply; the root must be an object |
 | `schema_retries` | Retries when the reply is invalid: 0 or 1 |
 | `template` | The prompt template, one string |
@@ -174,6 +174,42 @@ rows.map_prompt(
 For full control over the conversation (multi-turn history, a custom system prompt), use `input_mode: messages` in the prompt instead of `template` and bind `inputs={"messages": "column"}`. The column holds `[{role, content}, ...]`, where `content` is a string or a list of text and image parts.
 
 In this mode the platform sends the messages as they are: no system instruction is added, nothing is trimmed, and `schema_retries` is not supported; put any output requirements into your own messages. The reply is still validated against `response_schema`.
+
+## Letting a trained model answer: `model=`
+
+The `model` argument of `map_prompt` decides who answers. Without it, the endpoint declared in the prompt's `model` block answers. Given a selection from `fit(...).select(steps=[...])`, that trained model answers instead, and the prompt may omit its `model` block.
+
+```python
+fitted = train.fit(recipe=recipe)
+answers = holdout.map_prompt(
+    "answer", config="prompts.yaml",
+    inputs={"question": "question"}, output="answer",
+    model=fitted.select(steps=[400, 800]), model_output="step",
+    call_output="call", error_output="error", max_requests=10_000,
+)
+```
+
+- The prompt version, input binding, reply validation, `error_output`, `call_output`, image storage and recovery are the same as for an endpoint model. Training is submitted with this action.
+- Every row is answered once by every selected step. `model_output="column"` receives the step of the model that answered the row and is required when several steps are selected. `max_requests` counts each step separately.
+- How the model is loaded and how it answers one request is declared by the `ResponderSpec` of the training recipe; see [Training and evaluation in a Dataset graph](dataset-training.md).
+- A model answers one request at a time, so `concurrency` stays 1; `routes`, `service`, `request_policy`, `token_budget` and the private cache `sqlite_journal` are not accepted. The node's resources come from `ResponderSpec.native_options` and can be overridden with `backend_options`.
+
+For a model that does not read a natural-language prompt (a classifier, a scorer), declare the input names with `input_mode: fields` instead of a template; the bound inputs reach the model by name:
+
+```yaml
+prompts:
+  score:
+    version: score-v1
+    input_mode: fields
+    fields: [title, abstract]
+    response_schema:
+      type: object
+      required: [score]
+      properties:
+        score: {type: number}
+```
+
+Inputs in `fields` mode must be JSON values, the reply format is `json` or `text`, and only a model given through `model=` answers such a prompt.
 
 ## Using a local model server
 

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from demiflow.data.plan import FitDeclaration, LogicalPlan, PredictOp, SelectColumnsOp
+from demiflow.data.plan import LogicalPlan, SelectColumnsOp
 from demiflow.data.sources import ItemsSource
 from demiflow.data.training import ModelSelection
 from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
@@ -80,38 +80,24 @@ def test_traversal_counts_operations_in_one_plan():
 
 
 def test_traversal_visits_train_monitor_parent_and_reuses_shared_input():
-    source = ItemsSource(())
-    train, monitor, previous = (SelectColumnsOp((name,)) for name in ('train', 'monitor', 'parent'))
-    train_plan = LogicalPlan((train,))
-    parent = FitDeclaration((('train', source, LogicalPlan((previous,))),), None, None, None, None)
-    fit = FitDeclaration((('train', source, train_plan), ('monitor', source, LogicalPlan((monitor,))),
-                          ('shared', source, train_plan)), None, None, None, ModelSelection(parent, (1,)))
-    predict = PredictOp(fit, (1,), {}, {})
-    assert tuple(iter_declared_operations(source, LogicalPlan((predict,)), bounds=resolve_runtime_policy({}, {}, provider="local")[1])) == (
-        predict, train, monitor, previous)
-    object.__setattr__(parent, 'parent', ModelSelection(fit, (1,)))
+    from demiflow.data.dataset import Dataset
+    from test_training_dataflow_plan import recipe, scored
+    base = Dataset(ItemsSource(({'x': 's'},)), LogicalPlan(), object())
+    train, monitor, previous = (base.select_columns(['x']) for _ in range(3))
+    parent = previous.fit(recipe=recipe()).select(steps=[2])
+    fitted = train.fit(recipe=recipe(monitor_schemas={'monitor': {'x': 'string'}, 'shared': {'x': 'string'}}),
+                       monitors={'monitor': monitor, 'shared': train}, resume_from=parent)
+    answered = scored(base, fitted.select(steps=[2]))
+    bounds = resolve_runtime_policy({}, {}, provider="local")[1]
+    assert tuple(iter_declared_operations(answered._source, answered._plan, bounds=bounds)) == (
+        answered._plan.operations[-1], train._plan.operations[-1], monitor._plan.operations[-1],
+        previous._plan.operations[-1])
+    object.__setattr__(parent.declaration, 'parent', ModelSelection(fitted.declaration, (2,)))
     with pytest.raises(DataflowError, match='cycle'):
-        tuple(iter_declared_operations(source, LogicalPlan((predict,)), bounds=resolve_runtime_policy({}, {}, provider="local")[1]))
+        tuple(iter_declared_operations(answered._source, answered._plan, bounds=bounds))
 
 
 def test_consumption_terminal_cannot_resurrect_sink_program():
     with pytest.raises(DataflowError, match='sink'):
         lower_action(replace(history_request(), sink=object()), bounds=resolve_runtime_policy({}, {}, provider='local')[1],
                      inputs=CompileInputs())
-
-
-@pytest.mark.parametrize('cardinality,expected', [('one_to_one', 'one'), ('arbitrary', 'unknown')])
-def test_predictor_cardinality_is_unique_and_does_not_claim_row_local(cardinality, expected):
-    from demiflow.data.dataset import Dataset
-    from test_training_dataflow_plan import recipe
-    declaration = recipe()
-    declaration = replace(declaration, predictor=replace(declaration.predictor, output_cardinality=cardinality))
-    ds = Dataset(ItemsSource(({'x': 's'},)), LogicalPlan(), object())
-    predicted = ds.map_batches(ds.fit(recipe=declaration).select(steps=[2]))
-    req = replace(request(), source=predicted._source, plan=predicted._plan)
-    compiled = lower_action(req, bounds=resolve_runtime_policy({}, {}, provider='local')[1], inputs=CompileInputs())
-    kernel = next(n.kernel for n in compiled.graph.nodes if 'predict_step' in n.kernel.configuration)
-    facts = kernel.configuration['execution_contract']
-    assert facts['output_cardinality'] == expected
-    assert facts['batch_membership'] == 'fixed' and not facts['row_local']
-    assert 'predict_output_cardinality' not in kernel.configuration

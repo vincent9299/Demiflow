@@ -10,6 +10,10 @@ import re
 
 
 PROMPT_MODEL_TRANSPORTS = frozenset({"azure_openai", "openai_compatible", "systemone"})
+# A prompt without a ``model`` block names no endpoint: ``map_prompt(model=...)`` supplies the model.
+# UNBOUND marks that declaration; MANAGED marks the same prompt once a fitted model selection is bound to it.
+UNBOUND_MODEL_TRANSPORT = "unbound"
+MANAGED_MODEL_TRANSPORT = "managed"
 PROMPT_MODEL_FIELDS = frozenset({
     "name", "transport", "base_url", "base_url_env", "api_key_env", "api_version", "deployment",
 })
@@ -231,6 +235,7 @@ class OperatorLLMRequest:
     messages: tuple[Mapping[str, Any], ...] | None = None
     template: str = ""
     systemone: Mapping[str, Any] = field(default_factory=dict, hash=False)
+    fields: Mapping[str, Any] | None = field(default=None, hash=False)
 
     def __post_init__(self) -> None:
         if self.schema_attempt < 1:

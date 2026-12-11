@@ -14,28 +14,27 @@ from test_managed_sequence_permissions import catalog
 
 
 MODEL = '''from pathlib import Path
-class Predictor:
-    def __init__(self, *, model, inputs, parameters):
-        raise AssertionError('passive validation instantiated predictor')
-    def __call__(self, batch):
-        raise AssertionError('passive validation predicted')
-class OtherPredictor:
-    def __init__(self, *, model, inputs, parameters):
-        raise AssertionError('passive validation instantiated another predictor')
-    def __call__(self, batch):
-        raise AssertionError('passive validation predicted')
+class Responder:
+    def __init__(self, *, model, parameters):
+        raise AssertionError('passive validation instantiated responder')
+    def __call__(self, request):
+        raise AssertionError('passive validation answered')
+class OtherResponder:
+    def __init__(self, *, model, parameters):
+        raise AssertionError('passive validation instantiated another responder')
+    def __call__(self, request):
+        raise AssertionError('passive validation answered')
 def trainer(request, context):
     raise AssertionError('passive validation submitted training')
 def other_trainer(request, context):
     raise AssertionError('passive validation submitted another training')
 '''
 FLOW = '''from demiflow import data
-from passive_models import Predictor, trainer
+from passive_models import Responder, trainer
 
 def recipe(seed):
-    spec = data.PredictorSpec(factory=Predictor, inputs={'x':'x'}, input_schema={'x':'int64'},
-        output_schema={'x':'int64'}, batch_format='pyarrow')
-    return data.TrainingRecipe(trainer=trainer, predictor=spec, train_schema={'x':'int64'},
+    spec = data.ResponderSpec(factory=Responder)
+    return data.TrainingRecipe(trainer=trainer, responder=spec, train_schema={'x':'int64'},
         monitor_schemas={'valid':{'x':'int64'}}, base_model_digest='a'*64, environment_digest='b'*64,
         model_format='test.weights', budget={'optimizer_updates':3}, save_steps=[1,3],
         topology={'nodes':1,'world_size':1,'gpus_per_node':0}, parameters={'seed':seed},
@@ -46,7 +45,9 @@ def run(*, train_rows, monitor_rows, seed, parent_seed, steps, parent_steps):
         monitors={'valid':data.from_items([{'x':2}])})
     fitted = data.from_items(train_rows).fit(recipe=recipe(seed),
         monitors={'valid':data.from_items(monitor_rows)}, resume_from=parent.select(steps=parent_steps))
-    return data.from_items([{'x':7}]).map_batches(fitted.select(steps=steps)).run()
+    return data.from_items([{'x':7}]).map_prompt('echo', config='prompts.yaml', inputs={'x':'x'},
+        outputs={'x':'x'}, model=fitted.select(steps=steps), model_output='step', max_requests=4,
+        options={'timeout_s':60,'max_request_bytes':1048576,'max_response_bytes':1048576}).run()
 '''
 PARAMETERS = dict(train_rows=[{'x':1}], monitor_rows=[{'x':2}], seed=11,
                   parent_seed=12, steps=[1,3], parent_steps=[1])
@@ -63,18 +64,22 @@ def _module(name, path, monkeypatch):
 def _original(tmp_path, catalog, *, later=False, gpus=0):
     (tmp_path / 'flows').mkdir()
     (tmp_path / 'passive_models.py').write_text(MODEL)
+    from training_action_programs import STEP_PACK
+    (tmp_path / 'prompts.yaml').write_text(STEP_PACK)
     text = FLOW.replace("'a'*64", repr('a' * 64)).replace("'b'*64", repr('b' * 64))
     if later:
         text = text.replace('    parent =', '    data.range(1).run()\n    parent =')
     text = text.replace("'gpus_per_node':0", "'gpus_per_node':" + str(gpus))
     (tmp_path / 'flows/main.py').write_text(text)
-    report = FlowChecker(tmp_path, catalog, {}, {}).inspect('flows/main.py:run', PARAMETERS)
+    from demiflow.forge.project_bindings import resolve_flow_resources
+    report = FlowChecker(tmp_path, catalog, {}, {}, resource_resolver=lambda tree, refs, bindings:
+        resolve_flow_resources(tmp_path, tree, refs, bindings)).inspect('flows/main.py:run', PARAMETERS)
     assert report['status'] == 'checked', report['diagnostics']
     return action_permissions(report)
 
 
 @pytest.mark.parametrize('change', ['none', 'train_rows', 'monitor_rows', 'seed', 'parent_seed',
-                                    'steps', 'parent_steps', 'trainer', 'predictor'])
+                                    'steps', 'parent_steps', 'trainer', 'responder'])
 def test_actual_public_model_and_parent_inputs_are_checked_without_execution(tmp_path, catalog, monkeypatch, change):
     permissions = _original(tmp_path, catalog)
     permission, = permissions['actions']
@@ -94,10 +99,11 @@ def test_actual_public_model_and_parent_inputs_are_checked_without_execution(tmp
         params['parent_steps'] = [3]
     elif change == 'trainer':
         flow.trainer = models.other_trainer
-    elif change == 'predictor':
-        flow.Predictor = models.OtherPredictor
+    elif change == 'responder':
+        flow.Responder = models.OtherResponder
     captured = []
     monkeypatch.setattr(data.Dataset, 'run', lambda self, **kwargs: captured.append(self))
+    monkeypatch.chdir(tmp_path)
     flow.run(**params)
     dataset, = captured
     def check():
