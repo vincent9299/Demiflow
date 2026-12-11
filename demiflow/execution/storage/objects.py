@@ -8,6 +8,7 @@ persistent key is the content digest, never an absolute path.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import secrets
@@ -130,6 +131,36 @@ def _sync_directory(path):
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def _publish_copy(staging, target, *, size, digest, chunk_bytes=None):
+    """Publish a staged object through a copy beside its target.
+
+    Landlock before ABI 2 (Linux before 5.19) refuses every link or rename into
+    another directory with EXDEV, as does a staging directory on another mount.
+    A link within one directory is not reparenting: the copy is synced under a
+    hidden name in the objects directory, checked against the staged digest and
+    linked to its content name, so a crash leaves at most that hidden copy and
+    never a partial object. The copy reads one bounded window at a time and
+    exists only until the link; the caller then removes the staged file.
+    """
+    copy = target.with_name('.pending-' + secrets.token_hex(16))
+    window = min(_MAX_CHUNK_BYTES, chunk_bytes or _MAX_CHUNK_BYTES)
+    check, copied = hashlib.sha256(), 0
+    try:
+        with open(os.open(staging, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC), 'rb') as source, \
+                open(_create_staging(copy), 'wb') as sink:
+            while chunk := source.read(window):
+                check.update(chunk)
+                copied += len(chunk)
+                sink.write(chunk)
+            sink.flush()
+            os.fsync(sink.fileno())
+        if copied != size or check.hexdigest() != digest:
+            raise DataflowError('INVALID_CONTRACT', 'staged artifact changed before publication')
+        os.link(copy, target)
+    finally:
+        copy.unlink(missing_ok=True)
 
 
 class RunArtifactStore:
@@ -880,7 +911,17 @@ class RunArtifactStore:
                 delay = min(.01, delay * 2)
         target = self._object_path(ref)
         try:
-            os.link(staging, target)
+            try:
+                os.link(staging, target)
+            except OSError as error:
+                if error.errno != errno.EXDEV:
+                    raise
+                # Reparenting is refused here. A published object needs no copy and is verified like a
+                # lost race; otherwise publish through a checked copy beside the target.
+                if target.exists():
+                    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target)) from None
+                with self.file_slots(1):
+                    _publish_copy(staging, target, size=ref.size_bytes, digest=ref.digest, chunk_bytes=chunk_bytes)
         except FileExistsError:
             _no_symlink(target)
             if (target.stat().st_size != ref.size_bytes

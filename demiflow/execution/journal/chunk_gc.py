@@ -82,7 +82,7 @@ def physical(journal, db, item, proof, *, phase):
     """Validate the original provider witness and actual lock held by 14."""
     from demiflow.execution.storage.lease import exclusive_object_here
     from demiflow.execution.journal import artifact_domains
-    from demiflow.execution.storage.gc import gc_paths
+    from demiflow.execution.storage.gc import gc_paths, gc_sibling
     binding = artifact_domains.reclamation_binding(db, store_id=item['store_id'])
     if not isinstance(proof, dict):
         raise DataflowError('FENCED', 'Object GC lacks its actual physical proof')
@@ -107,17 +107,20 @@ def physical(journal, db, item, proof, *, phase):
     if old is not None and any(proof[k] != old[k] for k in ('schema','capability_digest','lock_domain','object_version')):
         raise DataflowError('FENCED', 'GC physical object version changed')
     target, quarantine = gc_paths(journal, item)
+    # Where the move into gc/ is refused, the quarantine is the same inode beside the object.
+    sibling = gc_sibling(target, item['gc_id'])
     if phase == 'prepare':
         if proof['object_version'] != identity(['artifact-object-v1', binding['root_identity']['root_v2'],
                 item['store_id'], item['digest'], item['inode'], item['bytes']]):
             raise DataflowError('FENCED', 'GC object inode/size differs from its actual held version')
         held = exclusive_object_here(root, item['store_id'], item['digest'], proof['object_version'], path=target)
     elif phase == 'quarantine':
-        if target.exists() or not quarantine.exists():
+        if target.exists() or quarantine.exists() == sibling.exists():
             raise DataflowError('FENCED', 'GC has no unique actual quarantine')
-        held = exclusive_object_here(root, item['store_id'], item['digest'], proof['object_version'], path=quarantine)
+        held = exclusive_object_here(root, item['store_id'], item['digest'], proof['object_version'],
+                                     path=quarantine if quarantine.exists() else sibling)
     else:
-        if target.exists() or quarantine.exists() or item['status'] not in ('quarantined', 'done'):
+        if target.exists() or quarantine.exists() or sibling.exists() or item['status'] not in ('quarantined', 'done'):
             raise DataflowError('FENCED', 'GC physical removal is not confirmed')
         held = exclusive_object_here(root, item['store_id'], item['digest'], proof['object_version'], removed=True)
         if not held:

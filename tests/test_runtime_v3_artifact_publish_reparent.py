@@ -24,13 +24,23 @@ def test_publication_copies_beside_the_target_when_links_cannot_reparent(tmp_pat
             raise OSError(errno.EXDEV, 'Invalid cross-device link', str(source))
         return real_link(source, target, *args, **kwargs)
 
+    from demiflow.execution.storage import objects as store_module
+    real_copy, copies = store_module._publish_copy, []
+
+    def copy(staging, target, **facts):
+        copies.append(Path(target).name)
+        return real_copy(staging, target, **facts)
+
     with store_fixture(tmp_path, ceiling=2048) as (run, store, port):
         monkeypatch.setattr(os, 'link', link)
+        monkeypatch.setattr(store_module, '_publish_copy', copy)
         first = store.put(iter([CONTENT]), max_bytes=1024, media_type='application/octet-stream')
         again = store.put(iter([CONTENT]), max_bytes=1024, media_type='application/octet-stream')
         monkeypatch.undo()
         objects = store.root / store.store_id / 'objects'
-        assert len(refused) == 1 and refused[0].startswith('.pending-')
+        # Each put tries the link from staging; only the first one publishes a copy, the second finds the object.
+        assert len(refused) == 2 and all(name.startswith('.pending-') for name in refused)
+        assert copies == [first.digest]
         assert first == again and store.inspect(first)
         assert b''.join(store.read(first, max_bytes=1024)) == CONTENT
         assert sorted(path.name for path in objects.iterdir()) == [first.digest]

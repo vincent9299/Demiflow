@@ -1,5 +1,4 @@
 """Kill actual Dataset file publication drivers at original commit boundaries."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,6 @@ CHILD = r'''
 import json,os,sys
 from pathlib import Path
 from demiflow import data
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
 from demiflow.execution.checkpoint import commit
 from runtime_v3_recovery_scenarios import _scope
 from _publication_consumer_fixtures import write_facts
@@ -33,7 +31,7 @@ if mode=='crash':
                 f.write(json.dumps({'name':name,'commit':commit_id}));f.flush();os.fsync(f.fileno())
             os._exit(79)
     commit.fault_point=at
-with _scope(root/'run') as run, _local_execution():
+with _scope(root/'run') as run:
     data.from_items([{'id':2,'v':'b'},{'id':1,'v':'a'},{'id':1,'v':'a'}]).write(
         data.FileWriteTarget(kind,str(root/('result.'+kind))),mode='overwrite').run()
     with run.journal._connection() as db:
@@ -68,7 +66,7 @@ def test_file_failure_does_not_replace_existing_target(tmp_path):
     original = '{"text":"keep old bytes"}\n'
     target=tmp_path/'out.json';target.write_text(original)
     with pytest.raises(DataflowError,match='budget'):
-        with RunContext.start(tmp_path/'run',limits={'max_output_bytes':100}) as run, _local_execution():
+        with RunContext.start(tmp_path/'run',limits={'max_output_bytes':100}) as run:
             data.from_items([{'text':'x'*400}]).write(data.FileWriteTarget('json',str(target)),mode='overwrite').run()
     assert target.read_text()==original
     from _publication_consumer_fixtures import write_facts
@@ -85,7 +83,7 @@ def test_file_concurrent_destination_is_not_adopted(tmp_path,monkeypatch):
         return result
     monkeypatch.setattr(FileSink,'prepare',replace_target)
     with pytest.raises(DataflowError,match='unknown or concurrent') as rejected:
-        with RunContext.start(tmp_path/'run') as run, _local_execution():
+        with RunContext.start(tmp_path/'run') as run:
             data.from_items([{'v':1}]).write(data.FileWriteTarget('json',str(target)),mode='overwrite').run()
     assert rejected.value.code == 'UNKNOWN_EFFECT'
     assert target.read_text()=='foreign publication'
