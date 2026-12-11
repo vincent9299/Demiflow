@@ -66,7 +66,7 @@ def test_real_thread_birth_is_not_work_authority_until_original_k3_confirmation(
     assert not provider.verifies_running_observation('scope','allocation','boot',observed,work_authority=True)
 
 
-def test_real_local_process_requires_original_socket_boot_and_provider_capacity(tmp_path):
+def _local_process(tmp_path, *, device_pool=None, accelerators=()):
     control=DataflowLocalConnector()
     bounds=_stop_endpoint(_EndpointBase,'allocation',None)._services.bounds
     # The physical test process keeps the inherited socket alive. It does not
@@ -74,13 +74,19 @@ def test_real_local_process_requires_original_socket_boot_and_provider_capacity(
     control._staged['allocation']={'boot_id':'boot','dataflow_v3':{'entrypoint':'dataflow_worker_v3','bounds':asdict(bounds)}}
     control._expected_boots['allocation']='boot'
     provider=LocalResourceProvider(LocalCapacityPool(tmp_path/'capacity',capacity={'cpu_millis':2000,'memory_bytes':4096}),
-                                   ManagedProcessUnit(tmp_path/'units'),control=control)
+                                   ManagedProcessUnit(tmp_path/'units'),control=control,device_pool=device_pool)
     launch=WorkerLaunchSpec(artifact_refs={'plan':{'digest':'0'*64,'location':'file:///tmp/plan'}},entrypoint='worker',
         argv=(sys.executable,'-B','-c','import time; time.sleep(30)'),bootstrap_ref='bootstrap',access_refs={},
         runtime_protocol_version=RESOURCE_PROTOCOL_VERSION)
-    request=WorkerRequest('worker','allocation',ResourceProfile(requests={'cpu_millis':1000,'memory_bytes':1024}),launch,1000).to_dict()
+    requests={'cpu_millis':1000,'memory_bytes':1024,**({'accelerators':list(accelerators)} if accelerators else {})}
+    request=WorkerRequest('worker','allocation',ResourceProfile(requests=requests),launch,1000).to_dict()
     normalized=provider.describe_and_normalize({},None,request)
     immutable=dict(scope_id='scope',request=request,binding={},spec_hash=normalized['spec_hash'],effective=normalized['effective'])
+    return provider,control,immutable
+
+
+def test_real_local_process_requires_original_socket_boot_and_provider_capacity(tmp_path):
+    provider,control,immutable=_local_process(tmp_path)
     observed=provider.ensure_present('allocation',immutable,deadline=time.monotonic()+3)
     try:
         _checks(provider,observed)
@@ -92,3 +98,30 @@ def test_real_local_process_requires_original_socket_boot_and_provider_capacity(
         assert not provider.verifies_running_observation('scope','allocation','boot',observed,work_authority=True)
     finally:
         assert provider.ensure_absent(dict(scope_id='scope',allocation_id='allocation',provider_uid=observed['provider_uid']),3000)['cleanup']=='CONFIRMED'
+
+
+def test_real_local_process_with_a_device_is_proved_by_the_capacity_and_device_ledgers(tmp_path):
+    devices=DevicePool(tmp_path/'devices',inventory={'devices':[dict(device_id='gpu-0',type='gpu',memory_bytes=16384)]})
+    provider,control,immutable=_local_process(tmp_path,device_pool=devices,accelerators=[{'type':'gpu','count':1}])
+    observed=provider.ensure_present('allocation',immutable,deadline=time.monotonic()+3)
+    verify=provider.verifies_running_observation
+    try:
+        effective=observed['effective_resources']
+        # The capacity ledger records CPU and memory; the device belongs to the device ledger.
+        assert effective=={'cpu_millis':1000,'memory_bytes':1024,'accelerators':[{'type':'gpu','count':1}]}
+        assert provider.pool.record('allocation')['effective']=={'cpu_millis':1000,'memory_bytes':1024}
+        assert devices.reservation_view('allocation')['devices']==[dict(device_id='gpu-0',type='gpu',memory_bytes=16384)]
+        _checks(provider,observed)
+        # An observation is not its own proof of devices: it must agree with the device ledger.
+        more={**observed,'effective_resources':{**effective,'accelerators':[{'type':'gpu','count':2}]}}
+        none={**observed,'effective_resources':{key:value for key,value in effective.items() if key!='accelerators'}}
+        assert not verify('scope','allocation','boot',more,work_authority=False)
+        assert not verify('scope','allocation','boot',none,work_authority=False)
+        provider.confirm_running_observation('scope','allocation','boot',observed)
+        control.confirm_worker_birth(provider,'scope','allocation','boot',observed)
+        assert verify('scope','allocation','boot',observed,work_authority=True)
+    finally:
+        assert provider.ensure_absent(dict(scope_id='scope',allocation_id='allocation',provider_uid=observed['provider_uid']),3000)['cleanup']=='CONFIRMED'
+    # After the confirmed exit the device ledger holds nothing for this allocation.
+    assert devices.reservation_view('allocation') is None
+    assert not verify('scope','allocation','boot',observed,work_authority=False)

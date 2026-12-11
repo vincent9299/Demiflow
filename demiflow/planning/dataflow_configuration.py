@@ -416,7 +416,11 @@ def _admitted(node) -> frozenset | None:
     if kind in MODEL_KEYS:
         # Only a prompt answered by a fitted model selection carries the model facts of its branch.
         prediction = set(PREDICTION_KEYS) if kind == 'prompt' else set()
-        return MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'} | prediction
+        # An image prompt hands its answers to the common material sidecar, like a material MapOp.
+        material = ({'material_output'} if kind == 'prompt'
+                    and node.kernel.configuration.get('response_format') == 'image' else set())
+        return (MODEL_KEYS[kind] | common | CONTROL_KEYS | {'request_policy_ref', 'request_policy_refs'}
+                | prediction | material)
     declared = declared_fields(kind)
     if declared is None:
         return None
