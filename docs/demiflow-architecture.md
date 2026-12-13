@@ -1,8 +1,8 @@
 # DemiFlow 架构规约
 
-版本 v1.15，2026-12-08。本规约以定版方案规定模块职责、调用方向、状态归属与交互契约。代码入口供定位，实施差异不改变职责与边界。
+版本 v1.16，2026-12-13。本规约规定目标架构的模块职责、调用方向、状态归属与交互契约。代码入口供定位，实施状态另行核验。
 
-[1 总体架构](#1-总体架构) · [2 分模块架构](#2-分模块架构) · [2.1 Forge](#21-forge) · [2.2 Workbench（可选）](#22-workbench可选) · [2.3 计算底座（Engine / SDK）](#23-计算底座engine--sdk)
+[1 总体架构](#1-总体架构) · [2 分模块架构](#2-分模块架构) · [2.1 Forge](#21-forge) · [运维与 Agent 授权](#213-运维与-agent-授权) · [2.2 Workbench（可选）](#22-workbench可选) · [2.3 计算底座（Engine / SDK）](#23-计算底座engine--sdk)
 
 ## 1 总体架构
 
@@ -12,34 +12,38 @@ DemiFlow 支持开发、理解和运行 Pipeline，并分析、比较和评测�
 
 | 模块 | 职责 | 边界 |
 |---|---|---|
-| Forge | 持有独立的项目与工作流登记（`project`）及统一的运行时底座 `runtime`（正交拆分为工程上下文 `context`、依赖与项目环境 `env`、开发沙箱 `sandbox`、第三方 Agent 适配 `agents`、受管会话原语 `session`），在此之上组织开发与静态检查（`development`）、独立评审（`review`）、单项目受管运行（`runs`）及工作流编排（`workflows`）。终端经 `cli` 可独立使用。 | `project` 独立定义业务项目与工作流模型且零向上依赖；`runtime` 根层仅作命名空间，第三方 Coding Agent 客户端差异由 `runtime.agents` 统一屏蔽并仅由 `runtime.session` 对接，`development` 与 `review` 共用 `runtime.{context, env, session}`，`runs` 使用 `project` 与 `runtime.env`，`workflows` 使用 `project` 与 `runs`。平台内只依赖计算底座的公开契约，通过参数或回调接收宿主授权与事实。 |
-| Workbench（可选） | 提供项目登记、授权、界面、Web 会话管理与热连接池预热调度（`prewarm`）、算子图预览、受管 Pipeline 与工作流的入口与视图、原生 Notebook 和交互数据查询。 | 待命预热池调度归 `conversations`，开发回合、会话控制与事件流委托 `forge.development`（底层由 `forge.runtime.session` 承载），Workbench 不直接调用第三方开发 Agent；单项目运行委托 `forge.runs`，工作流编排委托 `forge.workflows`；项目 Python、源码加载与工程上下文可直接使用 `forge.runtime.env`、`forge.runtime.context` 的公开接口，不直接使用 `runtime.session`、`runtime.agents`、`runtime.sandbox`；算子图与运行观测使用底座公开合同；数据查询与原生 Notebook 独立于 Forge 和计算底座。 |
+| Forge | 统一的 AI 原生管线工程平台。项目契约（`project`）和公共运行环境（`runtime`）支撑研发（Development）与运维（Operations）。研发交付可核验的候选，运维按授权管理 Run 与 Workflow，向用户交付固定产物和运行证据。 | 两个领域可以独立使用，通过项目契约、固定引用和回执协作。终端可直接使用 Forge。运行无需开发会话、常驻 Agent 或 Workbench。通过公开契约调用计算底座，通过参数或回调接收宿主授权。 |
+| Workbench（可选） | 提供项目登记、授权、界面、Web 会话管理与热连接池预热调度（`prewarm`）、算子图预览、受管 Pipeline 与工作流的入口与视图、原生 Notebook 和交互数据查询。 | 待命预热池调度归 `conversations`，开发和运维分别委托 Forge 对应领域。运维沿用 `forge.runs` 和 `forge.workflows`。可直接使用 `runtime.env` 与 `runtime.context` 的公开接口及底座构图与只读观测合同，不直接使用 `runtime.session`、`runtime.agents`、`runtime.sandbox`。数据查询与原生 Notebook 独立于 Forge 和计算底座。 |
 | 计算底座（Engine / SDK） | 定义并执行 Dataset 和算子，管理原生计划、提交、检查点与物理资源。 | 底座可独立运行，接收已准备的程序和环境。Forge 与 Workbench 通过公开接口取得执行事实。 |
+
+**模块间仅可依赖明确且已冻结的契约。** 每项调用、事件和共享数据由一个模块定义语义和生命周期。契约明确提供方、消费者、输入输出、身份与版本、时序、超时取消、重复与恢复、资源持有及释放依据。变更先明确契约和受影响方，再同步切换调用方与测试。模块可按契约独立开发，交付须同时验证完整履约、没有契约外依赖及真实组合行为。
+
+禁止依赖其他模块的私有变量、表结构、内部文件格式、错误文案或隐式初始化顺序。禁止使用兼容转发垫片、旧名重导出、猴补丁和静默回退。历史数据由原负责方按版本读取。契约替身仅限测试，不能用旧名映射掩盖未迁移的调用方。
 
 ### 1.2 模块依赖关系图
 
 ```mermaid
 flowchart LR
     subgraph DF["DemiFlow 平台"]
-        WB["Workbench（可选）"] -->|工程、开发会话与单项目运行| Forge["Forge"]
+        WB["Workbench（可选）"] -->|项目授权、研发与运维| Forge["Forge"]
         WB -->|运行与构图公开合同| Engine["计算底座 · Engine / SDK"]
         Forge -->|SDK、验证与执行合同| Engine
     end
     Forge <-. "runtime.agents 适配协议与 demiflow forge 工程命令" .-> A["第三方 Coding Agent"]
 ```
 
-实线表示平台模块间的代码依赖，虚线表示 Forge 与第三方 Coding Agent 客户端的交互契约。`forge.runtime` 提供正交拆分的工程上下文（`context`）、项目环境（`env`）、开发沙箱（`sandbox`）、客户端适配（`agents`）与受管会话原语（`session`），向上支撑 `development`、`review` 与 `runs` 三大业务域，Agent 统一通过 `demiflow forge` 命令执行上下文查询、依赖操作与项目登记；Workbench 仅通过 Forge 访问会话。算子内 Agent 由计算底座在 Pipeline 执行时调用。
+实线表示平台模块间的代码依赖，虚线表示 Agent 交互。Forge 通过 `runtime.session` 组装受管会话，经 `runtime.agents` 适配第三方客户端。开发与运维可以使用同一款 Agent，角色授权分开。算子内 Agent 由引擎调用，没有平台运维权限。
 
 ### 1.3 端到端时序图
 
-下图按开发、交付和另行授权的运行展开。箭头方向表示消息接收方，箭头文字写明请求、返回结果及失败状态，指向自身的箭头表示内部动作。
+下图展示开发后再运行的路径。已有项目可直接从运行阶段开始。开发回执不授予运行权限。用户可单独授权运维，也可只用手动控制。
 
 ```mermaid
 sequenceDiagram
     actor U as 用户
     participant W as Workbench（可选宿主）
     participant F as Forge
-    participant A as 第三方开发 Agent
+    participant A as 第三方 Agent（按角色隔离）
     participant E as 数据引擎 / SDK
     Note over U,E: 开发会话启动与公开 SDK 查询
     alt 从工作台发起
@@ -80,36 +84,50 @@ sequenceDiagram
     else 终端开发
         F-->>U: 向终端输出会话过程与工程交付回执
     end
-    opt 用户另行授权受管 Pipeline 运行
-        Note over U,E: 单项目 Run 的准备、启动与恢复
-        alt 工作台发起
+    opt 用户另行授权受管运行
+        alt 工作流入口
+            U->>F: 经终端或工作台提交编排、输入和各项目授权
+            F-->>U: 返回编排身份，以下展示一个获准执行的节点
+        else 工作台单项目入口
             U->>W: 选定入口、输入与预算，提交运行
             W->>F: 按项目授权提交运行请求
-        else 终端发起
+        else 终端单项目入口
             U->>F: 从终端提交项目运行请求
         end
+        Note over U,E: 单项目 Run 的准备、启动与恢复
         opt 需核对运行能力
             F->>E: 查询执行模式、操作及版本
             E-->>F: 返回支持的能力、协议和平台版本，标明不支持项
         end
-        F->>E: 交付固定入口、程序、平台与环境、配置、输入输出引用和总预算
-        alt 工作台发起
-            F-->>W: 返回 run_id、attempt 与当前受理状态
-            W-->>U: 展示本次运行状态
-        else 终端发起
-            F-->>U: 返回 run_id、attempt 与当前受理状态
+        F->>F: 核对项目权限与预算，封存程序、平台与环境、配置和输入输出引用
+        F->>F: 绑定 run_id 和 attempt，工作流先登记子 Run 再启动 Supervisor 和业务进程
+        F->>E: 业务进程绑定已准入的 attempt，按固定入口、环境、输入输出与总预算执行
+        alt 工作流节点
+            F->>F: 编排按已登记的子 run_id 和 attempt 跟踪该节点
+        else 单项目请求
+            F-->>U: 经原入口返回 run_id、attempt 与当前受理状态
         end
         opt 用户随后查询或显式等待
-            U->>F: 经原入口按 run_id 和 attempt 查询
+            U->>F: 经原入口按运行或编排身份与 attempt 查询
             F->>E: 读取指定 attempt 的执行、提交与清理记录
             E-->>F: 返回当前状态、已有提交及独立的原生清理状态
             F-->>U: 经原入口交付观察结果，已有产物时附固定引用
         end
         opt 用户显式请求取消或恢复
-            U->>F: 经原入口提交操作、run_id、预期 attempt 与适用的封存依据
-            F->>E: 核验授权与运行身份后提交原生控制请求
+            U->>F: 向原负责方提交操作、运行或编排身份、预期 attempt 与适用的封存依据
+            F->>F: 按项目核验授权与身份，编排按原绑定处理子 Run
+            F->>E: 单项目 Run 按需提交原生控制请求或核验恢复依据
             E-->>F: 返回受理状态、恢复依据或拒绝原因
             F-->>U: 经原入口返回结果，退出与清理状态分别确认
+        end
+        opt 已委托运维
+            F->>F: 读取原运行证据，按策略处置可确认的异常
+            opt 需要诊断且已授权调用模型
+                F->>A: 以受限运维身份提供脱敏事实与可用工具
+                A-->>F: 提交诊断、证据引用或操作请求
+                F->>F: 重新核验操作权限和运行身份
+            end
+            F-->>U: 返回处置回执、产物引用或需要决策的事项
         end
     end
 ```
@@ -120,10 +138,21 @@ sequenceDiagram
 | 获取受管依赖与同回合导入 | [2.1.2.2](#2122-获取受管依赖与同回合导入) |
 | 固定候选、独立评审与原作者返工 | [2.1.2.3](#2123-固定候选独立评审与原作者返工) |
 | 单项目 Run 的准备、启动与恢复 | [2.1.2.4](#2124-单项目-run-的准备启动与恢复) |
+| 工作流提交与子 Run 调度 | [2.1.2.5](#2125-工作流提交与子-run-调度) |
+| 委托运维、故障处置与研发交接 | [2.1.2.6](#2126-委托运维与故障处置) |
 
 ## 2 分模块架构
 
 ### 2.1 Forge
+
+研发与运维共用项目契约和运行环境，沿用一个 `demiflow forge` 命令入口。下文的 Operations（Ops）包含单项目运行、工作流编排、运维策略与 Agent 接入。Development 包含开发与独立评审。分工不要求增加同名包或转发层。
+
+| 职责范围 | 持有的事实 | 对外交付 |
+|---|---|---|
+| Project | 项目声明、入口与参数、工作流定义、产物引用规则 | 已登记的定义、版本与绑定规则。声明不能授予资源或执行权限。 |
+| Runtime | 环境解析、受限进程与会话生命周期、客户端适配 | 固定依赖、实际隔离能力、受限工具通道和会话事件。运行策略由调用方决定。 |
+| Development | 业务改动、检查、测试证据、独立评审与交付 | 候选版本、入口、参数与覆盖范围。交付后无需保持开发会话。 |
+| Operations | 应用封存、请求与授权记录、尝试、编排、监督及处置 | 运行身份、观测、处置结果与已核验产物。执行进度、Checkpoint 和提交取自引擎。 |
 
 #### 2.1.1 子模块职责与边界
 
@@ -132,58 +161,64 @@ sequenceDiagram
 | 项目契约与工程入口 `project / cli` | 定义业务目录角色、Flow 入口、参数绑定、工作流节点与产物引用。`flows/` 负责接线，`operators/`、`prompts/` 承载业务计算，`configs/`、`tests/` 保存参数与测试，`packages/` 按需容纳外部源码依赖。`notebooks/`、`data_tools/` 属于工作台数据页，Forge 对其豁免目录检查，但 Flow 与算子代码不得引用其中代码，静态接线也不得读取其中文件。 | 项目是用户资产，工程规则由 Forge 定义。`demiflow forge` 是终端和第三方开发 Agent 共用的唯一工程命令入口，可独立使用。`forge session` 管理单项目开发会话，`forge run` 管理单项目运行。顶层 `demiflow run --config` 消费封存的 PipelineBundleRef。 | [工程命令](../demiflow/forge/cli.py)、[项目契约](../demiflow/forge/project.py)、[工作流声明](../demiflow/forge/workflow.py) |
 | 运行时：工程上下文 `runtime.context` | 提供开发与评审共用的项目事实、工程规则、固定输入表结构与当前公开 SDK 按主题/符号查询入口，并按角色组装编写规范或评审规范。 | 运行时正交子模块，同时服务 `development` 与 `review`，零反向依赖静态检查 AST 引擎。SDK 定义和版本归计算底座，调用方传递用户选择与真实项目事实，Forge 统一组装工程材料。第三方 Agent 按当前公开契约开发或审查；SDK 缺口应报告，不能用内部接口或旧示例猜测替代。 | [工程上下文](../demiflow/forge/runtime/context/)、[编写规范](../demiflow/forge/standards/pipeline-authoring.md) |
 | 运行时：依赖与项目环境 `runtime.env` | 解析项目唯一依赖声明 `pyproject.toml`（`[project].dependencies` 声明 A 类可安装包，`[tool.demiflow.packages]` 声明 B 类源码包，内置单包内容与反向导入规则并提供 `vendor / remove / verify / list / install`）；绑定终端显式传入或 Workbench 已选定的同一个项目 Python，提供受限启动、精确源码加载及依赖快照。 | 运行时正交子模块，同时服务 `development`、`review` 与 `runs`。A、B 按各自声明生效，不要求为 A 类添加空 B 类表，不维护第二份声明锁或刷锁流程。B 类接纳具有合法名称与顶层 `__init__.py` 的 Python 源码包（含符合 PEP 420 的子目录），忽略 `__pycache__`，拒绝软链、权重、数据、归档、Notebook、二进制及反向导入业务或平台；上限为单文件 512 KiB、单包 256 文件/8 MiB、项目 16 包/512 文件/16 MiB。vendor 校验后发布受管副本，remove 删除项目内副本或解除 local_ref，保留外部原目录及无关变更。install 由受信操作者显式发起，只改选定的项目环境，不另建隐藏环境。既有共享源码沿兼容合同读取。业务操作需要 Python 时，解释器缺失或无效须在启动前报错，不回退到平台 Python；宿主主控使用宿主 Python，单包加载不将外部父目录加入 sys.path，也不代替 OS 文件权限。 | [依赖与环境](../demiflow/forge/runtime/env/)、[依赖契约与用法](forge-project-dependencies.md) |
-| 运行时：开发沙箱 `runtime.sandbox` | 依项目契约、操作角色和授权上限推导并执行粗粒度 OS 读写及联网边界，负责命令包装器、受控宿主操作通道、模型通道与只读构图隔离进程。 | 普通开发按 OS 权限读取并屏蔽敏感路径，声明依赖不改变可见性。实施回合以项目根及沙箱私有临时区为 OS 写范围，项目外路径只读并屏蔽宿主敏感路径，支持空项目建目录、创建 pyproject.toml 和标准工具链原子写入；受控 `forge` 子命令经命令包装器按本轮授权更新。只读角色仅开放候选与获准范围只读访问。一般联网默认关闭，与模型通道分别授权；模型接入显式选择代理或直连通道，直连仅开放本次所需凭据。vendor/remove 离线执行，包更新在下一条 Python 命令生效。可信本地模式显式选择，watch 仅观察变更。Linux 后端由用户与网络命名空间加 Landlock、seccomp 组成，无 PID 命名空间：项目外写入、创建与删除始终拒绝；截断在 Landlock ABI ≥ 3 时由 Landlock 拒绝，更早内核由 seccomp 拒绝（不分路径，项目内按路径截断同样被拒，ftruncate 不受影响）；项目外权限、属主、时间戳与扩展属性不受管（Landlock 无法表达），能力报告如实标明；项目内跨目录改名与链接需 Landlock ABI ≥ 2（内核 ≥ 5.19），否则报 EXDEV；向宿主进程发信号仅在 ABI ≥ 6（内核 ≥ 6.12）时隔离，任何内核都禁止 `kill(-1)`。以 root 运行时这些缺口覆盖全部 root 所属文件与进程，建议以普通用户运行平台。 | [运行时沙箱](../demiflow/forge/runtime/sandbox/) |
+| 运行时：会话沙箱 `runtime.sandbox` | 依项目契约、操作角色和授权上限推导并执行粗粒度 OS 读写及联网边界，负责命令包装器、受控宿主操作通道、模型通道与只读构图隔离进程。 | 普通开发按 OS 权限读取并屏蔽敏感路径，声明依赖不改变可见性。实施回合以项目根及沙箱私有临时区为 OS 写范围，项目外路径只读并屏蔽宿主敏感路径，支持空项目建目录、创建 pyproject.toml 和标准工具链原子写入；受控 `forge` 子命令经命令包装器按本轮授权更新。只读角色仅开放候选与获准范围只读访问。一般联网默认关闭，与模型通道分别授权；模型接入显式选择代理或直连通道，直连仅开放本次所需凭据。vendor/remove 离线执行，包更新在下一条 Python 命令生效。可信本地模式显式选择，watch 仅观察变更。Linux 后端由用户与网络命名空间加 Landlock、seccomp 组成，无 PID 命名空间：项目外写入、创建与删除始终拒绝；截断在 Landlock ABI ≥ 3 时由 Landlock 拒绝，更早内核由 seccomp 拒绝（不分路径，项目内按路径截断同样被拒，ftruncate 不受影响）；项目外权限、属主、时间戳与扩展属性不受管（Landlock 无法表达），能力报告如实标明；项目内跨目录改名与链接需 Landlock ABI ≥ 2（内核 ≥ 5.19），否则报 EXDEV；向宿主进程发信号仅在 ABI ≥ 6（内核 ≥ 6.12）时隔离，任何内核都禁止 `kill(-1)`。以 root 运行时这些缺口覆盖全部 root 所属文件与进程，建议以普通用户运行平台。 | [运行时沙箱](../demiflow/forge/runtime/sandbox/) |
 | 运行时：第三方 Agent 适配 `runtime.agents` | 封装不同第三方 Coding Agent 客户端的可执行文件探测、版本准入、私有运行目录、模型通道桥接、通信协议与事件流归一化，向 `runtime.session` 提供统一的客户端驱动接口。 | 全平台唯一感知具体第三方 Agent 客户端差异的子模块，按注册表插件化扩展新客户端并显式声明各自能力（如会话恢复、上下文压缩、事前审批拦截）。仅由 `runtime.session` 调用，其余所有模块不接触具体客户端名称、配置路径或私有协议。 | [Agent 适配层](../demiflow/forge/runtime/agents/) |
-| 运行时：受管会话原语 `runtime.session` | 唯一对接 `runtime.agents` 与 `runtime.sandbox` 的最小 Agent 会话执行原语：依调用方陈述的授权事实（写入范围、受保护路径、额外可读路径、项目类型与阶段、限额）生成开发或评审沙箱规格、模型通道与代理环境并启动客户端，负责子进程启停与孤儿孙进程收割、跨轮保活或单次即用即关交互、控制指令转发、超时整组进程回收与标准归一化事件流。 | 不持有 Web 待命预热池、项目写锁或业务检查与评审规则，向上同时支撑 `development`（长持多轮会话）与 `review`（单次只读会话）。每个会话由专属子收割者持有调用方的执行单元租约，确认收割整棵进程树后才退出，开发与评审会话都纳入本轮单元，租约释放即证明本轮进程均已停止。复用已有句柄时核对项目、角色、环境及实际权限指纹。 | [会话原语](../demiflow/forge/runtime/session/) |
+| 运行时：受管会话原语 `runtime.session` | 唯一对接 `runtime.agents` 与 `runtime.sandbox` 的最小 Agent 会话执行原语：依调用方陈述的授权事实（写入范围、受保护路径、额外可读路径、项目类型与阶段、限额）生成开发、评审或受限运维的沙箱规格、模型通道与代理环境并启动客户端，负责子进程启停与孤儿孙进程收割、跨轮保活或单次即用即关交互、控制指令转发、超时整组进程回收与标准归一化事件流。 | 不持有 Web 待命预热池、项目写锁或业务检查与评审规则，支撑 `development`（长持多轮会话）、`review`（单次只读会话）及按需运维诊断。每个会话由专属子收割者持有调用方的执行单元租约，确认收割整棵进程树后才退出，开发、评审和运维诊断会话都纳入本轮单元，租约释放即证明本轮进程均已停止。复用已有句柄时核对项目、角色、环境及实际权限指纹。 | [会话原语](../demiflow/forge/runtime/session/) |
 | 开发与静态检查 `development` | 编排单项目业务开发与交付闭环，持有单项目写互斥租约、事中受保护路径拦截与轮末字节快照守卫，内含静态检查 `check`（提供写后单文件快检及导入边界、依赖引用、Flow 接线与目录角色全量静态检查），组织候选固定、触发 `review`、同会话打回返工与签发交付回执。 | 终端和 Workbench 共用同一开发接口，重叠项目根写入互斥，清理未确认时保留所有权与租约；项目内 packages/、.forge/、.env* 及工程控制文件由事中拦截与轮末字节快照守卫保护。`demiflow forge check` 可独立触发静态检查。业务使用公开 SDK 和已声明包的普通 import，禁止平台内部及跨项目直接导入；诊断定位到声明项或源码行并覆盖缺失、非法、孤立、撞名、子模块、业务导入和 A 类版本，TYPE_CHECKING 与 ImportError 仅豁免缺失诊断，未传项目 Python 可静态检查并标明环境未核验。讨论回合无业务改动时仅按显式请求评审；实施交付须有符合需求的候选或已核实的既有结果，轮末有阻断且仍有预算时经 `runtime.session` 直接向同一原生作者会话投递反馈返工。业务测试归项目，运行准入归 `runs`。 | [开发与静态检查](../demiflow/forge/development/)、[工程导入规则](../demiflow/forge/project_rules.py) |
 | 独立评审 `review` | 对照需求和固定候选审查业务实现、依赖来源与用途，核对引用、覆盖范围和阻断项，签发与候选绑定的回执。 | 复用 `runtime.context`、`runtime.env` 与 `runtime.session` 的单次只读会话能力（`role='readonly'`），支持配置任意已接入 `runtime.agents` 的第三方 Coding Agent，在只读沙箱中按需读取候选源码、配置与公开 SDK 契约。初轮输入含需求、评审规范、变更清单、`development` 检查摘要、保留行号的脱敏 TOML 与包名、来源、文件数、字节数和树哈希摘要；核查外部包引入合理性及业务代码夹带风险，不将摘要当成第三方源码全文审查。声明原文与包树哈希计入 evidence_id。引用核对文件、前后版本、行号和摘录，空文件按对应版本举证。候选变化须重核：evidence_id、需求、评审规则、评审指南、观察摘要与评审者均未变且上次结论为通过时沿用原结论并标明 `reused_from`，任一项变化即重新评审；旧回执可查，评审进度（`review.progress`）与结论交给 `development`。 | [独立评审](../demiflow/forge/review/)、[候选取证](../demiflow/forge/source_snapshot.py)、[评审指南](../demiflow/forge/standards/pipeline-review.md) |
 | 单项目受管运行 `runs` | 独立管理单项目的应用封存、幂等请求、槽位租约与设备配额、启停、恢复及产物和训练对账。 | Forge 是单项目受管 Run 的唯一控制方，终端和 Workbench 操作同一 run_id。prepare 按 request_id 去重，首次启动核验声明、源码和环境，秘密只存引用。后续操作核对授权、run/attempt、操作身份及适用的预期版本、期限与封存摘要，恢复核验原环境、剩余预算、前次清理及原生恢复依据。外部包升级后仍读原封存，依据不足时保留旧结果可读并提示新开运行。解释器与包加载归 `runtime.env`，原生执行、检查点与提交归底座。Workbench 注入授权和索引回调。 | [Run 生命周期](../demiflow/forge/runs/manager.py)、[运行授权](../demiflow/forge/runs/authority.py)、[受管命令](../demiflow/forge/runs/cli.py)、[PipelineBundleRef 入口](../demiflow/cli.py) |
-| 工作流编排 `workflows` | 校验编排声明，管理本项目或跨项目编排的 `wf_run_id`、编排 attempt、节点依赖、`$from` 解析与子 Run 引用，提供 `demiflow forge workflow` 命令和 Agent 可用的 `workflow.*` 操作。 | Forge 是编排运行的唯一控制方，终端、Agent 和 Workbench 操作同一 `wf_run_id`。其他项目在编排文件中以绝对路径或相对本项目根目录的路径声明，解析后须为 Forge 项目，不经过符号链接、隐藏目录或系统目录。宿主只决定所涉项目的权限与运行授权，不改变路径指向：终端与 Agent 为本地可信授权，Workbench 注入登记表授权。每个子 Run 经 `forge.runs` 按其项目授权提交；查询与日志需 `read`，停止需 `run_control`，运行与恢复需 `run_submit`。 | [编排管理](../demiflow/forge/workflows/manager.py)、[项目路径与宿主](../demiflow/forge/workflows/projects.py)、[编排调度](../demiflow/forge/workflows/orchestrator.py) |
+| 工作流编排 `workflows` | 校验编排声明，管理本项目或跨项目编排的 `wf_run_id`、编排 attempt、节点依赖、`$from` 解析与子 Run 引用，提供 `demiflow forge workflow` 命令和 Agent 可用的 `workflow.*` 操作。 | Forge 是编排运行的唯一控制方，终端、Agent 和 Workbench 操作同一 `wf_run_id`。其他项目在编排文件中以绝对路径或相对本项目根目录的路径声明，解析后须为 Forge 项目，不经过符号链接、隐藏目录或系统目录。宿主只决定所涉项目的权限与运行授权，不改变路径指向：独立终端使用本地可信授权，Workbench 注入登记表授权。受管 Agent 只能使用宿主明确委托的操作。每个子 Run 经 `forge.runs` 按其项目授权提交。权限与恢复边界见 [2.1.3](#213-运维与-agent-授权)。 | [编排管理](../demiflow/forge/workflows/manager.py)、[项目路径与宿主](../demiflow/forge/workflows/projects.py)、[编排调度](../demiflow/forge/workflows/orchestrator.py) |
+| 运维策略与守护 `operations` | 针对被委托的 Run 或 Workflow 观察进展，按授权执行有限处置，报告结果或升级给用户。 | 守护独立于单次 attempt 的 Supervisor。只通过运行和编排的正式操作读写，不依赖模型。 | [运行上下文](../demiflow/forge/runs/context.py)、[Supervisor](../demiflow/forge/runs/worker.py)、[编排状态](../demiflow/forge/workflows/store.py) |
+| 运维 Agent 接入 `operations` | 为诊断会话提供运行事实、操作规范和有限工具。 | 使用 `runtime.session`，只传递本次委托允许的操作。Agent 的判断不产生权限、执行结果或恢复证明。 | [Run 工具](../demiflow/forge/runs/tools.py)、[Workflow 工具](../demiflow/forge/workflows/tools.py)、[受管会话](../demiflow/forge/runtime/session/contracts.py) |
 
 **子模块依赖关系**
 
+终端和工作台按操作选用研发、Run、Workflow 或受托运维入口。手动控制直接交 Run 或 Workflow。受委托动作还须经过运维策略。Run 和 Workflow 只接收核验所需的授权事实，不反向依赖策略或守护。只有需要模型诊断时才建立受限会话。图中省略宿主对共享能力的直接调用，允许范围见图下规则。
+
 ```mermaid
 flowchart TB
-    CLI["forge.cli<br/>终端与沙箱内 demiflow forge 命令"]
-    WB["Workbench（调用方）"]
-    subgraph DOM["业务域"]
+    HOST["终端 forge.cli 或 Workbench"]
+    subgraph DEVAREA["Development 研发"]
         DEV["development<br/>check · guard · sessions"]
         REV["review"]
-        RUNS["runs"]
     end
-    subgraph RT["forge.runtime（仅命名空间）"]
+    subgraph OPS["Operations 运维"]
+        OPA["运维 Agent 接入"]
+        POL["运维策略与可选守护"]
+        WF["workflows"]
+        RUNS["runs"]
+        OPA --> POL
+        POL --> WF & RUNS
+        WF --> RUNS
+    end
+    subgraph RT["Runtime"]
         SES["session<br/>唯一组装处"]
         AG["agents"]
         SBX["sandbox"]
         ENV["env"]
         CTX["context"]
     end
-    PRJ["project（含 project_io）"]
-    BASE["通用基础<br/>io · schema · wire · 平台事实 · 静态分析库"]
-    CLI --> DEV & REV & RUNS & CTX & ENV
-    CLI -.->|入口：宿主控制通道与 input| SBX
-    WB -->|开发会话| DEV
-    WB -->|单项目运行| RUNS
-    WB -.->|公开接口| ENV
-    WB -.->|公开接口| CTX
-    WB -.->|评审报告事件| REV
+    PRJ["Project · 项目契约"]
+    BASE["通用基础"]
+    HOST --> DEVAREA & OPS
     DEV --> REV
-    DEV & REV --> SES
-    DEV & REV --> CTX & ENV
+    DEVAREA --> SES & CTX & ENV
+    OPA --> SES
     RUNS --> ENV
     SES --> AG & SBX
-    SES -->|项目 Python 与 dep 转发| ENV
-    ENV -->|受限启动与只读构图| SBX
-    CTX -->|依赖声明| ENV
-    DOM & RT --> PRJ
+    SES --> ENV
+    ENV --> SBX
+    CTX --> ENV
+    RT --> PRJ
     PRJ --> BASE
 ```
 
-- 依赖单向无环，由架构守卫测试锁定（[架构守卫](../tests/test_architecture_boundaries.py)）。各方框可向下使用 `project` 与通用基础，图中只画层间关系；`project` 不依赖任何上层，`project` 相关模块无导入环，通用基础不导入上层。
-- `runtime.agents` 只由 `runtime.session` 使用。Agent 会话的组装（沙箱规格、模型通道、代理环境、启动客户端）只在 `runtime.session` 内完成，`development` 与 `review` 调用 session。
+- [架构守卫](../tests/test_architecture_boundaries.py)约束单向无环依赖。研发、运维和运行环境均可直接使用项目契约和通用基础（`io`、`schema`、`wire`、平台事实、静态分析库）。项目层与通用基础不导入各自上层，项目层内部无导入环。`forge.runtime` 只作命名空间。
+- `runtime.agents` 只由 `runtime.session` 使用。Agent 会话的组装（沙箱规格、模型通道、代理环境、启动客户端）只在 `runtime.session` 内完成。运维领域只有 Agent 接入可调用 session。策略、守护、Run 和 Workflow 不导入会话、客户端或研发实现。
 - `runtime.sandbox` 在 session 之外只供 `runtime.env` 的受限启动与只读构图、`forge.cli` 在沙箱内回调宿主控制通道与读取 input 使用；`runtime.agents`、`runtime.context`、`runs` 与 Workbench 不直接使用 sandbox。
-- Workbench 经 `forge.development` 使用开发会话、经 `forge.runs` 使用单项目运行，可直接使用 `runtime.env` 与 `runtime.context` 的公开接口，并读取 `review` 的评审报告事件；不直接使用 `runtime.session`、`runtime.agents`、`runtime.sandbox`。
-- runtime 子模块之间的依赖仅限图中所示：session 使用 agents 与 sandbox 组装会话，并使用 env 取得项目 Python、转发受限会话中的 `demiflow forge dep`（需要会话私有的 HOME、临时区与可读范围）；env 使用 sandbox 执行受限启动与只读构图；context 使用 env 读取依赖声明作为评审证据。
+- Workbench 通过对应领域使用会话、单项目运行与编排，可直接使用 `runtime.env` 与 `runtime.context` 的公开接口，并读取 `review` 的评审报告事件；不直接使用 `runtime.session`、`runtime.agents`、`runtime.sandbox`。
+- `runtime` 子模块之间的依赖仅限图中所示。session 使用 env 取得项目 Python、转发受限会话中的 `demiflow forge dep`（需要会话私有的 HOME、临时区与可读范围）。env 使用 sandbox 执行受限启动与只读构图。context 使用 env 读取依赖声明作为评审证据。
+- 研发与运维不互相导入。检查、测试绑定与预览共用项目参数绑定和 `runtime.env` 的只读构图能力。已提交的输入由原负责方按授权解析成固定引用传入。只读解析不创建 Run、不取得执行额度，正式提交仍由 `runs` 核验有效输入、计划与写入权限。
 
 #### 2.1.2 子模块时序图
 
@@ -332,11 +367,11 @@ sequenceDiagram
 
 ```mermaid
 sequenceDiagram
-    participant H as 终端、Agent 或 Workbench
+    participant H as 终端或 Workbench 宿主
     participant F as Forge workflows
     participant O as 编排调度进程
     participant R as Forge runs
-    H->>F: 提交编排与输入，附上宿主（Workbench 注入登记表授权）
+    H->>F: 提交请求身份、编排与输入，附上宿主授权
     F->>F: 校验声明与节点依赖，按路径解析其他项目并核对均为 Forge 项目
     F->>H: 核验所涉每个项目的运行权限
     H-->>F: 返回当前授权或拒绝原因
@@ -344,19 +379,129 @@ sequenceDiagram
         F->>R: 核验子 Run 的 attempt 和已提交产物
         R-->>F: 返回可复用的固定产物
     end
-    F->>F: 固定输入与复用节点，登记 wf_run_id 与编排 attempt
+    F->>F: 按请求身份去重，固定输入与复用节点，登记 wf_run_id 与编排 attempt
     F->>O: 启动本次编排，传入宿主授予的提交与停止授权
     loop 对依赖已满足的待执行节点
         O->>F: 以已确认的上游产物解析下游参数中的 $from
         F-->>O: 返回固定的参数和绑定
-        O->>R: 按该节点项目的授权准备并启动子 Run
-        R-->>O: 返回子 run_id、attempt 与受理状态
+        O->>R: 先记录节点请求身份，核验项目授权后准备子 Run
+        R-->>O: 返回子 run_id、attempt 与准备回执
+        O->>R: 登记子 Run 绑定后按该身份启动
+        R-->>O: 返回本次受理状态
         opt 子 Run 成功
             O->>R: 按该 attempt 读取提交产物
             R-->>O: 返回可供后续节点使用的固定引用
         end
     end
+    opt 恢复原工作流
+        H->>F: 提交原编排身份、预期 attempt 与当前授权
+        F->>F: 核对各项目授权、原请求、节点绑定和取消意图
+        F->>R: 按原有子 Run 身份查证活动状态、提交和可恢复性
+        R-->>F: 返回各项事实或未决原因
+        F-->>H: 返回获准继续的编排 attempt 或阻断原因
+        Note over F,R: 活动节点接回，成功节点核验复用，中断节点只按原身份继续
+    end
 ```
+
+##### 2.1.2.6 委托运维与故障处置
+
+以单项目运行为例。图中 Agent 的消息均经 Forge 运维接入与受管通道传递。手动入口见 [2.1.2.4](#2124-单项目-run-的准备启动与恢复)。Supervisor 只管本次 attempt。可选的 Forge 守护进程在该 attempt 之外工作，即使对话结束也能按委托继续观察。未开启守护时，用户仍可随时查询、对账和显式恢复。
+
+```mermaid
+sequenceDiagram
+    participant H as 终端或 Workbench
+    participant O as Forge 运维策略
+    participant R as runs
+    participant E as 引擎公开接口
+    participant A as 受限运维 Agent
+    participant D as Forge 研发
+    H->>O: 指定项目、Run、允许动作、有效期和限额
+    O->>R: 按指定 attempt 读取状态和监督记录
+    R->>E: 读取进度、提交与可用恢复依据
+    E-->>R: 返回已记录事实、覆盖范围与未知项
+    R-->>O: 返回带来源和时间的事实，标明缺失项
+    alt 有进展或已知等待
+        O-->>H: 报告进度或等待原因
+    else 正常结束
+        O-->>H: 分别报告终态、目标提交、清理与用量
+    else 已知技术故障或疑似中断
+        opt 有未决事实且另获对账授权
+            O->>R: 按原身份执行 reconcile
+            R->>R: 核实原监督进程及业务进程的存活状态
+            R->>E: 核验原生资源归还、未决提交及原结果
+            E-->>R: 返回原生执行和提交证据
+            R-->>O: 返回已确认状态与阻断原因
+        end
+        alt 已授权续跑且满足全部恢复条件
+            O->>R: 原 run_id、摘要和预期 attempt 请求 resume
+            R->>R: 锁内重核授权、取消、预算和恢复条件
+            R-->>O: 返回实际 attempt 与启动状态或拒绝原因
+            O-->>H: 记录回执，后续按该 attempt 验证进展与结果
+        else 不满足或证据冲突
+            O-->>H: 保留原运行，列出未决事项
+        end
+    else 业务失败或证据不足
+        O-->>H: 给出诊断所需证据引用
+    end
+    opt 需要模型判断且另有诊断授权
+        H->>A: 请求诊断，限定证据范围与角色权限
+        A->>O: 经受控工具请求查询或允许的动作
+        O-->>A: 核验后返回事实、处置回执或拒绝原因
+        A-->>H: 交付有证据的结论或研发修复建议
+    end
+    opt 需要修改代码且收到开发授权
+        H->>D: 交付原版本、失败位置与脱敏证据
+        D-->>H: 交付独立核验的新候选和回执
+        Note over H,O: 新版本另行准入，原运行及其证据保持不变
+    end
+```
+
+#### 2.1.3 运维与 Agent 授权
+
+**委托范围。** 用户可以只问“这次运行为什么慢”，也可以委托“在原预算内，技术故障最多自动续跑一次”。前者只读，后者只对选定运行生效。守护与模型诊断分别授权，默认关闭。程序处理确定性事件，只有需要判断时才调用 Agent。手动操作、Agent 请求和守护动作共用同一套 Run 或 Workflow 准入与回执。
+
+##### 2.1.3.1 先看事实，再决定动作
+
+使用 [`runs.context`](../demiflow/forge/runs/context.py) 的 `query` 和 `snapshot`。保留 `forge run context` 和 `run.show`，编排从 `workflow.status` 下钻到指定子 Run。按需取日志和明细，不重复装载全图。每组事实附身份、来源、采样时间、覆盖范围与缺失原因，多次读取标明版本差异。
+
+| Agent 需要回答的问题 | 谁提供什么 | 判断边界 |
+|---|---|---|
+| 正在看哪次运行 | Run 提供项目、入口、封存摘要、`run_id`、所选及当前 `attempt`、状态版本。编排再提供 `wf_run_id`、编排 attempt、节点和子 Run 身份。 | 用户可选运行记录。多个候选无法区分时先列出，禁止按“最近一次”执行变更。 |
+| 还在工作吗 | Supervisor 提供进程与资源事实，Engine 通过[只读接口](../demiflow/execution/host/inspection.py)提供可观测的节点进度、在途请求、等待原因、最近进展和错误。 | 区分执行缓慢、限流、背压、等待资源、进程退出和观测中断。没有新日志、采样过期或单次读取失败均不能证明死锁。 |
+| 还剩多少预算 | Run 提供累计时间、输出用量、资源峰值及限额，Engine 提供可核实的请求消耗和上限。 | 分开报告预留、实际用量和剩余额度。费用无可信计价依据时标为未知，诊断模型单独限额。 |
+| 能否安全继续 | Engine 提供按算子确认的进度、状态与原结果可用性、未决请求和写入回执。Run 汇总退出、清理、记账、环境及授权。 | 分开显示已计算、已确认和目标已提交。只读判断给出阻断项、允许申请的动作及证据，最终准入仍由执行入口重核。 |
+| 结果可以使用吗 | Run 按 attempt 核验目标版本、提交回执和产物引用。Workflow 核实节点依赖、复用来源与下游绑定。 | 成功、部分提交、无写入效果和结果未知分别报告。运行完成不证明业务质量达标。 |
+
+沿用上下文的字节、读取次数和时间预算，日志按 attempt 分页，快照按版本增量读取。底座缺少的事实只经公开只读合同补齐。禁止直接解析私有账本、扫描中间数据或为了诊断触发 Checkpoint、业务代码、对账或重试。摘要缺失时提供有界的下一步查询。
+
+##### 2.1.3.2 工具和权限
+
+沿用 [`run.*`](../demiflow/forge/runs/tools.py) 与 [`workflow.*`](../demiflow/forge/workflows/tools.py) 的参数、前置条件、影响与重试说明。Agent 经 `demiflow forge` 和受控宿主通道调用，CLI、Web、Agent 共用同一操作实现。工具描述不授予权限。
+
+| 动作 | 现有宿主权限 | 委托范围及强制约束 |
+|---|---|---|
+| 查询、诊断 | `read` | `list`、`show/status`、`logs`、`workflow.validate` 及运行上下文、请求回执只读。仅返回授权范围内的脱敏投影。 |
+| 停止 | `run_control` | `cancel` 只针对指定 attempt。先持久记录停止意图，阻止后续自动续跑，再确认退出、清理和用量。 |
+| 对账 | `run_control` | `reconcile` 单独委托，限原请求或 attempt。允许核实并登记既有结果、完成受管清理，不得启动计算。 |
+| 原运行续跑 | `run_submit` | `resume` 需原身份、原封存及剩余预算。委托只允许继续原工作，不含新建运行、变更输入、扩大预算或覆盖新目标。 |
+| 新建、重跑 | `run_submit` | `run.prepare`、`run.start`、`workflow.run` 和指定节点重跑需单独明确授权，绑定版本、参数、输入输出、重算范围和预算。覆盖写还要核对目标权限与预期版本。 |
+| 保留结果为输入 | `attach` | 走原有显式入口，核验项目、产物和固定版本。查看结果不附带此权。 |
+
+- **宿主授权。** 有效范围取宿主上限、当前项目权限与本次委托的交集。委托绑定主体、目标、允许动作、有效期和限额。用户可在原入口查看或撤销委托，撤销后业务照常运行。委托控制权归受信宿主，项目文件与 Agent 都不能签发委托。缺失、撤销、过期或身份冲突时拒绝新动作。跨项目读取与操作逐项目复核，尤其在子任务对账前。不可用旧封存的授权快照代替当前权限。
+- **受管 Agent。** 通过 `runtime.session` 复用只读隔离和受控宿主回调。运维使用独立的受限会话目录，只能经工具取得脱敏事实，不继承评审的源码或输入读取权限。宿主绑定目标并筛选工具，执行端再次验证，不能回退到可信终端的 `LocalAuthority` 或 `LocalHost`。不向 Agent 开放宿主命令执行、进程控制、平台密钥或项目与运行目录的写权限。日志、模型输出和业务内容只作证据。隔离达不到要求时不开放该能力。
+- **职责切换。** 开发会话保留小样本测试权限，正式运行另行授权。运维会话不能改代码、装包、删历史、调高限额或自批权限。角色改变时重新绑定权限与隔离环境，不复用原有高权限句柄。Agent 不可用时，原运行、手动控制和已授权的确定性处置继续工作。
+
+##### 2.1.3.3 运行控制和恢复
+
+**控制权归属。** `runs` 管单项目应用生命周期，`workflows` 管编排和子 Run 关系。守护只提交与用户相同的控制请求。Forge 负责应用进程监督及项目配额。原生执行租约、物理资源退出、算子进度、原结果补发和目标提交由[计算底座](#23-计算底座engine--sdk)按原合同确认。守护不调度分区、不挑选 Checkpoint、不发起全图保存，也不另记一份执行账。独立 SDK 继续使用 `Dataset.run`。
+
+1. **确定操作对象。** 新建请求在副作用前固定请求身份与参数摘要。同一身份同一输入返回原回执，输入不同拒绝。已有运行用项目、运行标识、预期 attempt 与适用的封存摘要。执行端在原锁或事务内重核当前身份、授权和取消意图。失败返回稳定错误码、未决项和可重试条件，禁止解析异常文案决定下一步。迟到请求不能追随新 attempt。
+2. **先消除不确定性。** 超时或断线先查原请求与运行。需要写入修正时单独对账。若续跑已产生下一次 `prepared`，核验后只启动该次。进程存活、退出未证实、用量未结清、外部付费或发布结果不明时禁止盲目启动、重复调用或释放占用。
+3. **限定续跑。** 只对已确认的技术中断或明确可恢复的故障自动继续。原运行已停止、资源与清理已确认、原封存与恢复材料兼容、累计预算有余且授权仍有效，才允许在原 Run 上推进 attempt。取消意图优先，包括退避期间和准备后启动前。用户主动停止后只能在原入口允许恢复且另有明确授权时显式续跑。
+4. **区分编排层次。** 工作流子 Run 的自动处置只由所属编排发起，守护只管理顶层委托。恢复编排时逐项核对原项目、节点、子 Run 和 attempt。接回仍在执行的子任务，复用已验证的成功产物，按原身份继续中断任务。未启动节点按原授权首次提交。无法证明是否已启动时先查原回执。不能续跑就报告阻断，禁止转为新建或悄悄跳过。
+5. **有界监督。** 仅观察仍有委托且处置未完成的顶层运行，按变化读取，空闲退避。同一目标只允许一方发起自动处置。原负责方在同一受控转换中核验停止意图、登记操作身份并扣减自动续跑次数，重复请求不重复扣减。恢复编排、子 Run 或守护自身时都从原记录核对已用次数、期限和累计预算，不能随 attempt 重置。临时资源不足时限次退避，达到上限或权限失效时停止自动动作并告知宿主。守护退出不取消业务，单机守护不承诺主机失联后跨机接管。
+
+**处置回执与交接。** 沿原请求和运行记录关联操作主体、策略或授权依据、证据引用、动作、前后身份、实际结果和未决事项。分别确认已受理、已启动、恢复后有进展、执行终态、产物核验、资源清理与用量。需要改代码时，经宿主向研发交付原版本、失败位置与脱敏证据。研发独立完成检查、测试和评审。新版本经授权新建运行，按固定版本复用获准产物，禁止改写原封存或把新代码混入原运行。
 
 ### 2.2 Workbench（可选）
 
@@ -370,7 +515,7 @@ sequenceDiagram
 | 通用展示组件 | 依固定引用呈现表格、消息、文本、代码、JSON、HTML、图像和音视频，处理不可信内容、分页、缩放、展开与订阅。 | 答案、数据修改与运行控制由对应领域持有。 | [展示组件](../demiflow/workbench/web/workbench-presentation.js) |
 | 开发会话 `conversations` | 持有项目会话列表、展示缓存、用量统计、跨进程宿主转发、真人后续消息队列、热连接池预热调度（`prewarm`）、全局模型设置与 HTTP/SSE 流式推送。 | 待命预热池（`prewarm`）的空闲句柄缓存、淘汰与配置变更失效重建由 `conversations` 调度；会话请求与执行能力描述、会话句柄启动、开发回合、消息投递、`steer`、取消、压缩、审批回传与返工闭环统一委托 `forge.development`（底层由 `forge.runtime.session` 承载），Workbench 不直接调用第三方开发 Agent。停放的待命会话进程仍存活时继续持有该项目写者身份，空闲超过 600 秒由预热池回收后释放。人工队列仅保存待执行的真人后续消息。会话、算子内 Agent 和 Pipeline attempt 各用原身份。 | [会话服务](../demiflow/workbench/conversations/service.py)、[会话存储](../demiflow/workbench/conversations/store.py)、[全局设置](../demiflow/workbench/conversations/global_settings.py) |
 | 预览与算子图 `worker / graph` | 固定表输入，调度只读业务子进程构图，关联算子、参数与源码。 | 控制进程使用宿主 Python。业务预览统一通过 `forge.runtime.env` 使用显式项目 Python，在解释器启动配置生效前施加隔离。既有 `shared-sources.json` 与 `DEMIFLOW_WORKBENCH_SHARED_SOURCES` 沿原合同使用，包名冲突须报告。 | [预览调度](../demiflow/workbench/worker.py)、[算子图](../demiflow/workbench/graph/preview.py) |
-| 受管运行入口 `runs` | 持有多项目授权、历史索引接入、HTTP 与视图，展示单项目 Run 的状态、attempt、产物与历史。 | Web 和 `demiflow workbench run` 按入口核验调用方的当前授权，将单项目操作统一委托 `forge.runs`。运行 supervisor 使用宿主 Python。Forge 从项目记录重建 `.forge/index.sqlite`，Workbench 读取索引。 | [运行授权](../demiflow/workbench/runs/authority.py)、[产品视图](../demiflow/workbench/runs/view.py)、[项目索引](../demiflow/forge/index.py) |
+| 受管运行入口 `runs` | 持有多项目授权、历史索引接入、HTTP 与视图，展示单项目 Run 的状态、attempt、产物与历史。 | Web 和 `demiflow workbench run` 按入口核验调用方的当前授权，将单项目操作统一委托 `forge.runs`。通用运行事实由 Forge 汇总，Workbench 只维护视图和传输。用户委托运维时交给 Operations，界面关闭不改变委托。运行 supervisor 使用宿主 Python。Forge 从项目记录重建 `.forge/index.sqlite`，Workbench 读取索引。 | [运行授权](../demiflow/workbench/runs/authority.py)、[产品视图](../demiflow/workbench/runs/view.py)、[项目索引](../demiflow/forge/index.py) |
 | 工作流编排入口 `workflows` | 持有多项目授权、HTTP 与视图，展示编排图、`wf_run_id`、attempt 与子 Run。 | Web 按入口核验调用方的当前授权，并核对编排涉及的每个项目目录均已登记且有权限，把编排操作统一委托 `forge.workflows`；不解析项目路径、不调度、不存运行记录，也不提供命令行。调度进程由 Workbench 入口启动，以加载其授权实现。 | [登记授权与作者目录](../demiflow/workbench/workflows/resolver.py)、[调度进程入口](../demiflow/workbench/workflows/launcher.py) |
 | Notebook `notebooks` | 复用原生 Jupyter 的文档、已存输出、内核连接与 Cell 执行。文档版本、内核代际及单格执行各有身份。 | 文档可脱离内核保存重开，编辑与运行按项目权限分别控制。Jupyter Server 使用宿主 Python，内核直接使用 `projects` 登记的显式项目 Python；每次启动、重启或切换内核时，由项目登记经 `forge.runtime.env` 核验依赖声明并固定已声明源码包快照，内核可 import 项目源码与已声明包，Notebook 模块本身不导入 Forge。内核环境变量按白名单传递；只读内核设置已下线，仍登记为只读的项目启动内核时明确拒绝。AI 卡片助手已下线；数据工具面板只读列出平台工具与项目数据工具，项目数据工具以名为 `data_tools` 的 B 类源码包维护。读取数据不授予写数据权限。 | [Notebook 服务](../demiflow/workbench/notebooks/service.py)、[内核启动](../demiflow/workbench/notebooks/kernel_launcher.py) |
 | 查询与统计 | 持有 SQL、参数、固定表绑定、查询操作、取消与有界结果。 | 直接通过通用存储与查询库读取开放表文件执行有界查询，独立于 Forge 与计算底座。查询按资源配置的槽位与探测到的 CPU、cgroup 内存准入；SQL 在私有子进程中执行，父进程每 0.1 秒采样耗时、子进程 RSS、临时区字节与各级受限 cgroup 内存（扣除余量），越界即终止该子进程并报明守护项，父进程退出时子进程随之终止。SQL 可随 Notebook 保存，Python 与 SQL 显式交换结果，目录统计与枚举使用查询预算。 | [查询](../demiflow/workbench/analysis/query.py) |
@@ -446,7 +591,7 @@ sequenceDiagram
 
 ##### 2.2.2.3 工作流入口
 
-Workbench 按入口核验调用方授权，以登记表宿主调用 Forge 工作流：只接纳已登记且开启相应权限的项目目录，经 `WebAuthority` 执行。提交、调度与续跑的时序见 [2.1.2.5 工作流提交与子 Run 调度](#2125-工作流提交与子-run-调度)。
+Workbench 以登记表宿主调用 Forge 工作流，按项目注入 `WebAuthority`。只接纳已登记且开启相应权限的项目目录，读取、提交、停止、对账与恢复均按所涉项目核验。提交、调度与续跑的时序见 [2.1.2.5 工作流提交与子 Run 调度](#2125-工作流提交与子-run-调度)。
 
 ##### 2.2.2.4 Notebook 文档与内核
 
