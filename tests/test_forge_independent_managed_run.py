@@ -243,7 +243,7 @@ def test_forge_run_cli_headless_lifecycle_idempotency_upgrade_resume_and_workben
     assert att2['attempt'] == 2 and att2['status'] == 'succeeded'
 
     # 5. Open Workbench on the exact same project -> sees the exact same Run and attempts
-    from demiflow.workbench.runs import view as wb_view
+    from demiflow.forge.runs import context as wb_view
     wb_snap = wb_view.snapshot(proj, run_id)
     assert wb_snap['run_id'] == run_id
     assert wb_snap['status'] == 'succeeded'

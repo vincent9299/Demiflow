@@ -246,7 +246,7 @@ def slow(row):
         old_selector = 'run:' + identity + ':' + committed['name'] + ':1'
         latest_selector = 'run:' + identity + ':' + committed['name']
         old_binding = project_ops.describe_table(root, latest_selector)['binding']['digest']
-        from demiflow.workbench.runs.view import snapshot
+        from demiflow.forge.runs.context import snapshot
         assert snapshot(root, identity)['availability'] == 'available'
         if vendored:
             path = root / 'packages/native_dep_recovery/nested/settings.py'

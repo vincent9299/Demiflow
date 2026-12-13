@@ -55,6 +55,10 @@ def _control_binding():
 class _ForgeCommands(click.Group):
     """Keep --json machine-readable when Click rejects a command before dispatch."""
     def parse_args(self, ctx, args):
+        if (args and args[0] in {'run', 'workflow'}
+                and (os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') == '1'
+                     or os.environ.get('DEMIFLOW_FORGE_CONTROL_BINDING'))):
+            raise click.UsageError('Managed operations require a separate host delegation')
         if '--json' in args:
             ctx.meta['forge_json_args'] = tuple(args)
         return super().parse_args(ctx, args)
@@ -158,7 +162,14 @@ def register(main: click.Group) -> None:
 
     register_platform(forge)
     from .development.cli import register as register_development
-    register_development(forge, _output)
+    from .runs.manager import result_table
+    from .runtime.env.inspection import sandbox_result
+    from .table_bindings import make_resolver
+    from .project_workspace import table_binding
+    read_result = sandbox_result if (os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE')
+                                     or os.environ.get('DEMIFLOW_FORGE_CONTROL_BINDING')) else result_table
+    resolver = make_resolver(table_binding, read_result)
+    register_development(forge, _output, run_result=read_result)
     root_option = click.option('--root', required=True, type=click.Path(path_type=Path, file_okay=False))
     json_option = click.option('--json', 'as_json', is_flag=True, help='Return one JSON document.')
 
@@ -287,7 +298,7 @@ def register(main: click.Group) -> None:
                 if params is not None:
                     payload['params'] = params
                 forwarded = _sandbox_control_call(root, 'forge/layout', payload)
-                return forwarded if forwarded is not None else register_flow(root, entry, params=params)
+                return forwarded if forwarded is not None else register_flow(root, entry, params=params, table_resolver=resolver)
             forwarded = _sandbox_control_call(root, 'forge/layout', {'action': 'register_workflow', 'path': workflow_path})
             return forwarded if forwarded is not None else register_workflow(root, workflow_path)
         _output(root, as_json, perform)
@@ -332,7 +343,7 @@ def register(main: click.Group) -> None:
                 forwarded = _sandbox_control_call(root, 'forge/layout', payload)
                 if forwarded is not None:
                     return forwarded
-                return register_flow(root, entry, params=params)
+                return register_flow(root, entry, params=params, table_resolver=resolver)
             if name and not register_entry and entry is None and params is None:
                 return create_role_file(root, 'flow', name)
             raise ForgeError('Choose a module name or --register --entry FILE:FUNCTION [--params FILE].',
@@ -477,7 +488,7 @@ def register(main: click.Group) -> None:
             forwarded = _sandbox_control_call(root, 'forge/layout', payload)
             if forwarded is not None:
                 return forwarded
-            return register_flow(root, entry, params=params,
+            return register_flow(root, entry, params=params, table_resolver=resolver,
                                  replaces=old_params if old_params is not None else single_binding(root, entry))
         _output(root, as_json, perform)
 
@@ -633,16 +644,17 @@ def register(main: click.Group) -> None:
             cfg = read_runtime_config(root)
             eff_py = str(python) if python is not None else cfg.get('python')
             report = check_project(
-                root, paths=paths, entry=entry, params=params, python=eff_py,
+                root, paths=paths, entry=entry, params=params, python=eff_py, table_resolver=resolver,
                 allowed_roots=cfg.get('allowed_read_roots'),
                 denied_paths=cfg.get('denied_paths') or (),
             )
             if report.get('status') != 'passed' or paths:
                 return report
-            from .runs.plan import check_plans, registered_pairs
+            from demiflow.forge.development.plan import check_plans
+            from demiflow.forge.project_bindings import registered_pairs
             pairs = ([(entry, params)] if entry and params else
                      registered_pairs(root, entries={entry}) if entry else registered_pairs(root))
-            plan = check_plans(root, pairs, python=eff_py, read_roots=cfg.get('allowed_read_roots'))
+            plan = check_plans(root, pairs, python=eff_py, read_roots=cfg.get('allowed_read_roots'), run_result=read_result)
             report['execution_plan'] = plan
             if plan['status'] in {'failed', 'incomplete'}:
                 report['status'] = plan['status']
@@ -653,3 +665,5 @@ def register(main: click.Group) -> None:
     register_runs(forge)
     from .workflows.cli import register as register_workflows
     register_workflows(forge)
+    from .operations.cli import register as register_operations
+    register_operations(forge, _output)

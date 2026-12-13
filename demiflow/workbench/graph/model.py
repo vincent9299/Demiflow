@@ -202,7 +202,7 @@ def _join_sealed_observations(root, run_id, attempt, logical_view):
     Any single action's observation failure degrades honestly, not the whole graph.
     """
     from demiflow.workbench.runs import facts
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     for entry in logical_view.get('actions', []):
         bridge = entry.get('identity_bridge')
         if entry.get('status') != 'sealed' or not bridge or not bridge.get('available'):
@@ -513,11 +513,8 @@ def bound_source(root, binding, node_id, *, include_parameters=True, logical_nod
         digest = report['digest']
     else:
         from demiflow.forge.runs import manager as runs
-        target, value = runs._load(root, binding['run_id'], detail='identity', attempt=binding['attempt'])
-        if value['state']['attempt'] != binding['attempt']:
-            raise ForgeError('Run attempt differs', code='conflict')
-        report = runs._report(target, value['manifest'])
-        digest = value['manifest']['digest']
+        report, digest = runs.sealed_report(root, binding['run_id'], attempt=binding['attempt'])
+        target = runs.directory(root, binding['run_id'])
         if logical_node_id is not None:
             node_id = _resolve_bridge_node(target, report, logical_node_id, occurrence_id)
         # Surface the original v3 sealed code identity (never current source) from

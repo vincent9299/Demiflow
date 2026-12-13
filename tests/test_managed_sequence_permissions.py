@@ -149,7 +149,7 @@ def test_readonly_native_inspection_captures_first_graph_and_pins_later_permissi
     from _forge_project_fixtures import declare_existing_flow
     from demiflow.forge.project import initialize_project
     from demiflow.forge import project_workspace as ws
-    from demiflow.forge.runs.inspector import operation
+    from demiflow.forge.runs.inspector import run_operation
     from demiflow.forge.runs.manager import DEFAULT_LIMITS
     from demiflow.execution.contracts.pipeline import NATIVE_SEQUENCE_SUBMISSION_FORMAT
 
@@ -177,7 +177,7 @@ def test_readonly_native_inspection_captures_first_graph_and_pins_later_permissi
         'target': {'kind': 'output', 'location_id': 'local', 'relative_uri': 'sequential.lance'}}}
     (root / 'flows/sequential.json').write_text(json.dumps(parameters))
     declare_existing_flow(root, entry, params='flows/sequential.json')
-    report = operation('native_submission_inspect', root, entry=entry, parameters=parameters,
+    report = run_operation('native_submission_inspect', root, entry=entry, parameters=parameters,
         limits=DEFAULT_LIMITS)
     contract = report['native_contract']
     assert contract['format'] == NATIVE_SEQUENCE_SUBMISSION_FORMAT
@@ -203,7 +203,7 @@ def test_readonly_native_inspection_captures_first_graph_and_pins_later_permissi
         'def run():\n    marker = object()\n    return data.range(2).take(1)\n')
     (root / 'flows/single.json').write_text('{}')
     declare_existing_flow(root, 'flows/single.py:run', params='flows/single.json')
-    single = operation('native_submission_inspect', root, entry='flows/single.py:run',
+    single = run_operation('native_submission_inspect', root, entry='flows/single.py:run',
                        parameters={}, limits=DEFAULT_LIMITS)
     from demiflow.execution.contracts.pipeline import NATIVE_SUBMISSION_FORMAT
     assert single['native_contract']['format'] == NATIVE_SUBMISSION_FORMAT

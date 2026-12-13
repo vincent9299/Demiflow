@@ -887,7 +887,7 @@ def test_w016(tmp_path, monkeypatch):
 
 def test_w017(tmp_path, monkeypatch):
     from demiflow.workbench.graph import model
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     graph, occs = make_graph("a0")
     physical = make_physical(graph)
     view = hist.build_plan_view(graph, make_sealed(), physical, observations=())
@@ -1049,7 +1049,7 @@ def test_u2_observation_scope():
 
 def test_u2_v3_no_scope_not_promoted(tmp_path, monkeypatch):
     from demiflow.workbench.graph import model
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     graph, occs = make_graph("a0")
     physical = make_physical(graph)
     view = hist.build_plan_view(graph, make_sealed(), physical, observations=())
@@ -1188,7 +1188,7 @@ def _u2_entry(graph, physical, bridge, sealed):
 
 
 def test_u2_producer_page_scope_verified(tmp_path):
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     from demiflow.workbench.runs import facts
     from demiflow.workbench.graph import model
     root, run_id, target, journal, fence, plan = _real_obs_run(tmp_path, v3=True)
@@ -1228,7 +1228,7 @@ def test_u2_producer_page_scope_verified(tmp_path):
 
 @pytest.mark.parametrize("v3", [False, True])
 def test_u2_producer_scopeless_degrades(tmp_path, v3):
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     from demiflow.workbench.runs import facts
     from demiflow.workbench.graph import model
     from demiflow.forge.schema import ForgeError
@@ -1264,7 +1264,7 @@ def test_u2_producer_scopeless_degrades(tmp_path, v3):
 
 
 def test_u2_producer_missing_row_not_in_page(tmp_path):
-    from demiflow.workbench.runs import view as run_view
+    from demiflow.forge.runs import context as run_view
     from demiflow.workbench.runs import facts
     # Real v3 run observes n0 only; the bridge also references an absent report node.
     root, run_id, target, journal, fence, plan = _real_obs_run(tmp_path, v3=True, nodes=("n0",))

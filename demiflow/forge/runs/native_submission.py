@@ -97,12 +97,11 @@ def _require_bound_dependencies(report, environment):
                          + ', '.join(sorted(missing)))
 
 
-def inspect_submission(root, *, table_resolver, entry, parameters, limits, explicit_limits=None, source_modules=None, dependencies=None):
+def inspect_submission(root, *, table_resolver, entry, parameters, limits, explicit_limits=None, source_modules=None, dependencies=None, observer=None):
     """Fixed disposable worker: original code construction is read-only."""
     from contextlib import redirect_stdout
     from demiflow.execution.host.inspection import capture_managed_pipeline, native_submission_view
     from demiflow.forge.pipeline_policy import native_limits
-    from demiflow.forge.runs.inspector import material_observer
     from demiflow.forge.runtime.env import PythonSources, SharedSources
     root, control, platform = ws.load_workspace(root)
     target, symbol = ws.verify_declared_entry(root, control, entry)
@@ -146,7 +145,6 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
             if not inspect.isfunction(function) or Path(inspect.getfile(function)) != target:
                 raise ForgeError('Native entry resolved outside its declared source')
             inspect.signature(function).bind(**arguments)
-            observer = material_observer()
             if observer is not None:
                 captured, shared_binding, details, pipeline = observer(
                     root, target, sources.digests, shared,
@@ -235,7 +233,7 @@ def inspect_submission(root, *, table_resolver, entry, parameters, limits, expli
 
 def prepare(root, entry, *, parameters, limits, metadata, declared_outputs=None, explicit_limits=None, source_modules=None, dependencies=None, inspector_op=None):
     if inspector_op is None:
-        from demiflow.forge.runs.inspector import operation as inspector_op
+        from demiflow.forge.runs.inspector import run_operation as inspector_op
     report = inspector_op('native_submission_inspect', root, entry=entry, parameters=parameters,
                           limits=limits, explicit_limits=explicit_limits, _source_modules=source_modules, _dependencies=dependencies)
     if sum(table['row_count'] for table in report['binding']['tables'].values()) > limits['max_input_rows']:

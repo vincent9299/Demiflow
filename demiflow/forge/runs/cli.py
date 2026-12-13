@@ -65,8 +65,8 @@ def register(parent_group, *, group_name='run', authority_factory=None):
     @click.option('--attempt', type=click.IntRange(1, 32))
     @pretty
     def context(root, run_id, attempt, pretty):
-        from demiflow.forge.runs.context import query
-        emit(lambda: query(root, run_id, attempt=attempt), pretty)
+        emit(lambda: run_operations.perform('context', root, run_id=run_id, attempt=attempt,
+                                            authority=make_authority(root, None)), pretty)
 
     @group.command('tools')
     def tools():
@@ -203,7 +203,7 @@ def register(parent_group, *, group_name='run', authority_factory=None):
     @pretty
     def reconcile(root, run_id, expected_attempt, pretty):
         emit(lambda: runs.reconcile(
-            root, run_id,
+            root, run_id, authority=make_authority(root, None),
             **({'expected_attempt': expected_attempt} if expected_attempt is not None else {}),
         ), pretty)
 
@@ -227,8 +227,8 @@ def register(parent_group, *, group_name='run', authority_factory=None):
     @click.option('--reconcile', is_flag=True)
     @pretty
     def request(root, request_id, reconcile, pretty):
-        from demiflow.forge.runs import requests as run_requests
-        emit(lambda: (run_requests.reconcile if reconcile else run_requests.read)(root, request_id), pretty)
+        emit(lambda: run_operations.perform('request_reconcile' if reconcile else 'request', root,
+                                            authority=make_authority(root, None), request_id=request_id), pretty)
 
     @group.command('admission')
     @root_arg

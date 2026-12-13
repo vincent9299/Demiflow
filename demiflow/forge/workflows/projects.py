@@ -58,6 +58,18 @@ class LocalHost:
 
     mode = 'trusted_local'
     launcher = None
+    supervision_launcher = None
+
+    def supervision_domain(self):
+        from demiflow.forge.platform import content_digest
+        return content_digest(dict(mode=self.mode))
+
+    def supervision_binding(self, root, kind, target):
+        return dict(pythons=self.pythons)
+
+    def run_authority(self, root, action):
+        return self.authority(root, None, action, 'self')
+
     verifies_existing_runs = False
 
     def __init__(self, pythons: dict[str, str | Path] | None = None):

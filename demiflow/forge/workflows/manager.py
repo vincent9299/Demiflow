@@ -13,7 +13,10 @@ import sys
 import tempfile
 import time
 
-from demiflow.forge.platform import bounded_json
+from demiflow.forge.platform import bounded_json, content_digest
+from demiflow.forge.runs import requests
+from demiflow.forge import delegation
+from demiflow.forge.io import ensure_directory, fsync_directory
 from demiflow.forge.project import load_project
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.workflow import (
@@ -172,7 +175,7 @@ def list_workflows(host_root: Path | str, *, host=None) -> dict:
     resolver, resolved_map, _ = build_project_resolver(root, host=host)
     items = discover_workflows(root, control=control, project_resolver=resolver)
     latest_by_path: dict[str, dict] = {}
-    for run in list_workflow_runs(root, limit=50)['runs']:
+    for run in list_workflow_runs(root, limit=50, host=host)['runs']:
         wf_path = run['workflow_path']
         if wf_path not in latest_by_path:
             latest_by_path[wf_path] = {
@@ -274,6 +277,62 @@ def _spawn_orchestrator(host_root: Path, wf_run_id: str, attempt: int, bindings:
         )
 
 
+def _require_projects(root, manifest, host, action):
+    """Match both paths and workspace IDs with the current host before touching children."""
+    resolved, meta = resolve_involved(root, manifest['spec'], host=host)
+    if str(root) != manifest['host_root'] or meta['host_workspace_id'] != manifest['host_workspace_id']:
+        raise ForgeError('Workflow host identity changed', code='conflict')
+    recorded = manifest['resolved_projects']
+    for alias in dict.fromkeys(['self', *manifest['spec']['involved_projects']]):
+        current = resolved.get(alias) or {}
+        expected = recorded.get(alias) if alias != 'self' else current
+        if not current.get('resolved'):
+            raise PermissionError(f'Workflow project {alias} is unavailable')
+        if not expected or any(current.get(k) != expected.get(k) for k in ('root', 'workspace_id')):
+            raise ForgeError(f'Workflow project {alias} identity changed', code='conflict')
+        host.authority(current['root'], current['workspace_id'], action, alias).require(current['root'], action)
+    return resolved
+
+
+def supervision_identity(root, wf_run_id, host, action):
+    run_dir = store.run_directory(root, wf_run_id)
+    manifest = store.read_manifest(run_dir)
+    _require_projects(Path(root).absolute(), manifest, host, action)
+    return store.control_state(run_dir)['current_attempt'], manifest['digest']
+
+
+def supervision_state(root, wf_run_id, host):
+    run_dir = store.run_directory(root, wf_run_id)
+    manifest = store.read_manifest(run_dir)
+    _require_projects(root, manifest, host, 'read')
+    state = store.control_state(run_dir)
+    return dict(state, digest=manifest['digest'],
+                needs_reconcile=state['status'] in store.ACTIVE_WORKFLOW_STATUSES
+                and time.time() - state['updated_at'] > 2 and not store.is_orchestrator_alive(run_dir))
+
+
+def _current(run_dir, manifest, expected_attempt):
+    snap = store.read_run_snapshot(run_dir)
+    store.verify_nodes(manifest, snap)
+    if type(expected_attempt) is not int or snap['current_attempt'] != expected_attempt:
+        raise ForgeError('Workflow attempt changed or missing', code='conflict')
+    return snap
+
+
+def _request_run_id(request_id):
+    requests.validate(request_id)
+    return 'wf' + content_digest({'workflow_request': request_id})[:24]
+
+
+def workflow_request(root, request_id, *, host=None):
+    """Resolve a submission without consulting the current draft or starting a process."""
+    wf_run_id = _request_run_id(request_id)
+    result = show_workflow_run(root, wf_run_id, host=host)
+    if result.get('request_id') != request_id:
+        raise ForgeError('Workflow receipt differs', code='conflict')
+    return result
+
+
 def start_workflow(
     host_root: Path | str,
     path: str,
@@ -281,6 +340,7 @@ def start_workflow(
     inputs: dict | None = None,
     reuse_runs: dict[str, str] | None = None,
     host=None,
+    request_id=None,
 ) -> dict:
     """Validate, verify cross-project permissions & reuse targets, seal manifest, and spawn detached orchestrator."""
     host = host or LocalHost()
@@ -297,13 +357,16 @@ def start_workflow(
         raise PermissionError('; '.join(d['detail'] for d in perm_issues[:4]))
 
     resolved_inputs = validate_workflow_inputs(spec, inputs)
-    reused = _validate_reuse_runs(spec, resolved_map, reuse_runs)
 
-    wf_run_id = store.new_workflow_run_id()
+    if request_id is None:
+        request_id = requests.request_id()
+    wf_run_id = _request_run_id(request_id)
     run_dir = store.run_directory(root, wf_run_id)
     now = time.time()
     manifest = {
         'format': store.MANIFEST_FORMAT,
+        'request_id': request_id,
+        'reuse_runs': reuse_runs or {},
         'wf_run_id': wf_run_id,
         'host_root': str(root),
         'host_workspace_id': meta['host_workspace_id'],
@@ -319,7 +382,25 @@ def start_workflow(
         'permission_ceiling': meta['permission_ceiling'],
         'created_at': now,
     }
+    _require_projects(root, manifest, host, 'run_submit')
+    reused = _validate_reuse_runs(spec, resolved_map, reuse_runs)
+    fingerprint = content_digest({k: manifest[k] for k in (
+        'host_workspace_id', 'workflow_path', 'spec_digest', 'workflow_digest', 'inputs', 'reuse_runs'
+    )})
+    manifest['request_digest'] = fingerprint
     bindings = _submission_bindings(manifest, host)
+    ensure_directory(run_dir.parent)
+    if not run_dir.exists() and not -300 <= now - requests.validate(request_id) <= requests.DAY:
+        raise ForgeError('Workflow request is outside its creation window', code='conflict')
+    try:
+        run_dir.mkdir(mode=0o700)
+    except FileExistsError:
+        prior = store.read_manifest(run_dir)
+        if prior.get('request_digest') != fingerprint or prior.get('request_id') != request_id:
+            raise ForgeError('Workflow request or inputs changed', code='conflict')
+        _require_projects(root, prior, host, 'run_submit')
+        return workflow_request(root, request_id, host=host)
+    fsync_directory(run_dir.parent)
     store.write_manifest(run_dir, manifest)
 
     nodes_init = []
@@ -357,7 +438,7 @@ def start_workflow(
         store.append_event(run_dir, 1, 'node.reused', node_id=nid, detail={'child_run_id': art['run_id']})
 
     _spawn_orchestrator(root, wf_run_id, 1, bindings, host.launcher)
-    return show_workflow_run(root, wf_run_id)
+    return show_workflow_run(root, wf_run_id, host=host)
 
 
 def _format_run_view(run_dir: Path, manifest: dict, snap: dict) -> dict:
@@ -408,6 +489,8 @@ def _format_run_view(run_dir: Path, manifest: dict, snap: dict) -> dict:
     result = {
         'format': store.MANIFEST_FORMAT,
         'wf_run_id': snap['wf_run_id'],
+        'request_id': manifest.get('request_id'),
+        'digest': manifest['digest'],
         'workflow_path': manifest['workflow_path'],
         'workflow_name': manifest['workflow_name'],
         'workflow_digest': manifest['workflow_digest'],
@@ -440,16 +523,18 @@ def _format_run_view(run_dir: Path, manifest: dict, snap: dict) -> dict:
 
 
 def show_workflow_run(host_root: Path | str, wf_run_id: str, *, attempt: int | None = None,
-                      event_limit: int = 80) -> dict:
+                      event_limit: int = 80, host=None) -> dict:
     """Read-only bounded view of a workflow run (no implicit mutation on GET)."""
     run_dir = store.run_directory(host_root, wf_run_id)
     manifest = store.read_manifest(run_dir)
+    if host is not None:
+        _require_projects(Path(host_root).absolute(), manifest, host, 'read')
     snap = store.read_run_snapshot(run_dir, attempt=attempt, event_limit=event_limit)
     return _format_run_view(run_dir, manifest, snap)
 
 
 def list_workflow_runs(host_root: Path | str, *, workflow_path: str | None = None,
-                       offset: int = 0, limit: int = 20) -> dict:
+                       offset: int = 0, limit: int = 20, host=None) -> dict:
     """List workflow runs stored under ``host_root/.forge/workflow-runs`` newest first."""
     if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
         raise ForgeError('Invalid workflow run page bounds', code='invalid_request')
@@ -461,6 +546,8 @@ def list_workflow_runs(host_root: Path | str, *, workflow_path: str | None = Non
             manifest = store.read_manifest(run_dir)
             if workflow_path is not None and manifest.get('workflow_path') != workflow_path:
                 continue
+            if host is not None:
+                _require_projects(root, manifest, host, 'read')
             snap = store.read_run_snapshot(run_dir, event_limit=1)
         except (ForgeError, OSError):
             continue
@@ -498,7 +585,7 @@ def cancel_workflow_run(
     host_root: Path | str,
     wf_run_id: str,
     *,
-    expected_attempt: int | None = None,
+    expected_attempt: int,
     host=None,
 ) -> dict:
     """Stop a running workflow and propagate cancellation to every active child run."""
@@ -506,12 +593,9 @@ def cancel_workflow_run(
     root = Path(host_root).absolute()
     run_dir = store.run_directory(root, wf_run_id)
     manifest = store.read_manifest(run_dir)
-    if host.verifies_existing_runs:
-        resolved_map, _ = resolve_involved(root, manifest['spec'], host=host)
-        perm_issues = check_workflow_permissions(manifest['spec'], resolved_map, action='run_control')
-        if perm_issues:
-            raise PermissionError('; '.join(d['detail'] for d in perm_issues[:4]))
-
+    _require_projects(root, manifest, host, 'run_control')
+    _current(run_dir, manifest, expected_attempt)
+    delegation.stop(root, 'workflow', wf_run_id, expected_attempt)
     attempt, status = store.request_stop(run_dir, expected_attempt=expected_attempt)
     if status == 'stopping':
         snap = store.read_run_snapshot(run_dir, attempt=attempt)
@@ -520,44 +604,68 @@ def cancel_workflow_run(
                 try:
                     auth = host.authority(nr['project_root'], nr.get('project_workspace_id'), 'run_control',
                                           nr['project_alias'])
+                    auth.require(nr['project_root'], 'run_control')
+                    runs.require_parent(nr['project_root'], nr['child_run_id'], store.child_binding(manifest, nid))
                     runs.cancel(nr['project_root'], nr['child_run_id'], expected_attempt=nr.get('child_attempt'), authority=auth)
                 except Exception:
                     pass
-        if not store.is_orchestrator_alive(run_dir):
-            # Orchestrator already died before stop; settle cleanly right away.
-            reconcile_workflow_run(root, wf_run_id)
-    return show_workflow_run(root, wf_run_id, attempt=attempt)
+    return show_workflow_run(root, wf_run_id, attempt=attempt, host=host)
 
 
-def reconcile_workflow_run(host_root: Path | str, wf_run_id: str) -> dict:
-    """Reconcile a workflow run whose orchestrator stopped unexpectedly against real child run journals."""
+def reconcile_workflow_run(host_root, wf_run_id, *, expected_attempt, host=None, ticket=None):
+    """Settle a stopped orchestrator under the same exclusive lock, without starting anything."""
     root = Path(host_root).absolute()
     run_dir = store.run_directory(root, wf_run_id)
+    host = host if host is not None else LocalHost()
     manifest = store.read_manifest(run_dir)
-    if store.is_orchestrator_alive(run_dir):
-        raise ForgeError('编排调度器仍在运行，无需对账恢复。', code='busy')
+    _require_projects(root, manifest, host, 'run_control')
+    with store.hold_orchestrator_lock(run_dir):
+        snap = _current(run_dir, manifest, expected_attempt)
+        with delegation.admission(ticket, root, 'workflow', wf_run_id, expected_attempt, manifest['digest'], 'reconcile'):
+            _settle_children(run_dir, snap, host, manifest, ticket=ticket)
+    return show_workflow_run(root, wf_run_id, host=host)
 
-    snap = store.read_run_snapshot(run_dir)
+
+def _settle_children(run_dir, snap, host, manifest, *, ticket):
+    root, wf_run_id = manifest['host_root'], manifest['wf_run_id']
     attempt = snap['current_attempt']
+
+    def require_delegation():
+        delegation.require_reconciliation(ticket, root, 'workflow', wf_run_id, attempt)
+
     nodes = snap['nodes']
     still_running = []
 
     for nid, nr in nodes.items():
-        if nr['status'] not in {'preparing', 'running', 'waiting_project'}:
-            continue
         child_run_id = nr.get('child_run_id')
+        identity = store.child_request(run_dir, attempt, nid) if not child_run_id else None
+        if nr['status'] not in {'preparing', 'running', 'waiting_project'} and not identity:
+            continue
         target_root = nr['project_root']
+        auth = host.authority(target_root, nr['project_workspace_id'], 'run_control', nr['project_alias'])
+        auth.require(target_root, 'run_control')
+        require_delegation()
         if not child_run_id:
-            store.update_node(run_dir, attempt, nid, status='interrupted', error='编排器意外中断（子节点未启动）', finished_at=time.time())
-            nr['status'] = 'interrupted'
-            continue
-        try:
-            child = runs.show(target_root, child_run_id, attempt=nr.get('child_attempt'))
-        except Exception as exc:
-            err_msg = f'对账查询子管线失败：{exc}'[:1024]
-            store.update_node(run_dir, attempt, nid, status='interrupted', error=err_msg, finished_at=time.time())
-            nr['status'] = 'interrupted'
-            continue
+            if not identity:
+                if nr['status'] == 'waiting_project':
+                    continue
+                raise ForgeError('Unconfirmed child preparation. Its request ID is unavailable.', code='conflict')
+            receipt = requests.read(target_root, identity)
+            if receipt['status'] == 'pending':
+                with auth.guard(target_root, 'run_control'):
+                    require_delegation()
+                    receipt = requests.reconcile(target_root, identity)
+            if receipt['status'] != 'ready':
+                raise ForgeError('Child preparation needs explicit receipt reconciliation', code='conflict')
+            child_run_id = receipt['run_id']
+            store.update_node(run_dir, attempt, nid, child_run_id=child_run_id, child_attempt=1)
+            nr.update(child_run_id=child_run_id, child_attempt=1)
+        child = runs.show(target_root, child_run_id, compact=True)
+        # Historical, unbound successful results remain readable. Never control an unbound child.
+        if manifest.get('request_id') or child['status'] != 'succeeded':
+            runs.require_parent(target_root, child_run_id, store.child_binding(manifest, nid))
+        if nr.get('child_attempt') is None or nr['child_attempt'] != child['attempt']:
+            raise ForgeError('Child attempt changed. Inspect the original receipt.', code='conflict')
 
         c_status = child.get('status')
         if c_status == 'succeeded':
@@ -579,11 +687,11 @@ def reconcile_workflow_run(host_root: Path | str, wf_run_id: str) -> dict:
                 store.update_node(run_dir, attempt, nid, status='running', child_attempt=child.get('attempt'))
                 nr['status'] = 'running'
             else:
-                try:
-                    rec = runs.reconcile(target_root, child_run_id)
-                    c_status = rec.get('status', 'interrupted')
-                except Exception:
-                    c_status = 'interrupted'
+                require_delegation()
+                rec = runs.reconcile(target_root, child_run_id, expected_attempt=nr['child_attempt'], authority=auth)
+                c_status = rec['status']
+                if c_status in runs.ACTIVE:
+                    raise ForgeError('Child exit is unconfirmed', code='busy')
                 if c_status == 'succeeded':
                     art = runs.run_artifacts(target_root, child_run_id, attempt=child.get('attempt'))
                     store.update_node(run_dir, attempt, nid, status='succeeded', artifacts=art, error=None, finished_at=time.time())
@@ -619,7 +727,6 @@ def reconcile_workflow_run(host_root: Path | str, wf_run_id: str) -> dict:
         store.update_workflow_status(run_dir, attempt, new_wf_status, error=wf_err, finished=True)
         store.append_event(run_dir, attempt, 'workflow.reconciled', detail={'status': new_wf_status, 'still_running': still_running})
 
-    return show_workflow_run(root, wf_run_id, attempt=attempt)
 
 
 def _downstream_closure(spec: dict, start_node: str) -> set[str]:
@@ -638,46 +745,59 @@ def _downstream_closure(spec: dict, start_node: str) -> set[str]:
     return visited
 
 
-def resume_workflow_run(
-    host_root: Path | str,
-    wf_run_id: str,
-    *,
-    from_node: str | None = None,
-    reuse_runs: dict[str, str] | None = None,
-    host=None,
-) -> dict:
-    """Create a new workflow attempt skipping verified succeeded/reused nodes and spawn a fresh orchestrator."""
-    host = host or LocalHost()
+def resume_workflow_run(host_root, wf_run_id, *, expected_attempt, from_node=None, reuse_runs=None, host=None, ticket=None):
+    """Continue exact child identities. Only an explicit rerun may replace an executed node."""
+    host = host if host is not None else LocalHost()
     root = Path(host_root).absolute()
     run_dir = store.run_directory(root, wf_run_id)
-    if store.is_orchestrator_alive(run_dir):
-        raise ForgeError('编排仍在运行中，无法续跑。', code='busy')
-
-    # Always reconcile first so completed/running children are accurately recorded.
-    reconciled = reconcile_workflow_run(root, wf_run_id)
     manifest = store.read_manifest(run_dir)
     spec = manifest['spec']
-    nodes_by_id = {n['id']: n for n in spec['nodes']}
+    if from_node is not None and from_node not in {n['id'] for n in spec['nodes']}:
+        raise ForgeError('Unknown rerun node', code='invalid_request')
+    resolved_map = _require_projects(root, manifest, host, 'run_submit')
+    with store.hold_orchestrator_lock(run_dir):
+        snap = _current(run_dir, manifest, expected_attempt)
+        if snap['status'] in store.ACTIVE_WORKFLOW_STATUSES:
+            raise ForgeError('Reconcile the interrupted workflow before resuming', code='conflict')
+        if ticket is not None:
+            if from_node or reuse_runs or snap['stop_requested'] or snap['status'] != 'interrupted':
+                raise ForgeError('Workflow is outside the automatic resume scope', code='conflict')
+            for node in snap['nodes'].values():
+                if node['status'] in {'failed', 'cancelled'}:
+                    raise ForgeError('Child requires manual resolution', code='conflict')
+                if node.get('child_run_id') and node['status'] not in {'succeeded', 'reused'}:
+                    child = runs.show(node['project_root'], node['child_run_id'], compact=True)
+                    if child['attempt'] != node['child_attempt']:
+                        raise ForgeError('Child attempt changed', code='conflict')
+                    if child['status'] in runs.ACTIVE:
+                        if not child['supervisor_alive'] or child['status'] == 'stopping':
+                            raise ForgeError('Child requires reconciliation', code='conflict')
+                    elif child['status'] not in {'prepared', 'succeeded'}:
+                        runs.check_automatic_resume(node['project_root'], node['child_run_id'], node['child_attempt'])
+        for nid, node in snap['nodes'].items():
+            if node.get('child_run_id') and node['status'] not in {'succeeded', 'reused'}:
+                runs.require_parent(node['project_root'], node['child_run_id'], store.child_binding(manifest, nid))
+            if (not node.get('child_run_id') and store.child_request(run_dir, expected_attempt, nid)
+                    and (not from_node or nid not in _downstream_closure(spec, from_node))):
+                raise ForgeError('Unresolved child request requires reconciliation', code='conflict')
+        next_nodes = _next_nodes(spec, snap, resolved_map, from_node, reuse_runs)
+        _require_projects(root, manifest, host, 'run_submit')
+        bindings = _submission_bindings(manifest, host)
+        new_attempt = expected_attempt + 1
+        with delegation.admission(ticket, root, 'workflow', wf_run_id, expected_attempt, manifest['digest'], 'resume'):
+            store.create_attempt(run_dir, attempt=new_attempt, from_node=from_node, nodes_init=next_nodes,
+                                 expected_stop=snap['stop_requested'])
+    _spawn_orchestrator(root, wf_run_id, new_attempt, bindings, host.launcher)
+    return show_workflow_run(root, wf_run_id, attempt=new_attempt, host=host)
 
-    if from_node is not None and from_node not in nodes_by_id:
-        raise ForgeError(f'指定的起始重跑节点不存在：{from_node}', code='invalid_request')
 
-    # Re-resolve every project through the current host and verify its permissions before the new attempt.
-    resolved_map, _ = resolve_involved(root, spec, host=host)
-    perm_issues = check_workflow_permissions(spec, resolved_map, action='run_submit')
-    if perm_issues:
-        raise PermissionError('; '.join(d['detail'] for d in perm_issues[:4]))
-    for alias, recorded in (manifest.get('resolved_projects') or {}).items():
-        current = (resolved_map.get(alias) or {}).get('root')
-        if current != recorded.get('root'):
-            raise ForgeError(f'项目 {alias} 的路径现在指向 {current}，与本次编排记录的 {recorded.get("root")} 不同，'
-                             '不能续跑；请重新运行编排。', code='conflict')
-
+def _next_nodes(spec, reconciled, resolved_map, from_node, reuse_runs):
     explicit_reused = _validate_reuse_runs(spec, resolved_map, reuse_runs)
     rerun_set = _downstream_closure(spec, from_node) if from_node is not None else set()
 
-    prev_attempt = reconciled['current_attempt']
-    new_attempt = prev_attempt + 1
+    for nid, art in explicit_reused.items():
+        if art['run_id'] != reconciled['nodes'][nid].get('child_run_id'):
+            rerun_set.update(_downstream_closure(spec, nid))
     prev_nodes = reconciled['nodes']
     now = time.time()
     next_nodes = []
@@ -707,6 +827,9 @@ def resume_workflow_run(
         elif nid in rerun_set:
             next_nodes.append({**base, 'status': 'pending'})
         elif prev['status'] in {'succeeded', 'reused'} and prev.get('artifacts') is not None:
+            verified = runs.run_artifacts(prev['project_root'], prev['child_run_id'], attempt=prev['child_attempt'])
+            if verified != prev['artifacts']:
+                raise ForgeError(f'Verified artifacts changed for {nid}', code='conflict')
             next_nodes.append({
                 **base,
                 'status': prev['status'],
@@ -729,7 +852,7 @@ def resume_workflow_run(
                 'bindings': prev.get('bindings'),
                 'started_at': prev.get('started_at'),
             })
-        elif prev['status'] == 'interrupted' and prev.get('child_run_id'):
+        elif prev['status'] in {'interrupted', 'failed', 'pending_resume', 'waiting_project'} and prev.get('child_run_id'):
             # Prefer resuming the interrupted child run to preserve P2/P4 checkpoints.
             next_nodes.append({
                 **base,
@@ -740,19 +863,17 @@ def resume_workflow_run(
                 'bindings': prev.get('bindings'),
                 'started_at': prev.get('started_at'),
             })
+        elif prev.get('child_run_id') or prev['status'] in {'preparing', 'interrupted', 'failed'}:
+            raise ForgeError(f'Node {nid} needs reconciliation or an explicit rerun', code='conflict')
         else:
             next_nodes.append({**base, 'status': 'pending'})
-
-    bindings = _submission_bindings(manifest, host)
-    store.create_attempt(run_dir, attempt=new_attempt, from_node=from_node, nodes_init=next_nodes)
-    _spawn_orchestrator(root, wf_run_id, new_attempt, bindings, host.launcher)
-    return show_workflow_run(root, wf_run_id, attempt=new_attempt)
+    return next_nodes
 
 
 _LOG_PAGE = 64 * 1024
 
 
-def workflow_log(host_root: Path | str, wf_run_id: str, *, attempt: int | None = None, offset: int = 0) -> dict:
+def workflow_log(host_root: Path | str, wf_run_id: str, *, attempt: int | None = None, offset: int = 0, host=None) -> dict:
     """One 64 KiB page of an attempt's orchestrator log (the current attempt by default)."""
     if type(offset) is not int or offset < 0:
         raise ForgeError('Log offset must be a non-negative integer', code='invalid_request')

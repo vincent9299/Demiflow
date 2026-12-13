@@ -17,6 +17,7 @@ WORKBENCH = REPO / 'demiflow/workbench'
 FORGE_RUNS = REPO / 'demiflow/forge/runs'
 HOST_CONSUMERS = (WORKBENCH, FORGE_RUNS)
 FORGE_HOST_FILES = (
+    REPO / 'demiflow/forge/runtime/env/plan.py',
     REPO / 'demiflow/forge/pipeline_policy.py',
     REPO / 'demiflow/forge/table_bindings.py',
     REPO / 'demiflow/forge/host_partition.py',
@@ -43,6 +44,8 @@ FORGE_INSPECTOR_MODULE_MEMBERS = {
 def _surface_path(path):
     """Map ONLY files moved 1-to-1 from workbench/runs -> forge/runs (never duplicate an existing file)."""
     text = str(path)
+    if text == 'demiflow/forge/runtime/env/plan.py':
+        return 'demiflow/workbench/runs/plan.py'
     if text.startswith('demiflow/forge/runs/') and text != FORGE_INSPECTOR_PATH:
         old = 'demiflow/workbench/runs/' + text.removeprefix('demiflow/forge/runs/')
         if not (REPO / old).exists():
@@ -52,6 +55,8 @@ def _surface_path(path):
 
 def _actual_path(path):
     text = str(path)
+    if text == 'demiflow/workbench/runs/plan.py':
+        return 'demiflow/forge/runtime/env/plan.py'
     if (REPO / text).is_file():
         return text
     if text.startswith('demiflow/workbench/runs/'):
@@ -60,6 +65,8 @@ def _actual_path(path):
 
 
 def _surface_module(name):
+    if name == 'demiflow.forge.runs.context':
+        return 'demiflow.workbench.runs.view'
     if name.startswith('demiflow.forge.runs.'):
         return 'demiflow.workbench.runs.' + name.removeprefix('demiflow.forge.runs.')
     return name

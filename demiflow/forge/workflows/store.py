@@ -147,7 +147,7 @@ def is_orchestrator_alive(run_dir: Path) -> bool:
     if not path.exists() or path.is_symlink():
         return False
     try:
-        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         return False
     try:
@@ -171,7 +171,7 @@ def _connect(run_dir: Path, *, readonly: bool = False) -> sqlite3.Connection:
     else:
         conn = sqlite3.connect(str(db_file), timeout=5.0)
         conn.execute('PRAGMA journal_mode=WAL')
-        conn.execute('PRAGMA synchronous=NORMAL')
+        conn.execute('PRAGMA synchronous=FULL')
     conn.row_factory = sqlite3.Row
     conn.execute('PRAGMA busy_timeout=5000')
     return conn
@@ -268,17 +268,20 @@ def _load_opt(raw):
 
 
 def create_attempt(run_dir: Path, *, attempt: int, from_node: str | None,
-                   nodes_init: list[dict]) -> None:
+                   nodes_init: list[dict], expected_stop=False) -> None:
     if attempt < 2 or attempt > MAX_WORKFLOW_ATTEMPTS:
         raise ForgeError(f'Workflow attempt count exceeds limit ({MAX_WORKFLOW_ATTEMPTS})', code='resource_limit')
     now = time.time()
     conn = _connect(run_dir, readonly=False)
     try:
         with conn:
-            conn.execute(
-                'UPDATE workflow_state SET current_attempt=?, status=?, stop_requested=0, updated_at=?, finished_at=NULL, error=NULL WHERE id=1',
-                (attempt, 'starting', now),
+            updated = conn.execute(
+                'UPDATE workflow_state SET current_attempt=?, status=?, stop_requested=0, updated_at=?, finished_at=NULL, error=NULL '
+                'WHERE id=1 AND current_attempt=? AND stop_requested=?',
+                (attempt, 'starting', now, attempt - 1, int(expected_stop)),
             )
+            if updated.rowcount != 1:
+                raise ForgeError('Workflow attempt or cancellation changed', code='conflict')
             conn.execute(
                 'INSERT INTO wf_attempts (attempt, status, from_node, orchestrator_json, started_at, updated_at, finished_at, error) '
                 'VALUES (?, ?, ?, NULL, ?, ?, NULL, NULL)',
@@ -340,18 +343,20 @@ def update_workflow_status(run_dir: Path, attempt: int, status: str, *,
         conn.close()
 
 
-def request_stop(run_dir: Path, *, expected_attempt: int | None = None) -> tuple[int, str]:
+def request_stop(run_dir: Path, *, expected_attempt: int) -> tuple[int, str]:
     now = time.time()
     conn = _connect(run_dir, readonly=False)
     try:
         with conn:
+            conn.execute('BEGIN IMMEDIATE')
             row = conn.execute('SELECT current_attempt, status FROM workflow_state WHERE id=1').fetchone()
             if row is None:
                 raise ForgeError('Workflow state missing', code='not_found')
             cur_attempt, cur_status = row['current_attempt'], row['status']
-            if expected_attempt is not None and expected_attempt != cur_attempt:
+            if type(expected_attempt) is not int or expected_attempt != cur_attempt:
                 raise ForgeError('Workflow attempt changed; refresh before stopping', code='conflict')
             if cur_status in TERMINAL_WORKFLOW_STATUSES:
+                conn.execute('UPDATE workflow_state SET stop_requested=1, updated_at=? WHERE id=1', (now,))
                 return cur_attempt, cur_status
             conn.execute(
                 'UPDATE workflow_state SET status=?, stop_requested=1, updated_at=? WHERE id=1',
@@ -410,6 +415,19 @@ def update_node(run_dir: Path, attempt: int, node_id: str, **fields) -> None:
         conn.close()
 
 
+def child_request(run_dir: Path, attempt: int, node_id: str) -> str | None:
+    """Look up the durable intent even when the caller lost the child prepare response."""
+    conn = _connect(run_dir, readonly=True)
+    try:
+        row = conn.execute(
+            "SELECT detail_json FROM workflow_events WHERE attempt=? AND node_id=? AND kind='node.preparing' "
+            "ORDER BY seq DESC LIMIT 1", (attempt, node_id),
+        ).fetchone()
+        return (_load_opt(row[0]) or {}).get('request_id') if row else None
+    finally:
+        conn.close()
+
+
 def append_event(run_dir: Path, attempt: int, kind: str, *, node_id: str | None = None,
                  detail: dict | None = None) -> None:
     now = time.time()
@@ -424,11 +442,43 @@ def append_event(run_dir: Path, attempt: int, kind: str, *, node_id: str | None 
         conn.close()
 
 
+def control_state(run_dir):
+    """Constant-size supervision projection without node artifacts, logs or event history."""
+    conn = _connect(run_dir, readonly=True)
+    try:
+        row = conn.execute('SELECT wf_run_id,current_attempt,status,stop_requested,updated_at '
+                           'FROM workflow_state WHERE id=1').fetchone()
+        if row is None or row['wf_run_id'] != run_dir.name:
+            raise ForgeError('Workflow identity unavailable', code='conflict')
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def child_binding(manifest, node_id):
+    """Stable across attempts, distinct across nodes and workflow instances."""
+    return content_digest(dict(workflow=manifest['digest'], node=node_id))
+
+
+def verify_nodes(manifest, snapshot):
+    """A ledger row is never authority to operate on a different project or node."""
+    definitions = {n['id']: n for n in manifest['spec']['nodes']}
+    if snapshot['wf_run_id'] != manifest['wf_run_id'] or snapshot['nodes'].keys() != definitions.keys():
+        raise ForgeError('Workflow ledger identity differs', code='conflict')
+    for nid, node in snapshot['nodes'].items():
+        definition = definitions[nid]
+        project = manifest['resolved_projects'][definition['project']]
+        if (node['project_alias'], node['project_root'], node['project_workspace_id'], node['entry'], node['params']) != (
+                definition['project'], project['root'], project['workspace_id'], definition['entry'], definition.get('params')):
+            raise ForgeError('Workflow node identity differs', code='conflict')
+
+
 def read_run_snapshot(run_dir: Path, *, attempt: int | None = None, event_limit: int = 80) -> dict:
     """Read-only bounded snapshot of a workflow run's state, attempts, node states, and recent events."""
     event_limit = max(1, min(MAX_EVENTS_PAGE, int(event_limit)))
     conn = _connect(run_dir, readonly=True)
     try:
+        conn.execute('BEGIN')
         wf = conn.execute('SELECT * FROM workflow_state WHERE id=1').fetchone()
         if wf is None:
             raise ForgeError('Workflow ledger is empty', code='not_found')

@@ -12,7 +12,7 @@ from demiflow.forge.testing import bind
 ENTRY = 'flows/generate.py:run'
 PARAMS = 'configs/generate.json'
 # A platform-owned location check the static rules cannot recognize: it fails once the output is bound.
-GUARD = '    data.require(output_table["uri"].split("/")[0] == "data", "Answers must be written under data/")\n'
+GUARD = '    if output_table["uri"].split("/")[0] != "data":\n        raise ValueError("Answers must be written under data/")\n'
 
 
 def _project(tmp_path, *, guarded=False):
@@ -24,13 +24,15 @@ def _project(tmp_path, *, guarded=False):
     (root / 'flows' / 'generate.py').write_text(
         'from demiflow import data\n'
         'def run(*, output_table, multiplier=2):\n'
-        + (GUARD if guarded else '') +
         '    rows = [{"id": i, "value": i * multiplier} for i in range(1, 5)]\n'
-        '    return data.from_items(rows).write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        '    return data.from_items(rows).write_lance(output_table["uri"], mode=output_table["mode"]).run()\n',
         encoding='utf-8')
     (root / PARAMS).write_text(
         json.dumps({'output_table': {'kind': 'output', 'uri': 'data/gen.lance'}, 'multiplier': 2}), encoding='utf-8')
     register_flow(root, ENTRY, params=PARAMS)
+    if guarded:
+        source = root / 'flows/generate.py'
+        source.write_text(source.read_text().replace('    rows =', GUARD + '    rows ='))
     return root.resolve()
 
 
@@ -69,7 +71,7 @@ def test_project_tests_may_import_the_helpers_flows_and_operators_may_not(tmp_pa
                                                  encoding='utf-8')
     for rel in ('flows/helper.py', 'operators/helper.py'):
         (root / rel).write_text('from demiflow.forge.testing import bind\n', encoding='utf-8')
-    (root / 'tests' / 'test_internal.py').write_text('from demiflow.forge.runs.plan import check_plan\n', encoding='utf-8')
+    (root / 'tests' / 'test_internal.py').write_text('from demiflow.forge.development.plan import check_plan\n', encoding='utf-8')
     _, issues = check_source_import_boundaries(root, ['tests/test_generate.py', 'tests/test_other.py',
                                                       'tests/test_internal.py', 'flows/helper.py', 'operators/helper.py'])
     assert sorted(d['path'] for d in issues if d['rule'] == 'DF-02') == [

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import sys
 from pathlib import Path
 import time
 
@@ -19,6 +20,7 @@ from demiflow.forge.platform import content_digest
 from demiflow.forge.project import initialize_project
 from demiflow.forge.development.check import register_flow
 from demiflow.forge.workflow import WORKFLOW_FORMAT
+from demiflow.forge.schema import ForgeError
 from demiflow.workbench.projects import registry as console
 from demiflow.forge.runs import manager as runs
 
@@ -57,7 +59,7 @@ def _setup_two_projects(tmp_path: Path):
         'from demiflow import data\n'
         'def run(*, output_table, multiplier=2):\n'
         '    rows = [{"id": i, "value": i * multiplier} for i in range(1, 5)]\n'
-        '    return data.from_items(rows).write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        '    return data.from_items(rows).write_lance(output_table["uri"], mode=output_table["mode"]).run()\n',
         encoding='utf-8',
     )
     (proj_a / 'configs' / 'generate.json').write_text(
@@ -74,9 +76,9 @@ def _setup_two_projects(tmp_path: Path):
     (proj_b / 'data').mkdir()
 
     # Seed Lance tables so static flow registration succeeds cleanly.
-    df_data.from_items([{'id': 1, 'value': 10}]).write_lance(str(proj_b / 'data' / 'seed_in.lance'), mode='create')
-    df_data.from_items([{'id': 1, 'score': 10, 'tag': 'a'}]).write_lance(str(proj_b / 'data' / 'seed_left.lance'), mode='create')
-    df_data.from_items([{'id': 1, 'score': 20, 'tag': 'b'}]).write_lance(str(proj_b / 'data' / 'seed_right.lance'), mode='create')
+    df_data.from_items([{'id': 1, 'value': 10}]).write_lance(str(proj_b / 'data' / 'seed_in.lance'), mode='create').run()
+    df_data.from_items([{'id': 1, 'score': 10, 'tag': 'a'}]).write_lance(str(proj_b / 'data' / 'seed_left.lance'), mode='create').run()
+    df_data.from_items([{'id': 1, 'score': 20, 'tag': 'b'}]).write_lance(str(proj_b / 'data' / 'seed_right.lance'), mode='create').run()
 
     (proj_b / 'operators' / 'ops.py').write_text(
         'from typing import TypedDict\n\n'
@@ -136,7 +138,7 @@ def _setup_two_projects(tmp_path: Path):
         'from operators import ops\n'
         'def run(*, input_table, output_table, delta=0, tag="base"):\n'
         '    ds = data.read_lance(input_table["uri"], version=input_table.get("version"))\n'
-        '    return ds.map(ops.shift_score, fn_kwargs={"delta": delta, "tag": tag}).write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        '    return ds.map(ops.shift_score, fn_kwargs={"delta": delta, "tag": tag}).write_lance(output_table["uri"], mode=output_table["mode"]).run()\n',
         encoding='utf-8',
     )
     (proj_b / 'configs' / 'transform.json').write_text(
@@ -155,7 +157,7 @@ def _setup_two_projects(tmp_path: Path):
         '    left = data.read_lance(left_table["uri"], version=left_table.get("version"))\n'
         '    right = data.read_lance(right_table["uri"], version=right_table.get("version"))\n'
         '    joined = left.join(right, on="id", suffix="_right")\n'
-        '    return joined.map(ops.merge_scores).write_lance(output_table["uri"], mode=output_table["mode"], return_receipt=True)\n',
+        '    return joined.map(ops.merge_scores).write_lance(output_table["uri"], mode=output_table["mode"]).run()\n',
         encoding='utf-8',
     )
     (proj_b / 'configs' / 'compare.json').write_text(
@@ -181,6 +183,9 @@ def _setup_two_projects(tmp_path: Path):
     console.set_permissions(reg_path, r_a['workspace_id'], expected=res_b['digest'],
                             run_submit=True, run_control=True, attach=False)
 
+    for item in (r_a, r_b):
+        console.set_python(reg_path, item['workspace_id'], expected=content_digest(console.load_registry(reg_path)),
+                           python=sys.executable)
     return proj_a, proj_b, reg_path, r_a['workspace_id'], r_b['workspace_id']
 
 
@@ -262,8 +267,6 @@ def test_http_workflow_checks_the_source_grant_of_the_child_project(tmp_path, mo
     (package / '__init__.py').write_text('VALUE = 1\n')
     (producer / 'pyproject.toml').write_text(
         f'[tool.demiflow.packages]\nsamplelib = {{source = "local_ref", path = "{package}"}}\n')
-    digest = console.projects(console.load_registry(registry))['digest']
-    console.set_python(registry, producer_id, expected=digest, python=sys.executable)
     server = WorkspaceServer(registry=registry, enable_runs=True)
     calls = {}
     producer_grant = [str(producer)]
@@ -283,14 +286,22 @@ def test_http_workflow_checks_the_source_grant_of_the_child_project(tmp_path, mo
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        started = submit('start', path=workflow, inputs=dict(multiplier=1))
+        from demiflow.forge.runs.requests import request_id
+        rid = request_id()
+        started = submit('start', path=workflow, request_id=rid, inputs=dict(multiplier=1))
+        replayed = submit('start', path=workflow, request_id=rid, inputs=dict(multiplier=1))
+        assert (started['wf_run_id'], 1) == (replayed['wf_run_id'], replayed['attempt'])
+        assert wf_mgr.workflow_request(host, rid)['wf_run_id'] == started['wf_run_id']
+        with pytest.raises(ForgeError, match='inputs changed'):
+            wf_mgr.start_workflow(host, workflow, request_id=rid, inputs=dict(multiplier=2))
+        assert wf_mgr.list_workflow_runs(host)['total'] == 1
         final = _wait_workflow(host, started['wf_run_id'])
         assert calls == {producer_id: producer, host_id: host}
         assert final['status'] == 'failed', final['status']
         assert 'host-authorized read scope' in str(final['nodes']['gen_synth']['error'])
         producer_grant.append(str(package))
         calls.clear()
-        submit('resume', wf_run_id=started['wf_run_id'])
+        submit('resume', wf_run_id=started['wf_run_id'], expected_attempt=1, from_node='gen_synth')
         resumed = _wait_workflow(host, started['wf_run_id'], attempt=2)
         assert calls == {producer_id: producer, host_id: host}
         assert resumed['status'] == 'succeeded', resumed['error']
@@ -368,10 +379,12 @@ def test_cross_project_dag_fanout_fanin_multi_instance_and_rerun_reuse(tmp_path,
 
     resumed = wf_mgr.resume_workflow_run(
         proj_b, done['wf_run_id'],
-        from_node='branch_tuned',
+        expected_attempt=1, from_node='branch_tuned',
         host=_web(reg_path, ceiling),
     )
     assert resumed['attempt'] == 2
+    with pytest.raises(ForgeError):
+        wf_mgr.resume_workflow_run(proj_b, done['wf_run_id'], expected_attempt=1, host=_web(reg_path, ceiling))
     done2 = _wait_workflow(proj_b, done['wf_run_id'], attempt=2)
     assert done2['status'] == 'succeeded', done2
     assert done2['nodes']['gen_synth']['child_run_id'] == gen_r1
@@ -431,17 +444,19 @@ def test_orchestrator_crash_reconcile_and_cli_commands(tmp_path, monkeypatch):
     insp = wf_mgr.inspect_workflow(proj_b, 'workflows/crash_test.json')
     wf_run_id = wf_store.new_workflow_run_id()
     run_dir = wf_store.run_directory(proj_b, wf_run_id)
+    from demiflow.forge.project_workspace import workspace_id, load_workspace_control
+    producer_id = workspace_id(proj_a, load_workspace_control(proj_a)[1])
     wf_store.write_manifest(run_dir, {
         'format': wf_store.MANIFEST_FORMAT,
         'wf_run_id': wf_run_id,
         'host_root': str(proj_b),
-        'host_workspace_id': 'w' + '0' * 32,
+        'host_workspace_id': workspace_id(proj_b, load_workspace_control(proj_b)[1]),
         'workflow_path': 'workflows/crash_test.json',
         'workflow_name': '崩溃对账验证',
         'workflow_digest': insp['spec']['digest'],
         'spec': insp['spec'],
         'inputs': {},
-        'resolved_projects': {'synth': {'alias': 'synth', 'name': 'proj_a_synth', 'root': str(proj_a), 'is_self': False}},
+        'resolved_projects': {'synth': {'alias': 'synth', 'name': 'proj_a_synth', 'root': str(proj_a), 'is_self': False, 'workspace_id': producer_id}},
         'authority_mode': 'trusted_local',
         'registry_path': None,
         'permission_ceiling': None,
@@ -451,7 +466,7 @@ def test_orchestrator_crash_reconcile_and_cli_commands(tmp_path, monkeypatch):
         'node_id': 'gen',
         'status': 'running',
         'project_alias': 'synth',
-        'project_root': str(proj_a),
+        'project_root': str(proj_a), 'project_workspace_id': producer_id,
         'entry': 'flows/generate.py:run',
         'params': 'configs/generate.json',
         'child_run_id': child_started['run_id'],
@@ -460,7 +475,7 @@ def test_orchestrator_crash_reconcile_and_cli_commands(tmp_path, monkeypatch):
     wf_store.update_workflow_status(run_dir, 1, 'running')
 
     # Reconcile settles the completed child run directly as succeeded with verified outputs!
-    rec = wf_mgr.reconcile_workflow_run(proj_b, wf_run_id)
+    rec = wf_mgr.reconcile_workflow_run(proj_b, wf_run_id, expected_attempt=1)
     assert rec['status'] == 'succeeded'
     assert rec['nodes']['gen']['status'] == 'succeeded'
     assert 'output_table' in rec['nodes']['gen']['artifacts']['outputs']

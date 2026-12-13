@@ -257,7 +257,8 @@ def bind_audit_report(root, digest, *, expected):
 def attach_result(root, run_id, output, alias, *, attempt, expected_result):
     """Name one observed, verified result without replacing an existing alias."""
     if attempt is None:
-        runs._attempt(runs.show(root, run_id)['attempt'], None)
+        if runs.show(root, run_id)['attempt'] is not None:
+            raise ForgeError('Execution attempt changed', code='conflict')
     elif type(attempt) is not int or not 1 <= attempt <= 32:
         raise ForgeError('Attempt must be an integer in 1..32', code='invalid_request')
     if type(expected_result) is not str or not re.fullmatch(r'[0-9a-f]{64}', expected_result):

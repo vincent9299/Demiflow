@@ -139,6 +139,7 @@ def _load_review_fallback_config() -> dict[str, Any] | None:
 
 def _run_cli_session(
     *,
+    run_result=None,
     root: Path,
     state_dir: Path,
     goal: str | None,
@@ -320,7 +321,10 @@ def _run_cli_session(
                 if control_path is not None:
                     extra_env[CONTROL_ENV] = str(control_path)
                 full_prompt = prompt if (session or not ctx_bundle.get('text')) else f"{ctx_bundle['text']}\n\n## 当前工程目标\n{prompt}"
+                from demiflow.forge.table_bindings import result_handler
                 opts = SessionOptions(
+                    bridge_handlers={'forge/result': result_handler(proj_root, run_result,
+                        allowed_roots=allowed_roots, denied_paths=forbidden_inputs)} if run_result else {},
                     project_root=Path(proj_root).absolute(),
                     role='developer',
                     mode=execution_mode,  # type: ignore[arg-type]
@@ -337,7 +341,7 @@ def _run_cli_session(
                     turn_timeout_seconds=max(0.1, remaining),
                     direct_network=False,
                 )
-                callbacks = build_development_callbacks(proj_root, on_event=_on_event, control_snapshot=control_snapshot)
+                callbacks = build_development_callbacks(proj_root, run_result=run_result, on_event=_on_event, control_snapshot=control_snapshot)
             except (OSError, ValueError, KeyboardInterrupt) as exc:
                 outcome.update(reason=str(exc)[:1024] or 'Author interval not started', cleanup='complete')
                 return outcome
@@ -410,7 +414,7 @@ def _run_cli_session(
         )
 
         return run_development(
-            state,
+            state, run_result=run_result,
             goal=goal,
             binding=binding,
             author=author_fn,
@@ -461,7 +465,7 @@ def _attach_session_options(fn):
     return fn
 
 
-def register(forge: click.Group, output) -> None:
+def register(forge: click.Group, output, *, run_result=None) -> None:
     """Register `forge session` and its backward-compatible `forge develop` alias."""
 
     def _invoke(root, state_dir, goal, agent, executable, profile, model, review, project_python,
@@ -470,7 +474,7 @@ def register(forge: click.Group, output) -> None:
             root,
             as_json,
             lambda: _run_cli_session(
-                root=root,
+                root=root, run_result=run_result,
                 state_dir=state_dir,
                 goal=goal,
                 agent=agent,

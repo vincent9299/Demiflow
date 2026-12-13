@@ -2,7 +2,7 @@
 
 The resolver returns the owners' actual DatasetRef and Path, with no JSON
 conversion or captured workspace control. Construct it in the calling process;
-worker requests continue to carry only the original JSON selectors.
+isolated inspection receives only the admitted fixed controls and paths.
 """
 from pathlib import Path
 import re
@@ -27,3 +27,25 @@ def make_resolver(registered_table: TableResolver,
                               attempt=int(parts[3]) if len(parts) == 4 else None)
         return registered_table(root, control, selector)
     return resolve
+
+
+def result_handler(root, result, *, allowed_roots=None, denied_paths=()):
+    """Host callback scoped to one project. Only a verified, in-scope table can cross the channel."""
+    root = Path(root).resolve()
+    allowed = [root / 'data', *(Path(p).resolve() for p in (allowed_roots or ()))]
+    denied = [root / '.forge', *(Path(p).resolve() for p in denied_paths)]
+
+    def read(request):
+        if type(request) is not dict or set(request) != {'selector'}:
+            raise ForgeError('Expected one table selector', code='invalid_request')
+        selector = request['selector']
+        if not isinstance(selector, str) or not selector.startswith('run:') or len(selector) > 256:
+            raise ForgeError('Invalid result selector', code='invalid_request')
+        control, _, path = make_resolver(None, result)(root, {}, selector)
+        path = Path(path).resolve()
+        if (not any(path.is_relative_to(p) for p in allowed)
+                or any(path.is_relative_to(p) for p in denied)):
+            raise PermissionError('Table outside project input scope')
+        return dict(control=control, path=str(path))
+
+    return read

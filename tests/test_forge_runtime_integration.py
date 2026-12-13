@@ -18,7 +18,7 @@ from demiflow.forge.runs import manager as runs
 
 
 from demiflow.forge.process import process_identity
-from demiflow.workbench.runs import view as run_view
+from demiflow.forge.runs import context as run_view
 from demiflow.workbench.projects import registry as console
 from demiflow.workbench.api import WorkspaceServer
 from demiflow.resources.process_observation import _pidfd, _signal_fd, unit_stopped

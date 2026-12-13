@@ -122,7 +122,8 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
 def _inspection_inputs(root, request):
     from demiflow.forge.platform_environment import read_bounded
     from demiflow.forge.project import validate_parameter_path
-    from demiflow.forge.runs.inspector import inspection_inputs
+    from demiflow.forge.runtime.env.inspection import inspection_inputs
+    from demiflow.forge.runs.manager import result_table
 
     supplied = request['arguments']
     parameter_file = None
@@ -135,7 +136,7 @@ def _inspection_inputs(root, request):
             if isinstance(parameters.get('arguments'), dict):
                 # This historical preview format passes raw arguments to the Flow.
                 parameters = {}
-    paths, fixed_inputs = inspection_inputs(root, parameters)
+    paths, fixed_inputs = inspection_inputs(root, parameters, run_result=result_table)
     if parameter_file is not None:
         paths.add(parameter_file)
     return paths, fixed_inputs
@@ -195,17 +196,11 @@ def dispatch(request):
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.table_bindings import make_resolver
     from demiflow.workbench.projects.registry import project_python_and_scope
-    table_resolver = make_resolver(ws.table_binding, runs.result_table)
     if 'table_inputs' in request:
-        from demiflow.forge.project_bindings import table_reference
-
-        def table_resolver(root, control, selector):
-            if isinstance(selector, str) and selector.startswith('run:'):
-                fact = request['table_inputs'].get(selector)
-                if fact is None:
-                    raise ForgeError('Missing admitted run output reference', code='conflict')
-                return fact['control'], table_reference(fact['control']), Path(fact['path'])
-            return ws.table_binding(root, control, selector)
+        from demiflow.forge.runtime.env.inspection import fixed_table_resolver
+        table_resolver = fixed_table_resolver(request['table_inputs'])
+    else:
+        table_resolver = make_resolver(ws.table_binding, runs.result_table)
     try:
         from demiflow.errors import DemiflowError
         from demiflow.lance import preview
@@ -265,7 +260,6 @@ def dispatch(request):
             from demiflow.workbench.graph.preview import preview as compile_preview
             value = compile_preview(root, table_resolver=table_resolver, source_modules=request.get('source_modules'), dependencies=request.get('dependencies'), **args)
         elif op == 'native_submission_inspect':
-            from demiflow.forge.runs.inspector import register_material_observer
             from demiflow.forge.runs.native_submission import inspect_submission
             from demiflow.workbench.graph.plan_callsite import PlanCallsites, pipeline_material
             from demiflow.workbench.graph.plan_details import build_plan_details
@@ -281,15 +275,11 @@ def dispatch(request):
                 pipeline = pipeline_material(root_path, target_path, source_digests)
                 return captured, shared_binding, details, pipeline
 
-            register_material_observer(_wb_material_observer)
-            try:
-                value = inspect_submission(
-                    root, table_resolver=table_resolver,
-                    source_modules=request.get('source_modules'),
-                    dependencies=request.get('dependencies'), **args,
-                )
-            finally:
-                register_material_observer(None)
+            value = inspect_submission(
+                root, table_resolver=table_resolver, observer=_wb_material_observer,
+                source_modules=request.get('source_modules'),
+                dependencies=request.get('dependencies'), **args,
+            )
         elif op == 'workbench_source':
             from demiflow.workbench.graph.model import _source_tree
             value=_source_tree(root,**args)
@@ -303,14 +293,10 @@ def dispatch(request):
             from demiflow.forge.runs.admission import describe_in_worker
             value=describe_in_worker(root,table_resolver=table_resolver, **args)
         elif op in {"run_prepare", "run_preflight", "run_resume"}:
-            from demiflow.forge.runs import manager as run_manager
             from demiflow.workbench.runs.authority import from_bootstrap
-            from demiflow.forge.runs.operations import worker_arguments
-            authority = from_bootstrap(request.get('bootstrap'), root)
-            handler = {'run_prepare': run_manager._prepare, 'run_preflight': run_manager._preflight,
-                       'run_resume': run_manager._resume}[op]
-            trusted = {'source_modules': request.get('source_modules')} if op == 'run_prepare' else {}
-            value = handler(root, **worker_arguments(op, args), authority=authority, **trusted)
+            from demiflow.forge.runs.operations import dispatch_phase
+            value = dispatch_phase(op, root, args, authority=from_bootstrap(request.get('bootstrap'), root),
+                                   source_modules=request.get('source_modules'))
         elif op == 'run_reconcile':
             from demiflow.forge.runs import manager as runs
             value = runs.reconcile_in_worker(root, **args)
@@ -469,14 +455,7 @@ def main():
     from demiflow.forge.platform import bounded_json
     if sys.argv[1:]==["--reader"]:
         from demiflow.workbench.reader import serve
-        from demiflow.forge.runs.inspector import register_host_operation
-        # Forge stays host-independent. In this bounded reader, its nested
-        # fixed-version metadata query uses the existing inline dispatch path.
-        register_host_operation(operation)
-        try:
-            serve(prepare_native,dispatch)
-        finally:
-            register_host_operation(None)
+        serve(prepare_native, dispatch)
         return
     raw=sys.stdin.buffer.read(1024**2+1)
     if len(raw)>1024**2:raise ValueError("Workspace request exceeds budget")

@@ -286,9 +286,18 @@ def _inspect_pre_tool_command(root: Path, command: str) -> ToolInterceptDecision
     return None
 
 
+def _table_resolver(run_result):
+    if run_result is None:
+        return None
+    from demiflow.forge.table_bindings import make_resolver
+    from demiflow.forge.project_workspace import table_binding
+    return make_resolver(table_binding, run_result)
+
+
 def build_development_callbacks(
     root: str | Path,
     *,
+    run_result=None,
     protected_snapshot: dict[str, tuple[bytes, int]] | None = None,
     control_snapshot: dict[str, tuple[bytes, int]] | None = None,
     authorized_paths: Callable[[], Sequence[str]] | Sequence[str] = (),
@@ -360,12 +369,13 @@ def build_development_callbacks(
                     on_quick_check(rel, file_diags)
         return diagnostics
 
+    from functools import partial
     return SessionCallbacks(
         on_event=on_event,
         on_pre_tool=on_pre_tool,
         on_post_write=on_post_write,
         check_cancel=check_cancel,
-        register_flow=register_flow,
+        register_flow=partial(register_flow, table_resolver=_table_resolver(run_result)),
         control_snapshot=protected_snapshot if control_snapshot is None else control_snapshot,
         on_test_run=on_test_run,
     )
@@ -558,7 +568,7 @@ def _test_run_observation(tests):
     return dict(source='test_run', detail=canonical(detail).decode()[:2048])
 
 
-def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection=None,
+def assess_turn(root, *, author, goal, run_result=None, changes=(), prior_sources=None, selection=None,
                 auto_review=False, round=0, budget=None, reference=None, exclude=(),
                 reviewer=None, check_cancel=None, source_current=None, protected_violations=(),
                 project_python=None, submission=None, on_review=None, inspect=True, on_budget=None, observations=None,
@@ -605,6 +615,7 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 reference=reference,
                 exclude=exclude,
                 include_hygiene=True,
+                table_resolver=_table_resolver(run_result),
                 python=project_python,
                 allowed_roots=allowed_roots,
                 denied_paths=denied_paths,
@@ -615,8 +626,10 @@ def assess_turn(root, *, author, goal, changes=(), prior_sources=None, selection
                 'source_digest', 'source_count', 'check_digest', 'coverage', 'project_dependencies',
             ) if key in check}
             if receipt['checks'].get('status') == 'passed' and _plan_relevant(paths):
-                from demiflow.forge.runs.plan import check_plans, registered_pairs
-                plan = check_plans(root, registered_pairs(root), python=project_python, read_roots=allowed_roots)
+                from demiflow.forge.development.plan import check_plans
+                from demiflow.forge.project_bindings import registered_pairs
+                plan = check_plans(root, registered_pairs(root), python=project_python, read_roots=allowed_roots,
+                                   run_result=run_result)
                 receipt['checks']['execution_plan'] = plan
                 if plan['status'] in {'failed', 'incomplete'}:
                     # Resolving the plan is part of the native dataflow check that hosts already show and the
@@ -974,6 +987,7 @@ def run_development_turn(
     root: str | Path,
     prompt: str,
     *,
+    run_result=None,
     session: ManagedSession | None = None,
     options: SessionOptions | None = None,
     goal: str | Callable[[], tuple[str, dict | None]] | None = None,
@@ -1061,7 +1075,7 @@ def run_development_turn(
     ) if guided and project_python else None
 
     callbacks = build_development_callbacks(
-        root_path,
+        root_path, run_result=run_result,
         protected_snapshot=protected_snapshot,
         authorized_paths=authorized_paths,
         on_event=_observe,
@@ -1190,7 +1204,7 @@ def run_development_turn(
             sub_id = (f'{submission}-{current_round}' if current_round and submission else (submission or uuid4().hex))
             receipt = assess_turn(
                 root_path,
-                submission=sub_id,
+                submission=sub_id, run_result=run_result,
                 author=author_facts,
                 goal=effective_goal,
                 changes=final_changes,
@@ -1264,7 +1278,7 @@ def run_development_turn(
             current_selection = fb_opts.get('selection')
             protected_snapshot = capture_protected_files(root_path)
             callbacks = build_development_callbacks(
-                root_path,
+                root_path, run_result=run_result,
                 protected_snapshot=protected_snapshot,
                 authorized_paths=authorized_paths,
                 on_event=_observe,
@@ -1296,7 +1310,7 @@ def run_development_turn(
     }
 
 
-def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
+def run_development(store, *, goal, binding, author, reviewer, run_result=None, auto_review=True,
                     seconds=3600, review_seconds=REVIEW_SECONDS, resume=False, project_python=None,
                     allowed_roots=None, denied_paths=(), author_controls=None, reviewer_identity=None):
     """Drive the complete CLI engineering loop, persisting before every author send."""
@@ -1510,7 +1524,7 @@ def run_development(store, *, goal, binding, author, reviewer, auto_review=True,
             options = state['feedback']['options'] if state['round'] else dict(auto_review=state['auto_review'], selection=None)
             receipt = assess_turn(
                 root,
-                submission=state['id'] + '-' + str(state['round']),
+                submission=state['id'] + '-' + str(state['round']), run_result=run_result,
                 author=state['author'],
                 goal=state['goal'],
                 changes=changes,

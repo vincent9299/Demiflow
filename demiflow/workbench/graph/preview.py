@@ -22,8 +22,8 @@ def parameter_document(raw):
 
 
 def _parameters(root, control, entry, path, *, table_resolver):
-    """The selected configuration bound as a run binds it (forge.runs.plan.bind_document), with its digest."""
-    from demiflow.forge.runs.plan import bind_document
+    """The selected configuration bound as a run binds it (forge.project_bindings.bind_document), with its digest."""
+    from demiflow.forge.project_bindings import bind_document
 
     if path is None:
         return {}, None
@@ -65,7 +65,7 @@ def preview(root, *, entry, params=None, table_resolver=None, source_modules=Non
             _authority = LocalAuthority(str(Path(root).absolute()), python=str(python)).bootstrap()
         return operation('plan_preview', root, entry=entry, params=params, _authority=_authority)
     from demiflow.execution.host.inspection import build_logical_plan_view
-    from demiflow.forge.runs.plan import guarded_plan
+    from demiflow.forge.runtime.env.plan import guarded_plan
     from demiflow.workbench.projects.discovery import discover
 
     root, control, _ = ws.load_workspace(root)

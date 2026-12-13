@@ -3,7 +3,6 @@ import json
 import os
 import socket
 
-from demiflow.forge.platform import bounded_json
 
 
 def _decode(raw):
@@ -23,6 +22,14 @@ def _decode(raw):
 
 
 def call(endpoint, token, turn_id, epoch, method, params):
+    from demiflow.forge.platform import bounded_json
+    payload = bounded_json(dict(token=token, turn_id=turn_id, epoch=epoch, method=method, params=params), 65535)
+    return _send(endpoint, payload)
+
+
+def _send(endpoint, payload):
+    if len(payload) > 65535:
+        raise ValueError('Control request exceeds frame budget')
     # Trusted relay overrides the host Unix path with loopback inside the
     # isolated network namespace. Arbitrary hosts and non-loopback URLs reject.
     endpoint = os.environ.get('DEMIFLOW_CONTROL_ENDPOINT') or endpoint
@@ -38,7 +45,6 @@ def call(endpoint, token, turn_id, epoch, method, params):
     else:
         raise ValueError('Unsupported control endpoint')
     with connection:
-        payload = bounded_json(dict(token=token, turn_id=turn_id, epoch=epoch, method=method, params=params), 65535)
         connection.sendall(payload + b'\n')
         with connection.makefile('rb') as stream:
             raw = stream.readline(65537)
@@ -51,3 +57,32 @@ def call(endpoint, token, turn_id, epoch, method, params):
 
 
 __all__ = ['call']
+
+
+def _bound_command(args):
+    """Restricted CLI for one host callback. No project, SDK, or local command dispatch."""
+    if len(args) not in (5, 6) or args[2] != 'forge' or any(len(a) > 1024 for a in args):
+        raise ValueError('Invalid command')
+    path, method, _, kind, action, *names = args
+    if action == 'tools' and not names:
+        name = 'tools'
+    elif action == 'invoke' and len(names) == 1:
+        name = names[0]
+    elif action in {'context', 'status'} and not names:
+        name = kind + '.' + action
+    else:
+        raise ValueError('Unsupported command')
+    with open(path, 'rb') as stream:
+        token, tid, epoch = json.loads(stream.read(4096))
+    if not token or not tid or not epoch:
+        raise ValueError('Inactive turn')
+    payload = dict(token=token, turn_id=tid, epoch=epoch, method=method, params=dict(kind=kind, name=name))
+    return _send('', json.dumps(payload).encode())
+
+
+if __name__ == '__main__':
+    import sys
+    try:
+        print(json.dumps(_bound_command(sys.argv[1:]), ensure_ascii=False))
+    except (ValueError, OSError, TypeError, KeyError):
+        raise SystemExit('Operation denied or channel unavailable')

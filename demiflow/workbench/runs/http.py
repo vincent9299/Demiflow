@@ -34,6 +34,10 @@ class HttpRoute:
 
 
 _ROUTES = (
+    HttpRoute(OPERATIONS['context'], 'GET', 'run-context'),
+    HttpRoute(OPERATIONS['request'], 'GET', 'run-request'),
+    HttpRoute(OPERATIONS['request_reconcile'], 'POST', 'run-request-reconcile'),
+    HttpRoute(OPERATIONS['reconcile'], 'POST', 'run-reconcile'),
     HttpRoute(OPERATIONS['prepare'], 'POST', 'run-prepare'),
     HttpRoute(OPERATIONS['start'], 'POST', 'run-start', http_required=frozenset({'expected_attempt'})),
     HttpRoute(OPERATIONS['show'], 'GET', 'run', wire_names=MappingProxyType({'include_report': 'report'})),

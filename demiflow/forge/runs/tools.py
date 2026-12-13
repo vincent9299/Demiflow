@@ -13,7 +13,7 @@ from types import MappingProxyType
 from demiflow.forge.platform import bounded_json
 from demiflow.forge.schema import ForgeError
 
-VERSION = 'demiflow_run_operations_v1'
+VERSION = 'demiflow_run_operations_v2'
 ARGUMENT_BYTES = 1024 * 1024
 
 
@@ -74,7 +74,19 @@ _EXPECTED = ('expected', Field('text', required=True))
 _ATTEMPT = ('attempt', Field('int', minimum=1, maximum=32, nullable=True))
 _CONTROL = ('expected_attempt', Field('int', minimum=1, maximum=32, nullable=True))
 
+_REQUEST = ('request_id', Field('text', required=True))
 _SPECS = (
+    OperationSpec('context', 'query', (_RUN, _ATTEMPT, ('logs', Field('bool')), ('offset', Field('int'))),
+        'read', 'Read only.', 'Existing run.', 'Bounded facts, coverage, blockers and evidence.',
+        'Refresh with the same identity.'),
+    OperationSpec('request', 'read', (_REQUEST,), 'read', 'Read only.', 'Known preparation request.',
+        'Preparation receipt and original run ID.', 'Never replace an unknown request.'),
+    OperationSpec('request_reconcile', 'reconcile', (_REQUEST,), 'run_control',
+        'Resolve a pending seal without starting.', 'Original request ID.', 'Updated receipt.',
+        'Inspect the original receipt after disconnect.'),
+    OperationSpec('reconcile', 'reconcile', (_RUN, ('expected_attempt', Field('int', required=True, minimum=1, maximum=32))),
+        'run_control', 'Settle a stopped attempt without starting.', 'Original attempt.',
+        'Run state and remaining blockers.', 'Read that attempt before retrying.'),
     OperationSpec('prepare', 'prepare', (
         ('entry', Field('text', required=True)), ('params', Field('parameters', required=True)),
         ('inputs', Field('object', nullable=True)), ('outputs', Field('object', nullable=True)),
@@ -129,7 +141,7 @@ def describe():
                 schema.update(minimum=field.minimum, maximum=field.maximum)
             if field.kind == 'text':
                 schema.update(minLength=1, maxLength=4096, description='At most 4096 UTF-8 bytes.')
-            if field.nullable:
+            if field.nullable and name not in spec.tool_required:
                 schema = {'anyOf': [schema, {'type': 'null'}]}
             properties[name] = schema
             if field.required or name in spec.tool_required or spec.name == 'prepare' and name == 'request_id':
@@ -153,7 +165,7 @@ def validate_tool_call(name, arguments):
     spec = OPERATIONS[operation]
     validated = spec.validate(arguments)
     if (operation == 'prepare' and not validated.get('request_id')
-            or operation in {'start', 'cancel'} and 'expected_attempt' not in validated):
+            or operation in {'start', 'cancel'} and validated.get('expected_attempt') is None):
         raise ForgeError('Tools require an explicit request/attempt identity', code='invalid_request')
     return operation, validated
 

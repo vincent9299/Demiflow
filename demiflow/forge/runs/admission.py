@@ -1,30 +1,15 @@
 """Common registered-input admission; preparation remains the execution gate."""
 
 from demiflow.forge import project_workspace as ws
-from demiflow.forge.pipeline_policy import limits_with
-from demiflow.forge.project_bindings import extract_arguments, resolve_arguments
-from demiflow.forge.schema import ForgeError
-
-
-def inputs(root, workspace, entry, params, limits):
-    admitted = limits_with(limits, policy=workspace.get("budgets"))
-    path = ws.validate_parameter_path(root, params) if isinstance(params, str) else None
-    if workspace["format"] in ws.MODERN_FORMATS:
-        if entry not in workspace["entries"]:
-            raise ForgeError(
-                "Managed execution requires an explicitly registered Flow entry"
-            )
-        if path and params not in workspace["entries"][entry]:
-            raise ForgeError("Parameter file is not registered for this Flow entry")
-    return admitted, path
+from demiflow.forge.project_bindings import extract_arguments, registered_inputs, resolve_arguments
 
 
 def describe(root, entry, *, params, limits=None):
-    from demiflow.forge.runs.inspector import operation
+    from demiflow.forge.runs.inspector import run_operation
     from demiflow.forge.runs.domain import preparation_lock
 
     with preparation_lock() as lease:
-        return operation(
+        return run_operation(
             "run_admission",
             root,
             entry=entry,
@@ -36,7 +21,7 @@ def describe(root, entry, *, params, limits=None):
 
 def describe_in_worker(root, entry, *, table_resolver, params, limits=None):
     root, workspace, _ = ws.load_workspace(root)
-    admitted, path = inputs(root, workspace, entry, params, limits)
+    admitted, path = registered_inputs(root, workspace, entry, params, limits)
     parameters = ws.read_control(path) if path else params
     arguments = resolve_arguments(root, workspace, parameters, table_resolver=table_resolver)
     raw_args, _ = extract_arguments(parameters)

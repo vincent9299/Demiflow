@@ -68,17 +68,26 @@ def register(forge: click.Group) -> None:
         from demiflow.forge.workflows import manager
         output(lambda: manager.inspect_workflow(root, path), pretty)
 
+    @workflow.command('request')
+    @root_arg
+    @click.argument('request_id')
+    @pretty
+    def request_cmd(root, request_id, pretty):
+        from demiflow.forge.workflows import manager
+        output(lambda: manager.workflow_request(root, request_id), pretty)
+
     @workflow.command('run')
+    @click.option('--request-id', help='Durable submission ID from forge run request-id.')
     @root_arg
     @path_arg
     @click.option('--inputs', 'inputs_json', help='Workflow inputs as a JSON object.')
     @reuse_option
     @python_option
     @pretty
-    def run_cmd(root, path, inputs_json, reuses, pythons, pretty):
+    def run_cmd(root, path, inputs_json, reuses, pythons, pretty, request_id):
         from demiflow.forge.workflows import manager
         output(lambda: manager.start_workflow(
-            root, path, inputs=_inputs(inputs_json),
+            root, path, request_id=request_id, inputs=_inputs(inputs_json),
             reuse_runs=_pairs(reuses, label='--reuse') or None, host=_host(pythons)), pretty)
 
     @workflow.command('runs')
@@ -113,31 +122,33 @@ def register(forge: click.Group) -> None:
     @workflow.command('cancel')
     @root_arg
     @run_arg
-    @click.option('--attempt', 'expected_attempt', type=click.IntRange(1, 32))
+    @click.option('--attempt', 'expected_attempt', required=True, type=click.IntRange(1, 32))
     @pretty
     def cancel_cmd(root, wf_run_id, expected_attempt, pretty):
         from demiflow.forge.workflows import manager
         output(lambda: manager.cancel_workflow_run(root, wf_run_id, expected_attempt=expected_attempt), pretty)
 
     @workflow.command('reconcile')
+    @click.option('--attempt', 'expected_attempt', required=True, type=click.IntRange(1, 32))
     @root_arg
     @run_arg
     @pretty
-    def reconcile_cmd(root, wf_run_id, pretty):
+    def reconcile_cmd(root, wf_run_id, expected_attempt, pretty):
         from demiflow.forge.workflows import manager
-        output(lambda: manager.reconcile_workflow_run(root, wf_run_id), pretty)
+        output(lambda: manager.reconcile_workflow_run(root, wf_run_id, expected_attempt=expected_attempt), pretty)
 
     @workflow.command('resume')
+    @click.option('--attempt', 'expected_attempt', required=True, type=click.IntRange(1, 32))
     @root_arg
     @run_arg
     @click.option('--from-node', help='Rerun this node and everything downstream of it.')
     @reuse_option
     @python_option
     @pretty
-    def resume_cmd(root, wf_run_id, from_node, reuses, pythons, pretty):
+    def resume_cmd(root, wf_run_id, expected_attempt, from_node, reuses, pythons, pretty):
         from demiflow.forge.workflows import manager
         output(lambda: manager.resume_workflow_run(
-            root, wf_run_id, from_node=from_node,
+            root, wf_run_id, expected_attempt=expected_attempt, from_node=from_node,
             reuse_runs=_pairs(reuses, label='--reuse') or None, host=_host(pythons)), pretty)
 
     @workflow.command('tools')

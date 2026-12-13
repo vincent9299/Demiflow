@@ -87,7 +87,7 @@ def test_forge_runs_a_cross_project_workflow_without_the_workbench(tmp_path, mon
     log = _forge_workflow('logs', '--root', proj_b, started['wf_run_id'])
     assert log['attempt'] == 1 and isinstance(log['text'], str) and log['next_offset'] >= 0
 
-    _forge_workflow('resume', '--root', proj_b, started['wf_run_id'], '--from-node', 'compare')
+    _forge_workflow('resume', '--root', proj_b, started['wf_run_id'], '--attempt', '1', '--from-node', 'compare')
     again = _wait_workflow(proj_b, started['wf_run_id'], attempt=2)
     assert again['status'] == 'succeeded', again
     assert again['nodes']['gen_synth']['child_run_id'] == done['nodes']['gen_synth']['child_run_id']
@@ -105,12 +105,12 @@ def test_workflow_tools_mirror_run_tools(tmp_path, monkeypatch):
     names = {d['name']: d['permission'] for d in wf_tools.describe()}
     assert names == {'workflow.validate': 'read', 'workflow.run': 'run_submit', 'workflow.status': 'read',
                      'workflow.list': 'read', 'workflow.logs': 'read', 'workflow.cancel': 'run_control',
-                     'workflow.resume': 'run_submit'}
+                     'workflow.resume': 'run_submit', 'workflow.request': 'read', 'workflow.reconcile': 'run_control'}
     with pytest.raises(ForgeError, match='Unknown tool'):
         wf_tools.validate_tool_call('run.start', {})
     with pytest.raises(ForgeError, match='expected_attempt'):
         wf_tools.validate_tool_call('workflow.cancel', {'wf_run_id': 'w1'})
-    with pytest.raises(ForgeError, match='Missing or unknown'):
+    with pytest.raises(ForgeError, match='Unknown workflow arguments'):
         wf_tools.validate_tool_call('workflow.run', {'path': 'workflows/x.json', 'registry': 'r'})
     _, proj_b, _, _, _ = _setup_two_projects(tmp_path)
     wf_rel = _write_cross_project_workflow(proj_b)

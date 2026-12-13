@@ -18,7 +18,7 @@ import subprocess
 from demiflow.workbench.graph import model
 from demiflow.forge.runs import manager as runs
 
-from demiflow.workbench.runs import view
+from demiflow.forge.runs import context as view
 
 from test_forge_runs import custom, execute
 

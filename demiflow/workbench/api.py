@@ -108,7 +108,6 @@ GET_FIELDS = {
     'operator-definition': ({'id'}, {'revision'}),
     'operator-history': ({'id'}, set()),
     'flow-arguments': ({'entry'}, set()),
-    'run-context': ({'run_id'}, {'attempt'}),
     'run-tools': (set(), set()),
     'graph': ({'basis_kind'}, {'entry','params','report_digest','run_id','attempt','node_id','node_offset'}),
     'pipeline-source': ({'graph_binding'}, set()),
@@ -127,7 +126,6 @@ GET_FIELDS = {
     'run-snapshot': ({'run_id'}, {'attempt','revision'}),
     'run-events': ({'run_id'}, {'attempt','cursor','limit'}),
     'run-metrics': ({'run_id'}, {'attempt','points','resolution'}),
-    'run-request': ({'request_id'}, set()),
     'run-compare': ({'left', 'right'}, set()),
     'run-source': ({'run_id', 'path'}, set()),
     'run-evidence': ({'run_id', 'reference'}, set()),
@@ -142,6 +140,9 @@ GET_FIELDS = {
     'workflows': (set(), set()),
     'workflow-inspect': ({'path'}, set()),
     'workflow-runs': (set(), {'workflow_path', 'offset', 'limit'}),
+    'delegation': ({'kind', 'target'}, set()),
+    'diagnosis': ({'kind', 'target', 'attempt'}, set()),
+    'workflow-request': ({'request_id'}, set()),
     'workflow-run': ({'wf_run_id'}, {'attempt', 'limit'}),
 }
 POST_FIELDS = {
@@ -168,13 +169,13 @@ POST_FIELDS = {
     'plan-pipeline-source': ({'basis'}, set()),
     'plan-node-detail': ({'basis', 'logical_node_id', 'occurrence_id', 'kind'}, set()),
     'run-admission': ({'entry','params'}, {'limits'}),
-    'run-request-reconcile': ({'request_id'},set()),
-    'run-reconcile': ({'run_id', 'expected_attempt'}, set()),
     'run-attach': ({'run_id', 'attempt', 'output', 'alias', 'expected_result'}, set()),
-    'workflow-start': ({'path'}, {'inputs', 'reuse_runs'}),
-    'workflow-cancel': ({'wf_run_id'}, {'expected_attempt'}),
-    'workflow-resume': ({'wf_run_id'}, {'from_node', 'reuse_runs'}),
-    'workflow-reconcile': ({'wf_run_id'}, set()),
+    'delegate': ({'kind', 'target', 'expected', 'expected_attempt', 'max_resumes', 'expires_in', 'reconcile'}, set()),
+    'revoke': ({'kind', 'target', 'grant_id', 'expected_attempt'}, set()),
+    'workflow-start': ({'path', 'request_id'}, {'inputs', 'reuse_runs'}),
+    'workflow-cancel': ({'wf_run_id', 'expected_attempt'}, set()),
+    'workflow-resume': ({'wf_run_id', 'expected_attempt'}, {'from_node', 'reuse_runs'}),
+    'workflow-reconcile': ({'wf_run_id', 'expected_attempt'}, set()),
 }
 GET_FIELDS.update({name: route.wire_fields() for name, route in run_http.HTTP_GET.items()})
 POST_FIELDS.update({name: route.wire_fields() for name, route in run_http.HTTP_POST.items()})
@@ -427,7 +428,7 @@ class WorkspaceServer(ThreadingHTTPServer):
         return endpoint, root, permissions
 
     def snapshot(self,root,**query):
-        from demiflow.workbench.runs.view import snapshot
+        from demiflow.forge.runs.context import snapshot
         key=(str(root),query['run_id'],query.get('attempt'))
         now=time.monotonic();cached=self.snapshots.get(key)
         if cached is None or now-cached[0]>1:
@@ -578,7 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             if getattr(exc,'reason',None)=='range_not_satisfiable':status=416
             if isinstance(exc, RequestNotDispatched):
                 value['operation_started'] = False
-            from demiflow.workbench.runs.view import ObservationResetRequired
+            from demiflow.forge.runs.context import ObservationResetRequired
             if isinstance(exc,ObservationResetRequired):
                 value.update(reset_required=True,reason=exc.reason)
         elif isinstance(exc, FileNotFoundError):
@@ -683,7 +684,10 @@ class Handler(BaseHTTPRequestHandler):
                 if value is not None and (type(value) is not str or len(value.encode()) > 2048):
                     raise ForgeError('Invalid python field', code='invalid_request')
                 continue
-            if key in {'expected_attempt', 'attempt'}:
+            if key in {'expires_in', 'max_resumes'}:
+                if type(value) is not int:
+                    raise ForgeError('Expected an integer: ' + key, code='invalid_request')
+            elif key in {'expected_attempt', 'attempt'}:
                 if value is not None and (type(value) is not int or not 1 <= value <= 32):
                     raise ForgeError('Invalid attempt', code='invalid_request')
             elif key in {'inputs', 'outputs', 'limits','graph_binding','capabilities', 'arguments', 'reuse_runs'}:
@@ -692,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
             elif key=='replace':
                 if type(value) is not list or not 1<=len(value)<=32:
                     raise ForgeError('Expected 1..32 parameter replacements',code='invalid_request')
-            elif key in {'new_outputs','telemetry','compact','run_submit','run_control','attach','create','enabled'}:
+            elif key in {'new_outputs','telemetry','compact','run_submit','run_control','attach','create','enabled','reconcile'}:
                 if type(value) is not bool:
                     raise ForgeError(key+' must be boolean', code='invalid_request')
             elif type(value) is not str or not value or len(value.encode()) > 4096:
@@ -785,11 +789,6 @@ class Handler(BaseHTTPRequestHandler):
                     value['native_notebook'] = self.server.notebooks is not None
                     value['analysis_execution_profile']=self.server.analysis_execution_profile()
                     value['analysis_features']={'annotation_definitions':True,'case_cursor':True,'catalog_profile':True,'case_media':getattr(self.server.analysis,'features',{}).get('case_media') is True,'annotation_media_basis':getattr(self.server.analysis,'features',{}).get('annotation_media_basis') is True,'case_output_groups':getattr(self.server.analysis,'features',{}).get('case_output_groups') is True,'case_review_filter':getattr(self.server.analysis,'features',{}).get('case_review_filter') is True,'notebook_history':getattr(self.server.analysis,'features',{}).get('notebook_history') is True}
-                elif url.path == '/api/run-context':
-                    from demiflow.forge.runs.context import query as run_context
-                    value = run_context(root, query['run_id'],
-                                        attempt=int(query['attempt']) if 'attempt' in query else None,
-                                        authority=run_authority(self.server, self.path, root, 'read'))
                 elif url.path == '/api/run-tools':
                     from demiflow.forge.runs.tools import describe
                     value = describe()
@@ -810,20 +809,17 @@ class Handler(BaseHTTPRequestHandler):
                     from demiflow.workbench.graph.parameters import state
                     value=state(root,**query)
                 elif url.path == '/api/run-observations':
-                    from demiflow.workbench.runs.view import observations
+                    from demiflow.forge.runs.context import observations
                     args=dict(query)
                     for key in ('attempt','limit'):
                         if key in args:args[key]=int(args[key])
                     value=observations(root,**args)
                 elif url.path in {'/api/run-snapshot','/api/run-events','/api/run-metrics'}:
-                    from demiflow.workbench.runs import view as run_view
+                    from demiflow.forge.runs import context as run_view
                     args=dict(query)
                     for key in ('attempt','points','limit'):
                         if key in args:args[key]=int(args[key])
                     value=(self.server.snapshot(root,**args) if url.path=='/api/run-snapshot' else {'/api/run-events':run_view.events,'/api/run-metrics':run_view.metrics}[url.path](root,**args))
-                elif url.path == '/api/run-request':
-                    from demiflow.forge.runs.requests import read
-                    value=read(root,query['request_id'])
                 elif url.path == '/api/project-status':
                     from demiflow.workbench.runs.authority import for_http
                     authority = for_http(self.server, urlsplit(self.path).path, root, 'read')
@@ -955,7 +951,18 @@ class Handler(BaseHTTPRequestHandler):
                     value = api.diff_reports(
                         root, query["left"], query["right"]
                     )
-                elif url.path in {'/api/workflows', '/api/workflow-inspect', '/api/workflow-runs', '/api/workflow-run'}:
+                elif url.path in {'/api/delegation', '/api/diagnosis'}:
+                    from demiflow.forge.operations import supervision
+                    from demiflow.workbench.workflows.resolver import WorkbenchHost
+                    host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
+                                         permission_ceiling=self.server.permission_ceiling(),
+                                         source_scope=self.server.source_scope)
+                    if url.path == '/api/diagnosis':
+                        from demiflow.forge.operations.diagnosis import diagnose
+                        value = diagnose(root, query['kind'], query['target'], host=host, attempt=int(query['attempt']))
+                    else:
+                        value = supervision.view(root, host=host, **query)
+                elif url.path in {'/api/workflows', '/api/workflow-inspect', '/api/workflow-runs', '/api/workflow-run', '/api/workflow-request'}:
                     from demiflow.forge.workflows import manager as wf_mgr
                     from demiflow.workbench.workflows.resolver import WorkbenchHost
                     host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
@@ -965,10 +972,12 @@ class Handler(BaseHTTPRequestHandler):
                         value = wf_mgr.list_workflows(root, host=host)
                     elif url.path == '/api/workflow-inspect':
                         value = wf_mgr.inspect_workflow(root, query['path'], host=host)
+                    elif url.path == '/api/workflow-request':
+                        value = wf_mgr.workflow_request(root, query['request_id'], host=host)
                     elif url.path == '/api/workflow-runs':
                         value = wf_mgr.list_workflow_runs(
                             root,
-                            workflow_path=query.get('workflow_path'),
+                            workflow_path=query.get('workflow_path'), host=host,
                             offset=int(query.get('offset', '0')),
                             limit=int(query.get('limit', '20')),
                         )
@@ -977,7 +986,7 @@ class Handler(BaseHTTPRequestHandler):
                             root,
                             query['wf_run_id'],
                             attempt=int(query['attempt']) if 'attempt' in query else None,
-                            event_limit=int(query.get('limit', '80')),
+                            event_limit=int(query.get('limit', '80')), host=host,
                         )
                 else:
                     self._send({"error": "Unknown endpoint"}, 404)
@@ -1110,6 +1119,17 @@ class Handler(BaseHTTPRequestHandler):
                 key = self.path.split('/')[3] if self.path.startswith('/api/workspaces/') else next(iter(self.server.single['projects']))
                 self._send(analysis_http.post(self.server,key,root,name,self._body(name),consumer_closed=self._consumer_closed))
                 return
+            if name in {'delegate', 'revoke'}:
+                from demiflow.forge.operations import supervision
+                from demiflow.workbench.workflows.resolver import WorkbenchHost
+                host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
+                                     permission_ceiling=self.server.permission_ceiling(),
+                                     source_scope=self.server.source_scope)
+                request = self._body(name)
+                with self._work(control=name == 'revoke'):
+                    action = supervision.delegate if name == 'delegate' else supervision.revoke
+                    self._send(action(root, host=host, **request))
+                return
             permission=(run_http.HTTP_POST[name].permission if name in run_http.HTTP_POST else
                         'config_write' if name in {'flow-register','parameter-preview','parameters-update','flow-arguments-save','project-file-save','project-file-create'} else
                         'run_control' if name in {'run-cancel','run-reconcile','run-request-reconcile','workflow-cancel','workflow-reconcile'} else
@@ -1163,9 +1183,6 @@ class Handler(BaseHTTPRequestHandler):
                 elif name == 'run-admission':
                     from demiflow.forge.runs.admission import describe
                     value=describe(root,**request)
-                elif name == 'run-request-reconcile':
-                    from demiflow.forge.runs.requests import reconcile
-                    value=reconcile(root,request['request_id'])
                 elif name == 'inspect':
                     from demiflow.workbench.runs.authority import for_http
                     authority = for_http(self.server, urlsplit(self.path).path, root, 'read')
@@ -1187,28 +1204,15 @@ class Handler(BaseHTTPRequestHandler):
                     value = project_ops.audit_check(root, kind=request['kind'], expected_policy=request['expected_policy'],
                                                     report_digest=request.get('digest'), authority=authority.bootstrap())
                 elif name in {'workflow-start', 'workflow-cancel', 'workflow-resume', 'workflow-reconcile'}:
-                    from demiflow.forge.workflows import manager as wf_mgr
                     from demiflow.workbench.workflows.resolver import WorkbenchHost
                     host = WorkbenchHost(registry_path=self.server.registry, inventory=self.server.inventory(),
                                          permission_ceiling=self.server.permission_ceiling(),
                                          source_scope=self.server.source_scope)
-                    if name == 'workflow-start':
-                        value = wf_mgr.start_workflow(root, request['path'], inputs=request.get('inputs'),
-                                                      reuse_runs=request.get('reuse_runs'), host=host)
-                    elif name == 'workflow-cancel':
-                        value = wf_mgr.cancel_workflow_run(root, request['wf_run_id'],
-                                                           expected_attempt=request.get('expected_attempt'), host=host)
-                    elif name == 'workflow-resume':
-                        value = wf_mgr.resume_workflow_run(root, request['wf_run_id'], from_node=request.get('from_node'),
-                                                           reuse_runs=request.get('reuse_runs'), host=host)
-                    else:
-                        value = wf_mgr.reconcile_workflow_run(root, request['wf_run_id'])
+                    from demiflow.forge.workflows import tools
+                    operation = 'run' if name == 'workflow-start' else name.removeprefix('workflow-')
+                    value = tools.perform(operation, root, host=host, **tools.OPERATIONS[operation].validate(request))
                 else:
-                    from demiflow.forge.runs import manager as runs
-                    if name == 'run-reconcile':
-                        value = runs.reconcile(root, **request)
-                    else:
-                        value = project_ops.attach_result(root, **request)
+                    value = project_ops.attach_result(root, **request)
             self._send(value)
         except Exception as exc:
             self._failure(exc)

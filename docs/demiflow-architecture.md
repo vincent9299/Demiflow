@@ -190,6 +190,7 @@ flowchart TB
         OPA --> POL
         POL --> WF & RUNS
         WF --> RUNS
+        POL & WF & RUNS --> GRANT["delegation · 宿主授权回执"]
     end
     subgraph RT["Runtime"]
         SES["session<br/>唯一组装处"]
@@ -460,6 +461,8 @@ sequenceDiagram
 
 **委托范围。** 用户可以只问“这次运行为什么慢”，也可以委托“在原预算内，技术故障最多自动续跑一次”。前者只读，后者只对选定运行生效。守护与模型诊断分别授权，默认关闭。程序处理确定性事件，只有需要判断时才调用 Agent。手动操作、Agent 请求和守护动作共用同一套 Run 或 Workflow 准入与回执。
 
+[终端和工作台用法](forge-cli.md#诊断与守护)对应同一个 [受限诊断入口](../demiflow/forge/operations/diagnosis.py) 和 [委托策略](../demiflow/forge/operations/supervision.py)。[宿主回执](../demiflow/forge/delegation.py) 仅记录授权及操作身份，不导入策略、Run 或 Workflow。[本机守护](../demiflow/forge/operations/watch.py) 按需运行，执行事实仍由 [Run](../demiflow/forge/runs/manager.py) 和 [Workflow](../demiflow/forge/workflows/manager.py) 各自维护。
+
 ##### 2.1.3.1 先看事实，再决定动作
 
 使用 [`runs.context`](../demiflow/forge/runs/context.py) 的 `query` 和 `snapshot`。保留 `forge run context` 和 `run.show`，编排从 `workflow.status` 下钻到指定子 Run。按需取日志和明细，不重复装载全图。每组事实附身份、来源、采样时间、覆盖范围与缺失原因，多次读取标明版本差异。
@@ -515,7 +518,7 @@ sequenceDiagram
 | 通用展示组件 | 依固定引用呈现表格、消息、文本、代码、JSON、HTML、图像和音视频，处理不可信内容、分页、缩放、展开与订阅。 | 答案、数据修改与运行控制由对应领域持有。 | [展示组件](../demiflow/workbench/web/workbench-presentation.js) |
 | 开发会话 `conversations` | 持有项目会话列表、展示缓存、用量统计、跨进程宿主转发、真人后续消息队列、热连接池预热调度（`prewarm`）、全局模型设置与 HTTP/SSE 流式推送。 | 待命预热池（`prewarm`）的空闲句柄缓存、淘汰与配置变更失效重建由 `conversations` 调度；会话请求与执行能力描述、会话句柄启动、开发回合、消息投递、`steer`、取消、压缩、审批回传与返工闭环统一委托 `forge.development`（底层由 `forge.runtime.session` 承载），Workbench 不直接调用第三方开发 Agent。停放的待命会话进程仍存活时继续持有该项目写者身份，空闲超过 600 秒由预热池回收后释放。人工队列仅保存待执行的真人后续消息。会话、算子内 Agent 和 Pipeline attempt 各用原身份。 | [会话服务](../demiflow/workbench/conversations/service.py)、[会话存储](../demiflow/workbench/conversations/store.py)、[全局设置](../demiflow/workbench/conversations/global_settings.py) |
 | 预览与算子图 `worker / graph` | 固定表输入，调度只读业务子进程构图，关联算子、参数与源码。 | 控制进程使用宿主 Python。业务预览统一通过 `forge.runtime.env` 使用显式项目 Python，在解释器启动配置生效前施加隔离。既有 `shared-sources.json` 与 `DEMIFLOW_WORKBENCH_SHARED_SOURCES` 沿原合同使用，包名冲突须报告。 | [预览调度](../demiflow/workbench/worker.py)、[算子图](../demiflow/workbench/graph/preview.py) |
-| 受管运行入口 `runs` | 持有多项目授权、历史索引接入、HTTP 与视图，展示单项目 Run 的状态、attempt、产物与历史。 | Web 和 `demiflow workbench run` 按入口核验调用方的当前授权，将单项目操作统一委托 `forge.runs`。通用运行事实由 Forge 汇总，Workbench 只维护视图和传输。用户委托运维时交给 Operations，界面关闭不改变委托。运行 supervisor 使用宿主 Python。Forge 从项目记录重建 `.forge/index.sqlite`，Workbench 读取索引。 | [运行授权](../demiflow/workbench/runs/authority.py)、[产品视图](../demiflow/workbench/runs/view.py)、[项目索引](../demiflow/forge/index.py) |
+| 受管运行入口 `runs` | 持有多项目授权、历史索引接入、HTTP 与视图，展示单项目 Run 的状态、attempt、产物与历史。 | Web 和 `demiflow workbench run` 按入口核验调用方的当前授权，将单项目操作统一委托 `forge.runs`。通用运行事实由 Forge 汇总，Workbench 只维护视图和传输。用户委托运维时交给 Operations，界面关闭不改变委托。运行 supervisor 使用宿主 Python。Forge 从项目记录重建 `.forge/index.sqlite`，Workbench 读取索引。 | [运行授权](../demiflow/workbench/runs/authority.py)、[产品视图](../demiflow/forge/runs/context.py)、[项目索引](../demiflow/forge/index.py) |
 | 工作流编排入口 `workflows` | 持有多项目授权、HTTP 与视图，展示编排图、`wf_run_id`、attempt 与子 Run。 | Web 按入口核验调用方的当前授权，并核对编排涉及的每个项目目录均已登记且有权限，把编排操作统一委托 `forge.workflows`；不解析项目路径、不调度、不存运行记录，也不提供命令行。调度进程由 Workbench 入口启动，以加载其授权实现。 | [登记授权与作者目录](../demiflow/workbench/workflows/resolver.py)、[调度进程入口](../demiflow/workbench/workflows/launcher.py) |
 | Notebook `notebooks` | 复用原生 Jupyter 的文档、已存输出、内核连接与 Cell 执行。文档版本、内核代际及单格执行各有身份。 | 文档可脱离内核保存重开，编辑与运行按项目权限分别控制。Jupyter Server 使用宿主 Python，内核直接使用 `projects` 登记的显式项目 Python；每次启动、重启或切换内核时，由项目登记经 `forge.runtime.env` 核验依赖声明并固定已声明源码包快照，内核可 import 项目源码与已声明包，Notebook 模块本身不导入 Forge。内核环境变量按白名单传递；只读内核设置已下线，仍登记为只读的项目启动内核时明确拒绝。AI 卡片助手已下线；数据工具面板只读列出平台工具与项目数据工具，项目数据工具以名为 `data_tools` 的 B 类源码包维护。读取数据不授予写数据权限。 | [Notebook 服务](../demiflow/workbench/notebooks/service.py)、[内核启动](../demiflow/workbench/notebooks/kernel_launcher.py) |
 | 查询与统计 | 持有 SQL、参数、固定表绑定、查询操作、取消与有界结果。 | 直接通过通用存储与查询库读取开放表文件执行有界查询，独立于 Forge 与计算底座。查询按资源配置的槽位与探测到的 CPU、cgroup 内存准入；SQL 在私有子进程中执行，父进程每 0.1 秒采样耗时、子进程 RSS、临时区字节与各级受限 cgroup 内存（扣除余量），越界即终止该子进程并报明守护项，父进程退出时子进程随之终止。SQL 可随 Notebook 保存，Python 与 SQL 显式交换结果，目录统计与枚举使用查询预算。 | [查询](../demiflow/workbench/analysis/query.py) |
