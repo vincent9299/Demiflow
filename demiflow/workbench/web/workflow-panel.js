@@ -577,8 +577,12 @@
           let started;
           try { started = await api('workflow-start', {}, body); }
           catch (err) {
-            try { started = await api('workflow-request', {request_id}); }
-            catch { throw new Error(err.message + '（请求 ' + request_id + '，请先核实受理状态）'); }
+            if (!err.outcomeUnknown) throw err;
+            started = await api('workflow-request', {request_id}).catch(() => null);
+            if (!started?.wf_run_id || started.request_id !== request_id) {
+              err.message += '（请求 ' + request_id + '，请先核实受理状态）';
+              throw err;
+            }
           }
           dialog.close();
           if (disposed || selectedPath !== launchPath) return;
