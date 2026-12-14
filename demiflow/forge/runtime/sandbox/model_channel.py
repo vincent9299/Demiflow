@@ -125,7 +125,9 @@ class _Quota:
     directory. It contains no prompt, credentials, task evidence or acceptance.
     Corruption or overlapping owners fail closed; charges precede dispatch.
     """
-    def __init__(self, path, turn_id, maximum, request_limit=REQUESTS):
+    def __init__(self, path, turn_id, maximum, request_limit=None):
+        if request_limit is None:
+            request_limit = REQUESTS
         if type(request_limit) is not int or not 1 <= request_limit <= REQUESTS:
             reject('Invalid model request budget')
         self.request_limit = request_limit
@@ -215,7 +217,7 @@ def validate_responses(value, config):
 class ModelChannel:
     """A host-owned transport bound to one configured provider, model and operation quota."""
     def __init__(self, provider, config, home, *, deadline, maximum, quota, rpc_launch=None,
-                 stderr_bytes=1024**2, defer_handshake=False, request_seconds=180, request_limit=REQUESTS):
+                 stderr_bytes=1024**2, defer_handshake=False, request_seconds=180, request_limit=None):
         self.request_limit = request_limit
         self.name, self.config, self.deadline = provider, config, deadline
         if not capabilities(provider, config)['available']:
