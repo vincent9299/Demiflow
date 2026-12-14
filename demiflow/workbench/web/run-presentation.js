@@ -54,5 +54,55 @@
     yes.onclick=async()=>{yes.disabled=no.disabled=true;try{await confirm();}catch(error){parent.append(node('p',error.message,'error-box'));}finally{yes.disabled=no.disabled=false;}};
     no.onclick=cancel;actions.append(yes,no);parent.append(actions);parent.hidden=false;yes.focus();
   }
-  globalThis.ForgeRunPresentation=Object.freeze({labels,duration,flowName,outputCount,summary,snapshot,confirmation});
+  function operations(api, kind, run) {
+    if (!run) return;
+    const target = run.run_id || run.wf_run_id, attempt = run.attempt;
+    const dialog = node('dialog'), content = node('div'), close = node('button', '关闭');
+    dialog.append(node('h3', '运行诊断与守护'), node('p', target + ' · 第 ' + attempt + ' 次'), content, close);
+    close.onclick = () => dialog.close();
+    dialog.onclose = () => dialog.remove();
+    document.body.append(dialog);
+    dialog.showModal();
+    async function render() {
+      content.replaceChildren(node('p', '正在核对当前记录…'));
+      try {
+        const evidence = await api('diagnosis', {kind, target, attempt});
+        if (!dialog.open) return;
+        const facts = evidence.evidence || evidence;
+        content.replaceChildren(node('p', '当前状态　' + (labels[facts.status] || facts.status || '未知')));
+        const detail = node('details'), text = node('pre', JSON.stringify(facts, null, 2));
+        text.style.cssText = 'max-height:35vh;max-width:65vw;overflow:auto';
+        detail.append(node('summary', '查看进度、产物和恢复依据'), text);
+        content.append(detail);
+        const grant = await api('delegation', {kind, target});
+        if (!dialog.open) return;
+        const watching = grant.status === 'watching';
+        const states = {watching:'守护中', finished:'已结束', expired:'已过期', stopped:'已停止',
+                        revoked:'已撤销', blocked:'已阻断', none:'未委托'};
+        content.append(node('p', (states[grant.status] || grant.status) +
+          (grant.id ? ' · 剩余 ' + grant.remaining + ' 次 · ' + new Date(grant.expires_at*1000).toLocaleString() : '') +
+          (grant.reason ? ' · ' + grant.reason : '')));
+        if (facts.current_attempt !== attempt || (watching && grant.attempt !== attempt)) {
+          content.append(node('p', '运行轮次已变化，请重新打开当前记录。'));
+          return;
+        }
+        if (!watching && !['starting','running','interrupted','failed'].includes(facts.status)) return;
+        if (!grant.available_actions.includes(watching ? 'revoke' : 'delegate')) return;
+        const action = node('button', watching ? '撤销委托，保留运行' : '授权守护 1 小时');
+        if (!watching) content.append(node('p', '允许对账，遇到可恢复的技术中断时，在原预算内最多续跑 1 次。关闭页面后仍生效。'));
+        content.append(action);
+        action.onclick = async () => {
+          action.disabled = true;
+          try {
+            const bound = {kind, target, expected_attempt:attempt};
+            if (watching) await api('revoke', {}, {...bound, grant_id:grant.id});
+            else await api('delegate', {}, {...bound, expected:run.digest, expires_in:3600, max_resumes:1, reconcile:true});
+            if (dialog.open) await render();
+          } catch (error) { content.append(node('p', error.message, 'error-box')); }
+        };
+      } catch (error) { content.append(node('p', error.message, 'error-box')); }
+    }
+    render();
+  }
+  globalThis.ForgeRunPresentation=Object.freeze({operations,labels,duration,flowName,outputCount,summary,snapshot,confirmation});
 })();

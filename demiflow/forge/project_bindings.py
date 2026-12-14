@@ -471,3 +471,92 @@ def resolve_flow_resources(root, tree, references, bindings, *, control=None):
             bindings[path] = binding
         result[name] = {**binding, "text": raw.decode("utf-8")} if kind == 'config' else dict(binding)
     return result
+
+
+def registered_inputs(root, workspace, entry, params, limits):
+    from .pipeline_policy import limits_with
+    from .project import MODERN_FORMATS, validate_parameter_path
+
+    admitted = limits_with(limits, policy=workspace.get("budgets"))
+    path = validate_parameter_path(root, params) if isinstance(params, str) else None
+    if workspace["format"] in MODERN_FORMATS:
+        if entry not in workspace["entries"]:
+            raise ForgeError(
+                "Managed execution requires an explicitly registered Flow entry"
+            )
+        if path and params not in workspace["entries"][entry]:
+            raise ForgeError("Parameter file is not registered for this Flow entry")
+    return admitted, path
+
+
+_LEGACY_FORMATS = {'demiflow_forge_flow_parameters_v1', 'demiflow_forge_flow_parameters_v2'}
+
+
+def bind_document(root, control, document, table_resolver, *, targets=None):
+    """The arguments ``run()`` receives for a parameter document, bound as a run binds them; ``None`` means none.
+
+    ``targets``, when given, receives the bound output targets (absolute URI -> mode and expected version).
+    """
+    if document is None:
+        return {}
+    if type(document) is not dict:
+        raise ForgeError('Plan parameters must be a JSON object', code='invalid_request')
+    if document.get('format') in _LEGACY_FORMATS:
+        # Preserve the same declared resource binding as native run preparation.
+        arguments, _, bound, _ = resolve_arguments(root, control, document, table_resolver=table_resolver)
+    elif 'format' in document:
+        raise ForgeError('Unsupported plan parameter document', code='invalid_request')
+    elif set(document) <= {'arguments', 'run_directory'} and type(document.get('arguments')) is dict:
+        arguments, bound = document['arguments'], {}
+    else:
+        arguments, _, bound, _ = resolve_arguments(root, control, document, table_resolver=table_resolver)
+    if targets is not None:
+        targets.update(bound)
+    count = 0
+
+    def visit(value, depth=0):
+        nonlocal count
+        count += 1
+        if count > 4096 or depth > 16:
+            raise ForgeError('Plan parameters exceed structural budget', code='resource_limit')
+        if type(value) is dict:
+            for child in value.values():
+                visit(child, depth + 1)
+        elif type(value) is list:
+            for child in value:
+                visit(child, depth + 1)
+
+    visit(arguments)
+    return arguments
+
+
+def bind_arguments(root, *, entry, parameters, table_resolver):
+    """In the inspector process: ``run()``'s arguments for one declared entry and parameter document (``None``: none).
+
+    Binding pins input tables by reading their metadata, which the platform only does in a bounded worker. The result
+    also lists the bound output URIs.
+    """
+    from .project import load_project_snapshot, validate_entry
+
+    root, control, _ = load_project_snapshot(root)
+    if entry not in (control.get('entries') or {}):
+        source, _ = validate_entry(root, entry)  # an entry being written binds before its registration
+        if not source.is_file():
+            raise ForgeError(f'Entry module does not exist: {entry}', code='not_found')
+    targets = {}
+    arguments = bind_document(root, control, parameters, table_resolver, targets=targets)
+    return dict(arguments=arguments, outputs=sorted(targets))
+
+
+def registered_pairs(root, *, entries=None):
+    """(entry, parameter file) pairs registered in workspace.json, optionally only for the given entries."""
+    from .project import load_project_snapshot
+
+    _, control, _ = load_project_snapshot(root)
+    pairs = []
+    for entry, params in sorted((control.get('entries') or {}).items()):
+        if entries is not None and entry not in entries:
+            continue
+        for path in (sorted(params) if params else [None]):
+            pairs.append((entry, path))
+    return pairs

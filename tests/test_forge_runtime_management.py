@@ -21,7 +21,7 @@ from demiflow.forge.runs import domain as run_domain
 
 from demiflow.forge.runs import requests as run_requests
 
-from demiflow.workbench.runs import view as run_view
+from demiflow.forge.runs import context as run_view
 from demiflow.forge.schema import ForgeError
 from demiflow.resources.process_observation import unit_stopped, require_pidfds
 from demiflow.execution.journal.run_telemetry import Telemetry, series, latest

@@ -994,6 +994,24 @@ class Service:
                 if guided else None
             )
 
+            run_result = None
+            if guided and not compact:
+                from demiflow.forge.runs.manager import result_table
+                from demiflow.forge.table_bindings import result_handler
+
+                def run_result(root, run_id, name, *, attempt=None):
+                    if Path(root).resolve() != Path(project['root']).resolve():
+                        raise PermissionError('Project differs from this turn')
+                    if self.workflow_registry is not None:
+                        from demiflow.workbench.projects.registry import load_registry
+                        item = load_registry(self.workflow_registry['path'])['projects'].get(workspace)
+                        if not item or Path(item['root']).resolve() != Path(root).resolve():
+                            raise PermissionError('Current project is no longer registered')
+                    return result_table(root, run_id, name, attempt=attempt)
+
+                options.bridge_handlers['forge/result'] = result_handler(
+                    project['root'], run_result, allowed_roots=turn_allowed_roots, denied_paths=source_denied)
+
             # Assemble engineering context / validate context budget BEFORE claiming or spawning when message turn.
             from demiflow.forge.source_snapshot import capture
             # An automatic grant may write anywhere in the project root (the Forge
@@ -1265,7 +1283,7 @@ class Service:
 
                 turn_outcome = run_development_turn(
                     project['root'],
-                    context_prompt,
+                    context_prompt, run_result=run_result,
                     session=managed_session,
                     options=options,
                     goal=lambda: self.store.review_inputs(

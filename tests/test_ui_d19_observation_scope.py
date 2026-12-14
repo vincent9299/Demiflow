@@ -9,7 +9,8 @@ import pytest
 from demiflow.execution.journal.run_journal import _node_document
 from demiflow.forge.runs import manager
 
-from demiflow.workbench.runs import facts, view
+from demiflow.workbench.runs import facts
+from demiflow.forge.runs import context as view
 from demiflow.workbench.graph import model
 
 SCOPE = ('plan_id', 'dag_id', 'plan_revision', 'occurrence_id')

@@ -18,11 +18,12 @@ import time
 import uuid
 
 from demiflow.forge import project_workspace as ws
+from demiflow.forge import delegation
 from demiflow.forge.project_io import source_digest
 from demiflow.forge.runtime.env import bound_files, sealed_root
 from demiflow.forge.process import process_identity
 from demiflow.forge.runs.authority import LocalAuthority
-from demiflow.forge.runs.admission import inputs as admit_inputs
+from demiflow.forge.project_bindings import registered_inputs
 from demiflow.forge import audit
 from demiflow.forge.platform import content_digest
 from demiflow.forge.platform import bounded_json
@@ -304,13 +305,18 @@ def durable_tree(target):
 
 @operation_budget.controlled
 def prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None, inputs=None,
-            overrides=None, output_prefix=None, request_id=None, telemetry=True, authority=None, python=None):
+            overrides=None, output_prefix=None, request_id=None, telemetry=True, authority=None, python=None,
+            parent_binding=None):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()), python=str(python) if python else None)
     authority.require(root, "run_submit")
     from demiflow.forge.runs.domain import preparation_lock
     from functools import partial
     args = dict(params=params, outputs=outputs, new_outputs=new_outputs, limits=limits, inputs=inputs,
                 overrides=overrides, output_prefix=output_prefix, telemetry=telemetry)
+    if parent_binding is not None:
+        if request_id is None or not isinstance(parent_binding, str) or not re.fullmatch(r'[a-f0-9]{64}', parent_binding):
+            raise ForgeError('Child preparation requires a parent binding and request ID', code='invalid_request')
+        args['parent_binding'] = parent_binding
     from demiflow.forge.runs.native_resources import trusted_deployment, trusted_capacity, trusted_process_environment
     args.update(trusted_capacity())
     args.update(trusted_process_environment(workspace=root))
@@ -349,7 +355,7 @@ def _validate_output_prefix(prefix):
 
 
 def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None, inputs=None,
-             overrides=None, output_prefix=None,
+             overrides=None, output_prefix=None, parent_binding=None,
              reserved_run_id=None, prepare_request_id=None, telemetry=True, authority=None, native_deployment=None,
              capacity_domain=None, capacity_scratch_bytes=None, environment_names=None, executable_dirs=None, source_modules=None, training_location=None):
     operation_budget.check()
@@ -364,7 +370,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
     change_scope = workspace.get('audit', {}).get('change_scope')
     audit.require_scope(ws.check_change_scope(root), expected_scope=change_scope)
     requested_limits = limits
-    limits, parameter_path = admit_inputs(root, workspace, entry, params, limits)
+    limits, parameter_path = registered_inputs(root, workspace, entry, params, limits)
     explicit_limits = sorted(set(requested_limits or ()) | set(workspace.get('budgets') or ()))
     if type(new_outputs) is not bool:
         raise ForgeError('new_outputs must be boolean')
@@ -556,6 +562,7 @@ def _prepare(root, entry, *, params, outputs=None, new_outputs=True, limits=None
             if change_scope is not None:
                 ws.write_control(target / 'change-baseline.json', ws.scope_baseline(root, workspace), create=True)
             manifest = dict(format=FORMAT, run_id=run_id, root=str(root), entry=entry,
+                parent_binding=parent_binding,
                 runtime_contract='demiflow_forge_runtime_v1', native_submission=True, prepare_request_id=prepare_request_id, telemetry_enabled=telemetry,
                 change_scope=change_scope,
                 journal_version=2,
@@ -693,7 +700,9 @@ def show(root, run_id, *, include_report=False, attempt=None, compact=False):
     return result
 
 
-def _describe(run_id, value):
+def _describe(run_id, value, *, metadata_reader=None):
+    if metadata_reader is None:
+        metadata_reader = _output_metadata
     m, state = value['manifest'], value['state']
     actions = {key: dict(facts) for key, facts in value['actions'].items()}
     outputs = []
@@ -706,7 +715,8 @@ def _describe(run_id, value):
         if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and (result is None
                 or facts['retained_from_attempt'] is not None and state['status'] in ACTIVE):
             verified = _verified_output(directory(m['root'], run_id), m, spec,
-                attempt=state.get('attempt'), deadline=operation_budget.current_deadline())
+                attempt=state.get('attempt'), deadline=operation_budget.current_deadline(),
+                metadata_reader=metadata_reader)
             if verified is not None:
                 result = _graph_result(spec, verified)
                 status = 'committed'
@@ -714,7 +724,7 @@ def _describe(run_id, value):
                 from demiflow.execution.host.inspection import verify_graph_write_no_effect
                 if verify_graph_write_no_effect(directory(m['root'], run_id), spec,
                         report_digest=m['report_digest'], attempt=state.get('attempt'),
-                        deadline=operation_budget.current_deadline(), metadata_reader=_output_metadata):
+                        deadline=operation_budget.current_deadline(), metadata_reader=metadata_reader):
                     status = 'no_effect'
         if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and result is not None:
             # The same original verified ACK supplies both views. A stopped
@@ -856,7 +866,7 @@ def _launch_unit(target, attempt):
 
 
 @operation_budget.controlled
-def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authority=None, python=None):
+def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authority=None, python=None, ticket=None):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()), python=str(python) if python else None)
     authority.require(root, "run_submit")
     root = Path(root).absolute()
@@ -880,7 +890,7 @@ def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authorit
             return show(root, run_id)
         other = _lease_owner(root, lease)
         if other is not None and other != run_id and _load(root, other, detail='identity')[1]['state']['status'] in ACTIVE:
-            raise ForgeError('Another run is active or needs explicit reconciliation')
+            raise ForgeError('Another run is active or needs explicit reconciliation', code='busy')
         _require_native_execution(value['manifest'], _execution_facts(target, value['manifest']))
         attempt = value['state'].get('attempt')
         run = RunJournal(target, attempt=attempt)
@@ -896,7 +906,8 @@ def start(root, run_id, *, expected, expected_attempt=_CURRENT_ATTEMPT, authorit
             # The durable fence precedes reservation and run admission.
             # The earlier directory marker is only derived-cache intent.
             # A prepared retry may reuse an unlocked fence left before reservation.
-            with authority.guard(root, 'run_submit'):
+            with authority.guard(root, 'run_submit'), delegation.admission(
+                    ticket, root, 'run', run_id, attempt, expected, 'start'):
                 if attempt == 1:
                     _verify_dependency_commit(root, value['manifest'], authority)
                 marker = index.begin(root, 'run', run_id)
@@ -1109,21 +1120,23 @@ def _check_basis(root, target, m, *, phase='preflight', authority=None):
 
 def _output_metadata(uri, version):
     """Keep output IO in the existing bounded metadata worker."""
-    from demiflow.forge.runs.inspector import operation
-    return operation('metadata', uri, version=version)
+    from demiflow.forge.runs.inspector import run_operation
+    return run_operation('metadata', uri, version=version)
 
 
 def _verified_output(target, manifest, output, *, attempt, recover=False,
-                     require_current_head=False, deadline=None):
+                     require_current_head=False, deadline=None, metadata_reader=None):
+    if metadata_reader is None:
+        metadata_reader = _output_metadata
     from demiflow.execution.host.inspection import verify_write_receipt, verify_published_output
     if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
         from demiflow.execution.host.inspection import verify_graph_write_output
         return verify_graph_write_output(target, output, report_digest=manifest['report_digest'],
             attempt=attempt, recover=recover, require_current_head=require_current_head,
-            deadline=deadline, metadata_reader=_output_metadata)
+            deadline=deadline, metadata_reader=metadata_reader)
     options = dict(expected_uri=output['uri'], attempt=attempt, recover=recover,
                    require_current_head=require_current_head, deadline=deadline,
-                   metadata_reader=_output_metadata)
+                   metadata_reader=metadata_reader)
     if output.get('mode') == 'checkpoint' or output.get('publication') == 'native_stage_v3':
         return verify_published_output(target, output['action_id'],
             expected_schema_identity=output['schema_identity'],
@@ -1187,8 +1200,51 @@ def remaining_limits(limits, state):
     return result
 
 
+def require_parent(root, run_id, binding):
+    """Before acting on a child, match its original seal to the owning workflow node."""
+    _, value = _load(root, run_id, detail='identity')
+    if not binding or value['manifest'].get('parent_binding') != binding:
+        raise ForgeError('Child run does not belong to this workflow node', code='conflict')
+
+
+def supervision_identity(root, run_id):
+    _, value = _load(root, run_id, detail='identity')
+    manifest = value['manifest']
+    if 'parent_binding' not in manifest or manifest['parent_binding'] is not None:
+        raise ForgeError('Only confirmed top-level managed runs support delegation', code='operation_rejected')
+    return value['state']['attempt'], manifest['digest']
+
+
+class ResumeBlocked(ForgeError):
+    def __init__(self, blocker):
+        self.blocker = blocker
+        super().__init__(blocker, code='operation_rejected')
+
+
+def check_automatic_resume(root, run_id, attempt):
+    """A technical interruption alone cannot prove safe replay of external calls."""
+    target, value = _load(root, run_id, detail='summary')
+    manifest, state = value['manifest'], value['state']
+    _attempt(state['attempt'], attempt)
+    if state.get('cancel_requested_at') or state.get('reason') == 'cancelled':
+        raise ResumeBlocked('cancel_requested')
+    if not (state['status'] == 'interrupted' or
+            (state['status'] == 'failed' and state.get('recoverable') is True)):
+        raise ResumeBlocked('not_technical_interruption')
+    if state.get('usage_complete') is not True:
+        raise ResumeBlocked('usage_unconfirmed')
+    if state.get('cleanup') != 'complete' or not execution_stopped(target, state):
+        raise ResumeBlocked('exit_or_cleanup_unconfirmed')
+    if (manifest.get('credential_names') or manifest.get('request_budgets') or manifest.get('evidence')
+            or manifest.get('training_deployment')):
+        raise ResumeBlocked('external_effects_unconfirmed')
+    if any(o['status'] == 'unknown' for o in _describe(run_id, value)['outputs']):
+        raise ResumeBlocked('publication_unconfirmed')
+    remaining_limits(manifest['limits'], state)
+
+
 @operation_budget.controlled
-def resume(root, run_id, *, expected, expected_attempt, authority=None):
+def resume(root, run_id, *, expected, expected_attempt, authority=None, on_prepared=None, ticket=None):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()))
     authority.require(root, "run_submit")
     # Original-contract admission with a concrete reason before any business start.
@@ -1202,11 +1258,16 @@ def resume(root, run_id, *, expected, expected_attempt, authority=None):
     RunContext.validate_recovery_identity(binding)
     from demiflow.forge.runs.domain import preparation_lock
     with preparation_lock() as lease:
-        prepared = authority.inspector_operation('run_resume', root, run_id=run_id, expected=expected, expected_attempt=expected_attempt,_pass_fds=(lease,), _authority=authority.bootstrap())
-    return start(root, run_id, expected=expected, expected_attempt=prepared['attempt'], authority=authority)
+        prepared = authority.inspector_operation('run_resume', root, run_id=run_id, expected=expected, expected_attempt=expected_attempt, ticket=ticket,
+                                                 _pass_fds=(lease,), _authority=authority.bootstrap())
+    if prepared.get('attempt') != expected_attempt + 1 or prepared.get('digest') != expected:
+        raise ForgeError('Unexpected resume receipt', code='conflict')
+    if on_prepared is not None:
+        on_prepared(prepared['attempt'])
+    return start(root, run_id, expected=expected, expected_attempt=prepared['attempt'], authority=authority, ticket=ticket)
 
 
-def _resume(root, run_id, *, expected, expected_attempt, authority=None):
+def _resume(root, run_id, *, expected, expected_attempt, authority=None, ticket=None):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()))
     authority.require(root, "run_submit")
     operation_budget.check()
@@ -1271,7 +1332,10 @@ def _resume(root, run_id, *, expected, expected_attempt, authority=None):
             try:
                 report = _execution_facts(target, manifest)
                 operation_budget.check(deadline)
-                with authority.guard(root, 'run_submit'):
+                if ticket is not None:
+                    check_automatic_resume(root, run_id, expected_attempt)
+                with authority.guard(root, 'run_submit'), delegation.admission(
+                        ticket, root, 'run', run_id, expected_attempt, expected, 'resume'):
                     control.begin_attempt(expected_attempt=expected_attempt,
                         expected_revision=value['state']['revision'],
                         actions=_fact_actions(report, manifest['outputs']))
@@ -1360,7 +1424,7 @@ def evidence(root, run_id, reference):
     return {'run_id': run_id, 'reference': reference, 'format': allowed['format'], 'document': document}
 
 
-def cancel(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT,compact=False, authority=None):
+def cancel(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT, compact=False, authority=None):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()))
     authority.require(root, "run_control")
     if type(compact) is not bool:raise ForgeError('compact must be boolean',code='invalid_request')
@@ -1370,15 +1434,22 @@ def cancel(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT,compact=False, aut
     run = RunJournal(target, attempt=attempt)
     try:
         with authority.guard(root, 'run_control'):
-            run.transition({'starting', 'running'}, 'stopping', cancel_requested_at=time.time(), stop_phase='requested')
+            stopped = delegation.stop(root, 'run', run_id, attempt)
+            if stopped:
+                # A delegated start may have won admission since the initial observation.
+                _, value = control_state(root, run_id)
+                _attempt(value['state']['attempt'], attempt)
+            if not stopped or value['state']['status'] in ACTIVE:
+                run.transition({'starting', 'running'}, 'stopping', cancel_requested_at=time.time(), stop_phase='requested')
     except ExecutionConflict as exc:
         raise ForgeError(str(exc), code='conflict') from exc
     return snapshot(root,run_id,attempt=attempt) if compact and value.get('managed') else show(root, run_id, attempt=attempt)
 
 
-def result_table(root, run_id, name, *, attempt=None):
+def result_table(root, run_id, name, *, attempt=None, metadata_reader=None):
     target, value = _load(root, run_id, attempt=attempt)
-    item = next((o for o in _describe(run_id, value)['outputs'] if o['name'] == name), None)
+    outputs = _describe(run_id, value, metadata_reader=metadata_reader)['outputs']
+    item = next((o for o in outputs if o['name'] == name), None)
     if item is None or item['result'] is None:
         raise ForgeError('This output has no verified fixed table reference')
     if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
@@ -1386,7 +1457,8 @@ def result_table(root, run_id, name, *, attempt=None):
     from demiflow.lance.refs import DatasetRef
     ref = DatasetRef.from_dict(item['result']['ref'])
     verified = _verified_output(target, value['manifest'], item,
-        attempt=value['state'].get('attempt'), deadline=operation_budget.current_deadline())
+        attempt=value['state'].get('attempt'), deadline=operation_budget.current_deadline(),
+        metadata_reader=metadata_reader)
     if (verified is None or verified['version'] != ref.lance_version
             or verified['schema_hash'] != ref.schema_hash or verified['row_count'] != ref.row_count
             or ref.relative_uri != item['relative_uri'] or ref.store_id != item['location_id']):
@@ -1551,14 +1623,16 @@ def _load_for_reconcile(root, run_id, *, detail='full'):
         return _load(root, run_id, detail=detail)
 
 
-def reconcile(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT):
-    from demiflow.forge.runs.inspector import operation
+def reconcile(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT, authority=None, ticket=None):
+    authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()))
+    from demiflow.forge.runs.inspector import run_operation
     from demiflow.forge.runs.domain import preparation_lock
-    with preparation_lock() as lease:
+    with authority.guard(root, 'run_control'), preparation_lock() as lease:
         with execution_lock(root):
             _, value = _load_for_reconcile(root, run_id, detail='identity')
             expected_attempt = _attempt(value['state'].get('attempt'), expected_attempt)
-        return operation('run_reconcile', root, run_id=run_id, expected_attempt=expected_attempt,_pass_fds=(lease,))
+        with delegation.admission(ticket, root, 'run', run_id, expected_attempt, value['manifest']['digest'], 'reconcile'):
+            return run_operation('run_reconcile', root, run_id=run_id, expected_attempt=expected_attempt, _pass_fds=(lease,))
 
 
 def reconcile_in_worker(root, run_id, *, expected_attempt):
@@ -1633,8 +1707,6 @@ def reconcile_in_worker(root, run_id, *, expected_attempt):
     return result
 
 
-_reconcile = reconcile_in_worker
-
 
 def compare(root, left, right):
     a, b = show(root, left, include_report=True), show(root, right, include_report=True)
@@ -1642,6 +1714,29 @@ def compare(root, left, right):
         same_source=a['report']['binding']['sources'] == b['report']['binding']['sources'],
         same_inputs=a['report']['binding']['tables'] == b['report']['binding']['tables'],
         quality_evaluation='not_defined')
+
+
+def sealed_report(root, run_id, *, attempt):
+    """Return the report and seal digest belonging to this exact historical attempt."""
+    target, value = _load(root, run_id, detail='identity', attempt=attempt)
+    _attempt(value['state'].get('attempt'), attempt)
+    manifest = value['manifest']
+    return _report(target, manifest), manifest['digest']
+
+
+def platform_source(root, run_id, path, *, attempt):
+    """Return verified original platform bytes, or None when the seal omits this source."""
+    target, value = _load(root, run_id, detail='identity', attempt=attempt)
+    _attempt(value['state'].get('attempt'), attempt)
+    facts = value['manifest'].get('platform', {})
+    evidence = next((item for item in facts.get('files', []) if item['path'] == path), None)
+    if evidence is None:
+        return None
+    sealed = ws.relative_path(target / 'runtime/demiflow', path)
+    raw = read_bounded(sealed, min(facts['limits']['file_bytes'], 2 * 1024**2))
+    if hashlib.sha256(raw).hexdigest() != evidence['sha256']:
+        raise ForgeError('Sealed API source differs', code='conflict')
+    return raw
 
 
 def source(root, run_id, path):

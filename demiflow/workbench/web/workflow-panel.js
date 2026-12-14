@@ -109,7 +109,10 @@
     const resumeBtn = el('button', '断点续跑', 'wf-btn-resume'); resumeBtn.type = 'button'; resumeBtn.hidden = true;
     const reconcileBtn = el('button', '对账恢复', 'wf-btn-reconcile'); reconcileBtn.type = 'button'; reconcileBtn.hidden = true;
     const sourceBtn = el('button', '源码', 'pw-header-ghost wf-btn-source'); sourceBtn.type = 'button';
-    headerActions.append(runPicker, runBtn, stopBtn, resumeBtn, reconcileBtn, sourceBtn);
+    const supervisionBtn = el('button', '诊断与守护');
+    supervisionBtn.type = 'button';
+    supervisionBtn.onclick = () => globalThis.ForgeRunPresentation.operations(api, 'workflow', currentRun);
+    headerActions.append(runPicker, runBtn, stopBtn, resumeBtn, reconcileBtn, supervisionBtn, sourceBtn);
     header.append(headerLeft, headerActions);
 
     const bannerBox = el('div', undefined, 'wf-banners');
@@ -137,8 +140,9 @@
       pollTimer = setTimeout(async () => {
         if (disposed || !active || !selectedRunId) return;
         try {
+          const selected = currentRun;
           const fresh = await api('workflow-run', {wf_run_id: selectedRunId});
-          if (disposed || !active || fresh.wf_run_id !== selectedRunId) return;
+          if (disposed || !active || fresh.wf_run_id !== selectedRunId || currentRun !== selected) return;
           currentRun = fresh;
           renderStage();
           if (selectedNodeId) renderNodeDetail(selectedNodeId);
@@ -247,6 +251,7 @@
       stopBtn.disabled = busyAction || currentRun?.status === 'stopping';
       resumeBtn.hidden = !currentRun || isActive || currentRun.status === 'succeeded';
       resumeBtn.disabled = busyAction;
+      supervisionBtn.hidden = !currentRun;
       reconcileBtn.hidden = !currentRun?.needs_reconcile;
       reconcileBtn.disabled = busyAction;
     }
@@ -564,10 +569,21 @@
           for (const [nid, sel] of Object.entries(reuseSelects)) {
             if (sel.value) reusePayload[nid] = sel.value;
           }
-          const body = {path: launchPath};
+          const bytes = crypto.getRandomValues(new Uint8Array(16));
+          const request_id = 'p' + Date.now() + '-' + Array.from(bytes, x => x.toString(16).padStart(2, '0')).join('');
+          const body = {path: launchPath, request_id};
           if (Object.keys(inputsPayload).length) body.inputs = inputsPayload;
           if (Object.keys(reusePayload).length) body.reuse_runs = reusePayload;
-          const started = await api('workflow-start', {}, body);
+          let started;
+          try { started = await api('workflow-start', {}, body); }
+          catch (err) {
+            if (!err.outcomeUnknown) throw err;
+            started = await api('workflow-request', {request_id}).catch(() => null);
+            if (!started?.wf_run_id || started.request_id !== request_id) {
+              err.message += '（请求 ' + request_id + '，请先核实受理状态）';
+              throw err;
+            }
+          }
           dialog.close();
           if (disposed || selectedPath !== launchPath) return;
           selectedRunId = started.wf_run_id;
@@ -612,7 +628,7 @@
       if (!selectedRunId || busyAction) return;
       busyAction = true; renderHeader();
       try {
-        currentRun = await api('workflow-reconcile', {}, {wf_run_id: selectedRunId});
+        currentRun = await api('workflow-reconcile', {}, {wf_run_id: selectedRunId, expected_attempt: currentRun.attempt});
         renderStage();
         if (selectedNodeId) renderNodeDetail(selectedNodeId);
         refreshListQuiet();
@@ -624,7 +640,7 @@
       if (!selectedRunId || busyAction) return;
       busyAction = true; renderHeader();
       try {
-        const body = {wf_run_id: selectedRunId, ...(fromNode ? {from_node: fromNode} : {})};
+        const body = {wf_run_id: selectedRunId, expected_attempt: currentRun.attempt, ...(fromNode ? {from_node: fromNode} : {})};
         currentRun = await api('workflow-resume', {}, body);
         renderStage();
         if (selectedNodeId) renderNodeDetail(selectedNodeId);
@@ -650,7 +666,9 @@
         return;
       }
       try {
-        currentRun = await api('workflow-run', {wf_run_id: nextId});
+        const selected = await api('workflow-run', {wf_run_id: nextId});
+        if (disposed || selectedRunId !== nextId) return;
+        currentRun = selected;
         renderStage();
         if (selectedNodeId) renderNodeDetail(selectedNodeId);
         schedulePoll();

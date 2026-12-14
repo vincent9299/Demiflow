@@ -1,4 +1,4 @@
-"""Shared contracts for the existing seven workspace run operations.
+"""Shared contracts for the managed workspace run operations.
 
 This finite adapter validates input and calls the run domain once with trusted
 composition. It owns no execution state, retry, queue or resource allocator.
@@ -27,13 +27,21 @@ def perform(name, root, *, authority=None, **arguments):
     authority = authority if authority is not None else LocalAuthority(str(Path(root).absolute()))
     authority.require(root, spec.permission)
 
+    if name == 'context':
+        from demiflow.forge.runs.context import query
+        return query(root, authority=authority, **arguments)
+    if name in {'request', 'request_reconcile'}:
+        from demiflow.forge.runs import requests
+        with authority.guard(root, spec.permission):
+            action = requests.read if name == 'request' else requests.reconcile
+            return action(root, arguments['request_id'])
     if name in {'start', 'cancel'} and 'expected_attempt' not in arguments:
         # Legacy local CLI: resolve once, then let the real domain CAS reject a
         # race. An explicit null remains a legacy identity, never "current".
         from demiflow.forge.runs.context import control_state
         _, value = control_state(root, arguments['run_id'])
         arguments['expected_attempt'] = value['state'].get('attempt')
-    if name in {'prepare', 'start', 'cancel', 'resume'}:
+    if name in {'prepare', 'start', 'cancel', 'resume', 'reconcile'}:
         arguments['authority'] = authority
     return getattr(runs, spec.handler)(root, **arguments)
 
@@ -47,7 +55,7 @@ def worker_arguments(name, arguments):
     if type(arguments) is not dict:
         raise ForgeError('Worker run arguments must be an object', code='invalid_request')
     if name == 'run_prepare':
-        internal = {k: v for k, v in arguments.items() if k in {'reserved_run_id', 'prepare_request_id', 'native_deployment', 'training_location', 'capacity_domain', 'capacity_scratch_bytes', 'environment_names', 'executable_dirs'}}
+        internal = {k: v for k, v in arguments.items() if k in {'reserved_run_id', 'prepare_request_id', 'parent_binding', 'native_deployment', 'training_location', 'capacity_domain', 'capacity_scratch_bytes', 'environment_names', 'executable_dirs'}}
         public = {k: v for k, v in arguments.items() if k not in internal}
         # request_id belongs to the parent receipt wrapper, not _prepare.
         if 'request_id' in public:
@@ -82,5 +90,20 @@ def worker_arguments(name, arguments):
             raise ForgeError('Invalid preflight arguments', code='invalid_request')
         return OPERATIONS['start'].validate(arguments)
     if name == 'run_resume':
-        return OPERATIONS['resume'].validate(arguments)
+        ticket = arguments.get('ticket')
+        if ticket is not None:
+            Field('text').check('ticket', ticket)
+        return dict(OPERATIONS['resume'].validate({k: v for k, v in arguments.items() if k != 'ticket'}),
+                    ticket=ticket)
     raise ForgeError('Unknown run inspection phase', code='invalid_request')
+
+
+def dispatch_phase(name, root, arguments, *, authority, source_modules=None):
+    """Run a fixed internal phase after the host has authenticated its bootstrap."""
+    from demiflow.forge.runs import manager
+
+    handlers = {'run_prepare': manager._prepare, 'run_preflight': manager._preflight, 'run_resume': manager._resume}
+    validated = worker_arguments(name, arguments)
+    if name == 'run_prepare':
+        validated['source_modules'] = source_modules
+    return handlers[name](root, **validated, authority=authority)

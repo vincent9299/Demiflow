@@ -19,19 +19,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from demiflow.forge.schema import ForgeError
 from demiflow.forge.workflow import resolve_node_overrides
 from demiflow.forge.process import process_identity
-from demiflow.forge.runs import manager as runs
+from demiflow.forge.runs import manager as runs, requests
 from demiflow.forge.runs.authority import from_bootstrap as forge_from_bootstrap
 from demiflow.forge.workflows import store
 
 _POLL_INTERVAL_S = 0.15
 _BUSY_RETRY_S = 0.4
-
-
-def _is_project_busy_error(exc: Exception) -> bool:
-    if isinstance(exc, ForgeError) and exc.code == 'busy':
-        return True
-    msg = str(exc).lower()
-    return 'already active' in msg or 'execution lock' in msg or 'another run' in msg
 
 
 def _child_error_message(child: dict) -> str:
@@ -101,7 +94,8 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
 
     with store.hold_orchestrator_lock(run_dir):
         snap = store.read_run_snapshot(run_dir, attempt=attempt)
-        if snap['status'] in store.TERMINAL_WORKFLOW_STATUSES:
+        store.verify_nodes(manifest, snap)
+        if snap['current_attempt'] != attempt or snap['status'] in store.TERMINAL_WORKFLOW_STATUSES:
             return 0
         store.update_workflow_status(
             run_dir, attempt, 'running',
@@ -118,6 +112,8 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
         # Re-adopt any child runs that were still alive across orchestrator recovery.
         for nid, st in node_states.items():
             if st['status'] == 'running' and st.get('child_run_id'):
+                authority_for(st['project_alias'], st['project_root'], 'run_submit').require(st['project_root'], 'read')
+                runs.require_parent(st['project_root'], st['child_run_id'], store.child_binding(manifest, nid))
                 active[nid] = {
                     'project_alias': st['project_alias'],
                     'project_root': st['project_root'],
@@ -138,18 +134,11 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
                     target_root = info['project_root']
                     child_run_id = info['child_run_id']
                     child_attempt = info.get('child_attempt')
-                    try:
-                        child = runs.show(target_root, child_run_id, attempt=child_attempt)
-                    except Exception as exc:
-                        err_msg = f'查询子管线状态失败：{exc}'[:2048]
-                        store.update_node(run_dir, attempt, nid, status='failed', error=err_msg, finished_at=time.time())
-                        store.append_event(run_dir, attempt, 'node.failed', node_id=nid, detail={'error': err_msg})
-                        node_states[nid]['status'] = 'failed'
-                        node_states[nid]['error'] = err_msg
-                        del active[nid]
-                        if on_failure == 'fail_fast':
-                            fail_fast_triggered = True
-                        continue
+                    auth = authority_for(info['project_alias'], target_root, 'run_submit')
+                    auth.require(target_root, 'read')
+                    child = runs.show(target_root, child_run_id, attempt=child_attempt, compact=True)
+                    if child['current_attempt'] != child_attempt:
+                        raise ForgeError('Child attempt changed outside this workflow', code='conflict')
 
                     c_status = child.get('status')
                     if c_status == 'succeeded':
@@ -207,10 +196,12 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
                         if on_failure == 'fail_fast' and c_status != 'cancelled':
                             fail_fast_triggered = True
                     elif c_status in {'starting', 'running', 'stopping'} and child.get('supervisor_alive') is False:
-                        try:
-                            runs.reconcile(target_root, child_run_id)
-                        except Exception:
-                            pass
+                        # A missing PID may be the launch window. Reconciliation is a separate permission.
+                        if (child['status'] != 'starting' or child['state'].get('supervisor')
+                                or time.time() - child['state'].get('started_at', 0) > 30):
+                            # Leave the attempt open. Only an authorised reconciliation can settle it.
+                            store.append_event(run_dir, attempt, 'node.supervision_unconfirmed', node_id=nid)
+                            return 1
 
                 if fail_fast_triggered and active:
                     _cancel_active_children(authority_for, active, cancelled_sent, run_dir, attempt)
@@ -265,129 +256,56 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
                                 st['status'] = 'waiting_project'
                             continue
 
-                        # Respect brief backoff when retrying a project busy with an external run.
-                        wait_meta = prepared_waiting.get(nid)
-                        if wait_meta and time.monotonic() < wait_meta.get('next_try', 0.0):
+                        waiting = prepared_waiting.get(nid)
+                        if waiting and time.monotonic() < waiting['next_try']:
                             continue
-
-                        # Try launching this node!
                         try:
                             submit_auth = authority_for(proj_alias, target_root, 'run_submit')
-                            started = None
+                            submit_auth.require(target_root, 'run_submit')
+                            if store.is_stop_requested(run_dir, attempt):
+                                break
+                            if st.get('child_run_id'):
+                                runs.require_parent(target_root, st['child_run_id'], store.child_binding(manifest, nid))
+                                # Waiting for capacity never changes the intent or the child identity.
+                                child = runs.show(target_root, st['child_run_id'], compact=True)
+                                if child['attempt'] != st['child_attempt']:
+                                    raise ForgeError('Child attempt changed. Reconcile before continuing.', code='conflict')
+                            else:
+                                upstream = {dep: node_states[dep]['artifacts'] for dep in node_def['deps']}
+                                overrides, bindings = resolve_node_overrides(
+                                    node_def, inputs_values=inputs_values, upstream_artifacts=upstream)
+                                if not st.get('request_id'):
+                                    st['request_id'] = requests.request_id()
+                                    store.append_event(run_dir, attempt, 'node.preparing', node_id=nid,
+                                        detail={'request_id': st['request_id'], 'project': proj_alias, 'entry': node_def['entry']})
+                                store.update_node(run_dir, attempt, nid, status='preparing',
+                                                  resolved_overrides=overrides, bindings=bindings, error=None,
+                                                  started_at=time.time())
+                                child = runs.prepare(
+                                    target_root, node_def['entry'], params=node_def['params'],
+                                    overrides=overrides or None, output_prefix=f'workflows/{wf_run_id}/a{attempt}_{nid}',
+                                    new_outputs=True, request_id=st['request_id'], authority=submit_auth,
+                                    parent_binding=store.child_binding(manifest, nid))
+                                st.update(child_run_id=child['run_id'], child_attempt=child['attempt'])
+                                store.update_node(run_dir, attempt, nid, child_run_id=child['run_id'],
+                                                  child_attempt=child['attempt'])
+                            if store.is_stop_requested(run_dir, attempt):
+                                break
+                            if child['status'] == 'prepared':
+                                started = runs.start(target_root, child['run_id'], expected=child['digest'],
+                                                     expected_attempt=child['attempt'], authority=submit_auth)
+                            elif child['status'] in runs.ACTIVE or child['status'] == 'succeeded':
+                                started = child
+                            else:
+                                def record_prepared(next_attempt):
+                                    st['child_attempt'] = next_attempt
+                                    store.update_node(run_dir, attempt, nid, child_attempt=next_attempt)
+                                    if store.is_stop_requested(run_dir, attempt):
+                                        raise ForgeError('Workflow stopped before child start', code='conflict')
 
-                            # Case A: resume an interrupted child run preserving P2/P4 checkpoints.
-                            if st['status'] == 'pending_resume' and st.get('child_run_id'):
-                                try:
-                                    prev_child = runs.show(target_root, st['child_run_id'])
-                                    resumed = runs.resume(
-                                        target_root,
-                                        st['child_run_id'],
-                                        expected=prev_child['digest'],
-                                        expected_attempt=prev_child['attempt'],
-                                        authority=submit_auth,
-                                    )
-                                    started = resumed
-                                    store.append_event(
-                                        run_dir, attempt, 'node.child_resumed', node_id=nid,
-                                        detail={'child_run_id': resumed['run_id'], 'attempt': resumed['attempt']},
-                                    )
-                                except Exception as resume_exc:
-                                    if _is_project_busy_error(resume_exc):
-                                        prepared_waiting[nid] = {'next_try': time.monotonic() + _BUSY_RETRY_S}
-                                        if st['status'] != 'waiting_project':
-                                            store.update_node(run_dir, attempt, nid, status='waiting_project')
-                                            st['status'] = 'waiting_project'
-                                        continue
-                                    # Fall back cleanly to fresh prepare + start if child run is not checkpoint-resumable.
-                                    store.append_event(
-                                        run_dir, attempt, 'node.resume_fallback', node_id=nid,
-                                        detail={'reason': str(resume_exc)[:512]},
-                                    )
-
-                            # Case B: previously prepared child waiting for external run on target project.
-                            if started is None and wait_meta and wait_meta.get('prepared'):
-                                prep = wait_meta['prepared']
-                                try:
-                                    started = runs.start(
-                                        target_root,
-                                        prep['run_id'],
-                                        expected=prep['digest'],
-                                        expected_attempt=prep['attempt'],
-                                        authority=submit_auth,
-                                    )
-                                except Exception as start_exc:
-                                    if _is_project_busy_error(start_exc):
-                                        wait_meta['next_try'] = time.monotonic() + _BUSY_RETRY_S
-                                        continue
-                                    raise
-
-                            # Case C: fresh resolve -> prepare -> start.
-                            if started is None:
-                                upstream_artifacts = {
-                                    dep: (node_states[dep].get('artifacts') or {})
-                                    for dep in node_def['deps']
-                                }
-                                resolved_overrides, bindings = resolve_node_overrides(
-                                    node_def,
-                                    inputs_values=inputs_values,
-                                    upstream_artifacts=upstream_artifacts,
-                                )
-                                now = time.time()
-                                store.update_node(
-                                    run_dir, attempt, nid,
-                                    status='preparing',
-                                    resolved_overrides=resolved_overrides,
-                                    bindings=bindings,
-                                    error=None,
-                                    started_at=now,
-                                )
-                                store.append_event(
-                                    run_dir, attempt, 'node.preparing', node_id=nid,
-                                    detail={'project': proj_alias, 'entry': node_def['entry']},
-                                )
-                                st['status'] = 'preparing'
-                                st['resolved_overrides'] = resolved_overrides
-                                st['bindings'] = bindings
-
-                                output_prefix = f'workflows/{wf_run_id}/a{attempt}_{nid}'
-                                prep = runs.prepare(
-                                    target_root,
-                                    node_def['entry'],
-                                    params=node_def['params'],
-                                    overrides=(resolved_overrides if resolved_overrides else None),
-                                    output_prefix=output_prefix,
-                                    new_outputs=True,
-                                    authority=submit_auth,
-                                )
-                                store.update_node(
-                                    run_dir, attempt, nid,
-                                    child_run_id=prep['run_id'],
-                                    child_attempt=prep['attempt'],
-                                )
-                                st['child_run_id'] = prep['run_id']
-                                st['child_attempt'] = prep['attempt']
-                                try:
-                                    started = runs.start(
-                                        target_root,
-                                        prep['run_id'],
-                                        expected=prep['digest'],
-                                        expected_attempt=prep['attempt'],
-                                        authority=submit_auth,
-                                    )
-                                except Exception as start_exc:
-                                    if _is_project_busy_error(start_exc):
-                                        prepared_waiting[nid] = {
-                                            'prepared': prep,
-                                            'next_try': time.monotonic() + _BUSY_RETRY_S,
-                                        }
-                                        store.update_node(run_dir, attempt, nid, status='waiting_project')
-                                        store.append_event(
-                                            run_dir, attempt, 'node.waiting_project', node_id=nid,
-                                            detail={'project': proj_alias, 'child_run_id': prep['run_id']},
-                                        )
-                                        st['status'] = 'waiting_project'
-                                        continue
-                                    raise
+                                started = runs.resume(target_root, child['run_id'], expected=child['digest'],
+                                                      expected_attempt=child['attempt'], authority=submit_auth,
+                                                      on_prepared=record_prepared)
 
                             # Launch succeeded!
                             prepared_waiting.pop(nid, None)
@@ -420,6 +338,14 @@ def run_attempt(host_root: Path | str, wf_run_id: str, attempt: int, *, host_bin
                             if grp:
                                 active_by_group[grp] = active_by_group.get(grp, 0) + 1
                         except Exception as exc:
+                            if isinstance(exc, ForgeError) and exc.code == 'busy':
+                                since = waiting['since'] if waiting else time.monotonic()
+                                if time.monotonic() - since < 300:
+                                    prepared_waiting[nid] = dict(since=since, next_try=time.monotonic() + _BUSY_RETRY_S)
+                                    if st['status'] != 'waiting_project':
+                                        st['status'] = 'waiting_project'
+                                        store.update_node(run_dir, attempt, nid, status='waiting_project')
+                                    continue
                             err_msg = str(exc)[:2048]
                             now = time.time()
                             prepared_waiting.pop(nid, None)

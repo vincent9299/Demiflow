@@ -184,11 +184,11 @@ def _ready(root, value):
 
 
 def reconcile(root, identity):
-    from demiflow.forge.runs.inspector import operation
+    from demiflow.forge.runs.inspector import run_operation
     from demiflow.forge.runs.domain import preparation_lock
 
     with preparation_lock() as lease:
-        return operation(
+        return run_operation(
             "run_prepare_reconcile", root, identity=identity, _pass_fds=(lease,)
         )
 
@@ -281,6 +281,3 @@ def reconcile_in_worker(root, identity):
         atomic_write_json(parent / (identity + ".json"), value)
         _ready(root, value)
         return value
-
-
-_reconcile = reconcile_in_worker

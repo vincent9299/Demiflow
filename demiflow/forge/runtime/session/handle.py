@@ -102,6 +102,7 @@ def _compute_compatibility_fingerprint(options: SessionOptions, agent_name: str)
     payload = {
         'project_root': str(Path(options.project_root).resolve()),
         'role': str(options.role),
+        'bridge_only': options.bridge_only,
         'mode': str(options.mode),
         'agent_name': str(agent_name),
         'project_python': str(py_path) if py_path is not None else None,
@@ -207,12 +208,15 @@ class _SessionBridgeServer(BridgeServer):
         **kwargs: Any,
     ) -> None:
         """`private_home`: the agent's private HOME; packages it stages there (its $TMPDIR) may be vendored."""
+        self.bridge_only = kwargs.pop('bridge_only', False)
         self.bind_handlers(extra_handlers)
         super().__init__(input_access, **kwargs)
         self.private_home = Path(private_home).resolve() if private_home is not None else None
 
     def bind_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
-        self._extra_handlers: dict[str, Callable[..., Any]] = {'forge/dep': self._dependency_request, **dict(handlers or {})}
+        self._extra_handlers = dict(handlers or {})
+        if not self.bridge_only:
+            self._extra_handlers.setdefault('forge/dep', self._dependency_request)
 
     def _dependency_request(self, params: Any) -> dict[str, Any]:
         """Run an offline `forge dep vendor|remove` with this turn's project and read scope."""
@@ -242,6 +246,8 @@ class _SessionBridgeServer(BridgeServer):
             return answer
 
     def dispatch(self, method: str, params: Any, active: Any) -> Any:
+        if self.bridge_only and method not in self._extra_handlers:
+            raise ForgeError('Session capability not granted', code='operation_rejected')
         custom = self._extra_handlers.get(method)
         if custom is not None:
             with self.lock:
@@ -384,6 +390,8 @@ class _ManagedAgentSession(ManagedSession):
                 and self._process.poll() is None)
 
     def update_bridge_handlers(self, handlers: dict[str, Callable[..., Any]] | None) -> None:
+        if self._options.bridge_only:
+            raise ForgeError('Isolated bridge capabilities are immutable', code='operation_rejected')
         mapping = dict(handlers or {})
         self._bridge_handlers = mapping
         with self._bridge.lock:
@@ -869,6 +877,10 @@ def open_session(
     starting = False
 
     try:
+        if options.bridge_only and (options.mode != 'restricted' or options.role != 'readonly'
+                or options.direct_network or options.read_roots or options.extra_read_paths
+                or options.resume_session_id or not options.model_channel_config or len(options.bridge_handlers) != 1):
+            raise ForgeError('Isolated bridge requires a new restricted read-only session', code='invalid_request')
         if options.role not in ('developer', 'readonly'):
             raise ForgeError(f'Unsupported session role: {options.role!r}', code='invalid_request')
         if options.mode not in ('restricted', 'trusted_local'):
@@ -961,6 +973,7 @@ def open_session(
                     quota=None,
                     rpc_launch=rpc_launch,
                     request_seconds=req_secs,
+                    **({'request_limit': 8} if options.bridge_only else {}),
                 )
                 denied_candidates.append(model_channel.socket_dir)
 
@@ -987,7 +1000,8 @@ def open_session(
             k: v for k, v in (options.bridge_handlers or {}).items()
             if k not in {'forge/review', 'forge/projects'}
         }
-        bridge = _SessionBridgeServer(private_home=agent_home, extra_handlers=extra_bridge)
+        bridge = _SessionBridgeServer(private_home=agent_home, extra_handlers=extra_bridge,
+                                      bridge_only=options.bridge_only)
         denied_candidates.append(bridge.directory)
 
         filtered_denied = tuple(
@@ -1016,6 +1030,7 @@ def open_session(
         shims = SandboxShims(
             {
                 'root': str(project_root),
+                'bridge_method': next(iter(extra_bridge)) if options.bridge_only else None,
                 'kind': options.project_kind if options.role == 'developer' else 'review',
                 'phase': options.project_phase if options.role == 'developer' else 'review',
                 'writes': list(options.writes) if options.role == 'developer' else [],
@@ -1024,7 +1039,8 @@ def open_session(
             execution_mode=options.mode,
             project_python=interpreter['path'] if interpreter is not None else None,
             shared_sources=_deployment_shared_sources(project_root) if interpreter is not None else None,
-            input_access=True,
+            input_access=not options.bridge_only,
+            readonly=options.bridge_only,
             allowed_read_roots=allowed_read_roots,
             denied_paths=filtered_denied,
         )

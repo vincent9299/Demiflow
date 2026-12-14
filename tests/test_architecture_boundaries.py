@@ -160,7 +160,8 @@ def test_forge_bridge_and_runtime_import_with_workbench_blocked():
         'import demiflow.forge.development\n'
         'import demiflow.forge.review\n'
         'from demiflow.forge.runs.tools import describe\n'
-        'assert len(describe()) == 7\n'
+        'import demiflow.forge.operations.diagnosis, demiflow.forge.operations.supervision\n'
+        'assert len(describe()) == 11 and all(o["version"] == "demiflow_run_operations_v2" for o in describe())\n'
         'assert not any(m == "demiflow.workbench" or m.startswith("demiflow.workbench.") for m in sys.modules)\n'
     )
     proc = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(repo)], capture_output=True, text=True, timeout=20)
@@ -289,7 +290,7 @@ def _forge_component(module: str) -> str:
         return 'forge'
     if parts[0] == 'runtime':
         return '.'.join(parts[:2])
-    if parts[0] in {'development', 'review', 'runs', 'cli'}:
+    if parts[0] in {'development', 'review', 'runs', 'workflows', 'operations', 'delegation', 'cli'}:
         return parts[0]
     if parts[0] in _PROJECT_LAYER:
         return 'project'
@@ -419,6 +420,9 @@ def test_v113_unidirectional_acyclic_dag():
         'demiflow.forge.review',
         'demiflow.forge.review.evidence',
         'demiflow.forge.runs',
+        'demiflow.forge.workflows',
+        'demiflow.forge.operations',
+        'demiflow.forge.delegation',
         'demiflow.workbench',
     )
 
@@ -673,3 +677,35 @@ def test_v113_architecture_doc_links_exist():
         if not resolved.exists():
             missing.append(f'{raw_target} -> {resolved}')
     assert not missing, 'Broken links in docs/demiflow-architecture.md:\n' + '\n'.join(missing)
+
+
+def test_operations_is_separate_from_development_and_execution():
+    repo = Path(__file__).resolve().parents[1]
+    forge = repo / 'demiflow/forge'
+    violations = []
+    for owner in ('development', 'review', 'runtime', 'workflows', 'runs', 'operations'):
+        for path in (forge / owner).rglob('*.py'):
+            for line, module in _imported_modules(path, repo):
+                if owner in {'development', 'review', 'runtime'}:
+                    denied = ('runs', 'workflows', 'operations', 'delegation')
+                elif owner == 'operations':
+                    denied = ('development', 'review')
+                    if module.startswith(('demiflow.execution', 'demiflow.workbench')):
+                        violations.append((path, line, module))
+                else:
+                    denied = ('development', 'review', 'runtime.session', 'runtime.agents', 'operations')
+                    if owner == 'runs':
+                        denied += ('workflows',)
+                if any(module == 'demiflow.forge.' + d or module.startswith('demiflow.forge.' + d + '.')
+                       for d in denied):
+                    violations.append((path, line, module))
+    for path in (repo / 'demiflow/workbench').rglob('*.py'):
+        for line, module in _imported_modules(path, repo):
+            if module.startswith('demiflow.forge.runs.manager._'):
+                violations.append((path, line, module))
+    assert not violations
+    for _, module in _imported_modules(forge / 'delegation.py', repo):
+        assert not module.startswith(('demiflow.forge.operations', 'demiflow.forge.runs', 'demiflow.forge.workflows',
+                                      'demiflow.forge.runtime', 'demiflow.workbench', 'demiflow.execution'))
+    assert not (forge / 'runs/plan.py').exists()
+    assert not (repo / 'demiflow/workbench/runs/view.py').exists()

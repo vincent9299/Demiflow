@@ -10,7 +10,7 @@ import pytest
 from demiflow.workbench.projects import registry as console
 from demiflow.forge.runs import manager as runs
 
-from demiflow.workbench.runs import view as run_view
+from demiflow.forge.runs import context as run_view
 from demiflow.workbench.projects import workspace as ws
 from demiflow.workbench import project_operations as project_ops
 from demiflow.forge.platform import content_digest,bounded_json

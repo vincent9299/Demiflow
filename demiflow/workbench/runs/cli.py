@@ -55,7 +55,7 @@ def register(workspace):
     @click.option('--revision')
     @pretty
     def snapshot(root, run_id, attempt, revision, pretty):
-        from demiflow.workbench.runs.view import snapshot
+        from demiflow.forge.runs.context import snapshot
         emit(lambda: snapshot(root, run_id, attempt=attempt, revision=revision), pretty)
 
     @group.command('events')
@@ -65,7 +65,7 @@ def register(workspace):
     @click.option('--cursor')
     @pretty
     def events(root, run_id, attempt, cursor, pretty):
-        from demiflow.workbench.runs.view import events
+        from demiflow.forge.runs.context import events
         emit(lambda: events(root, run_id, attempt=attempt, cursor=cursor), pretty)
 
     @group.command('metrics')
@@ -76,5 +76,5 @@ def register(workspace):
     @click.option('--resolution', type=click.Choice(['raw', 'minute']), default='raw')
     @pretty
     def metrics(root, run_id, attempt, points, resolution, pretty):
-        from demiflow.workbench.runs.view import metrics
+        from demiflow.forge.runs.context import metrics
         emit(lambda: metrics(root, run_id, attempt=attempt, points=points, resolution=resolution), pretty)

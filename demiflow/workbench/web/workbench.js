@@ -121,6 +121,7 @@
     pickerLabel.append(icon(['M3 12a9 9 0 1 0 2.5-6.2L3 8 M3 3v5h5 M12 7v5l3 2']),
       pickerCaption,icon(['m7 10 5 5 5-5']),runPicker);
     runContextLine.append(pickerLabel);
+    const supervisionButton=button('诊断与守护',()=>runUI.operations(api,'run',run),runContextLine,{cls:'quiet'});
     const olderRuns=button('更早记录',()=>listRuns({more:true}),runContextLine,{cls:'quiet'});
     runPicker.onchange=()=>openRun(runPicker.value).catch(error=>message(error.message,'error-box'));
     pipelineHeader.append(headerTitleGroup,actions,runContextLine);
@@ -318,6 +319,7 @@
       currentContextButton.hidden=!monitoring;
       pipelineHeader.hidden=!!comparison;
       runContextLine.hidden=!monitoring||!!comparison;
+      supervisionButton.hidden=!hasRun||!run.attempt;
       selectors.hidden=true;
       monitorTabs.hidden=!monitoring||!hasRun;
       planContext.hidden=monitoring||checksActive;

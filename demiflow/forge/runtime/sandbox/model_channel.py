@@ -125,7 +125,12 @@ class _Quota:
     directory. It contains no prompt, credentials, task evidence or acceptance.
     Corruption or overlapping owners fail closed; charges precede dispatch.
     """
-    def __init__(self, path, turn_id, maximum):
+    def __init__(self, path, turn_id, maximum, request_limit=None):
+        if request_limit is None:
+            request_limit = REQUESTS
+        if type(request_limit) is not int or not 1 <= request_limit <= REQUESTS:
+            reject('Invalid model request budget')
+        self.request_limit = request_limit
         self.fd = None
         self.maximum = maximum
         self.fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -144,7 +149,7 @@ class _Quota:
 
     def charge(self, **amounts):
         byte_limit = max(self.maximum, 256 * 1024 * 1024) if self.maximum >= 1024 * 1024 else self.maximum
-        limits = dict(requests=REQUESTS, connections=10000, input=byte_limit, output=byte_limit)
+        limits = dict(requests=self.request_limit, connections=10000, input=byte_limit, output=byte_limit)
         value = dict(self.value)
         for key, amount in amounts.items():
             value[key] += amount
@@ -212,7 +217,8 @@ def validate_responses(value, config):
 class ModelChannel:
     """A host-owned transport bound to one configured provider, model and operation quota."""
     def __init__(self, provider, config, home, *, deadline, maximum, quota, rpc_launch=None,
-                 stderr_bytes=1024**2, defer_handshake=False, request_seconds=180):
+                 stderr_bytes=1024**2, defer_handshake=False, request_seconds=180, request_limit=None):
+        self.request_limit = request_limit
         self.name, self.config, self.deadline = provider, config, deadline
         if not capabilities(provider, config)['available']:
             reject('Configured provider has no qualified fixed model channel')
@@ -235,7 +241,7 @@ class ModelChannel:
         self._rpc_mode = rpc_launch is not None
         try:
             if quota is not None:
-                self.quota = _Quota(*quota, self.maximum)
+                self.quota = _Quota(*quota, self.maximum, self.request_limit)
             if self._rpc_mode:
                 command, env = rpc_launch(dict(self.config, _model_broker=True, _request_seconds=self.request_seconds),
                                           self.home, str(self.home))
@@ -318,7 +324,7 @@ class ModelChannel:
             if self.transport is not None:
                 self.transport.frame_count = 0
                 self.transport.output_bytes = 0
-            self.quota = _Quota(*quota, self.maximum)
+            self.quota = _Quota(*quota, self.maximum, self.request_limit)
             self.idle = False
 
     def _check(self, *, allow_init=False):

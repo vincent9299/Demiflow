@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import threading
 
 from playwright.sync_api import expect
@@ -43,7 +44,7 @@ def test_workflow_dag_ui_cross_project_drilldown_and_live_run(tmp_path, browser,
         page.on('pageerror', lambda exc: js_errors.append(str(exc)))
         page.on(
             'response',
-            lambda res: workflow_http_errors.append((res.status, res.url.split('#')[0]))
+            lambda res: workflow_http_errors.append((res.request.method, res.status, res.url.split('#')[0]))
             if res.status >= 400 and 'workflow' in res.url
             else None,
         )
@@ -137,6 +138,12 @@ def test_workflow_dag_ui_cross_project_drilldown_and_live_run(tmp_path, browser,
             expect(dialog).to_be_hidden()
             assert len(unconfirmed) == 1
             assert not js_errors, f'Unexpected browser page errors: {js_errors}'
-            assert [(status, url.rsplit('/', 1)[-1]) for status, url in workflow_http_errors] == [(503, 'workflow-start'), (404, 'workflow-start')]
+            # Only the read-back of this exact request may follow a lost acknowledgement.
+            request_id = json.loads(unconfirmed[0])['request_id']
+            assert request_id != json.loads(launch_requests[0])['request_id']
+            assert [(method, status, url.rsplit('/', 1)[-1]) for method, status, url in workflow_http_errors] == [
+                ('POST', 503, 'workflow-start'), ('POST', 404, 'workflow-start'),
+                ('GET', 404, f'workflow-request?request_id={request_id}'),
+            ]
         finally:
             context.close()

@@ -168,6 +168,35 @@ class WorkbenchHost:
         self.ceiling = dict(permission_ceiling) if permission_ceiling is not None else None
         self.source_scope = source_scope
 
+    supervision_launcher = str(Path(__file__).resolve().with_name('supervisor.py'))
+
+    def supervision_domain(self):
+        from demiflow.forge.platform import content_digest
+        if not self.registry_path:
+            raise PermissionError('Detached supervision requires a live project registry')
+        return content_digest(dict(mode=self.mode, registry=self.registry_path))
+
+    def supervision_binding(self, root, kind, target):
+        from demiflow.forge.workflows.manager import show_workflow_run
+        members = {self._member(root)[0]: root}
+        if kind == 'workflow':
+            view = show_workflow_run(root, target, host=self)
+            members.update({n['project_workspace_id']: Path(n['project_root']) for n in view['nodes'].values()})
+        if None in members:
+            raise PermissionError('Supervision requires registered project identities')
+        scopes = {}
+        for key, path in members.items():
+            allowed, denied = self.source_scope(key, path) if self.source_scope else (None, ())
+            scopes[key] = [list(map(str, allowed)) if allowed is not None else None, list(map(str, denied))]
+        return dict(registry=self.registry_path, ceiling=self.ceiling, scopes=scopes)
+
+    def run_authority(self, root, action):
+        root = Path(root).absolute()
+        key, _ = self._member(root)
+        if key is None:
+            raise PermissionError('Project unavailable')
+        return self.authority(str(root), key, action, 'self')
+
     def _member(self, root: Path):
         for key, item in (self.inventory.get('projects') or {}).items():
             if Path(item['root']).absolute() == root:

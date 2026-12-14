@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PROJECTS = 'demiflow.workbench.projects'
 CORE = {'workspace', 'checks', 'discovery', 'definitions', 'documents', 'io'}
 APPLICATION = {'registry', 'watch', 'flow_arguments'}
-RUN_MODULES = {'authority', 'cli', 'facts', 'http', 'view'}
+RUN_MODULES = {'authority', 'cli', 'facts', 'http'}
 FORBIDDEN = {PROJECTS + '.' + name for name in APPLICATION} | {
     'demiflow.workbench.worker', 'demiflow.workbench.api',
     'demiflow.workbench.project_operations', 'demiflow.workbench.directory_operations'}
@@ -64,6 +64,15 @@ def test_project_directory_has_seven_core_three_application_and_inert_initialize
     tree = ast.parse((ROOT / 'demiflow/workbench/projects/__init__.py').read_text())
     assert all(isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)
                and isinstance(node.value.value, str) for node in tree.body)
+
+
+def test_run_read_projections_belong_to_forge_and_cannot_reach_workbench(graph):
+    owner = 'demiflow.forge.runs.context'
+    tree = ast.parse((ROOT / 'demiflow/forge/runs/context.py').read_text())
+    definitions = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert {'snapshot', 'observations', 'events', 'metrics'} <= definitions
+    path = forbidden_path(graph, owner, lambda module: module.startswith('demiflow.workbench'))
+    assert path is None, ' -> '.join(path or [])
 
 
 @pytest.mark.parametrize('name', sorted(CORE))

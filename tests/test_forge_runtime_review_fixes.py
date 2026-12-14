@@ -21,7 +21,7 @@ from demiflow.forge.runs import domain as run_domain
 
 from demiflow.forge.runs import requests as run_requests
 
-from demiflow.workbench.runs import view as run_view
+from demiflow.forge.runs import context as run_view
 from demiflow.forge.runs import manager as runs
 
 from demiflow.forge.platform import content_digest
@@ -40,7 +40,7 @@ def control_fixture(root, digit="1", request=None, prepared=True, objects=()):
     contract = capture_managed_pipeline(
         lambda: data.range(1).take_all(max_rows=1, max_bytes=4096),
         {}, limits=runs.DEFAULT_LIMITS).submission
-    report = dict(format='demiflow_forge_native_inspection_v1', native_contract=contract)
+    report = dict(format='demiflow_forge_native_inspection_v1', native_contract=contract, binding={}, actions=[])
     report['digest'] = content_digest(report)
     manifest = dict(
         format=runs.FORMAT,
@@ -280,7 +280,7 @@ with patch('demiflow.forge.runs.inspector.run_operation',return_value={'status':
     assert (target / "unit-1.lock").is_file() and runs.execution_stopped(
         target, journal.execution_status()
     )
-    recovered = runs._reconcile(root, manifest["run_id"], expected_attempt=1)
+    recovered = runs.reconcile_in_worker(root, manifest["run_id"], expected_attempt=1)
     assert recovered["status"] == ("interrupted" if window == "spawning" else "failed")
     assert recovered["state"]["usage_complete"] is (window != "spawning")
     assert recovered["state"]["cleanup"] == "complete"
@@ -347,7 +347,7 @@ def test_r3_pending_cleanup_retains_device_reservation_until_reconcile(
     assert journal.recovery_identity() == configuration
     assert journal.execution_status()["attempt"] == 1
     assert len(RunJournal(target).list_attempts()) == 1
-    runs._reconcile(root, manifest["run_id"], expected_attempt=1)
+    runs.reconcile_in_worker(root, manifest["run_id"], expected_attempt=1)
     assert not scratch.exists() and run_domain._owner_finished(owner)
     with run_domain.lock() as (domain, _):
         assert (
@@ -391,7 +391,7 @@ def test_r2_lost_popen_return_retains_live_unit_and_open_accounting(
         assert journal.execution_status()["usage_complete"] is False
         assert not runs.execution_stopped(target, journal.execution_status())
         with pytest.raises(ForgeError, match="unit has not stopped"):
-            runs._reconcile(root, manifest["run_id"], expected_attempt=1)
+            runs.reconcile_in_worker(root, manifest["run_id"], expected_attempt=1)
         with run_domain.lock() as (domain, config):
             other = tmp_path / "other"
             other.mkdir()
@@ -403,7 +403,9 @@ def test_r2_lost_popen_return_retains_live_unit_and_open_accounting(
         for child in children:
             child.kill()
             child.wait(timeout=5)
-    recovered = runs._reconcile(root, manifest["run_id"], expected_attempt=1)
+    recovered = runs.reconcile_in_worker(root, manifest["run_id"], expected_attempt=1)
+    with pytest.raises(runs.ResumeBlocked, match="usage_unconfirmed"):
+        runs.check_automatic_resume(root, manifest["run_id"], 1)
     assert (
         recovered["status"] == "interrupted"
         and recovered["state"]["usage_complete"] is False
@@ -461,10 +463,10 @@ def test_r4_incomplete_prepare_is_failed_once_and_pending_capacity_recovers(
             run_requests.request_id(),
         )
     old = run_requests.read(tmp_path, identities[0])
-    fixed = run_requests._reconcile(tmp_path, identities[0])
+    fixed = run_requests.reconcile_in_worker(tmp_path, identities[0])
     assert fixed["status"] == "failed" and fixed["run_id"] == old["run_id"]
     assert not runs.directory(tmp_path, old["run_id"]).exists()
-    assert run_requests._reconcile(tmp_path, identities[0]) == fixed
+    assert run_requests.reconcile_in_worker(tmp_path, identities[0]) == fixed
     with pytest.raises(ForgeError, match="failed"):
         run_requests.prepare(
             tmp_path, "flows/a.py:run", {"params": {}}, disappear, identities[0]
@@ -494,7 +496,7 @@ def test_r4_execution_fence_prevents_discarding_unknown_preparation(tmp_path):
             tmp_path, "flows/a.py:run", {"params": {}}, disappear, identity
         )
     with pytest.raises(ForgeError, match="execution/ownership"):
-        run_requests._reconcile(tmp_path, identity)
+        run_requests.reconcile_in_worker(tmp_path, identity)
     assert run_requests.read(tmp_path, identity)["status"] == "pending"
 
 
@@ -536,14 +538,14 @@ def test_r4_expired_pending_closes_with_same_identity(tmp_path, monkeypatch, pre
             lambda *a: (_ for _ in ()).throw(OSError("owned receipt loss")),
         )
         with pytest.raises(OSError, match="receipt loss"):
-            run_requests._reconcile(tmp_path, identity)
+            run_requests.reconcile_in_worker(tmp_path, identity)
         monkeypatch.setattr(run_requests, "atomic_write_json", write)
-    fixed = run_requests._reconcile(tmp_path, identity)
+    fixed = run_requests.reconcile_in_worker(tmp_path, identity)
     assert fixed["status"] == "failed" and fixed["run_id"] == old["run_id"]
     assert fixed["reason"] == (
         "preparation_expired" if prepared else "preparation_incomplete"
     )
-    assert run_requests._reconcile(tmp_path, identity) == fixed
+    assert run_requests.reconcile_in_worker(tmp_path, identity) == fixed
     with pytest.raises(ForgeError, match="expired"):
         run_requests.prepare(tmp_path, "flows/a.py:run", {}, disappear, identity)
     # Expired failed receipts can be pruned; the old ID remains non-replayable.
@@ -593,3 +595,45 @@ def test_preparation_reads_current_empty_schema_without_discarding_execution_fac
             with pytest.raises(RunReadError):
                 reader.preparation_evidence()
     assert journal.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fact,reason", [
+    ("dependency", "execution facts"),
+    ("released_dependency", "spill revision"),
+    ("missing_revision", "spill revision"),
+    ("extra_revision", "spill revision"),
+])
+def test_r4_changed_spill_evidence_keeps_preparation_pending(tmp_path, fact, reason):
+    (tmp_path / ".forge").mkdir()
+    identity = run_requests.request_id()
+
+    def disappear(*args, reserved_run_id, prepare_request_id, **kwargs):
+        target = runs.directory(tmp_path, reserved_run_id)
+        RunJournal(target).initialize(dict(run_id=reserved_run_id, prepare_request_id=prepare_request_id,
+                                           root=str(tmp_path)), attempts=True)
+        raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        run_requests.prepare(tmp_path, "flows/a.py:run", {"params": {}}, disappear, identity)
+    receipt = run_requests.read(tmp_path, identity)
+    assert receipt["status"] == "pending"
+    target = runs.directory(tmp_path, receipt["run_id"])
+    path = target / "run.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        if fact in {"dependency", "released_dependency"}:
+            db.execute("INSERT INTO runtime_artifact_closure_dependencies VALUES ('parent','child',1)")
+            if fact == "released_dependency":
+                db.execute("DELETE FROM runtime_artifact_closure_dependencies")
+                # The last dependency is gone, but both mutations advanced the revision.
+                assert db.execute("SELECT revision FROM runtime_kernel_spill_revision").fetchone() == (2,)
+        elif fact == "missing_revision":
+            db.execute("DELETE FROM runtime_kernel_spill_revision")
+        else:
+            db.execute("DROP TABLE runtime_kernel_spill_revision")
+            db.execute("CREATE TABLE runtime_kernel_spill_revision(singleton,revision)")
+            db.execute("INSERT INTO runtime_kernel_spill_revision VALUES (1,0),(1,0)")
+    before = path.read_bytes()
+    with pytest.raises(ForgeError, match=reason):
+        run_requests.reconcile_in_worker(tmp_path, identity)
+    assert path.read_bytes() == before
+    assert run_requests.read(tmp_path, identity) == receipt

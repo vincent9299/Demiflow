@@ -633,19 +633,20 @@ class SandboxShims:
         runtime_cfg_path.write_text(json.dumps(runtime_cfg, ensure_ascii=False, indent=2), encoding='utf-8')
         os.chmod(runtime_cfg_path, 0o600)
 
-        forge_entry = self.directory / 'forge_shim_entry.py'
-        forge_entry.write_text(_FORGE_SHIM_ENTRY, encoding='utf-8')
-        os.chmod(forge_entry, 0o600)
-
-        ro_arg = '1' if self.readonly else '0'
+        if project.get('bridge_method'):
+            # Run only the standalone turn client, even when the SDK is inaccessible to the sandbox.
+            entry = self.directory / 'control_client.py'
+            shutil.copyfile(Path(__file__).with_name('control_client.py'), entry)
+            argv = [entry, self._dep_binding_path, project['bridge_method']]
+        else:
+            entry = self.directory / 'forge_shim_entry.py'
+            entry.write_text(_FORGE_SHIM_ENTRY, encoding='utf-8')
+            argv = [entry, sdk_root, runtime_cfg_path, execution_mode, self._dep_binding_path,
+                    '1' if self.readonly else '0']
+        os.chmod(entry, 0o600)
         demiflow_bin = self.bin / 'demiflow'
-        demiflow_bin.write_text(
-            '#!/bin/sh\n'
-            f'exec {shlex.quote(sys.executable)} -IB {shlex.quote(str(forge_entry))} '
-            f'{shlex.quote(sdk_root)} {shlex.quote(str(runtime_cfg_path))} '
-            f'{shlex.quote(execution_mode)} {shlex.quote(str(self._dep_binding_path))} {ro_arg} "$@"\n',
-            encoding='utf-8',
-        )
+        command = shlex.join([sys.executable, '-IB', *map(str, argv)])
+        demiflow_bin.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding='utf-8')
         os.chmod(demiflow_bin, 0o700)
 
         # Git finds a repository above the project, but the sandbox can read only the project: say so. Review and

@@ -66,7 +66,7 @@ def bind(entry, params=None, *, root=None, outputs=None):
     from demiflow.forge import project_workspace as ws
     from demiflow.forge.project import validate_parameter_path
     from demiflow.forge.project_io import read_control
-    from demiflow.forge.runs.inspector import operation
+    from demiflow.forge.runtime.env.inspection import inspect_project
     from demiflow.forge.schema import ForgeError
 
     start = Path(root) if root is not None else _project_root(Path.cwd().absolute())
@@ -87,7 +87,12 @@ def bind(entry, params=None, *, root=None, outputs=None):
     else:
         raise ForgeError('params 须为参数文件路径或参数文档（dict）', code='invalid_request')
     # Binding pins input tables by reading their metadata, which the platform does only in its bounded inspector.
-    value = operation('bind_arguments', root, entry=entry, parameters=document)
+    import os
+    if os.environ.get('DEMIFLOW_FORGE_SANDBOX_ACTIVE') or os.environ.get('DEMIFLOW_FORGE_CONTROL_BINDING'):
+        from demiflow.forge.runtime.env.inspection import sandbox_result as result
+    else:
+        from demiflow.forge.runs.manager import result_table as result
+    value = inspect_project('bind_arguments', root, entry=entry, parameters=document, run_result=result)
     arguments = copy.deepcopy(value['arguments'])
     if outputs is not None:
         arguments = _redirect(arguments, set(value['outputs']), Path(root), Path(outputs).absolute())

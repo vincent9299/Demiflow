@@ -88,6 +88,8 @@ class SessionOptions:
     bridge_handlers: dict[str, Callable[..., Any]] = field(default_factory=dict)
     turn_timeout_seconds: float = 1800.0
     direct_network: bool = False
+    # Isolated diagnostic sessions have no implicit project/input capabilities.
+    bridge_only: bool = False
 
 
 @dataclass(frozen=True)

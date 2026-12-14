@@ -197,15 +197,8 @@ def get(root,*,graph_binding,node_id,kind,resource=None,logical_node_id=None,occ
         # Never fill missing historical contracts with the current SDK.
         if historical and address is not None:
             from demiflow.forge.runs import manager as runs
-            target_dir, value = runs._load(root, graph_binding['run_id'], detail='identity', attempt=graph_binding['attempt'])
-            facts = value['manifest'].get('platform', {})
-            evidence = next((item for item in facts.get('files', []) if item['path'] == address[0]), None)
-            if evidence:
-                sealed = target_dir / 'runtime/demiflow' / address[0]
-                ws.no_symlinks(sealed)
-                raw = read_bounded(sealed, min(facts['limits']['file_bytes'], 2 * 1024**2))
-                if hashlib.sha256(raw).hexdigest() != evidence['sha256']:
-                    raise ForgeError('Sealed API source differs', code='conflict')
+            raw = runs.platform_source(root, graph_binding['run_id'], address[0], attempt=graph_binding['attempt'])
+            if raw is not None:
                 definition = from_source(node['api'], raw)
     elif actual_kind == 'implementation':
         import ast
@@ -226,8 +219,7 @@ def pipeline(root, *, graph_binding):
     graph = from_binding(root, graph_binding)
     if graph_binding['basis_kind'] == 'run':
         from demiflow.forge.runs import manager as runs
-        target, value = runs._load(root, graph_binding['run_id'], detail='identity', attempt=graph_binding['attempt'])
-        report = runs._report(target, value['manifest'])
+        report, _ = runs.sealed_report(root, graph_binding['run_id'], attempt=graph_binding['attempt'])
         if report.get('pipeline_detail') is not None:
             return {**report['pipeline_detail'], 'format': 'demiflow.pipeline_source.v1',
                     'graph_binding': graph_binding, 'read_only': True, 'source_basis': 'sealed'}

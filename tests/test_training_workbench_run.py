@@ -9,7 +9,7 @@ from demiflow.forge.development.check import register_flow
 from demiflow.workbench.graph.model import get
 from demiflow.forge.runs import manager as runs
 
-from demiflow.workbench.runs.view import snapshot
+from demiflow.forge.runs.context import snapshot
 from test_forge_runs import execute
 from test_training_domain import setup_request
 

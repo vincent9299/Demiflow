@@ -206,7 +206,7 @@ def test_browser_observation_version_change_resets_pages_without_mixing(isolated
     node=next(n for n in run['report']['nodes'] if (n.get('operator') or {}).get('name')=='above_threshold')
     action=run['report']['actions'][0]
     journal=runs.journal(isolated,run['run_id'])
-    from demiflow.workbench.runs.view import observations
+    from demiflow.forge.runs.context import observations
     original = observations(isolated, run['run_id'], attempt=1, node_id=node['id'])['observations'][0]
     assert original['state'] == 'succeeded' and original['action_id'] == action
     scope = {k: original[k] for k in ('dag_id', 'plan_id', 'plan_revision', 'occurrence_id')}

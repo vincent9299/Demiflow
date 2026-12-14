@@ -23,7 +23,6 @@ def stopped_run(tmp_path, monkeypatch):
     manifest['digest'] = content_digest(manifest)
     journal = RunJournal(target)
     journal.initialize(manifest, attempts=True)
-    journal.reserve_nodes([])
     journal.reserve_actions([])
     journal.transition({None}, 'failed', reason='launch_failed', recoverable=True,
                        execution_stopped=True, usage_complete=True)
@@ -37,7 +36,7 @@ def test_completed_reconcile_preserves_state_revision_and_control_history(stoppe
     journal.transition({'failed'}, 'failed', cleanup='complete')
     before = journal.execution_status()
     old_attempts = journal.list_attempts()
-    result = manager._reconcile(root, identity, expected_attempt=1)
+    result = manager.reconcile_in_worker(root, identity, expected_attempt=1)
     assert result['state'] == before
     assert journal.execution_status() == before
     assert journal.list_attempts() == old_attempts
@@ -53,7 +52,7 @@ def test_missing_or_unfinished_cleanup_reclaims_private_work_before_completion(s
     work = manager.attempt_directory(target, 'work', 1)
     work.mkdir(parents=True)
     (work / 'scratch').write_bytes(b'private')
-    result = manager._reconcile(root, identity, expected_attempt=1)
+    result = manager.reconcile_in_worker(root, identity, expected_attempt=1)
     assert result['state']['cleanup'] == 'complete'
     assert result['state']['attempt'] == 1
     assert not work.exists()
@@ -68,7 +67,7 @@ def test_completed_cleanup_with_private_work_refuses_without_reviving_capacity(s
     work.mkdir(parents=True)
     (work / 'scratch').write_bytes(b'keep')
     with pytest.raises(ForgeError, match='contradicts'):
-        manager._reconcile(root, identity, expected_attempt=1)
+        manager.reconcile_in_worker(root, identity, expected_attempt=1)
     assert journal.execution_status() == before
     assert (work / 'scratch').read_bytes() == b'keep'
 
@@ -80,7 +79,7 @@ def test_expired_cleanup_keeps_pending_work_and_does_not_advance_attempt(stopped
     (work / 'scratch').write_bytes(b'keep')
     monkeypatch.setattr(storage, 'cleanup_deadline', lambda: time.monotonic() - 1)
     with pytest.raises(ExecutionConflict, match='deadline|budget'):
-        manager._reconcile(root, identity, expected_attempt=1)
+        manager.reconcile_in_worker(root, identity, expected_attempt=1)
     state = journal.execution_status()
     assert state['cleanup'] == 'pending'
     assert state['attempt'] == 1
@@ -91,7 +90,7 @@ def test_stale_reconcile_cannot_clean_current_attempt(stopped_run):
     root, identity, target, journal = stopped_run
     before = journal.execution_status()
     with pytest.raises(ForgeError, match='attempt changed'):
-        manager._reconcile(root, identity, expected_attempt=2)
+        manager.reconcile_in_worker(root, identity, expected_attempt=2)
     assert journal.execution_status() == before
 
 
