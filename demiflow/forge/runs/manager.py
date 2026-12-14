@@ -700,7 +700,9 @@ def show(root, run_id, *, include_report=False, attempt=None, compact=False):
     return result
 
 
-def _describe(run_id, value):
+def _describe(run_id, value, *, metadata_reader=None):
+    if metadata_reader is None:
+        metadata_reader = _output_metadata
     m, state = value['manifest'], value['state']
     actions = {key: dict(facts) for key, facts in value['actions'].items()}
     outputs = []
@@ -713,7 +715,8 @@ def _describe(run_id, value):
         if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and (result is None
                 or facts['retained_from_attempt'] is not None and state['status'] in ACTIVE):
             verified = _verified_output(directory(m['root'], run_id), m, spec,
-                attempt=state.get('attempt'), deadline=operation_budget.current_deadline())
+                attempt=state.get('attempt'), deadline=operation_budget.current_deadline(),
+                metadata_reader=metadata_reader)
             if verified is not None:
                 result = _graph_result(spec, verified)
                 status = 'committed'
@@ -721,7 +724,7 @@ def _describe(run_id, value):
                 from demiflow.execution.host.inspection import verify_graph_write_no_effect
                 if verify_graph_write_no_effect(directory(m['root'], run_id), spec,
                         report_digest=m['report_digest'], attempt=state.get('attempt'),
-                        deadline=operation_budget.current_deadline(), metadata_reader=_output_metadata):
+                        deadline=operation_budget.current_deadline(), metadata_reader=metadata_reader):
                     status = 'no_effect'
         if spec.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'} and result is not None:
             # The same original verified ACK supplies both views. A stopped
@@ -1122,16 +1125,18 @@ def _output_metadata(uri, version):
 
 
 def _verified_output(target, manifest, output, *, attempt, recover=False,
-                     require_current_head=False, deadline=None):
+                     require_current_head=False, deadline=None, metadata_reader=None):
+    if metadata_reader is None:
+        metadata_reader = _output_metadata
     from demiflow.execution.host.inspection import verify_write_receipt, verify_published_output
     if output.get('publication') in {'graph_write_v1', 'graph_write_permission_v1'}:
         from demiflow.execution.host.inspection import verify_graph_write_output
         return verify_graph_write_output(target, output, report_digest=manifest['report_digest'],
             attempt=attempt, recover=recover, require_current_head=require_current_head,
-            deadline=deadline, metadata_reader=_output_metadata)
+            deadline=deadline, metadata_reader=metadata_reader)
     options = dict(expected_uri=output['uri'], attempt=attempt, recover=recover,
                    require_current_head=require_current_head, deadline=deadline,
-                   metadata_reader=_output_metadata)
+                   metadata_reader=metadata_reader)
     if output.get('mode') == 'checkpoint' or output.get('publication') == 'native_stage_v3':
         return verify_published_output(target, output['action_id'],
             expected_schema_identity=output['schema_identity'],
@@ -1441,9 +1446,10 @@ def cancel(root, run_id, *, expected_attempt=_CURRENT_ATTEMPT, compact=False, au
     return snapshot(root,run_id,attempt=attempt) if compact and value.get('managed') else show(root, run_id, attempt=attempt)
 
 
-def result_table(root, run_id, name, *, attempt=None):
+def result_table(root, run_id, name, *, attempt=None, metadata_reader=None):
     target, value = _load(root, run_id, attempt=attempt)
-    item = next((o for o in _describe(run_id, value)['outputs'] if o['name'] == name), None)
+    outputs = _describe(run_id, value, metadata_reader=metadata_reader)['outputs']
+    item = next((o for o in outputs if o['name'] == name), None)
     if item is None or item['result'] is None:
         raise ForgeError('This output has no verified fixed table reference')
     if item['result']['ref'].get('format') == 'demiflow.file_result.v1':
@@ -1451,7 +1457,8 @@ def result_table(root, run_id, name, *, attempt=None):
     from demiflow.lance.refs import DatasetRef
     ref = DatasetRef.from_dict(item['result']['ref'])
     verified = _verified_output(target, value['manifest'], item,
-        attempt=value['state'].get('attempt'), deadline=operation_budget.current_deadline())
+        attempt=value['state'].get('attempt'), deadline=operation_budget.current_deadline(),
+        metadata_reader=metadata_reader)
     if (verified is None or verified['version'] != ref.lance_version
             or verified['schema_hash'] != ref.schema_hash or verified['row_count'] != ref.row_count
             or ref.relative_uri != item['relative_uri'] or ref.store_id != item['location_id']):

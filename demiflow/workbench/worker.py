@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 import json
 import os
 import sqlite3
@@ -33,7 +34,6 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
 
     from demiflow.workbench.reader import current
     from demiflow.workbench.reader import ALLOWED
-    from demiflow.workbench.reader import in_native_dispatch
     request={"operation":name,"root":str(Path(root).absolute()),"arguments":arguments}
     root = Path(request['root'])
     inspection_reads = ()
@@ -76,13 +76,7 @@ def operation(name, root, *, _pass_fds=(), _authority=None, _source_modules=None
         request['source_modules'] = _source_modules
     settings=limits_with({"catalog_bytes":9*1024**2,**({"timeout_seconds":20} if name in {"analysis_export","analysis_media_export","analysis_media_sources","analysis_source_read","table_profile"} else {})})
     context=current()
-    if name == 'metadata' and in_native_dispatch() and not _pass_fds and _authority is None:
-        # Publication verification can request fixed-version metadata while
-        # serving a table read. It already runs under the reader's time/RSS/IO
-        # ceilings; reuse the fixed dispatcher, never create a nested worker.
-        # All other operations retain their original isolation and admission.
-        value=dispatch(request)
-    elif context is not None and not business and _dependencies is None:
+    if context is not None and not business and _dependencies is None:
         reader,consumer_closed=context
         reusable=not _pass_fds and not os.environ.get('DEMIFLOW_FORGE_PREPARATION_FD') and name in ALLOWED
         if reusable:
@@ -200,7 +194,11 @@ def dispatch(request):
         from demiflow.forge.runtime.env.inspection import fixed_table_resolver
         table_resolver = fixed_table_resolver(request['table_inputs'])
     else:
-        table_resolver = make_resolver(ws.table_binding, runs.result_table)
+        # This worker already enforces the native read budget. Verify fixed
+        # versions here without spawning a second reader or changing host policy.
+        from demiflow.lance.preview import snapshot_metadata
+        run_result = partial(runs.result_table, metadata_reader=snapshot_metadata)
+        table_resolver = make_resolver(ws.table_binding, run_result)
     try:
         from demiflow.errors import DemiflowError
         from demiflow.lance import preview
@@ -301,7 +299,6 @@ def dispatch(request):
             from demiflow.forge.runs import manager as runs
             value = runs.reconcile_in_worker(root, **args)
         elif op == "status":
-            from functools import partial
             from demiflow.forge.runtime.env import binding as dependency_binding
             from demiflow.workbench.projects.workspace import _report_status
 
