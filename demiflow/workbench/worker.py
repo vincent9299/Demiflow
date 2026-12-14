@@ -190,18 +190,18 @@ def dispatch(request):
     from demiflow.forge.runs import manager as runs
     from demiflow.forge.table_bindings import make_resolver
     from demiflow.workbench.projects.registry import project_python_and_scope
-    if 'table_inputs' in request:
-        from demiflow.forge.runtime.env.inspection import fixed_table_resolver
-        table_resolver = fixed_table_resolver(request['table_inputs'])
-    else:
-        # This worker already enforces the native read budget. Verify fixed
-        # versions here without spawning a second reader or changing host policy.
-        from demiflow.lance.preview import snapshot_metadata
-        run_result = partial(runs.result_table, metadata_reader=snapshot_metadata)
-        table_resolver = make_resolver(ws.table_binding, run_result)
     try:
         from demiflow.errors import DemiflowError
         from demiflow.lance import preview
+
+        if 'table_inputs' in request:
+            from demiflow.forge.runtime.env.inspection import fixed_table_resolver
+            table_resolver = fixed_table_resolver(request['table_inputs'])
+        else:
+            # This worker already enforces the native read budget. Verify fixed
+            # versions here without spawning a second reader or changing host policy.
+            run_result = partial(runs.result_table, metadata_reader=preview.snapshot_metadata)
+            table_resolver = make_resolver(ws.table_binding, run_result)
 
         if op == "describe":
             value = preview.describe_table(root, args["version"])
