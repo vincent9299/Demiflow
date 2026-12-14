@@ -62,13 +62,14 @@ _PREPARATION_EMPTY_TABLES = frozenset({
     'runtime_artifacts', 'runtime_object_roots', 'runtime_sources', 'runtime_commits',
     'runtime_receipts', 'runtime_budgets', 'runtime_reservations', 'artifact_owner',
     'runtime_worker_bindings',
-    'runtime_artifact_closures', 'runtime_artifact_closure_members', 'runtime_artifact_scopes',
+    'runtime_artifact_closures', 'runtime_artifact_closure_members', 'runtime_artifact_closure_dependencies',
+    'runtime_artifact_scopes',
     'runtime_artifact_scope_producers', 'runtime_artifact_scope_members',
     'runtime_artifact_scope_roots', 'forge_action_reservations', 'control_events',
 })
 _PREPARATION_TABLES = _PREPARATION_EMPTY_TABLES | {
     'manifest', 'execution_state', 'attempts', 'runtime_summary',
-    'runtime_storage', 'runtime_reservation_count'}
+    'runtime_storage', 'runtime_reservation_count', 'runtime_kernel_spill_revision'}
 
 
 # A control document is stored as TEXT. Casting to BLOB makes substr count bytes, so the
@@ -1077,6 +1078,14 @@ class RunReader:
         if any(self.db.execute(f'SELECT 1 FROM "{table}" LIMIT 1').fetchone() is not None
                for table in sorted(tables & _PREPARATION_EMPTY_TABLES)):
             raise RunReadError('Preparation contains execution facts')
+        if 'runtime_kernel_spill_revision' in tables:
+            # Schema creation seeds exactly one row atomically. A later release can
+            # empty every dependency table without undoing the revision increment.
+            rows = self.db.execute(
+                "SELECT typeof(singleton)='integer' AND singleton=1 AND typeof(revision)='integer' AND revision=0 "
+                "FROM runtime_kernel_spill_revision LIMIT 2")
+            if [row[0] for row in rows] != [1]:
+                raise RunReadError('Preparation has missing or changed spill revision')
         if 'attempts' in tables:
             rows = self.db.execute(
                 'SELECT attempt, substr(CAST(document AS BLOB),1,?) FROM attempts LIMIT 2',

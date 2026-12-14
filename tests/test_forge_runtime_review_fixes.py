@@ -595,3 +595,45 @@ def test_preparation_reads_current_empty_schema_without_discarding_execution_fac
             with pytest.raises(RunReadError):
                 reader.preparation_evidence()
     assert journal.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("fact,reason", [
+    ("dependency", "execution facts"),
+    ("released_dependency", "spill revision"),
+    ("missing_revision", "spill revision"),
+    ("extra_revision", "spill revision"),
+])
+def test_r4_changed_spill_evidence_keeps_preparation_pending(tmp_path, fact, reason):
+    (tmp_path / ".forge").mkdir()
+    identity = run_requests.request_id()
+
+    def disappear(*args, reserved_run_id, prepare_request_id, **kwargs):
+        target = runs.directory(tmp_path, reserved_run_id)
+        RunJournal(target).initialize(dict(run_id=reserved_run_id, prepare_request_id=prepare_request_id,
+                                           root=str(tmp_path)), attempts=True)
+        raise KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        run_requests.prepare(tmp_path, "flows/a.py:run", {"params": {}}, disappear, identity)
+    receipt = run_requests.read(tmp_path, identity)
+    assert receipt["status"] == "pending"
+    target = runs.directory(tmp_path, receipt["run_id"])
+    path = target / "run.sqlite"
+    with closing(sqlite3.connect(path)) as db, db:
+        if fact in {"dependency", "released_dependency"}:
+            db.execute("INSERT INTO runtime_artifact_closure_dependencies VALUES ('parent','child',1)")
+            if fact == "released_dependency":
+                db.execute("DELETE FROM runtime_artifact_closure_dependencies")
+                # The last dependency is gone, but both mutations advanced the revision.
+                assert db.execute("SELECT revision FROM runtime_kernel_spill_revision").fetchone() == (2,)
+        elif fact == "missing_revision":
+            db.execute("DELETE FROM runtime_kernel_spill_revision")
+        else:
+            db.execute("DROP TABLE runtime_kernel_spill_revision")
+            db.execute("CREATE TABLE runtime_kernel_spill_revision(singleton,revision)")
+            db.execute("INSERT INTO runtime_kernel_spill_revision VALUES (1,0),(1,0)")
+    before = path.read_bytes()
+    with pytest.raises(ForgeError, match=reason):
+        run_requests.reconcile_in_worker(tmp_path, identity)
+    assert path.read_bytes() == before
+    assert run_requests.read(tmp_path, identity) == receipt
