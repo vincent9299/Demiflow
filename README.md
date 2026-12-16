@@ -32,17 +32,15 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ### Highlights
 
-- **Native AI operators**<br>
-  A single pipeline can filter for unanswered support tickets, retrieve relevant product documentation for each ticket, and have a model draft a reply based on those documents.
-- **Resource scheduling and parallel execution**<br>
-  Multiple CPU processes can decode images while hosts with available GPUs run inference. Each stage can use a different level of parallelism.
-- **Streaming execution and efficient data exchange**<br>
-  When inference falls behind, backpressure slows decoding to limit both the number and total size of queued images. Processes on the same host exchange large blocks through shared memory. Workers on different hosts transfer data directly.
-- **Fault tolerance and recovery from checkpoints**<br>
-  Each operator saves progress and results in the background. After an interruption, the pipeline can resume from confirmed progress and reuse saved model responses.
-- **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
-- **End-to-end data preparation and model evaluation**<br>
-  Define a single pipeline to collect, clean, synthesize, and deduplicate data, then train and evaluate a model. Use the results to refine your data processing rules, rerun the experiment, and compare model performance on the same evaluation set.
+| Highlight | Key capabilities |
+|---|---|
+| **Native AI operators** | LLM calls, agents, multimodal generation, vector search, web search, and content retrieval |
+| **Distributed execution and CPU/GPU scheduling** | Multi-node execution, independent parallelism for each stage, and reuse of loaded models |
+| **Streaming execution and efficient data exchange** | Backpressure, shared memory, cross-node transfers, operator fusion, and out-of-core processing |
+| **Request quotas and cost control** | Shared rate limits, request budgets that include retries, and adaptive concurrency |
+| **Fault tolerance and recovery** | Asynchronous checkpoints per operator, replay of saved outputs, state recovery, and reliable writes |
+| **End-to-end data preparation and model evaluation** | Data collection, cleaning, synthesis, deduplication, training, evaluation, and experiment comparison |
+| **Pipeline development and operations for AI agents** | Forge development rules, validation, independent review, run diagnostics, and supervision with explicit authorization |
 
 ---
 
