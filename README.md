@@ -32,7 +32,7 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ### Highlights
 
-- **Model calls and retrieval** can run alongside filters and joins in the same pipeline. Workers can share request quotas by account, egress IP, or target service.
+- **Combine retrieval and model calls in one data pipeline.** For example, filter for unanswered support tickets, retrieve relevant product documentation for each ticket, and have a model draft a reply based on those documents.
 - **Durable recovery that never pays twice**: Runs seal code, execution plans, and input versions up front; asynchronous, unaligned operator checkpoints persist progress in the background without pausing the pipeline. Resume replays only the gap—strictly exactly-once inside a Dataset, reusing every confirmed model response.
 - **Streaming execution** lets upstream operators slow down when downstream image or text processing falls behind. Joins and sorts can spill intermediate data to disk to reduce memory use.
 - **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
