@@ -32,7 +32,7 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ### Highlights
 
-- **Model calls and information retrieval**<br>
+- **Native AI operators**<br>
   A single pipeline can filter for unanswered support tickets, retrieve relevant product documentation for each ticket, and have a model draft a reply based on those documents.
 - **Streaming execution and efficient data exchange**<br>
   Upstream operators slow down when downstream processing falls behind. Processes on the same host exchange large blocks through shared memory. Workers on different hosts transfer data directly to one another.
