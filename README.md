@@ -7,9 +7,9 @@
 *First-class model operators under bounded memory — with an engineering harness built for AI-authored pipelines.*
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge-the-agentic-pipeline-platform)
+[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
-[![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#streaming-execution-and-high-efficiency-data-exchange)
+[![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#distributed-execution-and-cpugpu-scheduling)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -34,13 +34,13 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 | Highlight | Key capabilities |
 |---|---|
-| **Native AI operators** | LLM calls, agents, multimodal generation, vector search, web search, and content retrieval |
-| **Distributed execution and CPU/GPU scheduling** | Multi-node execution, independent parallelism for each stage, and reuse of loaded models |
-| **Streaming execution and efficient data exchange** | Backpressure, shared memory, cross-node transfers, operator fusion, and out-of-core processing |
-| **Request quotas and cost control** | Shared rate limits, request budgets that include retries, and adaptive concurrency |
-| **Fault tolerance and recovery** | Asynchronous checkpoints per operator, replay of saved outputs, state recovery, and reliable writes |
-| **End-to-end data preparation and model evaluation** | Data collection, cleaning, synthesis, deduplication, training, evaluation, and experiment comparison |
-| **Pipeline development and operations for AI agents** | Forge development rules, validation, independent review, run diagnostics, and supervision with explicit authorization |
+| **[Native AI operators](#native-ai-operators)** | LLM calls, agents, multimodal generation, vector search, web search, and content retrieval |
+| **[Distributed execution and CPU/GPU scheduling](#distributed-execution-and-cpugpu-scheduling)** | Multi-node execution, independent parallelism for each stage, and reuse of loaded models |
+| **[Streaming execution and efficient data exchange](#streaming-execution-and-efficient-data-exchange)** | Backpressure, shared memory, cross-node transfers, operator fusion, and out-of-core processing |
+| **[Request quotas and cost control](#request-quotas-and-cost-control)** | Shared rate limits, request budgets that include retries, and adaptive concurrency |
+| **[Fault tolerance and recovery](#fault-tolerance-and-recovery)** | Asynchronous checkpoints per operator, replay of saved outputs, state recovery, and reliable writes |
+| **[End-to-end data preparation and model evaluation](#end-to-end-data-preparation-and-model-evaluation)** | Data collection, cleaning, synthesis, deduplication, training, evaluation, and experiment comparison |
+| **[Pipeline development and operations for AI agents](#pipeline-development-and-operations-for-ai-agents)** | Forge development rules, validation, independent review, run diagnostics, and supervision with explicit authorization |
 
 ---
 
@@ -63,7 +63,7 @@ DemiFlow’s **engine** saves progress and results in the background and reuses 
 
 ### One Dataset API from ingestion to evaluation
 
-DemiFlow exposes a single lazy, declarative Dataset API. Pipelines describe transformations and resource requirements. Calling `run()` or `take()`, iterating over results, or materializing a Dataset triggers execution. The same code can run in one process, across local processes, on SSH hosts, or on a Ray cluster.
+DemiFlow exposes a single lazy, declarative Dataset API. Pipelines describe transformations and resource requirements. Calling `run()` or `take()`, iterating over results, or materializing a Dataset triggers execution.
 
 When you declare an operator, you can specify which columns it reads and writes, how to keep failed rows, and how many requests it can make.
 
@@ -105,9 +105,13 @@ Import the data API with `from demiflow import data`. Call the functions in the 
 | Execution and consumption | `run` `take` `take_all` `iter_rows` `iter_batches` | Run or resume, take the first rows, collect all rows within row and byte limits, or iterate over rows or batches |
 | Materialization and schema | `materialize` `schema` | Cache results for reuse within the run or inspect the known schema without executing the pipeline |
 
-### Model calls are first-class operators
+### Native AI operators
 
-In most engines, model calls hide inside user functions—leaving the engine blind to cost, external rate limits, and per-row failures. In DemiFlow, prompts, agents, embeddings, vector search, web search, and content fetching are native operators with engine-enforced contracts:
+To draft a reply to a support ticket, use `map_embeddings` to encode the question, `map_search_vectors` to find relevant product documentation, and `map_prompt` to draft a reply based on those documents. For web sources, use `map_search_web` to find pages and `map_fetch` to retrieve their content.
+
+`map_prompt` also supports structured extraction and image generation. Use `map_agent` when a model needs to call tools over multiple turns. You can call a remote API, let the engine start a local model service, or route different rows to different models.
+
+This pipeline classifies questions, joins them with review records on `case_id`, and writes the results to a table.
 
 ```python
 from demiflow import data
@@ -132,21 +136,30 @@ labeled = (
 labeled.run()
 ```
 
-- **Full-spectrum AI operators**: Fast decision models for cheap yes/no probability screening, thinking models for structured labeling and synthesis, **multi-turn tool-using agents (`map_agent`)**, image generation and editing, vector encoding and search, web search, and content fetching—all composable with relational operators. Works with remote APIs or engine-managed local model servers, with per-row routing.
-- **Request budgets** apply across workers. `max_requests` caps the model requests for this node, including retries. Set `error_output` to keep rows that fail a model call or validation and record the reason in the specified column.
-- **Shared request quotas** can apply to an account, network egress, or target service. If four workers in one run use an account limited to 600 requests per minute, they share those 600 requests. With [adaptive concurrency](docs/en/request-policies.md) enabled, the engine adjusts the number of concurrent requests within that limit based on latency and transient errors.
+If a model call or validation fails, `map_prompt` records the reason in the configured `label_error` column. Here, `filter(answered)` passes only rows with a `label` field to the join.
 
-### Streaming Execution and High-Efficiency Data Exchange
+### Distributed execution and CPU/GPU scheduling
 
-- **Resource scheduling** matches each stage to a host with the required CPU, memory, and GPU capacity. Work can wait for busy resources. If no host can meet the requirements, the engine reports why.
-- **Parallelism** can vary by stage. The numbers of partitions, workers, model replicas, and concurrent requests can all differ. A worker can reuse a loaded model or client across batches.
-- **Operator fusion** lets adjacent stateless operators run in sequence on one worker when their partitioning, resource needs, and execution requirements allow it. This reduces intermediate data transfers.
-- **Streaming and backpressure** limit buffers between operators by both rows and bytes. If decoding outpaces inference, reaching either limit makes the decoder wait for space.
-- **Data exchange** depends on where the operators run. Operators in the same process pass references. Processes on the same host share large blocks through read-only shared memory. Workers on different hosts transfer data directly to one another.
-- **Memory and disk budgets** apply separately. Joins and sorts can spill intermediate data to temporary storage. A single oversized record or insufficient disk space can still cause the operation to fail.
-- **Progress and usage** reports show the current stage, elapsed time, and confirmed output row count during long runs. Use `ds.run(on_progress=...)` for live updates or `demiflow.execution.report_run` to inspect run history and cumulative usage.
+The same pipeline can run in one process, across local processes, or on multiple hosts using SSH or Ray. The engine matches each stage to a host with the required CPU, memory, and GPU capacity. Work can wait for busy resources. If no host meets the requirements, the engine reports why.
 
-### Fault Tolerance and Durable Resume
+For example, several CPU processes can decode images while model replicas run inference on available GPUs. You can set parallelism separately for each stage. Each inference worker can reuse a loaded model across batches.
+
+**Progress and usage** reports show the current stage, elapsed time, and confirmed output row count during long runs. Use `ds.run(on_progress=...)` for live updates or `demiflow.execution.report_run` to inspect run history and cumulative usage.
+
+### Streaming execution and efficient data exchange
+
+- **Backpressure** limits the data queued between operators. When decoding outpaces inference, the decoder waits for space as soon as the buffer reaches its row or byte limit.
+- **Data exchange** depends on where operators run. Operators in the same process pass references. Processes on the same host exchange large blocks through read-only shared memory. Workers on different hosts transfer data directly.
+- **Operator fusion** reduces intermediate transfers. Adjacent stateless operators can run in sequence on one worker when their partitioning and resource requirements allow it.
+- **Out-of-core processing** lets joins and sorts spill intermediate data to temporary storage. A single oversized record or insufficient disk space can still cause an operation to exceed its budget.
+
+### Request quotas and cost control
+
+- **Request budgets** cap the total number of calls. In the classification example, all workers for the model operator share the `max_requests=10_000` budget. Retries count toward it, and a resumed run uses the remaining balance.
+- **Shared rate limits** cap requests per time period. If an account allows 600 requests per minute, four workers using it in the same run share those 600 requests. You can also set quotas by network egress or target service.
+- **[Adaptive concurrency](docs/en/request-policies.md)** adjusts the number of concurrent requests based on latency and transient errors while respecting the configured quotas.
+
+### Fault tolerance and recovery
 
 - **Asynchronous, unaligned checkpoints** let operators pass results downstream while saving progress, outputs, and state in the background. Each operator records its own completed ranges without waiting for a pipeline-wide checkpoint.
 - **Selective replay** reuses saved outputs. If the upstream operator has confirmed the first 100 model responses and the downstream operator has confirmed consuming the first 80, the engine replays responses 81–100 without calling the model again.
@@ -163,23 +176,21 @@ demiflow forge run start   ./project RUN_ID --expected DIGEST --wait
 demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
 ```
 
-### From a data change to evidence
+### End-to-end data preparation and model evaluation
 
-Most data engines stop once the output table is written. Teams still need to answer the question that matters: **did this data change actually improve the model?**
+A single pipeline can collect, clean, synthesize, and deduplicate data, then train and evaluate a model. To test a new deduplication rule, apply both the old and new rules to the same input. Inspect which samples changed, then compare the models using the same training settings and evaluation set.
 
-Every write to a [Lance](https://github.com/lancedb/lance) table commits an atomic new version tied to its sealed code, configuration, and input versions. Register multiple configurations on the same Flow (different thresholds or prompt versions), run them on pinned inputs into non-overlapping table versions, inspect sample-by-sample diffs, and chain native training and evaluation operators (`fit → select → map_prompt`) on a held-out set. When rerunning any node in a multi-project workflow, valid upstream tables and models are reused automatically.
+After declaring training with `fitted = train.fit(recipe=recipe)`, pass `model=fitted.select(steps=[400, 800])` to `map_prompt` on the evaluation set to compare checkpoints at steps 400 and 800. When selecting multiple checkpoints, set `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column.
 
-For example, after declaring training with `fitted = train.fit(recipe=recipe)`, pass `model=fitted.select(steps=[400, 800])` to `map_prompt` on the holdout set. Selecting multiple checkpoints requires `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column.
-
-Every data change is traced end to end: **which rule changed → which samples changed → how much the model improved.**
+Each write to a [Lance](https://github.com/lancedb/lance) table creates a new version. Together with the code, configuration, and input versions that Forge records, this lets you trace each experiment back to its training data.
 
 ---
 
-## Forge: The Agentic Pipeline Platform
+## Forge
 
-AI writes pipeline code quickly, but left unchecked it calls nonexistent APIs, duplicates existing operators, swallows errors, and claims completion without proof. Prompt engineering alone cannot fix this—you need an engineering platform built around a **harness** that controls what ground truth AI sees, enforces where it may act, and gates every change with real verification.
+### Pipeline development and operations for AI agents
 
-Forge is that agentic pipeline platform. Built around a unified `demiflow forge` CLI (usable from terminals, CI, and coding-agent adapters), it turns AI-authored pipeline development into a managed, auditable loop:
+Coding agents can use `demiflow forge` to look up project operators and installed SDK interfaces, edit code in a sandbox, validate the execution plan, run tests, and submit changes for independent review. Starting or resuming production runs requires separate authorization.
 
 ```mermaid
 flowchart LR
@@ -193,12 +204,10 @@ flowchart LR
     review -. blocking findings .-> agent
 ```
 
-- **Ground truth instead of memory**: Every public SDK interface is registered with its live signature, docs, and semantics (reads/writes, network effects, streaming/batch). `forge context` and `forge context --api` return real definitions from the installed version along with existing project operators, so AI reuses what exists instead of hallucinating.
-- **OS-enforced sandbox & data-free plan validation**: Write boundaries and network isolation are enforced by the OS, not polite instructions—writes stay inside the project, sensitive host paths are hidden, and network is off by default. Every edit runs through static analysis and full execution-plan resolution in a read-only sandbox, **catching wiring and config bugs before touching a single row of data.**
-- **Code-bound test receipts**: However AI invokes tests, the platform records results at the test-framework level and binds them to the final code version; skipped tests are surfaced with reasons so nothing slips through.
-- **Independent read-only review & managed rework**: A separate read-only model session (optionally a different model or agent) reviews the frozen candidate against requirements with file-and-line citations. Blocking findings return automatically to the author session until verified (within a strict rework budget), and every delivery carries an auditable receipt.
-- **Managed runs & cross-project workflows**: Forge shares the engine's sealing, resource limits, cancellation, resume, and partial-rerun workflow orchestration.
-- **Run diagnostics and supervision** let you inspect node progress, wait reasons, and write results in read-only mode. With explicit authorization, a local supervisor can resume work within the approved time window, resume count, and original budget. Unverified external effects require manual review.
+- **Development and validation** start with the project and API details from `forge context`. Forge restricts file writes and network access and checks code and execution plans before reading production data.
+- **Independent review** uses test results and skip reasons tied to the code version under review. A read-only reviewer can send blocking issues back to the coding agent for a limited number of revisions.
+- **Managed runs** support cancellation, resume, and cross-project workflows. Rerunning part of a workflow can reuse valid upstream results.
+- **Run diagnostics** are read-only by default. You can inspect node progress, wait reasons, and write results. You can authorize a local supervisor to resume work within the original budget, with an expiration time and a maximum number of resumes. Unverified external effects require manual review.
 
 ### Workbench
 
