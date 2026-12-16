@@ -46,16 +46,14 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ## Why DemiFlow?
 
-Large models changed two fundamentals of data engineering at once: **what pipelines compute, and who writes them.**
+Suppose you ask a coding assistant to build a pipeline that uses a model to check whether the photos and titles of 100,000 products match. A person needs to review both mismatches and products for which the model gave no answer.
 
-Traditional analytical engines were built on assumptions that break down in AI data production—treating model calls as opaque UDFs, recovering by recomputing lineage, and assuming every pipeline is hand-written by a framework expert. In production, four failure modes show up immediately:
-
-- **Recomputing means paying twice and drifting answers**: When an 8-hour labeling or synthesis job crashes, lineage recomputation burns thousands of dollars again—and non-deterministic model outputs no longer match downstream state.
-- **Workers sharing an API account** can exceed the provider’s rate limit even when each worker handles only a few requests at a time.
-- **Unbounded buffering means multimodal OOM**: Decoded images and documents explode in memory while downstream GPU or API stages run orders of magnitude slower than upstream CPU stages.
-- **Unchecked AI edits mean silent regressions**: AI writes pipeline code fast, but hallucinates outdated APIs, duplicates existing operators, swallows row errors, and declares victory without verification.
-
-**DemiFlow solves all four across the engine and the platform together**: the engine natively governs budgets, quotas, async checkpoints, and bounded streaming; Forge enforces real interfaces and harness verification gates so teams focus on data quality and model outcomes.
+| Practical question | How DemiFlow handles it |
+|---|---|
+| **The job stopped after 60,000 products. Do I have to start over?** | The engine saves each operator’s progress and results in the background. On resume, it reuses confirmed decisions so you avoid paying for those calls again or getting different answers. |
+| **Why did the model service start rejecting requests when I added more machines?** | Four machines sending 200 requests per minute each make 800 requests in total, exceeding an account limit of 600. Configure a single rate limit for that account in the engine so all four machines share it. |
+| **Why does memory fill up when the model processes only a few images at a time?** | If images decode faster than the model can process them, decoded images pile up in memory. The engine bounds the buffer and pauses upstream work until space is available. |
+| **After a code change, how can I tell whether a timeout causes a product to skip review?** | Ask the coding assistant to write a test that simulates a model timeout and checks that the product appears in the review queue. Forge records the test result alongside the code version for reviewers to check. |
 
 ---
 
