@@ -36,7 +36,7 @@ DemiFlow 将 **AI 数据引擎** 与 **AI-Native 管线研发平台（Forge）**
 - **长任务断点续跑，已付费调用绝不重复烧钱**：运行前封存代码、执行计划与输入版本，运行中算子级异步检查点不阻塞吞吐；中断恢复时精准补交缺口，Dataset 内部严格 exactly-once，已确认的模型答案直接复用。
 - **不强绑 Ray，有界内存跑通百 GB 多模态**：自带跨进程只读共享内存与点对点网络交换，零外部集群运维单机起步，按需接 SSH 多机或 Ray Core；全链路背压与核外落盘（Out-of-Core）守住内存红线，告别 OOM。
 - **Forge：AI-Native 管线研发平台，让 AI 写管线也能放心交付**：内置面向 AI 的研发 Harness——真实 SDK 接口登记、OS 级沙箱隔离、零数据接触的执行计划校验、绑定代码版本的测试回执与独立只读评审，把 AI 编程从“盲写碰运气”变成可审计的工程闭环。
-- **从数据改动到模型结论的端到端闭环**：每次写入提交为新的 [Lance](https://github.com/lancedb/lance) 版本，同管线直连 `fit → select → map_prompt` 评测，清晰回答“改了哪条规则 → 变了哪些样本 → 模型有没有变好”。
+- **追踪数据改动对模型得分的影响**时，可以固定 [Lance](https://github.com/lancedb/lance) 表版本，在同一条管线中用 `fit → select → map_prompt` 训练和评测，对照规则变更前后的样本和得分。
 
 ---
 
@@ -59,24 +59,45 @@ DemiFlow 将 **AI 数据引擎** 与 **AI-Native 管线研发平台（Forge）**
 
 ### 一套 Dataset API，跑通采集、标注、合成到训评
 
-DemiFlow 提供一套惰性、声明式的 Dataset API。管线只描述数据变换与约束，直到调用 `run()` 才触发执行；同一份代码无缝运行在单进程、单机多进程、SSH 多机或 Ray 集群上。
+DemiFlow 的 Dataset API 采用惰性执行。先声明数据变换和资源约束，再用 `run()` 执行管线。调用 `take()`、迭代结果或物化数据集也会触发计算。同一份管线代码可运行在单进程、单机多进程、SSH 多机或 Ray 集群上。
 
-所有语义全部显式声明——算子读写哪些列、失败样本写到哪一列、最多发出多少次请求，都在调用处一目了然。引擎绝不暗中重试、静默截断输入、偷偷切换模型或擅自修改表结构。
+调用算子时可以明确指定读写哪些列。例如，`map_prompt` 可通过 `max_requests` 限制模型请求次数，通过 `error_output` 指定错误列，保留失败行和失败原因。
 
-<details>
-<summary><b>展开查看完整 Dataset API 清单（覆盖读取、变换、关系运算、AI 与检索、训评与写入）</b></summary>
+### 支持的算子与接口
 
-| 领域 | 接口 |
-|---|---|
-| 读取 | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_images` `read_binary_files` `read_sql` `read_records` `read_datasource` `from_items` `from_arrow` `from_pandas` `from_numpy` `from_iter` `range` |
-| 变换 | `map` `flat_map` `map_batches` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` |
-| 关系运算 | `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` `union` `sort` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` |
-| AI 与检索 | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
-| 训练与评测 | `fit` → `select` → `map_batches` |
-| 写入 | `write_lance` `write_parquet` `write_json` `write_csv` `write_datasink` |
-| 执行与消费 | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
+#### AI 原生算子与检索
 
-</details>
+| Dataset 方法 | 功能 | 典型用途 |
+|---|---|---|
+| `map_prompt` | 逐行调用模型，支持多模态输入、文本和结构化输出 | 分类标注、数据合成、质量评分 |
+| `map_prompt`（图片模式） | 在提示词配置中设置 `response_format: image`，将生成图片的引用写回行中 | 文生图、参考图编辑 |
+| `map_agent` | 在一行内让模型多轮调用工具，返回最终结果 | 查阅文档、调用自定义工具后作答 |
+| `map_embeddings` | 将文本或图片编码为向量 | 语义检索前的向量化、图文匹配 |
+| `map_search_vectors` | 按查询向量检索近邻，返回候选列表 | 相似样本召回、检索增强生成 |
+| `map_search_web` | 搜索网页，返回候选链接和摘要 | 搜集资料、发现来源 |
+| `map_fetch` | 按 URL 或内容引用获取并校验原始内容 | 下载网页、文档和媒体文件 |
+| `map_lookup` | 按键精确查询 Lance 表或键值存储，将匹配结果附到原行 | 补充商品属性、关联用户资料 |
+
+#### 其他 Dataset 接口
+
+用 `from demiflow import data` 导入数据接口。下表前三类函数通过 `data` 调用，例如 `ds = data.read_lance(uri)`。随后可在 `ds` 上串联算子。
+
+| 类别 | 接口 | 用法 |
+|---|---|---|
+| 文件与表 | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_records` | 读取版本化表、文件或带来源和错误信息的记录 |
+| 媒体与外部数据源 | `read_images` `read_binary_files` `read_sql` `read_datasource` | 读取图片、二进制文件、SQL 查询结果或自定义数据源 |
+| 创建数据集 | `from_items` `from_iter` `from_arrow` `from_pandas` `from_numpy` `range` | 从内存数据、迭代器工厂或整数序列创建 |
+| 行与批处理 | `map` `flat_map` `map_batches` `filter` | 逐行变换、展开为多行、批量计算或过滤 |
+| 列与采样 | `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` | 选择、删除或重命名列，按概率采样或限制行数 |
+| 关联与合并 | `join` `exclude_keys` `union` | 按键关联、按键排除或纵向拼接。`join` 支持 `inner`、`left`、`semi`、`anti` |
+| 分组与准入 | `reduce_by_key` `group_batches` `deduplicate` `admit_rows` | 按键归约或组批、持久化去重、按唯一性和配额标记准入结果 |
+| 聚合统计 | `aggregate` `count` `sum` `min` `max` `mean` `std` | 声明单项或多项聚合。例如 `ds.aggregate(data.AbsMax("score"))` 计算最大绝对值 |
+| 排序与分区 | `sort` `repartition` `random_shuffle` `randomize_block_order` | 全局排序、重新分区、全局打乱行或仅打乱数据块顺序 |
+| [训练与评测](docs/dataset-training.md) | `fit` → `FitRef.select` → `map_prompt` | 声明训练任务，选择模型检查点，在留出集上推理 |
+| 写表与文件 | `write_lance` `write_parquet` `write_json` `write_csv` | 声明表或文件写入。Lance 支持创建、追加、覆盖和合并 |
+| 通用写入 | `write` `write_datasink` | 指定写入目标或自定义数据接收器，写入后可继续处理原行 |
+| 执行与消费 | `run` `take` `take_all` `iter_rows` `iter_batches` | 执行或续跑、取前几行、在行数和字节上限内收集全部结果，或逐行、逐批迭代 |
+| 物化与结构查询 | `materialize` `schema` | 物化结果供本次运行复用，或查询已知的表结构。查询结构不会触发计算 |
 
 ### 模型调用是原生算子
 
@@ -139,7 +160,11 @@ demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
 
 多数数据引擎在写出结果表时就结束了，但团队真正关心的是：**这次数据改动到底值不值得留？**
 
-DemiFlow 将版本化与训评闭环直接做进同一套引擎：每次写入 [Lance](https://github.com/lancedb/lance) 表都会原子提交新版本，并与封存的代码、配置和输入版本一一绑定。同一条 Flow 可登记多套配置（不同阈值、不同 Prompt 版本），在相同输入版本上产出互不覆盖的表版本并逐样本对照；随后直接衔接原生训练与评测算子（`fit → select → map_batches`），在固定验证集上逐行打分。跨项目工作流重跑任意节点时，上游有效产物全部自动复用。
+每次向 [Lance](https://github.com/lancedb/lance) 表提交写入都会生成新版本，并关联封存的代码、配置和输入版本。可以为同一条 Flow 登记多套配置，在相同的输入版本上分别运行，逐样本对照不同阈值或提示词的效果。
+
+用 `fitted = train.fit(recipe=recipe)` 声明训练任务。要比较第 400 步和第 800 步的模型，在留出集上调用 `map_prompt`，传入 `model=fitted.select(steps=[400, 800])`。选择多个检查点时，必须同时指定 `model_output`，例如 `model_output="step"` 会把每条回答对应的训练步数写入 `step` 列。随后可用 `map` 或 `map_batches` 自定义评分。
+
+跨项目工作流重跑节点时，可复用上游仍然有效的产物。
 
 每一处数据改动都能端到端追溯：**改了哪条规则 → 变了哪些样本 → 模型效果提升多少。**
 

@@ -36,7 +36,7 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 - **Durable recovery that never pays twice**: Runs seal code, execution plans, and input versions up front; asynchronous, unaligned operator checkpoints persist progress in the background without pausing the pipeline. Resume replays only the gap—strictly exactly-once inside a Dataset, reusing every confirmed model response.
 - **No Ray lock-in, bounded-memory streaming at scale**: Built-in shared-memory zero-copy and direct worker-to-worker network exchange mean zero cluster ops to start, with optional SSH or Ray Core scale-out. End-to-end backpressure and out-of-core spilling keep massive multimodal workloads inside a strict memory ceiling.
 - **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
-- **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → map_prompt` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
+- **Trace data changes to model scores** by pinning [Lance](https://github.com/lancedb/lance) table versions and running `fit → select → map_prompt` in one pipeline. Compare samples and scores before and after a rule change.
 
 ---
 
@@ -59,24 +59,45 @@ Traditional analytical engines were built on assumptions that break down in AI d
 
 ### One Dataset API from ingestion to evaluation
 
-DemiFlow exposes a single lazy, declarative Dataset API. Pipelines describe transformations and resource contracts and execute when `run()` is called—running the exact same code in-process, across local processes, over SSH hosts, or on a Ray cluster.
+DemiFlow uses a lazy Dataset API. Declare transformations and resource limits, then call `run()` to execute the pipeline. Calling `take()`, iterating over results, and materializing a Dataset also trigger computation. The same pipeline can run in one process, across local processes, on SSH hosts, or on a Ray cluster.
 
-Every behavior is explicit: which columns are read and written, where failed rows land, and how many requests may fire are all declared at the call site. The engine never retries silently, truncates inputs, swaps models, or alters schemas behind your back.
+Operator calls specify which columns to read and write. For example, `map_prompt` lets you cap model requests with `max_requests` and keep failed rows with an explanation in the `error_output` column.
 
-<details>
-<summary><b>Expand full Dataset API overview (reading, transforms, relational, AI &amp; retrieval, training &amp; eval, writing)</b></summary>
+### Supported operators and APIs
 
-| Area | Interfaces |
-|---|---|
-| Reading | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_images` `read_binary_files` `read_sql` `read_records` `read_datasource` `from_items` `from_arrow` `from_pandas` `from_numpy` `from_iter` `range` |
-| Transforms | `map` `flat_map` `map_batches` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` |
-| Relational | `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` `union` `sort` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` |
-| AI &amp; Retrieval | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
-| Training &amp; Eval | `fit` → `select` → `map_batches` |
-| Writing | `write_lance` `write_parquet` `write_json` `write_csv` `write_datasink` |
-| Execution | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
+#### Native AI and retrieval operators
 
-</details>
+| Dataset method | What it does | Example uses |
+|---|---|---|
+| `map_prompt` | Calls a model per row with multimodal inputs and text or structured output | Label data, synthesize examples, score quality |
+| `map_prompt` (image mode) | Set `response_format: image` in the prompt pack to store a reference to the generated image in each row | Generate images from text or edit reference images |
+| `map_agent` | Lets a model call tools over multiple turns within one row and return a final result | Consult documents or call custom tools before answering |
+| `map_embeddings` | Encodes text or images as vectors | Prepare data for semantic indexing or match images to text |
+| `map_search_vectors` | Finds nearest neighbors for each query vector and returns a list of candidates | Retrieve similar examples or ground model answers |
+| `map_search_web` | Searches the web and returns candidate links and snippets | Research a topic or discover sources |
+| `map_fetch` | Retrieves and verifies raw content from a URL or content reference | Download web pages, documents, or media |
+| `map_lookup` | Attaches exact key matches from a Lance table or key-value store to each row | Add product attributes or user profiles |
+
+#### Other Dataset APIs
+
+Import the data API with `from demiflow import data`. Call the functions in the first three rows through `data`, as in `ds = data.read_lance(uri)`. Then chain operators on `ds`.
+
+| Category | Interfaces | Usage |
+|---|---|---|
+| Files and tables | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_records` | Read versioned tables, files, or records with source and error information |
+| Media and external sources | `read_images` `read_binary_files` `read_sql` `read_datasource` | Load images, binary files, SQL query results, or a custom data source |
+| Dataset creation | `from_items` `from_iter` `from_arrow` `from_pandas` `from_numpy` `range` | Start from in-memory data, an iterator factory, or an integer range |
+| Rows and batches | `map` `flat_map` `map_batches` `filter` | Transform rows, expand a row into multiple rows, process batches, or filter rows |
+| Columns and sampling | `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` | Select, drop, or rename columns, sample rows by probability, or cap the row count |
+| Joins and unions | `join` `exclude_keys` `union` | Join on keys, exclude matching keys, or concatenate datasets. The `join` method supports `inner`, `left`, `semi`, and `anti` |
+| Grouping and admission | `reduce_by_key` `group_batches` `deduplicate` `admit_rows` | Reduce or batch by key, persist deduplication decisions, or mark rows by uniqueness and quota rules |
+| Aggregation | `aggregate` `count` `sum` `min` `max` `mean` `std` | Compute one or more statistics. For example, `ds.aggregate(data.AbsMax("score"))` computes the maximum absolute score |
+| Ordering and partitioning | `sort` `repartition` `random_shuffle` `randomize_block_order` | Sort globally, repartition, shuffle all rows, or shuffle blocks while preserving row order within each block |
+| [Training and evaluation](docs/en/dataset-training.md) | `fit` → `FitRef.select` → `map_prompt` | Declare a training job, select model checkpoints, and run inference on a holdout set |
+| Table and file writes | `write_lance` `write_parquet` `write_json` `write_csv` | Declare a table or file write. Lance supports create, append, overwrite, and merge |
+| General writes | `write` `write_datasink` | Write to a target or custom sink and continue processing the original rows |
+| Execution and consumption | `run` `take` `take_all` `iter_rows` `iter_batches` | Run or resume, take the first rows, collect all rows within row and byte limits, or iterate over rows or batches |
+| Materialization and schema | `materialize` `schema` | Cache results for reuse within the run or inspect the known schema without executing the pipeline |
 
 ### Model calls are first-class operators
 
@@ -139,7 +160,11 @@ demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
 
 Most data engines stop once the output table is written. Teams still need to answer the question that matters: **did this data change actually improve the model?**
 
-Every write to a [Lance](https://github.com/lancedb/lance) table commits an atomic new version tied to its sealed code, configuration, and input versions. Register multiple configurations on the same Flow (different thresholds or prompt versions), run them on pinned inputs into non-overlapping table versions, inspect sample-by-sample diffs, and chain native training and evaluation operators (`fit → select → map_batches`) on a held-out set. When rerunning any node in a multi-project workflow, valid upstream tables and models are reused automatically.
+Each committed write to a [Lance](https://github.com/lancedb/lance) table creates a version tied to its sealed code, configuration, and inputs. Run the same Flow with different thresholds or prompts on pinned inputs, then compare the resulting table versions sample by sample.
+
+Declare training with `fitted = train.fit(recipe=recipe)`. To compare checkpoints from steps 400 and 800, call `map_prompt` on the holdout set with `model=fitted.select(steps=[400, 800])`. Selecting multiple checkpoints requires `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column. Then apply your own scoring function with `map` or `map_batches`.
+
+When rerunning a node in a multi-project workflow, you can reuse valid upstream outputs.
 
 Every data change is traced end to end: **which rule changed → which samples changed → how much the model improved.**
 
