@@ -7,9 +7,9 @@
 *First-class model operators under bounded memory — with an engineering harness built for AI-authored pipelines.*
 
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](#installation)
-[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge-the-agentic-pipeline-platform)
+[![Platform: Forge](https://img.shields.io/badge/platform-Forge-6C47FF)](#forge)
 [![Storage: Lance](https://img.shields.io/badge/storage-Lance-0A7EA4)](https://github.com/lancedb/lance)
-[![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#streaming-execution-and-high-efficiency-data-exchange)
+[![Backends: Local | SSH | Ray](https://img.shields.io/badge/backends-Local%20%7C%20SSH%20%7C%20Ray-028CF0)](#distributed-execution-and-cpugpu-scheduling)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](#license)
 
 **English** · [简体中文](README.zh-CN.md)
@@ -20,7 +20,7 @@
 
 DemiFlow brings an **AI data engine** and an **agentic pipeline platform (Forge)** into one cohesive system.
 
-The **engine** runs data collection, labeling, synthesis, multimodal cleaning, training, and evaluation through a single Dataset API—where model calls, multi-turn agents, and retrieval are first-class operators with built-in budgets, global request quotas, and durable recovery. With **zero Ray or external object-store requirement**, a single machine is a complete deployment, scaling out seamlessly to SSH hosts or Ray Core when needed. **Forge** gives AI coding agents real interface ground truth, OS-enforced sandboxes, plan validation, test receipts, and independent review so every pipeline change ships with proof. An optional **Workbench** gives people one place to inspect operator graphs, sealed runs, and versioned data.
+The **engine** runs data collection, labeling, synthesis, multimodal cleaning, training, and evaluation through a single Dataset API—where model calls, multi-turn agents, and retrieval are first-class operators with built-in budgets, global request quotas, and durable recovery. Pipelines can run on one machine or across multiple hosts using SSH or Ray. **Forge** gives AI coding agents real interface ground truth, OS-enforced sandboxes, plan validation, test receipts, and independent review so every pipeline change ships with proof. An optional **Workbench** gives people one place to inspect operator graphs, sealed runs, and versioned data.
 
 <p align="center">
   <picture>
@@ -32,26 +32,30 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ### Highlights
 
-- **First-class AI operators with global quota governance**: Prompts, multi-turn agents, embeddings, vector search, web search, and content fetching declare budgets, response schemas, and error columns right at the call site. Request quotas track real accounts, egress IPs, and target services globally—scaling workers speeds up throughput without blowing past rate limits.
-- **Durable recovery that never pays twice**: Runs seal code, execution plans, and input versions up front; asynchronous, unaligned operator checkpoints persist progress in the background without pausing the pipeline. Resume replays only the gap—strictly exactly-once inside a Dataset, reusing every confirmed model response.
-- **No Ray lock-in, bounded-memory streaming at scale**: Built-in shared-memory zero-copy and direct worker-to-worker network exchange mean zero cluster ops to start, with optional SSH or Ray Core scale-out. End-to-end backpressure and out-of-core spilling keep massive multimodal workloads inside a strict memory ceiling.
-- **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
-- **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → map_prompt` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
+| Highlight | Key capabilities |
+|---|---|
+| **[Native AI operators](#native-ai-operators)** | LLM calls, agents, multimodal generation, vector search, web search, and content retrieval |
+| **[Distributed execution and CPU/GPU scheduling](#distributed-execution-and-cpugpu-scheduling)** | Multi-node execution, independent parallelism for each stage, and reuse of loaded models |
+| **[Streaming execution and efficient data exchange](#streaming-execution-and-efficient-data-exchange)** | Backpressure, shared memory, cross-node transfers, operator fusion, and out-of-core processing |
+| **[Request quotas and cost control](#request-quotas-and-cost-control)** | Shared rate limits, request budgets that include retries, and adaptive concurrency |
+| **[Fault tolerance and recovery](#fault-tolerance-and-recovery)** | Asynchronous checkpoints per operator, replay of saved outputs, state recovery, and reliable writes |
+| **[End-to-end data preparation and model evaluation](#end-to-end-data-preparation-and-model-evaluation)** | Data collection, cleaning, synthesis, deduplication, training, evaluation, and experiment comparison |
+| **[Pipeline development and operations for AI agents](#pipeline-development-and-operations-for-ai-agents)** | Forge development rules, validation, independent review, run diagnostics, and supervision with explicit authorization |
 
 ---
 
 ## Why DemiFlow?
 
-Large models changed two fundamentals of data engineering at once: **what pipelines compute, and who writes them.**
+Large language models play a role in both **data processing** and **pipeline development**. Pipelines call models to label images, generate training examples, and evaluate answers. Developers also use coding assistants to write and maintain those pipelines.
 
-Traditional analytical engines were built on assumptions that break down in AI data production—treating model calls as opaque UDFs, recovering by recomputing lineage, and assuming every pipeline is hand-written by a framework expert. In production, four failure modes show up immediately:
+As a pipeline moves from a small trial to a full dataset, developers need to track costs, manage resources, and check that the results are complete.
 
-- **Recomputing means paying twice and drifting answers**: When an 8-hour labeling or synthesis job crashes, lineage recomputation burns thousands of dollars again—and non-deterministic model outputs no longer match downstream state.
-- **Scaling workers means tripping rate limits**: External LLM APIs, search providers, and web targets throttle by account and egress IP. Operator-local concurrency alone multiplies external traffic the moment you add workers.
-- **Unbounded buffering means multimodal OOM**: Decoded images and documents explode in memory while downstream GPU or API stages run orders of magnitude slower than upstream CPU stages.
-- **Unchecked AI edits mean silent regressions**: AI writes pipeline code fast, but hallucinates outdated APIs, duplicates existing operators, swallows row errors, and declares victory without verification.
+- **Repeating a model call after an interruption can incur another charge.** Even with the same input, the model may return a different answer that conflicts with results already saved downstream.
+- **Several workers may share one request quota.** If a provider limits requests by account, the combined rate can exceed the limit even when each worker handles only a few requests at a time.
+- **Images waiting for inference can fill up memory.** Decoded images typically take up much more space than the original files. If decoding consistently outpaces inference, those images accumulate in memory.
+- **A successful run can still leave out data.** For example, a coding assistant changing the error handling might filter out samples when model calls fail. Those samples would then be missing from the evaluation.
 
-**DemiFlow solves all four across the engine and the platform together**: the engine natively governs budgets, quotas, async checkpoints, and bounded streaming; Forge enforces real interfaces and harness verification gates so teams focus on data quality and model outcomes.
+DemiFlow’s **engine** saves progress and results in the background and reuses confirmed model responses on resume. It also manages shared request quotas and slows upstream work when downstream processing falls behind. **Forge** gives coding assistants the current SDK interfaces, checks code and execution plans, and records test results alongside the code version for review.
 
 ---
 
@@ -59,28 +63,55 @@ Traditional analytical engines were built on assumptions that break down in AI d
 
 ### One Dataset API from ingestion to evaluation
 
-DemiFlow exposes a single lazy, declarative Dataset API. Pipelines describe transformations and resource contracts and execute when `run()` is called—running the exact same code in-process, across local processes, over SSH hosts, or on a Ray cluster.
+DemiFlow exposes a single lazy, declarative Dataset API. Pipelines describe transformations and resource requirements. Calling `run()` or `take()`, iterating over results, or materializing a Dataset triggers execution.
 
-Every behavior is explicit: which columns are read and written, where failed rows land, and how many requests may fire are all declared at the call site. The engine never retries silently, truncates inputs, swaps models, or alters schemas behind your back.
+When you declare an operator, you can specify which columns it reads and writes, how to keep failed rows, and how many requests it can make.
 
-<details>
-<summary><b>Expand full Dataset API overview (reading, transforms, relational, AI &amp; retrieval, training &amp; eval, writing)</b></summary>
+**Result reuse** works at two levels. Use `materialize()` to share intermediate results across branches in the same run. For deterministic `map` functions, you can also set a cache directory and version to reuse results across runs.
 
-| Area | Interfaces |
-|---|---|
-| Reading | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_images` `read_binary_files` `read_sql` `read_records` `read_datasource` `from_items` `from_arrow` `from_pandas` `from_numpy` `from_iter` `range` |
-| Transforms | `map` `flat_map` `map_batches` `filter` `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` |
-| Relational | `join` `exclude_keys` `reduce_by_key` `group_batches` `deduplicate` `admit_rows` `union` `sort` `aggregate` `count` `sum` `min` `max` `mean` `std` `repartition` `random_shuffle` |
-| AI &amp; Retrieval | `map_prompt` `map_agent` `map_embeddings` `map_search_vectors` `map_search_web` `map_fetch` `map_lookup` |
-| Training &amp; Eval | `fit` → `select` → `map_batches` |
-| Writing | `write_lance` `write_parquet` `write_json` `write_csv` `write_datasink` |
-| Execution | `run` `take` `take_all` `iter_rows` `iter_batches` `materialize` `schema` |
+### Supported operators and APIs
 
-</details>
+#### Native AI and retrieval operators
 
-### Model calls are first-class operators
+| Dataset method | What it does | Example uses |
+|---|---|---|
+| `map_prompt` | Calls a model per row with multimodal inputs and text or structured output | Label data, synthesize examples, score quality |
+| `map_prompt` (image mode) | Set `response_format: image` in the prompt pack to store a reference to the generated image in each row | Generate images from text or edit reference images |
+| `map_agent` | Lets a model call tools over multiple turns within one row and return a final result | Consult documents or call custom tools before answering |
+| `map_embeddings` | Encodes text or images as vectors | Prepare data for semantic indexing or match images to text |
+| `map_search_vectors` | Finds nearest neighbors for each query vector and returns a list of candidates | Retrieve similar examples or ground model answers |
+| `map_search_web` | Searches the web and returns candidate links and snippets | Research a topic or discover sources |
+| `map_fetch` | Retrieves and verifies raw content from a URL or content reference | Download web pages, documents, or media |
+| `map_lookup` | Attaches exact key matches from a Lance table or key-value store to each row | Add product attributes or user profiles |
 
-In most engines, model calls hide inside user functions—leaving the engine blind to cost, external rate limits, and per-row failures. In DemiFlow, prompts, agents, embeddings, vector search, web search, and content fetching are native operators with engine-enforced contracts:
+#### Other Dataset APIs
+
+Import the data API with `from demiflow import data`. Call the functions in the first three rows through `data`, as in `ds = data.read_lance(uri)`. Then chain operators on `ds`.
+
+| Category | Interfaces | Usage |
+|---|---|---|
+| Files and tables | `read_lance` `read_parquet` `read_json` `read_csv` `read_text` `read_records` | Read versioned tables, files, or records with source and error information |
+| Media and external sources | `read_images` `read_binary_files` `read_sql` `read_datasource` | Load images, binary files, SQL query results, or a custom data source |
+| Dataset creation | `from_items` `from_iter` `from_arrow` `from_pandas` `from_numpy` `range` | Start from in-memory data, an iterator factory, or an integer range |
+| Rows and batches | `map` `flat_map` `map_batches` `filter` | Transform rows, expand a row into multiple rows, process batches, or filter rows |
+| Columns and sampling | `select_columns` `drop_columns` `rename_columns` `random_sample` `limit` | Select, drop, or rename columns, sample rows by probability, or cap the row count |
+| Joins and unions | `join` `exclude_keys` `union` | Join on keys, exclude matching keys, or concatenate datasets. The `join` method supports `inner`, `left`, `semi`, and `anti` |
+| Grouping and admission | `reduce_by_key` `group_batches` `deduplicate` `admit_rows` | Reduce or batch by key, persist deduplication decisions, or mark rows by uniqueness and quota rules |
+| Aggregation | `aggregate` `count` `sum` `min` `max` `mean` `std` | Compute one or more statistics. For example, `ds.aggregate(data.AbsMax("score"))` computes the maximum absolute score |
+| Ordering and partitioning | `sort` `repartition` `random_shuffle` `randomize_block_order` | Sort globally, repartition, shuffle all rows, or shuffle blocks while preserving row order within each block |
+| [Training and evaluation](docs/en/dataset-training.md) | `fit` → `FitRef.select` → `map_prompt` | Declare a training job, select model checkpoints, and run inference on a holdout set |
+| Table and file writes | `write_lance` `write_parquet` `write_json` `write_csv` | Declare a table or file write. Lance supports create, append, overwrite, and merge |
+| General writes | `write` `write_datasink` | Write to a target or custom sink and continue processing the original rows |
+| Execution and consumption | `run` `take` `take_all` `iter_rows` `iter_batches` | Run or resume, take the first rows, collect all rows within row and byte limits, or iterate over rows or batches |
+| Materialization and schema | `materialize` `schema` | Cache results for reuse within the run or inspect the known schema without executing the pipeline |
+
+### Native AI operators
+
+DemiFlow combines model calls, agents, image generation and editing, vector search, web search, and content retrieval with relational operators. A single pipeline can filter for unanswered support tickets, retrieve relevant product documentation for each ticket, and have a model draft a reply based on those documents.
+
+Use a classifier for initial screening, a reasoning model for structured labeling and synthesis, or `map_agent` for multiple rounds of tool calls per row. DemiFlow supports remote APIs or engine-managed local model servers, with per-row routing.
+
+This pipeline classifies questions, joins them with review records on `case_id`, and writes the results to a table.
 
 ```python
 from demiflow import data
@@ -105,28 +136,37 @@ labeled = (
 labeled.run()
 ```
 
-- **Full-spectrum AI operators**: Fast decision models for cheap yes/no probability screening, thinking models for structured labeling and synthesis, **multi-turn tool-using agents (`map_agent`)**, image generation and editing, vector encoding and search, web search, and content fetching—all composable with relational operators. Works with remote APIs or engine-managed local model servers, with per-row routing.
-- **Engine-enforced budgets and row-level isolation**: Versioned prompts validate every output against its schema; `max_requests` caps total calls across every worker and retry; failed rows are preserved in `error_output` so one bad response never kills an hours-long job.
-- **Concurrency and external quotas modeled separately**: Concurrency governs how many items an operator processes in parallel; quotas bind to the real external limit—**accounts (across multiple keys), egress IPs (across proxies), target services, and pools**. Every attempt, retry, and redirect is accounted globally, so **adding workers or machines increases throughput without multiplying external rate limits.**
+Set `error_output` to keep rows that fail a model call or validation and record the reason in the specified column. In this example, `filter(answered)` passes only rows with a `label` field to the join.
 
-### Streaming Execution and High-Efficiency Data Exchange
+### Distributed execution and CPU/GPU scheduling
 
-AI rows are wide and stage latencies vary by orders of magnitude: decoded images and documents expand rapidly in memory, while GPU inference or external APIs run far slower than upstream CPU stages.
+The same code can run in one process, across local processes, on SSH hosts, or on a Ray cluster. Multiple CPU processes can decode images while hosts with available GPUs run inference.
 
-- **Bounded-memory streaming with out-of-core spill**: The engine owns concurrency, buffering, batching, memory, and scratch-disk budgets with pre-execution admission control. Operators connect through bounded channels that apply end-to-end backpressure whenever downstream slows down, while `join`, grouping, sorting, and aggregation spill cleanly out-of-core—letting massive multimodal jobs finish reliably inside a fixed memory ceiling with zero OOMs.
-- **Decoupled scheduling**: Parallelism is never a single blunt knob—source splits, logical partitions, worker processes, resident GPU model replicas, and in-flight API calls are each sized independently. One huge input file never bottlenecks downstream parallelism, and GPU-resident models serve partition after partition without reloading.
-- **Zero-cluster-ops native exchange**: Data always takes the fastest physical path—in-process reference passing, read-only shared memory for zero-copy cross-process transfers on the same host, and direct worker-to-worker network streaming across hosts without relaying payloads through the driver. The base install **needs neither Ray nor an external object store**: single-machine multi-process is a complete deployment, scaling out to SSH hosts or Ray Core when needed.
-- **Zero-overhead observability**: The run journal records only what recovery and accounting require (progress, commits, and request counts), while fine-grained timing traces sample asynchronously on demand without competing with compute.
+- **Resource scheduling** matches each stage to a host with the required CPU, memory, and GPU capacity. Work can wait for busy resources. If no host can meet the requirements, the engine reports why.
+- **Parallelism** can vary by stage. The numbers of partitions, workers, model replicas, and concurrent requests can all differ. A worker can reuse a loaded model or client across batches.
+- **Progress and usage** reports show the current stage, elapsed time, and confirmed output row count during long runs. Use `ds.run(on_progress=...)` for live updates or `demiflow.execution.report_run` to inspect run history and cumulative usage.
 
-### Fault Tolerance and Durable Resume
+### Streaming execution and efficient data exchange
 
-For labeling and synthesis jobs that run for hours and cost thousands of dollars, DemiFlow builds durable recovery directly into the engine—requiring zero recovery code in your pipeline:
+- **Operator fusion** lets adjacent stateless operators run in sequence on one worker when their partitioning, resource needs, and execution requirements allow it. This reduces intermediate data transfers.
+- **Streaming and backpressure** limit buffers between operators by both rows and bytes. If decoding outpaces inference, reaching either limit makes the decoder wait for space.
+- **Data exchange** depends on where the operators run. Operators in the same process pass references. Processes on the same host share large blocks through read-only shared memory. Workers on different hosts transfer data directly to one another.
+- **Memory and disk budgets** apply separately. Joins and sorts can spill intermediate data to temporary storage. A single oversized record or insufficient disk space can still cause the operation to fail.
 
-- **Sealed runs**: Code, execution plan, and input table versions are sealed before launch so every resume is deterministically the exact same run.
-- **Asynchronous, unaligned checkpoints**: Results flow downstream immediately while each operator persists its own progress, outputs, and state in the background at its own boundaries—**never pausing the pipeline or waiting for global barriers**, and recording only truly completed intervals under out-of-order completion.
-- **Gap-only replay without paying twice**: On resume, the engine diffs confirmed boundaries and re-delivers only the gap from saved outputs—**strictly exactly-once inside a Dataset (including multi-input `join` and `union`), reusing every confirmed model response without regeneration or double billing, and verifying Lance commits so writes are never applied twice.**
+### Request quotas and cost control
 
-Seal, start, and resume managed runs from the CLI or Workbench:
+- **Request budgets** apply across workers. `max_requests` caps the model requests for this node, including retries. A resumed run uses the remaining budget.
+- **Shared request quotas** can apply to an account, network egress, or target service. If four workers in one run use an account limited to 600 requests per minute, they share those 600 requests. With [adaptive concurrency](docs/en/request-policies.md) enabled, the engine adjusts the number of concurrent requests within that limit based on latency and transient errors.
+
+### Fault tolerance and recovery
+
+- **Asynchronous, unaligned checkpoints** let operators pass results downstream while saving progress, outputs, and state in the background. Each operator records its own completed ranges without waiting for a pipeline-wide checkpoint.
+- **Selective replay** reuses saved outputs. If the upstream operator has confirmed the first 100 model responses and the downstream operator has confirmed consuming the first 80, the engine replays responses 81–100 without calling the model again.
+- **Write confirmation** uses the table version and write receipts to skip confirmed commits on resume. Lance writes can commit all at once or in batches. Merges require a single commit. If the outcome of an external call is unknown, you may need to verify it manually.
+
+In a standalone run, the engine can resume automatically once after a worker disconnects if recovery checks pass. If the calling process exits, restart it and rebuild the pipeline with the same code and inputs. For example, if you started with `ds.run(directory=path)`, call `ds.run(resume=path)` to continue with the remaining budget.
+
+Forge seals the code, execution plan, and input table versions for managed runs. Use the Workbench or these commands to start and resume them.
 
 ```bash
 demiflow forge run prepare ./project flows/label.py:run --params configs/label.json --json   # seal; returns RUN_ID and DIGEST
@@ -135,21 +175,23 @@ demiflow forge run start   ./project RUN_ID --expected DIGEST --wait
 demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
 ```
 
-### From a data change to evidence
+### End-to-end data preparation and model evaluation
 
-Most data engines stop once the output table is written. Teams still need to answer the question that matters: **did this data change actually improve the model?**
+Define a single pipeline to collect, clean, synthesize, and deduplicate data, then train and evaluate a model. Use the results to refine your data processing rules, rerun the experiment, and compare model performance on the same evaluation set.
 
-Every write to a [Lance](https://github.com/lancedb/lance) table commits an atomic new version tied to its sealed code, configuration, and input versions. Register multiple configurations on the same Flow (different thresholds or prompt versions), run them on pinned inputs into non-overlapping table versions, inspect sample-by-sample diffs, and chain native training and evaluation operators (`fit → select → map_batches`) on a held-out set. When rerunning any node in a multi-project workflow, valid upstream tables and models are reused automatically.
+Register multiple configurations on the same Flow (different thresholds or prompt versions), run them on pinned inputs, and compare the resulting table versions sample by sample. Chain the training and evaluation operators (`fit → select → map_prompt`) to score each sample on a fixed evaluation set.
 
-Every data change is traced end to end: **which rule changed → which samples changed → how much the model improved.**
+For example, after declaring training with `fitted = train.fit(recipe=recipe)`, pass `model=fitted.select(steps=[400, 800])` to `map_prompt` on the holdout set. Selecting multiple checkpoints requires `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column.
+
+Each write to a [Lance](https://github.com/lancedb/lance) table creates a new version. Together with the code, configuration, and input versions that Forge records, this lets you trace each experiment back to its training data.
 
 ---
 
-## Forge: The Agentic Pipeline Platform
+## Forge
 
-AI writes pipeline code quickly, but left unchecked it calls nonexistent APIs, duplicates existing operators, swallows errors, and claims completion without proof. Prompt engineering alone cannot fix this—you need an engineering platform built around a **harness** that controls what ground truth AI sees, enforces where it may act, and gates every change with real verification.
+### Pipeline development and operations for AI agents
 
-Forge is that agentic pipeline platform. Built around a unified `demiflow forge` CLI (usable from terminals, CI, and coding-agent adapters), it turns AI-authored pipeline development into a managed, auditable loop:
+Use the `demiflow forge` CLI from a terminal, CI, or a coding assistant. Starting or resuming production runs requires separate authorization.
 
 ```mermaid
 flowchart LR
@@ -163,11 +205,12 @@ flowchart LR
     review -. blocking findings .-> agent
 ```
 
-- **Ground truth instead of memory**: Every public SDK interface is registered with its live signature, docs, and semantics (reads/writes, network effects, streaming/batch). `forge context` and `forge context --api` return real definitions from the installed version along with existing project operators, so AI reuses what exists instead of hallucinating.
-- **OS-enforced sandbox & data-free plan validation**: Write boundaries and network isolation are enforced by the OS, not polite instructions—writes stay inside the project, sensitive host paths are hidden, and network is off by default. Every edit runs through static analysis and full execution-plan resolution in a read-only sandbox, **catching wiring and config bugs before touching a single row of data.**
-- **Code-bound test receipts**: However AI invokes tests, the platform records results at the test-framework level and binds them to the final code version; skipped tests are surfaced with reasons so nothing slips through.
-- **Independent read-only review & managed rework**: A separate read-only model session (optionally a different model or agent) reviews the frozen candidate against requirements with file-and-line citations. Blocking findings return automatically to the author session until verified (within a strict rework budget), and every delivery carries an auditable receipt.
-- **Managed runs & cross-project workflows**: Forge shares the engine's sealing, resource limits, cancellation, resume, and partial-rerun workflow orchestration.
+- **SDK and project context** come from `forge context` and `forge context --api`. They return existing project operators and the installed SDK’s signatures, read and write behavior, network access, and execution modes.
+- **OS-enforced sandboxing** restricts file writes and network access. Every edit goes through static checks and plan validation in a read-only sandbox to catch wiring and configuration errors without reading or writing business data.
+- **Code-bound test receipts** record test results at the framework level and tie them to the code version under review. Skipped tests include the reasons they were skipped.
+- **Independent read-only review** checks the candidate against requirements and project standards, with file and line references. Blocking findings return automatically to the coding agent for revisions within the review budget.
+- **Managed runs and cross-project workflows** support cancellation, resume, dependency scheduling, and partial reruns that reuse valid upstream results.
+- **Run diagnostics and supervision** let you inspect node progress, wait reasons, and write results in read-only mode. With explicit authorization, a local supervisor can resume work within the approved time window, resume count, and original budget. Unverified external effects require manual review.
 
 ### Workbench
 
@@ -344,6 +387,7 @@ For the full workflow from empty directory to reviewed delivery, see [Forge and 
 | Topic | Guide |
 |---|---|
 | Streaming execution & concurrency | [docs/streaming-map.md](docs/streaming-map.md) |
+| Request quotas and adaptive concurrency | [docs/en/request-policies.md](docs/en/request-policies.md) |
 | Joins, grouping & sorting | [docs/relational.md](docs/relational.md) |
 | Lance writes & partial-column merges | [docs/lance-write.md](docs/lance-write.md) |
 | Calling LLMs | [docs/llm.md](docs/llm.md) |
