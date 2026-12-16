@@ -107,9 +107,9 @@ Import the data API with `from demiflow import data`. Call the functions in the 
 
 ### Native AI operators
 
-To draft a reply to a support ticket, use `map_embeddings` to encode the question, `map_search_vectors` to find relevant product documentation, and `map_prompt` to draft a reply based on those documents. For web sources, use `map_search_web` to find pages and `map_fetch` to retrieve their content.
+DemiFlow combines model calls, agents, image generation and editing, vector search, web search, and content retrieval with relational operators. A single pipeline can filter for unanswered support tickets, retrieve relevant product documentation for each ticket, and have a model draft a reply based on those documents.
 
-`map_prompt` also supports structured extraction and image generation. Use `map_agent` when a model needs to call tools over multiple turns. You can call a remote API, let the engine start a local model service, or route different rows to different models.
+Use a classifier for initial screening, a reasoning model for structured labeling and synthesis, or `map_agent` for multiple rounds of tool calls per row. DemiFlow supports remote APIs or engine-managed local model servers, with per-row routing.
 
 This pipeline classifies questions, joins them with review records on `case_id`, and writes the results to a table.
 
@@ -136,28 +136,27 @@ labeled = (
 labeled.run()
 ```
 
-If a model call or validation fails, `map_prompt` records the reason in the configured `label_error` column. Here, `filter(answered)` passes only rows with a `label` field to the join.
+Set `error_output` to keep rows that fail a model call or validation and record the reason in the specified column. In this example, `filter(answered)` passes only rows with a `label` field to the join.
 
 ### Distributed execution and CPU/GPU scheduling
 
-The same pipeline can run in one process, across local processes, or on multiple hosts using SSH or Ray. The engine matches each stage to a host with the required CPU, memory, and GPU capacity. Work can wait for busy resources. If no host meets the requirements, the engine reports why.
+The same code can run in one process, across local processes, on SSH hosts, or on a Ray cluster. Multiple CPU processes can decode images while hosts with available GPUs run inference.
 
-For example, several CPU processes can decode images while model replicas run inference on available GPUs. You can set parallelism separately for each stage. Each inference worker can reuse a loaded model across batches.
-
-**Progress and usage** reports show the current stage, elapsed time, and confirmed output row count during long runs. Use `ds.run(on_progress=...)` for live updates or `demiflow.execution.report_run` to inspect run history and cumulative usage.
+- **Resource scheduling** matches each stage to a host with the required CPU, memory, and GPU capacity. Work can wait for busy resources. If no host can meet the requirements, the engine reports why.
+- **Parallelism** can vary by stage. The numbers of partitions, workers, model replicas, and concurrent requests can all differ. A worker can reuse a loaded model or client across batches.
+- **Progress and usage** reports show the current stage, elapsed time, and confirmed output row count during long runs. Use `ds.run(on_progress=...)` for live updates or `demiflow.execution.report_run` to inspect run history and cumulative usage.
 
 ### Streaming execution and efficient data exchange
 
-- **Backpressure** limits the data queued between operators. When decoding outpaces inference, the decoder waits for space as soon as the buffer reaches its row or byte limit.
-- **Data exchange** depends on where operators run. Operators in the same process pass references. Processes on the same host exchange large blocks through read-only shared memory. Workers on different hosts transfer data directly.
-- **Operator fusion** reduces intermediate transfers. Adjacent stateless operators can run in sequence on one worker when their partitioning and resource requirements allow it.
-- **Out-of-core processing** lets joins and sorts spill intermediate data to temporary storage. A single oversized record or insufficient disk space can still cause an operation to exceed its budget.
+- **Operator fusion** lets adjacent stateless operators run in sequence on one worker when their partitioning, resource needs, and execution requirements allow it. This reduces intermediate data transfers.
+- **Streaming and backpressure** limit buffers between operators by both rows and bytes. If decoding outpaces inference, reaching either limit makes the decoder wait for space.
+- **Data exchange** depends on where the operators run. Operators in the same process pass references. Processes on the same host share large blocks through read-only shared memory. Workers on different hosts transfer data directly to one another.
+- **Memory and disk budgets** apply separately. Joins and sorts can spill intermediate data to temporary storage. A single oversized record or insufficient disk space can still cause the operation to fail.
 
 ### Request quotas and cost control
 
-- **Request budgets** cap the total number of calls. In the classification example, all workers for the model operator share the `max_requests=10_000` budget. Retries count toward it, and a resumed run uses the remaining balance.
-- **Shared rate limits** cap requests per time period. If an account allows 600 requests per minute, four workers using it in the same run share those 600 requests. You can also set quotas by network egress or target service.
-- **[Adaptive concurrency](docs/en/request-policies.md)** adjusts the number of concurrent requests based on latency and transient errors while respecting the configured quotas.
+- **Request budgets** apply across workers. `max_requests` caps the model requests for this node, including retries. A resumed run uses the remaining budget.
+- **Shared request quotas** can apply to an account, network egress, or target service. If four workers in one run use an account limited to 600 requests per minute, they share those 600 requests. With [adaptive concurrency](docs/en/request-policies.md) enabled, the engine adjusts the number of concurrent requests within that limit based on latency and transient errors.
 
 ### Fault tolerance and recovery
 
@@ -178,9 +177,11 @@ demiflow forge run resume  ./project RUN_ID --expected DIGEST --wait
 
 ### End-to-end data preparation and model evaluation
 
-A single pipeline can collect, clean, synthesize, and deduplicate data, then train and evaluate a model. To test a new deduplication rule, apply both the old and new rules to the same input. Inspect which samples changed, then compare the models using the same training settings and evaluation set.
+Define a single pipeline to collect, clean, synthesize, and deduplicate data, then train and evaluate a model. Use the results to refine your data processing rules, rerun the experiment, and compare model performance on the same evaluation set.
 
-After declaring training with `fitted = train.fit(recipe=recipe)`, pass `model=fitted.select(steps=[400, 800])` to `map_prompt` on the evaluation set to compare checkpoints at steps 400 and 800. When selecting multiple checkpoints, set `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column.
+Register multiple configurations on the same Flow (different thresholds or prompt versions), run them on pinned inputs, and compare the resulting table versions sample by sample. Chain the training and evaluation operators (`fit → select → map_prompt`) to score each sample on a fixed evaluation set.
+
+For example, after declaring training with `fitted = train.fit(recipe=recipe)`, pass `model=fitted.select(steps=[400, 800])` to `map_prompt` on the holdout set. Selecting multiple checkpoints requires `model_output`. For example, `model_output="step"` records the training step for each answer in the `step` column.
 
 Each write to a [Lance](https://github.com/lancedb/lance) table creates a new version. Together with the code, configuration, and input versions that Forge records, this lets you trace each experiment back to its training data.
 
@@ -190,7 +191,7 @@ Each write to a [Lance](https://github.com/lancedb/lance) table creates a new ve
 
 ### Pipeline development and operations for AI agents
 
-Coding agents can use `demiflow forge` to look up project operators and installed SDK interfaces, edit code in a sandbox, validate the execution plan, run tests, and submit changes for independent review. Starting or resuming production runs requires separate authorization.
+Use the `demiflow forge` CLI from a terminal, CI, or a coding assistant. Starting or resuming production runs requires separate authorization.
 
 ```mermaid
 flowchart LR
@@ -204,10 +205,12 @@ flowchart LR
     review -. blocking findings .-> agent
 ```
 
-- **Development and validation** start with the project and API details from `forge context`. Forge restricts file writes and network access and checks code and execution plans before reading production data.
-- **Independent review** uses test results and skip reasons tied to the code version under review. A read-only reviewer can send blocking issues back to the coding agent for a limited number of revisions.
-- **Managed runs** support cancellation, resume, and cross-project workflows. Rerunning part of a workflow can reuse valid upstream results.
-- **Run diagnostics** are read-only by default. You can inspect node progress, wait reasons, and write results. You can authorize a local supervisor to resume work within the original budget, with an expiration time and a maximum number of resumes. Unverified external effects require manual review.
+- **SDK and project context** come from `forge context` and `forge context --api`. They return existing project operators and the installed SDK’s signatures, read and write behavior, network access, and execution modes.
+- **OS-enforced sandboxing** restricts file writes and network access. Every edit goes through static checks and plan validation in a read-only sandbox to catch wiring and configuration errors without reading or writing business data.
+- **Code-bound test receipts** record test results at the framework level and tie them to the code version under review. Skipped tests include the reasons they were skipped.
+- **Independent read-only review** checks the candidate against requirements and project standards, with file and line references. Blocking findings return automatically to the coding agent for revisions within the review budget.
+- **Managed runs and cross-project workflows** support cancellation, resume, dependency scheduling, and partial reruns that reuse valid upstream results.
+- **Run diagnostics and supervision** let you inspect node progress, wait reasons, and write results in read-only mode. With explicit authorization, a local supervisor can resume work within the approved time window, resume count, and original budget. Unverified external effects require manual review.
 
 ### Workbench
 
