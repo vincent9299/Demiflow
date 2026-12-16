@@ -46,14 +46,16 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 
 ## Why DemiFlow?
 
-Suppose you ask a coding assistant to build a pipeline that uses a model to check whether the photos and titles of 100,000 products match. A person needs to review both mismatches and products for which the model gave no answer.
+Large language models play a role in both **data processing** and **pipeline development**. Pipelines call models to label images, generate training examples, and evaluate answers. Developers also use coding assistants to write and maintain those pipelines.
 
-| Practical question | How DemiFlow handles it |
-|---|---|
-| **The job stopped after 60,000 products. Do I have to start over?** | The engine saves each operator’s progress and results in the background. On resume, it reuses confirmed decisions so you avoid paying for those calls again or getting different answers. |
-| **Why did the model service start rejecting requests when I added more machines?** | Four machines sending 200 requests per minute each make 800 requests in total, exceeding an account limit of 600. Configure a single rate limit for that account in the engine so all four machines share it. |
-| **Why does memory fill up when the model processes only a few images at a time?** | If images decode faster than the model can process them, decoded images pile up in memory. The engine bounds the buffer and pauses upstream work until space is available. |
-| **After a code change, how can I tell whether a timeout causes a product to skip review?** | Ask the coding assistant to write a test that simulates a model timeout and checks that the product appears in the review queue. Forge records the test result alongside the code version for reviewers to check. |
+As a pipeline moves from a small trial to a full dataset, developers need to track costs, manage resources, and check that the results are complete.
+
+- **Repeating a model call after an interruption can incur another charge.** Even with the same input, the model may return a different answer that conflicts with results already saved downstream.
+- **Several workers may share one request quota.** If a provider limits requests by account, the combined rate can exceed the limit even when each worker handles only a few requests at a time.
+- **Images waiting for inference can fill up memory.** Decoded images typically take up much more space than the original files. If decoding consistently outpaces inference, those images accumulate in memory.
+- **A successful run can still leave out data.** For example, a coding assistant changing the error handling might filter out samples when model calls fail. Those samples would then be missing from the evaluation.
+
+DemiFlow’s **engine** saves progress and results in the background and reuses confirmed model responses on resume. It also manages shared request quotas and slows upstream work when downstream processing falls behind. **Forge** gives coding assistants the current SDK interfaces, checks code and execution plans, and records test results alongside the code version for review.
 
 ---
 
