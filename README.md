@@ -39,7 +39,8 @@ The **engine** runs data collection, labeling, synthesis, multimodal cleaning, t
 - **Fault tolerance and recovery from checkpoints**<br>
   Each operator saves progress and results in the background. After an interruption, the pipeline can resume from confirmed progress and reuse saved model responses.
 - **Forge: the agentic pipeline platform for AI-authored pipelines**: Built around an engineering harness—ground-truth API registry, OS-enforced sandboxing, data-free execution plan validation, code-bound test receipts, and independent read-only review—turning AI pipeline editing from guesswork into an auditable delivery loop.
-- **End-to-end data-to-evaluation loop**: Every write commits a new [Lance](https://github.com/lancedb/lance) table version; native `fit → select → map_prompt` operators run on the same pipeline so every recipe change is traced from rule edit to sample diff to model score.
+- **End-to-end data preparation and model evaluation**<br>
+  Define a single pipeline to collect, clean, synthesize, and deduplicate data, then train and evaluate a model. Use the results to refine your data processing rules, rerun the experiment, and compare model performance on the same evaluation set.
 
 ---
 
