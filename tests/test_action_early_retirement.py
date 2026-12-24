@@ -110,6 +110,42 @@ def test_release_preserves_compatible_work_and_unretired_grants():
     assert not eligible()
 
 
+def test_ray_early_release_defers_before_closing_peers_until_drain_and_mailbox_fit():
+    from types import SimpleNamespace
+    from demiflow.execution.contracts.recovery_contract import MAX_DOCUMENT_BYTES
+    from demiflow.execution.scheduler.control_budget import ControlBudget
+
+    budget = ControlBudget(capacity_bytes=16 << 20, completion_bytes=2 << 20,
+        ingress_bytes=7 << 20, failure_bytes=2 << 20, optional_bytes=65536)
+    pull = budget.acquire(('sibling', 'mailbox'), 4096 + 3 * MAX_DOCUMENT_BYTES, lane='ingress')
+    assignment = SimpleNamespace(capture_cohort=(), restore_index=None, stages=[SimpleNamespace(occurrences=())])
+    endpoint = SimpleNamespace(logical_worker_identity=('a', None),
+        execution_view=lambda: SimpleNamespace(assignment=assignment))
+    owner = DataflowExecution.__new__(DataflowExecution)
+    owner._policy = SimpleNamespace(provider='ray_core')
+    owner._control_residency = SimpleNamespace(budget=budget)
+    owner._last_released_work = {'a': ('done', 1, 'ref')}
+    owner._operator_checkpoint = object()
+    owner._operator_completed_work = {'done'}
+    owner._state, owner._stopping, owner._cancelled = 'running', False, False
+    owner._durable_residency = owner._fit = owner._publication_future = None
+    owner._phases, owner._chunk_domains, owner._polled_events = (1,), (), ()
+    owner._worker_renewals, owner._whole_pending = {}, {}
+    owner._current_work_endpoints = lambda: ('sibling',)
+    owner._scheduler = SimpleNamespace(can_retire_released_worker=lambda *a, **k: True)
+    owner._exchange = SimpleNamespace(worker_deliveries_drained=lambda ep: True)
+    owner._endpoints, owner._graph = {'a': endpoint}, SimpleNamespace(nodes=())
+    calls = []
+    owner._retire_worker_readers = lambda ids: calls.append(('readers', ids)) is None
+    owner._retire_worker = lambda key, ep, early: calls.append(('drain', key, early))
+    owner._retire_released_worker()
+    assert not calls and not pull.released and 'a' in owner._last_released_work
+    pull.release()
+    owner._retire_released_worker()
+    assert calls == [('readers', {'a'}), ('drain', 'a', True)]
+    assert not owner._last_released_work
+
+
 def test_delivery_drain_is_specific_to_both_ends_of_the_worker():
     from types import SimpleNamespace
     from demiflow.execution.exchange.deliveries import DeliveryExchange

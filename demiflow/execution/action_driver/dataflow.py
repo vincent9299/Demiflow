@@ -2474,6 +2474,15 @@ class DataflowExecution:
                    or node.kernel.configuration.get('execution_contract', {}).get('instance_scope') == 'shared_owner'
                    for node in self._graph.nodes if node.occurrence_id in members):
                 continue
+            if self._policy.provider == 'ray_core' and self._control_residency is not None:
+                from ..contracts.control_memory import SMALL_REPLY_BYTES
+                from ..contracts.recovery_contract import MAX_DOCUMENT_BYTES
+                # Reader close uses one reply at a time. Drain then needs both
+                # its own reply and a mailbox pull. Leave the pair intact while
+                # sibling polls own that room and retry on a later quiet turn.
+                room = 2 * (4096 + 3 * MAX_DOCUMENT_BYTES + SMALL_REPLY_BYTES)
+                if self._control_residency.budget.available('ingress') < room:
+                    return
             if self._retire_worker_readers({allocation_id}):
                 self._retire_worker(allocation_id, endpoint, early=True)
                 del self._last_released_work[allocation_id]
