@@ -187,6 +187,7 @@
    "binding_adapter": [
     "execution/kernels/operator.py",
     "execution/operator_bindings/work.py",
+    "planning/dataflow_budget.py",
     "planning/dataflow_configuration.py"
    ],
    "bindings": [
@@ -292,6 +293,7 @@
     "planning/dataflow_graph_adapter.py"
    ],
    "execution_contract": [
+    "execution/action_driver/dataflow.py",
     "execution/compiler_support/dataflow_native.py",
     "execution/contracts/dataflow.py",
     "execution/contracts/operator_execution.py",
@@ -665,6 +667,7 @@
     "planning/dataflow_training.py"
    ],
    "shared_actor": [
+    "execution/action_driver/dataflow.py",
     "execution/contracts/dataflow.py",
     "execution/kernels/operator.py",
     "execution/kernels/operator_image_budget.py",

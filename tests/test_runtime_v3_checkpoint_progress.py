@@ -42,6 +42,7 @@ def execution(metrics, *, previous=None, source_rows=0, threshold=10):
     """Scheduling component: actual pump/request/cut methods, no worker I/O."""
     driver = object.__new__(DataflowExecution)
     driver._operator_checkpoint = None
+    driver._last_released_work = {}
     driver._terminal = driver._storage_pause_round = None
     driver._chunk_domains = {}
     driver._phase_work_assignments = {'work': ('worker', 'boot', 1)}

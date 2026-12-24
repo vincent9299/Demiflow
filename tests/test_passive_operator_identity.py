@@ -132,10 +132,13 @@ def test_original_fixed_identity_and_kernel_bytes(name, cold):
     if name == 'map_lookup_lance:0':
         # Fixed-version handles/cache are reconstructible; a stateless lookup
         # has no mutable semantic snapshot or default 256 MiB state allowance.
+        assert config['binding_adapter'] == {'adapter_id': 'demiflow.operator.MapOp.fixed_lookup', 'version': '1'}
+        config['binding_adapter'] = original['configuration']['binding_adapter']
         assert encoded['payload']['state'] == 'none'
         encoded['payload']['state'] = original['state']
         for key, expected in {'instance_scope': 'work', 'snapshot_mode': 'none',
-                              'state_ownership': 'none'}.items():
+                              'state_ownership': 'none', 'row_local': True,
+                              'output_cardinality': 'one', 'replay_equivalence': 'exact'}.items():
             assert config['execution_contract'][key] == expected
             config['execution_contract'][key] = original['configuration']['execution_contract'][key]
         assert encoded['payload']['profile']['requests']['memory_bytes'] == original['profile']['requests']['memory_bytes'] - (256 << 20)
