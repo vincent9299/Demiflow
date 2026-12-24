@@ -1803,6 +1803,11 @@ def is_arrow_record(record):
 def _arrow_error(message):
     raise DataflowError('CORRUPT_ARTIFACT', message)
 
+_INTEGER_UPPER = 48
+
+def _binary_upper(n, size):
+    return 32 * n + 4 * ((size + 2) // 3)
+
 def _value_upper(array, *, depth=0):
     """Typed-row JSON upper bound from Arrow types/buffers, never Python rows.
 
@@ -1817,7 +1822,7 @@ def _value_upper(array, *, depth=0):
     if pa.types.is_null(kind):
         return 16 * n
     if pa.types.is_boolean(kind) or pa.types.is_integer(kind):
-        return 48 * n
+        return _INTEGER_UPPER * n
     if pa.types.is_floating(kind):
         if n and pc.any(pc.invert(pc.is_finite(array))).as_py():
             return None  # Preserve the original nonfinite validation.
@@ -1825,7 +1830,7 @@ def _value_upper(array, *, depth=0):
     if pa.types.is_string(kind) or pa.types.is_large_string(kind):
         return 32 * n + 6 * array.nbytes
     if pa.types.is_binary(kind) or pa.types.is_large_binary(kind) or pa.types.is_fixed_size_binary(kind):
-        return 32 * n + 4 * ((array.nbytes + 2) // 3)
+        return _binary_upper(n, array.nbytes)
     if pa.types.is_struct(kind):
         total = 32 * n
         for index, field in enumerate(kind):
@@ -1845,14 +1850,33 @@ def _value_upper(array, *, depth=0):
         return None if value is None else 32 * n + value
     return None
 
-def row_upper(batch, index):
+def _row_upper(fields):
     total = 32
-    for field, column in zip(batch.schema, batch.columns):
-        value = _value_upper(column.slice(index, 1))
+    for field, value in fields:
         if value is None:
             return None
         total += len(json.dumps(field.name, ensure_ascii=False).encode()) + 8 + value
     return total
+
+def row_upper(batch, index):
+    return _row_upper((field, _value_upper(column.slice(index, 1)))
+                      for field, column in zip(batch.schema, batch.columns))
+
+def fixed_row_upper(schema):
+    """Bound an unprojected flat Arrow row without allocating any value buffers."""
+    import pyarrow as pa
+    if schema.metadata or len(schema) + 1 > _MAX_NODES:
+        return None
+    def upper(field):
+        if field.metadata:
+            return None
+        kind = field.type
+        if pa.types.is_boolean(kind) or pa.types.is_integer(kind):
+            return _INTEGER_UPPER
+        if pa.types.is_fixed_size_binary(kind):
+            return _binary_upper(1, kind.byte_width + 1)  # include a possible validity byte
+        return None  # Unknown length, nested structure or value-dependent conversion.
+    return _row_upper((field, upper(field)) for field in schema)
 
 def _resident_budget(bounds, assignment=None):
     resident = bounds.max_resident_bytes

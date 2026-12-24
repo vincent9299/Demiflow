@@ -365,6 +365,7 @@
     "planning/dataflow_distribution.py",
     "planning/dataflow_graph_adapter.py",
     "planning/dataflow_place.py",
+    "planning/dataflow_relational_regions.py",
     "planning/dataflow_single_worker.py",
     "planning/dataflow_thread_fusion.py"
    ],

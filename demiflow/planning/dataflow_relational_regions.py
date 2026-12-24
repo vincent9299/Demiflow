@@ -187,10 +187,42 @@ def _build_read_columns(source, names, nodes, outgoing, build_path):
     return bindings
 
 
-def exclusion_read_bindings(graph, scan_columns):
-    """Plan finite build-side column reads without evaluating a source or callable."""
-    if graph.jobs or not any(n.kernel.kind == 'exclude_keys' for n in graph.nodes):
+def source_read_bindings(graph, snapshots, *, bounds):
+    """Bind physical columns at the original source, leaving graph and snapshot intact."""
+    from ..execution.contracts.record_schema import KEY, decode
+
+    if graph.jobs:
         return {}
+    if any(node.kernel.kind == 'exclude_keys' for node in graph.nodes):
+        scan_columns = (
+            (source.source_id, decode(source.immutable_identity[KEY], bounds=bounds).names)
+            for source in snapshots
+            if source.kind == 'lance' and KEY in source.immutable_identity
+            and source.immutable_identity['query']['kind'] == 'scan'
+        )
+        return _exclusion_read_bindings(graph, scan_columns)
+
+    # No second reader, callback, batch boundary or key/routing dependency.
+    if (len(snapshots) != 1 or len(graph.nodes) != 3 or len(graph.edges) != 2
+            or len(graph.terminals) != 1 or graph.sources != (snapshots[0].source_id,)):
+        return {}
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    source, terminal = graph.sources[0], graph.terminals[0]
+    project = next((n for n in graph.nodes if n.kernel.kind == 'SelectColumnsOp'), None)
+    if (project is None or project.kernel.effect != 'pure' or nodes[source].kernel.kind != 'lance'
+            or nodes[terminal].kernel.kind not in ('iter_rows', 'take', 'take_all')
+            or any('graph_route' in n.kernel.configuration for n in graph.nodes)
+            or any(e.output_port != 'main' or e.input_port != 'main' for e in graph.edges)
+            or {(e.producer, e.consumer) for e in graph.edges} != {
+                (source, project.occurrence_id), (project.occurrence_id, terminal)}):
+        return {}
+    from ..execution.compiler_support.dataflow_native import fixed_scan_projection
+    columns = fixed_scan_projection(snapshots[0], project.kernel.configuration['columns'], bounds=bounds)
+    return {source: {'read_columns': columns}} if columns else {}
+
+
+def _exclusion_read_bindings(graph, scan_columns):
+    """Plan finite build-side column reads without evaluating a source or callable."""
     nodes = {n.occurrence_id: n for n in graph.nodes}
     incoming, outgoing = {}, {}
     build_path = set()

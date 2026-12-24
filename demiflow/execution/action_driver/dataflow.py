@@ -1456,17 +1456,10 @@ class DataflowExecution:
                     target_partitions=self._policy.default_partitions, bounds=self._bounds,
                     required_domain=self._source_access_domains[snapshot.source_id])
                 splits.extend(source_splits)
-            from ...planning.dataflow_relational_regions import exclusion_read_bindings
-            from demiflow.execution.contracts.record_schema import KEY, decode
-            scan_columns = (
-                (source.source_id, decode(source.immutable_identity[KEY], bounds=self._bounds).names)
-                for source in snapshots
-                if source.kind == 'lance' and KEY in source.immutable_identity
-                and source.immutable_identity['query']['kind'] == 'scan'
-            )
+            from ...planning.dataflow_relational_regions import source_read_bindings
             constants_ref = resolve_execution_constants(
                 graph, action=self._action, store=self._store, bounds=self._bounds, policy=self._policy,
-                column_bindings=exclusion_read_bindings(graph, scan_columns))
+                column_bindings=source_read_bindings(graph, snapshots, bounds=self._bounds))
             _startup_remaining(self._preparation_deadline)
             from ..storage.segments import finite_spool_storage_bound
             def check_compilation_deadline():
