@@ -788,7 +788,12 @@ class WorkerGraphRunner:
                 raise DataflowError('FENCED', 'Original runner construction still owns resources')
             executor._assembling_runner = self
         self._direct_context = None
-        self._paused = bool(self._source_splits)
+        # A restored finite cursor can emit without receiving a single live
+        # input. Wait for the original dispatcher's resume or stop command.
+        self._paused = bool(self._source_splits) or (
+            getattr(executor, '_operator_checkpoint_work', None) is not None
+            and executor._work_restore_ref is not None
+            and any(spec.mode == 'finite_sealed' for spec in executor._input_specs))
         from .source_chunks import SourceWindowUse
         self._source_window = SourceWindowUse(bounds=self.bounds, admit=self._admit_source_window)
         self._cut_credit = {}
@@ -2698,6 +2703,10 @@ class WorkerGraphRunner:
             if command is not None:
                 self._apply_output_stop(command)
                 return WorkerStep(1, False, False, ())
+            # Continuations return before the normal end-of-step flush. Give
+            # their buffered outputs the same latency bound before resuming
+            # a slow generator, after priority close commands have been handled.
+            self._flush_delivery_blocks(reason='latency')
         if getattr(self, '_active_kernel', None) is not None:
             processed = self._advance_kernel(max_records=max_records, deadline=deadline)
             return WorkerStep(processed, not bool(processed), False, ())
@@ -5810,15 +5819,24 @@ class WorkerGraphRunner:
             # All members are authenticated before mutating the kernel port.
             entries = validate_finite_members(self.e._finite_services, ref, spec, target=self.partition,
                                              frame_call=self._finite_frame_call)
+            # The seal and borrowed port cover every producer. Only reachable
+            # producers own a logical input stream for this target.
+            reachable = self._input_producers(spec.edge_id)
+            all_reachable = reachable == spec.producer_partitions
+            if not all_reachable and any(entry['producer'] not in reachable and (entry['rows'] or entry['bytes'])
+                                         for entry in entries):
+                raise DataflowError('FENCED', 'Unreachable finite producer has data for this target')
             unit = (getattr(self, '_operator_units', None) or {}).get(edge.consumer)
             if unit is not None:
                 from ..contracts.operator_routes import input_stream
                 with unit.slot.lock if unit.slot.final else unit.slot.mutation():
                     self.e._channels.set_seal(spec.channel_id, ref)
                     for entry in entries:
-                        stream = input_stream(self.e._physical, edge, spec,
-                            run_id=self.e.assignment.run_id, action_id=self.e.assignment.action_id,
-                            partition=self.partition, producer_partition=entry['producer'], bounds=self.bounds)
+                        stream = None
+                        if all_reachable or entry['producer'] in reachable:
+                            stream = input_stream(self.e._physical, edge, spec,
+                                run_id=self.e.assignment.run_id, action_id=self.e.assignment.action_id,
+                                partition=self.partition, producer_partition=entry['producer'], bounds=self.bounds)
                         if (spec.edge_id, entry['producer']) not in self._finished_inputs:
                             if edge.consumer in self._finished:
                                 raise DataflowError('FENCED', 'Finished finite owner lost its absorbed original input')
@@ -5828,14 +5846,15 @@ class WorkerGraphRunner:
                             if self._track_input_progress:
                                 self._metrics[edge.consumer]['rows_input'] = following
                             self._dirty_metrics.add(edge.consumer)
-                        if unit.slot.final:
-                            represented = next((item['represented'] for item in unit.capture_inputs()
-                                if item['stream'] == stream and item['input_port'] == edge.input_port), ())
-                            expected = () if not entry['rows'] else ((0, entry['rows']),)
-                            if represented != expected:
-                                raise DataflowError('FENCED', 'Final finite owner changed its original input membership')
-                        else:
-                            unit.inputs.absorb_finite(stream, edge.input_port, entry['rows'])
+                        if stream is not None:
+                            if unit.slot.final:
+                                represented = next((item['represented'] for item in unit.capture_inputs()
+                                    if item['stream'] == stream and item['input_port'] == edge.input_port), ())
+                                expected = () if not entry['rows'] else ((0, entry['rows']),)
+                                if represented != expected:
+                                    raise DataflowError('FENCED', 'Final finite owner changed its original input membership')
+                            else:
+                                unit.inputs.absorb_finite(stream, edge.input_port, entry['rows'])
                         self._edge_eoi(spec.edge_id, entry['producer'])
                 return
             self.e._finite_services.check_stop()

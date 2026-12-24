@@ -2339,6 +2339,15 @@ class DataflowExecution:
             if seal is not None:
                 self._deliver_finite(spec, seal)
         if self._draining_operator_demand():
+            # A recovered terminal can already be final. Its replacement will
+            # never start to send the original close to these new producers.
+            if self._restored_input_demands:
+                producers = {self._works[w].partition_id: self._endpoints[self._phase_work_assignments[w][0]]
+                             for w in started}
+                for spec in self._physical.exchanges:
+                    for target, command in self._exchange.close_satisfied_outputs(spec, producers):
+                        target.send_business(command)
+                        self._idle.discard(target.worker_identity[0])
             for work_id in started:
                 allocation, _, _ = self._phase_work_assignments[work_id]
                 self._stop_work(self._endpoints[allocation])

@@ -445,6 +445,11 @@ def prepare_recovery(execution):
             # Failed pin cleanup still retains its original metadata. Keep
             # the same operation loan until close actually retires the view.
             execution._operator_restore_hold = hold
+    # A confirmed take prefix can reach the limit before every producer has
+    # saved its own stop. Start those workers paused, just as for a live take.
+    if execution._limit is not None and execution._terminal_seen == execution._limit > 0:
+        execution.satisfy_terminal()
+        return False
     if getattr(execution, '_terminal_close_rows', None) is not None:
         # The selected confirmed heads retain the old consumer decision.
         # Resume only the remaining independent save/close work, never demand.
