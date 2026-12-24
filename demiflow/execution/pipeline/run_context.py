@@ -248,7 +248,11 @@ def _claim_and_recover(journal, configuration, fence, *, recover_resources, pres
     # Preserve the original publication exclusion and recursive-lease rule.
     # No artifact reconciliation can precede physical owner verification.
     from demiflow.execution.storage.lease import exclusive_here
-    if not exclusive_here(journal.directory / '.dataflow-store') and journal.pending_dataflow_gc(mode='run_exclusive'):
+    # A driver can exit with only an operator or chunk reclamation in flight.
+    # After resource handoff, settle those original intents before taking the
+    # source recovery snapshot. Maintenance without handoff keeps its old scope.
+    mode = None if recover_resources else 'run_exclusive'
+    if not exclusive_here(journal.directory / '.dataflow-store') and journal.pending_dataflow_gc(mode=mode):
         from demiflow.execution.storage.gc import recover_published_gc
         result = recover_published_gc(journal, fence, deadline=deadline)
         if result.get('blocked'):
