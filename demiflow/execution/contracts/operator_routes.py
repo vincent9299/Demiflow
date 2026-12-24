@@ -6,7 +6,9 @@ from .operator_checkpoint import UNIT_SCHEMA, decode_operator_unit, operator_uni
 def require_operator_incremental(spec):
     """Require an original whole-work route with explicit per-stream positions."""
     valid = (len(spec.producer_partitions) == len(spec.consumer_partitions) if spec.routing == 'forward'
-              else spec.routing in ('hash', 'rebalance', 'broadcast', 'target'))
+              else spec.routing in ('hash', 'rebalance', 'broadcast', 'target')
+              or spec.routing == 'adaptive' and spec.mode == 'memory_incremental'
+              and not spec.keys and len(spec.consumer_partitions) >= 2)
     if (spec.mode not in ('memory_incremental', 'durable_incremental', 'finite_sealed') or not valid
             or spec.chunk_domain_id is not None or not spec.producer_partitions
             or not spec.consumer_partitions):
@@ -189,7 +191,7 @@ def operator_work_prefix(facts, *, physical, graph, work, bounds):
 def validate_operator_output_counts(outputs, runtime, *, edge, spec, partition, bounds):
     """Verify all target prefixes against this producer's original row count.
 
-    Hash/rebalance/target choose one destination per row; broadcast chooses
+    Hash/rebalance/adaptive/target choose one destination per row; broadcast chooses
     every reachable destination. Closed edges may retain an earlier prefix.
     No unselected row is added to any consumer's progress.
     """

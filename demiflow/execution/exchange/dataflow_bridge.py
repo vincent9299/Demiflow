@@ -35,6 +35,8 @@ def to_channel_plan_v1(spec):
     _digest(spec.edge_id, "edge_id")
     if spec.mode not in _MODES:
         _fail("INVALID_CONTRACT", "unsupported exchange mode")
+    if spec.routing == 'adaptive':
+        _fail('UNSUPPORTED_CAPABILITY', 'A frozen K4 channel cannot express adaptive routing')
     if spec.routing not in _ROUTINGS:
         _fail("INVALID_CONTRACT", "unsupported routing kind")
     for label, partitions in (("producer", spec.producer_partitions),

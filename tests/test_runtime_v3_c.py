@@ -83,6 +83,9 @@ _WIRE_OVERRIDE = {
     "TransportEndpoint": {"allocation_id": "allocation", "carriers": ("tcp",),
                           "formats": ("record_frames",)},
     "TransferBlock": {"artifact": aref()},
+    # Preserve the original generic, single-reader fixture across enum additions.
+    # Adaptive routing needs multiple live readers and explicit capability proof.
+    "ExchangeSpec": {"routing": "broadcast"},
     "Record": {"inline": {}},
     "KernelSpec": {"effect": "pure"},
     "ValueEdge": {"kind": "fixed_dataset", "output_port": "dataset", "input_port": "train"},

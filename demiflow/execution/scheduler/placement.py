@@ -585,6 +585,23 @@ class DataflowScheduler(CompositionPlacement):
                 return True
         return False
 
+    def can_retire_released_worker(self, allocation_id, *, released, pending_partitions):
+        """Read-only eligibility after dispatch of the last residency window.
+
+        The driver supplies every unassigned partition, including work not yet
+        runnable. The original release must already have been compacted under
+        independent final heads. This check neither drains nor returns capacity.
+        """
+        lease = self.leases.get(allocation_id)
+        return (lease is not None and not self._closing and not self._ready_cancelled
+                and self._pending_apply is None and self._pending_retirement is None
+                and allocation_id not in self._retirements and allocation_id not in self._work_assignments
+                and self._released_works.get(allocation_id) == released
+                and released[0] not in self._released_for_phase
+                and len(self._allocation_stages(allocation_id)) == 1
+                and not any(partition in pending_partitions for partition in lease.partition_ids)
+                and not any(self._lease_serves(lease, work) for work in self._ready))
+
     def _reusable_lease(self, work, *, host_id=None, excluded=()):
         if work.work is None:
             return None

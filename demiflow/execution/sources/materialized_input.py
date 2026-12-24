@@ -12,6 +12,7 @@ from demiflow.execution.contracts.record_schema import encode_schema
 import copy
 import sys
 from collections.abc import Iterator
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from demiflow.execution.contracts.dataflow_errors import DataflowError
@@ -265,6 +266,71 @@ def _safe_copy(objects: Any, format: str) -> Any:
     if format == "pandas":
         return [frame.copy(deep=True) for frame in objects]
     raise DataflowError("INVALID_CONTRACT", f"unsupported input format: {format!r}")
+
+
+def _project_cuts(x, y, cuts):
+    """Interpolate sorted cuts between cumulative block totals, rounding to nearest."""
+    i = 1
+    for cut in cuts:
+        while x[i] < cut:
+            i += 1
+        width = x[i] - x[i - 1]
+        offset = (cut - x[i - 1]) * (y[i] - y[i - 1])
+        yield y[i - 1] + (offset + width // 2) // width
+
+
+def balance_input_ranges(source, ranges, *, bounds):
+    """Use native block metadata only when it lowers estimated peak split bytes.
+
+    Only new plans call this. Keep the original split count and contiguous row
+    cursors. Byte weights approximate uniform width within each input block,
+    never execution time, admission limits or the size of a staged record.
+    """
+    from demiflow.data.sources import MaterializedSource
+    if type(source) is not MaterializedSource or type(source.handle) is not InputMaterializedHandle:
+        return ranges
+    handle = source.handle
+    parts = len(ranges)
+    if parts <= 1 or handle._block_count != 1 or handle._format not in ('arrow', 'numpy'):
+        return ranges
+    handle.check_open()
+    if not 2 <= len(handle._value) <= bounds.max_nodes:
+        return ranges
+    arrow = handle._format == 'arrow'
+    if arrow:
+        from pyarrow import Table as block_type
+    else:
+        from numpy import ndarray as block_type
+    rows, sizes = [0], [0]
+    for block in handle._value:
+        if type(block) is not block_type or (not arrow and block.dtype.hasobject):
+            return ranges
+        count = block.num_rows if arrow else (len(block) if block.ndim else 1)
+        if not count:
+            continue
+        size = block.nbytes
+        if not size:
+            return ranges
+        rows.append(rows[-1] + count)
+        sizes.append(sizes[-1] + size)
+    if (rows[-1] != ranges[-1][1]
+            or all(r * sizes[-1] == s * rows[-1] for r, s in zip(rows, sizes))):
+        return ranges
+
+    targets = ((i * sizes[-1] + parts // 2) // parts for i in range(parts + 1))
+    candidate = list(pairwise(_project_cuts(sizes, rows, targets)))
+    if any(start >= end for start, end in candidate):
+        return ranges  # An indivisible row spans multiple byte quantiles.
+
+    def peak(spans):
+        offsets = _project_cuts(rows, sizes, (end for _, end in spans))
+        previous = largest = 0
+        for offset in offsets:
+            largest = max(largest, offset - previous)
+            previous = offset
+        return largest
+
+    return candidate if peak(candidate) < peak(ranges) else ranges
 
 
 def materialized_record_materials_bound(source):

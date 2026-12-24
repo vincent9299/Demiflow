@@ -292,7 +292,7 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
     if external_stores and kind != 'MapOp':
         raise DataflowError('UNSUPPORTED_CAPABILITY',
                            'External reader requires the registered MapOp material adapter')
-    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER
+    from demiflow.execution.contracts.dataflow_kinds import PROMPT_WORK_ADAPTER, FIXED_LOOKUP_ADAPTER
 
     resident_prompt = (kind == 'prompt' and spec.state == 'none' and facts.get('prompt_residency')
                        and not spec.configuration.get('catch'))
@@ -304,7 +304,12 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
                           and facts.get('embedding_residency') is True
                           and effect in ('pure', 'replayable_external')
                           and not spec.configuration.get('catch'))
-    if resident_embedding:
+    fixed_lookup = (kind == 'MapOp' and facts.get('fixed_lookup') and spec.state == 'none'
+                    and effect == 'pure' and not spec.configuration.get('catch')
+                    and not native_material and not external_stores)
+    if fixed_lookup:
+        adapter_variant = FIXED_LOOKUP_ADAPTER
+    elif resident_embedding:
         from demiflow.execution.contracts.dataflow_kinds import EMBEDDING_WORK_ADAPTER
         adapter_variant = EMBEDDING_WORK_ADAPTER
     else:
@@ -324,14 +329,15 @@ def operator_execution_fields(spec, *, operation=None, facts=None):
         state_owner = 'key'
     snapshot = ('none' if state_owner == 'none' else
                 'unsupported' if spec.state == 'nonrecoverable' else 'quiescent')
-    contract = dict(row_local=(fetch or field_only or resident_prompt) and state_owner == 'none' and not fixed,
+    exact = field_only or bool(fixed_lookup)
+    contract = dict(row_local=(fetch or exact or resident_prompt) and state_owner == 'none' and not fixed,
         batch_membership='fixed' if fixed else 'row',
         state_ownership=state_owner,
         instance_scope=('instance' if resident_prompt or resident_embedding else
                         'shared_owner' if state_owner == 'semantic_owner' else 'work'),
         input_distribution=_distribution(spec), field_lineage=_field_lineage(spec),
-        output_cardinality='one' if resident_prompt or resident_embedding else _cardinality(spec, fetch), snapshot_mode=snapshot,
-        replay_equivalence='exact' if field_only else 'unproven')
+        output_cardinality='one' if resident_prompt or resident_embedding or fixed_lookup else _cardinality(spec, fetch),
+        snapshot_mode=snapshot, replay_equivalence='exact' if exact else 'unproven')
     if 'lifecycle' in facts:
         contract['lifecycle'] = facts['lifecycle']
     if 'native_input_view' in roles:

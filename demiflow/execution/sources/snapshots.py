@@ -715,8 +715,12 @@ def plan_source_splits(
             count = snapshot.immutable_identity.get("row_count")
         if type(count) is not int or not 0 <= count <= CONTROL_INT_MAX:
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Sealed materialized source has no finite row count')
+        ranges = _partition_ranges(count, target_partitions)
+        if kind == 'materialized':
+            from .materialized_input import balance_input_ranges
+            ranges = balance_input_ranges(source, ranges, bounds=bounds)
         splits = []
-        for index, (start, end) in enumerate(_partition_ranges(count, target_partitions)):
+        for index, (start, end) in enumerate(ranges):
             splits.append(_split(source_id, {"partition": index, "start": start, "end": end},
                                  {"index": start}, estimated_bytes=None, required_domain=domain))
         return tuple(splits)

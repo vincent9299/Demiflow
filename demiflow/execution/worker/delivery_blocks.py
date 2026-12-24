@@ -40,6 +40,11 @@ class DeliveryBlocks:
             metadata += sys.getsizeof(value['encoded_bytes'])
         return metadata + self._holding.physical_size
 
+    def pending_usage(self, edge_id, target, route_epoch):
+        """Rows and bytes already assigned to this stream but not charged yet."""
+        value = self.pending.get((edge_id, target, route_epoch))
+        return (len(value['items']), value['encoded_bytes']) if value is not None else (0, 0)
+
     def append(self, record, *, edge, spec, target, delivery, sequence, release):
         runner = self.runner
         key = (None, None, None) if spec is None else (edge.edge_id, target, spec.route_epoch)

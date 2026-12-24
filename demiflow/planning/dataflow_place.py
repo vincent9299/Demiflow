@@ -156,6 +156,48 @@ def _independent_row_work(node):
             and kernel.effect in ('pure', 'replayable_external'))
 
 
+def _movable_work(node):
+    """Expensive registered row kernels whose result is independent of target."""
+    from demiflow.execution.contracts.dataflow_kinds import FIXED_LOOKUP_ADAPTER, binding_adapter_for
+    kernel = node.kernel
+    config = kernel.configuration
+    return (kernel.kind == 'MapOp' and config.get('binding_adapter')
+            == binding_adapter_for(kernel.kind, FIXED_LOOKUP_ADAPTER))
+
+
+def _adaptive_input(graph):
+    """Only an unordered, exact row operation ending in a discard/count run.
+
+    Neither pure Python declarations nor replayable requests prove that a
+    change of partition preserves the original invocation identity.
+    """
+    if graph.jobs or len(graph.sources) != 1 or len(graph.edges) != len(graph.nodes) - 1:
+        return None
+    nodes = _node_map(graph)
+    inputs = {edge.consumer: edge for edge in graph.edges}
+    if len(inputs) != len(graph.edges) or len({e.producer for e in graph.edges}) != len(inputs):
+        return None
+    terminal = next((n for n in graph.nodes if n.kernel.kind == 'run'), None)
+    if terminal is None or terminal.occurrence_id not in inputs:
+        return None
+    node = nodes[inputs[terminal.occurrence_id].producer]
+    if not _movable_work(node) or not _independent_row_work(node):
+        return None
+    config = node.kernel.configuration
+    facts = config['execution_contract']
+    if (node.kernel.state != 'none' or node.kernel.effect != 'pure'
+            or facts.get('replay_equivalence') != 'exact' or facts.get('instance_scope') != 'work'
+            or facts.get('output_cardinality') != 'one' or config.get('thread_attempt')
+            or any(n.kernel.configuration.get('graph_route') or n.kernel.configuration.get('ordered_output')
+                   or n.kernel.configuration.get('shared_actor') or n.kernel.state != 'none'
+                   or n.kernel.effect != 'pure' or n.kernel.kind == 'LimitOp'
+                   or n.kernel.configuration.get('execution_contract', {}).get('batch_membership') == 'fixed'
+                   or any(p.ordering != 'none' or p.requirement != 'incremental' for p in n.kernel.inputs)
+                   for n in graph.nodes)):
+        return None
+    return inputs.get(node.occurrence_id)
+
+
 def _partitioned_key_work(node):
     """Independent keyed owners require the same explicit hash contract on every input.
 
@@ -195,6 +237,7 @@ def partition_stages(
     *,
     policy: RuntimePolicy,
     bounds: Bounds,
+    adaptive_input=None,
 ) -> tuple[StageSpec, ...]:
     nodes = _node_map(graph)
     partitions = max(1, min(policy.default_partitions, bounds.max_partitions))
@@ -205,6 +248,9 @@ def partition_stages(
         stage_id = "stage-" + occ
         count = partitions if (node.kind == 'source' or _independent_row_work(node)
                                or _partitioned_key_work(node)) else 1
+        if _movable_work(node):
+            count = (min(count, policy.max_replicas, policy.max_active_workers or count)
+                     if adaptive_input and adaptive_input.consumer == occ else 1)
         # A sealed thread_attempt borrows the authenticated driver's live
         # declaration, not a second independent resident state owner. Keep the
         # original profile (including its function image allowance), input,
@@ -445,6 +491,7 @@ def plan_exchanges(
     bounds: Bounds,
     exchange_overrides: tuple[ExchangeSpec, ...] | None = None,
     seal_windows: bool = True,
+    adaptive_input=None,
 ) -> tuple[tuple[StageSpec, ...], tuple[ExchangeSpec, ...]]:
     from .dataflow_distribution import bind_layouts
     if exchange_overrides is not None:
@@ -504,6 +551,13 @@ def plan_exchanges(
                 depth = config.get('queue_depth') or config.get('concurrency', 1)
                 edge_credit_rows = min(edge_credit_rows, depth)
         routing, keys = _routing(consumer_node, edge.input_port)
+        if adaptive_input == edge:
+            if (routing != 'forward' or keys or mode != _MEMORY_MODE
+                    or len(consumer_stage.partitions) < 2 or len(consumer_stage.occurrences) != 1):
+                raise _error('RESOURCE_INFEASIBLE', 'Adaptive input needs independent resident receivers')
+            routing = 'adaptive'
+            depth = config.get('queue_depth') or config.get('concurrency') or 1
+            edge_credit_rows = min(edge_credit_rows, max(1, depth // len(producer_stage.partitions)))
         if routing == "forward" and len(producer_stage.partitions) != len(consumer_stage.partitions):
             routing = "rebalance"
         scope_id = "scope-" + edge.edge_id if mode == "finite_sealed" else None
@@ -1268,6 +1322,15 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         validate_physical_identity(graph, physical)
         return
     _validate_execution_terminals(graph)
+    for exchange in physical.exchanges:
+        if exchange.routing != 'adaptive':
+            continue
+        edge = _adaptive_input(graph)
+        if (edge is None or edge.edge_id != exchange.edge_id or physical.operator_checkpoint is None
+                or physical.chunk_policies or exchange.mode != _MEMORY_MODE or exchange.keys
+                or not any(stage.occurrences == (edge.consumer,) and stage.replica_target
+                           == len(stage.partitions) >= 2 for stage in physical.stages)):
+            raise _error('INVALID_CONTRACT', 'Adaptive input lacks an exact resident row adapter')
     from .operator_checkpoints import validate_operator_checkpoint_topology, validate_operator_checkpoint_resources
     validate_operator_checkpoint_topology(graph, physical)
     validate_operator_checkpoint_resources(graph, physical, completion_bound=completion_bound)
@@ -1767,7 +1830,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                          publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
     except DataflowError as original:
-        if original.code != "RESOURCE_INFEASIBLE":
+        if original.code != "RESOURCE_INFEASIBLE" or any(e.routing == 'adaptive' for e in exchanges):
             raise
         # Target is simultaneous instance preference, not logical membership.
         # Keep every original partition and route while trying each smaller
@@ -2326,6 +2389,20 @@ def _select_physical_dataflow(
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
                      finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
                      _operator_checkpoints=_operator_checkpoints)
+    if (_operator_checkpoints and policy.durability != 'durable'
+            and (policy.max_active_workers is None or policy.max_active_workers >= 4)
+            and min(policy.default_partitions, policy.max_replicas, bounds.max_partitions) > 1):
+        adaptive = _adaptive_input(graph)
+        if adaptive is not None:
+            # Try to retain source throughput first. Only the number of
+            # concurrent readers changes on retry, never the split identities.
+            for width in ((None, 1) if len(splits) > 1 else (None,)):
+                try:
+                    return _compile_whole_physical(graph, snapshots, splits, **arguments,
+                        _adaptive_edge=adaptive, _measured_terminal=True, _source_width=width)
+                except DataflowError as error:
+                    if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                        raise
     selected = refused = None
     try:
         selected = _compile_physical(graph, snapshots, splits, **arguments, _measured_relational=False)
@@ -2542,7 +2619,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
                       _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False,
-                      _preserve_finite_suffix=False) -> PhysicalDataflow:
+                      _preserve_finite_suffix=False, _adaptive_edge=None) -> PhysicalDataflow:
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2570,7 +2647,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     # domain is still a required capability of this plan (infer_recovery).
     all_splits = tuple(splits)
     splits = tuple(split for split in splits if split.source_id not in refs)
-    stages = partition_stages(graph, policy=policy, bounds=bounds)
+    stages = partition_stages(graph, policy=policy, bounds=bounds, adaptive_input=_adaptive_edge)
     stages = _refine_source_partitions(graph, stages, splits, snapshots, policy, bounds, _source_width)
     # Optional co-location must fit the same caller ceiling as the original
     # allocation scope. Project capacity only for planning; real providers keep
@@ -2627,7 +2704,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     jobs, values = physical_values(graph, stages)
     stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
-                                      seal_windows=False)
+                                      seal_windows=False, adaptive_input=_adaptive_edge)
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
     finite_finish_stages = {stage.stage_id for stage in stages if any(
         node.occurrence_id in stage.occurrences and any(

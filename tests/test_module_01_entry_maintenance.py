@@ -12,6 +12,33 @@ from demiflow.execution.pipeline.run_context import ExecutionConfig, RunContext,
 from test_module_01_run_context import private_resources
 
 
+def test_handoff_reconciles_object_only_gc_after_exit_and_before_source_recovery(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.errors import ExecutionConflict
+    from demiflow.execution.storage import gc
+
+    events = []
+    deadline = time.monotonic() + 10
+    journal = SimpleNamespace(directory=tmp_path, claim_execution=lambda *a, **kw: 2,
+                              pending_dataflow_gc=lambda *, mode: mode is None)
+    monkeypatch.setattr(run_context, '_recover_original_resources',
+                        lambda *a, **kw: events.append('resources'))
+
+    def reconcile(owner, fence, **options):
+        assert owner is journal and fence == 'fence' and options == {'deadline': deadline}
+        events.append('objects')
+        return {'blocked': 'still owned'}
+
+    monkeypatch.setattr(gc, 'recover_published_gc', reconcile)
+    assert run_context._claim_and_recover(journal, {}, 'fence', recover_resources=False,
+                                         preserve_jobs=False, deadline=deadline) == 2
+    assert not events
+    with pytest.raises(ExecutionConflict, match='still owned'):
+        run_context._claim_and_recover(journal, {}, 'fence', recover_resources=True,
+                                       preserve_jobs=True, deadline=deadline)
+    assert events == ['resources', 'objects']
+
+
 @pytest.fixture
 def entry_without_source_proof(monkeypatch):
     # These cases never lease source credit. The separately owned 13 provider

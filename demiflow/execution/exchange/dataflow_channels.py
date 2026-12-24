@@ -27,7 +27,7 @@ from demiflow.execution.contracts.record_codec import RECORD_ENCODING, SEAL_MEDI
 from demiflow.execution.exchange.dataflow_bridge import artifact_to_data_ref, record_to_envelope, to_channel_plan_v1
 from demiflow.execution.exchange.dataflow_state import ChannelSetState, RoutingCounters, distribution_document
 
-_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
+_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target", "adaptive"})
 _SEGMENT_SCHEMA = "demiflow.segment.v3"
 _SEAL_SCHEMA = "demiflow.seal.v3"
 _STATE_SCHEMA = "demiflow.channel_state.v3"
@@ -275,7 +275,7 @@ def route_record(record, *, spec, state, producer_partition=None):
 
 
 def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, retained=0,
-                           producer_partition=None, encode=True):
+                           producer_partition=None, encode=True, selected_target=None):
     """One authenticated payload encoding for routing and worker publication.
 
     The payload channel window and the full document row bound are distinct.
@@ -305,7 +305,8 @@ def _route_record_document(record, *, spec, state, bounds, resident_bytes=None, 
     # Codec admission can wait for original peer ACKs. A refused/retried
     # workspace must not consume a routing ordinal or change delivery identity.
     ordinal = state.current_ordinal(spec.channel_id)
-    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window, producer_partition=producer_partition)
+    targets = _route_targets(record, spec=spec, ordinal=ordinal, window=window,
+                             producer_partition=producer_partition, selected_target=selected_target)
     if state.next_ordinal(spec.channel_id) != ordinal:
         _fail('FENCED', 'routing counter changed outside its original serial owner')
     return _routed_records(record, spec=spec, ordinal=ordinal, targets=targets), raw
@@ -345,7 +346,7 @@ def _routed_records(record, *, spec, ordinal, targets):
                  for target in targets)
 
 
-def _route_targets(record, *, spec, ordinal, window, producer_partition=None):
+def _route_targets(record, *, spec, ordinal, window, producer_partition=None, selected_target=None):
     """Select original reader IDs after the caller authenticates the record.
 
     Live routing owns validation, the ordinal and delivery identities above.
@@ -354,6 +355,12 @@ def _route_targets(record, *, spec, ordinal, window, producer_partition=None):
     or creating delivery identities that will never be sent.
     """
     consumers = spec.consumer_partitions
+    if spec.routing == 'adaptive':
+        if producer_partition is None or type(selected_target) is not str or selected_target not in consumers:
+            _fail('FENCED', 'Adaptive routing requires one selected reader of the original channel')
+        return (selected_target,)
+    if selected_target is not None:
+        _fail('INVALID_CONTRACT', 'Only adaptive routing accepts a selected reader')
     if spec.routing == "forward":
         if producer_partition is None:
             if len(consumers) != 1:
@@ -538,6 +545,8 @@ def snapshot_channels(channels, *, cut, store, work_id=None, frontier=None, exac
     state = _require_state(channels)
     if state.closed:
         _fail("FENCED", "channel set is closed")
+    if cut is not None and any(state.spec(key).routing == 'adaptive' for key in state.channel_ids()):
+        _fail('UNSUPPORTED_CAPABILITY', 'Adaptive streams require independent operator checkpoints')
     if demand_evidence is not None:
         state.record_demand_evidence(demand_evidence)
     if cut is None:
@@ -1757,6 +1766,8 @@ def restore_channels(specs, refs, *, services):
     store = services.store
     bounds = services.bounds
     state = ChannelSetState(specs, bounds=bounds)
+    if any(spec.routing == 'adaptive' for spec in specs):
+        _fail('UNSUPPORTED_CAPABILITY', 'Adaptive streams cannot be restored from a channel cut')
     expected = {spec.channel_id for spec in specs}
     if set(refs) != expected:
         _fail("INVALID_CONTRACT", "saved refs must cover exactly the declared channels")

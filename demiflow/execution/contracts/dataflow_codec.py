@@ -77,7 +77,7 @@ _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
 from .operator_execution import HISTORICAL_KERNEL_EFFECTS as _KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
 _REPLAYS = frozenset({"seek", "durable_spool", "attempt_only"})
-_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
+_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target", "adaptive"})
 _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
@@ -1479,6 +1479,11 @@ def _cross_hostdescriptor(payload):
 
 def _cross_exchange(payload):
     distribution = payload.get('distribution')
+    if payload['routing'] == 'adaptive':
+        from .dataflow import _validate_adaptive_exchange
+        _validate_adaptive_exchange(payload['mode'], payload['keys'], payload.get('chunk_domain_id'),
+            payload['consumer_partitions'], distribution['kind'] if distribution else 'unknown',
+            distribution['order'] if distribution else 'none')
     if distribution is not None:
         if distribution['partitions'] != payload['consumer_partitions']:
             raise _err('Exchange distribution differs from its ordered consumer buckets')

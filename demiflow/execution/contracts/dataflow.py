@@ -91,7 +91,7 @@ _KERNEL_STATES = frozenset({"none", "auto_json", "adapter", "nonrecoverable"})
 _KERNEL_EFFECTS = HISTORICAL_KERNEL_EFFECTS
 _RESOURCE_ROLES = frozenset({"cpu", "gpu", "remote_api", "io"})
 _REPLAYS = frozenset({"seek", "durable_spool", "attempt_only"})
-_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
+_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target", "adaptive"})
 _DURABILITIES = frozenset({"ephemeral", "durable"})
 _EFFECT_KINDS = frozenset({"lookup", "reserve", "mark_sent", "confirm", "unknown", "release_unsent"})
 _EFFECT_STATUSES = frozenset({"absent", "reserved", "sent", "confirmed", "unknown", "unsent"})
@@ -1048,7 +1048,7 @@ class ExchangeSpec:
     producer_partitions: tuple[str, ...]
     consumer_partitions: tuple[str, ...]
     mode: Mode
-    routing: Literal["forward", "hash", "rebalance", "broadcast", "target"]
+    routing: Literal["forward", "hash", "rebalance", "broadcast", "target", "adaptive"]
     keys: tuple[str, ...]
     scope_id: str | None
     route_epoch: int
@@ -1088,6 +1088,18 @@ class ExchangeSpec:
             _sha256(self.chunk_domain_id, 'ExchangeSpec.chunk_domain_id')
             if self.mode == 'finite_sealed' or self.scope_id is not None or self.storage_bytes:
                 raise _err('Chunk exchanges use their domain budget, without a finite scope or edge storage')
+        if self.routing == 'adaptive':
+            _validate_adaptive_exchange(self.mode, self.keys, self.chunk_domain_id, self.consumer_partitions,
+                self.distribution.kind if self.distribution else 'unknown',
+                self.distribution.order if self.distribution else 'none')
+
+
+def _validate_adaptive_exchange(mode, keys, chunk_domain_id, consumers, kind, order):
+    """Validate the one live, unordered route shape in both DTO and wire form."""
+    if (mode != 'memory_incremental' or keys or chunk_domain_id is not None
+            or len(consumers) < 2 or len(set(consumers)) != len(consumers)
+            or kind != 'unknown' or order != 'none'):
+        raise _err('Adaptive routing requires unordered, keyless live memory exchange to distinct readers')
 
 
 def _validate_native_limits(value):

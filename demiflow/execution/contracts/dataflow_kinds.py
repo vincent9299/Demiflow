@@ -41,6 +41,7 @@ from types import MappingProxyType
 from typing import Mapping
 
 PROMPT_WORK_ADAPTER = 'detachable_http'
+FIXED_LOOKUP_ADAPTER = 'fixed_lookup'
 EMBEDDING_WORK_ADAPTER = 'detachable_http'
 
 SHUFFLE_ORDER_FIELD = "shuffle_order_version"
@@ -112,7 +113,7 @@ def _kind(name, entry, roles, operator, traits, *, row_local_adapters=(), reside
 _RECORDS = (
     # -- registered operators, in registry order ---------------------------------
     _kind("MapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)),
-          ("none", "pure", "cpu", True), row_local_adapters=('material_output',)),
+          ("none", "pure", "cpu", True), row_local_adapters=('material_output', FIXED_LOOKUP_ADAPTER)),
     _kind("FlatMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
     _kind("MapBatchesOp", TYPED, ("batch", "instance", "batch_instance", "keeps_layout"), (_COMPILE, _BATCH, ("main",)), ("auto_json", "pure", "cpu", False)),
     _kind("BoundMapOp", TYPED, ("unary", "instance", "task", "keeps_layout"), (_COMPILE, _UNARY, ("main",)), ("none", "pure", "cpu", True)),
