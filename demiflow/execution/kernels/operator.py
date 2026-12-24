@@ -845,7 +845,11 @@ class _SpoolPort:
         from demiflow.execution.contracts.record_codec import metadata_bytes
         added = metadata_bytes(candidate) + 128
         if self.retained_resident_bytes + added + 64 > self._memory_bytes:
-            raise _err('BUDGET_EXCEEDED', 'Finite borrowed descriptors exceed their original window')
+            # Join can revalidate cached proofs. Keep every original descriptor.
+            if self._borrowed_proofs:
+                self._clear_borrowed_proofs()
+            if self.retained_resident_bytes + added + 64 > self._memory_bytes:
+                raise _err('BUDGET_EXCEEDED', 'Finite borrowed descriptors exceed their original window')
         self._flush()  # Seal only; preserve the local memory prefix without I/O.
         self._borrowed.append(candidate)
         self._borrowed_metadata_bytes += added

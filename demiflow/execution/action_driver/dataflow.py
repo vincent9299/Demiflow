@@ -1469,10 +1469,14 @@ class DataflowExecution:
                 column_bindings=exclusion_read_bindings(graph, scan_columns))
             _startup_remaining(self._preparation_deadline)
             from ..storage.segments import finite_spool_storage_bound
+            def check_compilation_deadline():
+                if time.monotonic() >= self._preparation_deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Physical plan search exceeded the startup deadline')
+
             physical = compile_physical_dataflow(
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
                 bounds=self._bounds, constants_ref=constants_ref,
-                finite_spool_bound=finite_spool_storage_bound,
+                finite_spool_bound=finite_spool_storage_bound, check_deadline=check_compilation_deadline,
                 source_domains=self._source_access_domains,
                 execution=execution_config,
                 node_groups=execution_config.node_groups if execution_config is not None else {})
@@ -1489,7 +1493,7 @@ class DataflowExecution:
                 self._policy = replace(self._policy, checkpoint_rows=context.limits['checkpoint_unconfirmed_rows'])
                 physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=self._policy,
                     hosts=self._services.hosts, bounds=self._bounds, constants_ref=constants_ref,
-                    finite_spool_bound=finite_spool_storage_bound,
+                    finite_spool_bound=finite_spool_storage_bound, check_deadline=check_compilation_deadline,
                     source_domains=self._source_access_domains,
                     execution=execution_config,
                     node_groups=execution_config.node_groups if execution_config is not None else {})

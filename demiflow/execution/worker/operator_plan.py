@@ -33,6 +33,42 @@ def compilation_budget_proofs():
         _compilation_proofs.reset(token)
 
 
+def _demand_limits(graph, stages, exchanges, sources, splits, *, bounds, policy,
+                   demand_proof, delivery_blocks, close_proof, run_close_proof, progress_revision):
+    """Report bounds depend on layout and grammar, never the trial's buffer sizes."""
+    from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
+    from ..contracts.completion_bounds import control_value_format_bound
+    demands = {}
+    has_demand = any(node.kernel.kind in (('run',) if run_close_proof else ()) + (
+        ('LimitOp', 'take', 'iter_rows', 'iter_batches') if close_proof else ('LimitOp', 'take'))
+        for node in graph.nodes)
+    frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
+        bounds=bounds, policy=policy, finite_extents=demand_proof,
+        delivery_blocks=delivery_blocks) if has_demand else None)
+    if has_demand and frontiers is None:
+        return None
+    for stage in stages:
+        # The original stop report contains physical ingress facts. It
+        # carries no global-cut replay or pending kernel image; use that
+        # original format proof, independently of retired cut trigger limits.
+        member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
+            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers,
+            consumer_close=close_proof, run_close=run_close_proof, independent_work=progress_revision >= 5)
+        if member is None:
+            return None
+        # One flat original output-demand table can coexist with this work's
+        # own complete stop set. It is bounded by the same full v3 grammar.
+        copies = 2 if (any(node.kernel.kind == 'LimitOp' for node in graph.nodes)
+            and any(edge.producer in stage.occurrences and edge.consumer not in stage.occurrences
+                    for edge in graph.edges)) else 1
+        proof = (control_value_format_bound(encoded_bytes=8192 + copies * member.count * (member.encoded_bytes + 1),
+            nodes=128 + copies * member.count * member.nodes) if member.count else None)
+        if member.count and (proof is None or proof.encoded_bytes > min(bounds.max_state_bytes, bounds.max_control_bytes)):
+            return None
+        demands[stage.stage_id] = proof
+    return has_demand, demands
+
+
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
                                payload_proof=False, demand_proof=False, close_proof=False,
@@ -194,10 +230,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     from ..kernels.operator_image_budget import (operator_scalar_layout, finite_spool_state,
                                                 finite_operator_image_memory)
     from .checkpoint_budget import _finite_entry_counts, materialized_source_counts
-    finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
-        streaming_groups=True, source_counts=materialized_source_counts(sources)
-            if value_dependency_proof or progress_revision >= 3 else None,
-        fixed_predictions=value_dependency_proof or progress_revision >= 5)
+    counts_key = (value_dependency_proof or progress_revision >= 3, value_dependency_proof or progress_revision >= 5)
+    previous = None if cache is None else cache.get('finite_counts')
+    if previous is not None and previous[0] == counts_key:
+        finite_counts, finite_outputs_count = previous[1]
+    else:
+        finite_counts, finite_outputs_count = _finite_entry_counts(graph, bounds=bounds, stages=stages,
+            streaming_groups=True, source_counts=materialized_source_counts(sources) if counts_key[0] else None,
+            fixed_predictions=counts_key[1])
+        if cache is not None:
+            cache['finite_counts'] = counts_key, (finite_counts, finite_outputs_count)
     from ..contracts.operator_replay_index import MAX_ROOTS
     # Replay intervals are disjoint, nonempty output selections. There cannot
     # be more intervals than original output ordinals. A binary forest has
@@ -270,36 +312,19 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
         terminal = CheckpointMemory(2 * capacity + 4096, 4 * capacity + 8192)
     if terminal is None:
         return None
-    from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
-    from ..contracts.completion_bounds import control_value_format_bound
-    demands = {}
-    has_demand = any(node.kernel.kind in (('run',) if run_close_proof else ()) + (
-        ('LimitOp', 'take', 'iter_rows', 'iter_batches') if close_proof else ('LimitOp', 'take'))
-        for node in graph.nodes)
-    frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
-        bounds=bounds, policy=policy, finite_extents=demand_proof,
-        delivery_blocks=format_capacity_bytes is None) if has_demand else None)
-    if has_demand and frontiers is None:
+    demand_key = (demand_proof, format_capacity_bytes is None, close_proof, run_close_proof, progress_revision)
+    previous = None if cache is None else cache.get('demand')
+    if previous is not None and previous[0] == demand_key:
+        demand_limits = previous[1]
+    else:
+        demand_limits = _demand_limits(graph, stages, exchanges, sources, splits,
+            bounds=bounds, policy=policy, demand_proof=demand_proof, delivery_blocks=format_capacity_bytes is None,
+            close_proof=close_proof, run_close_proof=run_close_proof, progress_revision=progress_revision)
+        if cache is not None:
+            cache['demand'] = demand_key, demand_limits
+    if demand_limits is None:
         return None
-    for stage in stages:
-        # The original stop report contains physical ingress facts. It
-        # carries no global-cut replay or pending kernel image; use that
-        # original format proof, independently of retired cut trigger limits.
-        member = _satisfaction_member_limit(graph, stages=stages, exchanges=exchanges,
-            sources=sources, splits=splits, bounds=bounds, stage=stage, policy=policy, _snapshots=frontiers,
-            consumer_close=close_proof, run_close=run_close_proof, independent_work=progress_revision >= 5)
-        if member is None:
-            return None
-        # One flat original output-demand table can coexist with this work's
-        # own complete stop set. It is bounded by the same full v3 grammar.
-        copies = 2 if (any(node.kernel.kind == 'LimitOp' for node in graph.nodes)
-            and any(edge.producer in stage.occurrences and edge.consumer not in stage.occurrences
-                    for edge in graph.edges)) else 1
-        proof = (control_value_format_bound(encoded_bytes=8192 + copies * member.count * (member.encoded_bytes + 1),
-            nodes=128 + copies * member.count * member.nodes) if member.count else None)
-        if member.count and (proof is None or proof.encoded_bytes > min(bounds.max_state_bytes, bounds.max_control_bytes)):
-            return None
-        demands[stage.stage_id] = proof
+    has_demand, demands = demand_limits
     result, output_bundles = {}, {}
     for node in nodes.values():
         occurrence = node.occurrence_id
@@ -468,6 +493,10 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
                 ports = {edge.input_port: len(exchange.producer_partitions)
                     for edge in incoming_edges[occurrence] for exchange in input_exchanges[occurrence]
                     if exchange.edge_id == edge.edge_id and exchange.mode == 'finite_sealed'}
+                # With no inline records this image contains descriptors only.
+                # Use the original row proof so capacity trials share its exact size.
+                if borrowed_only:
+                    arguments['record_memory_bytes'] = row[1] + row[2]
                 complete_borrowed = (value_dependency_proof or progress_revision >= 5) and borrowed_only
                 measured_state = progress_revision >= 5 and node.kernel.state != 'none'
                 arguments.update(input_rows=0 if borrowed_only else finite_counts[occurrence],

@@ -1,5 +1,8 @@
 """Source-owned closed metadata proofs; no reader, filesystem or UDF access."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import asdict
+from functools import wraps
 
 from demiflow.execution.contracts.dataflow import (
     ArtifactRef, Bounds, SourceCursor, SourceSnapshot, SourceSplit,
@@ -13,6 +16,46 @@ _CONTROL_FIELDS = {
     'datasource': ('index',), 'iterable': ('index',),
     'file': ('file_index', 'record_index'), 'lance': ('row_offset',),
 }
+
+_compilation_sources = ContextVar('demiflow_compilation_sources', default=None)
+_MAX_CACHED_SPLITS = 1024
+
+
+@contextmanager
+def compilation_source_proofs():
+    """Scope source format sizes to a single pure physical compilation."""
+    cache = {}
+    token = _compilation_sources.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _compilation_sources.reset(token)
+
+
+def _reuse_source_bound(query):
+    """Retain four lazy scalar proofs per sealed split, never templates or rows."""
+    field = query.__name__
+
+    @wraps(query)
+    def bound(snapshot, split, *, bounds):
+        cache = _compilation_sources.get()
+        if (cache is None or type(snapshot) is not SourceSnapshot
+                or type(split) is not SourceSplit or type(bounds) is not Bounds):
+            return query(snapshot, split, bounds=bounds)
+        # The locator digest alone does not bind the cursor, snapshot or budgets.
+        # Keep one slot per split. Excess splits use the same uncached proof.
+        entry = cache.get(split.split_id)
+        if entry is None or entry[0] is not snapshot or entry[1] is not split or entry[2] is not bounds:
+            if entry is None and len(cache) >= _MAX_CACHED_SPLITS:
+                return query(snapshot, split, bounds=bounds)
+            entry = (snapshot, split, bounds, {})
+            cache[split.split_id] = entry
+        facts = entry[3]
+        if field not in facts:  # None is a proved absence, exceptions are never cached.
+            facts[field] = query(snapshot, split, bounds=bounds)
+        return facts[field]
+    return bound
 
 
 def source_inline_payload_bound(snapshot, *, bounds):
@@ -252,6 +295,7 @@ def _validate_position_shape(snapshot, split, position, *, cursor):
         source_control_integer(ref.size_bytes, 'Lance batch reference size')
 
 
+@_reuse_source_bound
 def source_chunk_metadata_bounds(snapshot: SourceSnapshot, split: SourceSplit,
                                  *, bounds: Bounds) -> tuple[int, int] | None:
     """Return cursor and original Record metadata JSON maxima, or no proof.
@@ -274,6 +318,7 @@ def source_chunk_metadata_bounds(snapshot: SourceSnapshot, split: SourceSplit,
     return sizes
 
 
+@_reuse_source_bound
 def source_control_node_bound(snapshot: SourceSnapshot, split: SourceSplit,
                               *, bounds: Bounds) -> int | None:
     """Count the complete cursor grammar's JSON values, independently of text.
@@ -294,6 +339,7 @@ def source_control_node_bound(snapshot: SourceSnapshot, split: SourceSplit,
     return count(cursor)
 
 
+@_reuse_source_bound
 def source_control_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
                                 *, bounds: Bounds) -> int | None:
     """Return this source owner's closed cursor resident bound, without I/O.
@@ -317,6 +363,7 @@ def source_control_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
     return size if size <= bounds.max_resident_bytes else None
 
 
+@_reuse_source_bound
 def source_record_memory_bound(snapshot: SourceSnapshot, split: SourceSplit,
                                *, bounds: Bounds) -> int | None:
     """Closed original Record metadata residency, independent of wire escaping.

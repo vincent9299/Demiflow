@@ -12,7 +12,7 @@ from demiflow.execution.compiler_support.capabilities import compilation_proofs 
 
 import json
 import logging
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Mapping
 
 from demiflow.execution.contracts.dataflow import (
@@ -2090,8 +2090,12 @@ def compile_physical_dataflow(
     source_domains=None,
     execution=None,
     _operator_checkpoints=True,
+    check_deadline=None,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
+
+    The driver may interrupt the search at candidate/window boundaries.
+    This guard cannot change the plan or extend the original startup deadline.
 
     New plans use independent operator checkpoints. The private legacy switch
     exists for historical-protocol verification; recovery loads the sealed plan.
@@ -2116,13 +2120,15 @@ def compile_physical_dataflow(
         # D11: the universal (any) candidate is always proved first.
         physical = _select_physical_dataflow(graph, snapshots, splits, policy=policy,
             hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, execution=execution, _operator_checkpoints=_operator_checkpoints)
+            source_domains=source_domains, execution=execution,
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     except DataflowError as error:
         if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
         physical = _restricted_transport_selection(graph, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, error=error, execution=execution, _operator_checkpoints=_operator_checkpoints)
+            source_domains=source_domains, error=error, execution=execution,
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
         restricted = True
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
@@ -2140,6 +2146,8 @@ def compile_physical_dataflow(
                                if any(set(stage.occurrences).intersection(chunk.occurrences)
                                       for chunk in physical.chunk_policies.values())})
     from .dataflow_control import seal_execution_proofs
+    if check_deadline is not None:
+        check_deadline()
     try:
         return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
             source_domains=source_domains, node_groups=execution.node_groups)
@@ -2158,11 +2166,12 @@ def compile_physical_dataflow(
             hosts=hosts, bounds=bounds, constants_ref=constants_ref,
             finite_spool_bound=finite_spool_bound, node_groups=node_groups,
             source_domains=source_domains, execution=execution,
-            _operator_checkpoints=_operator_checkpoints)
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
-                                    finite_spool_bound, source_domains, error, execution=None, _operator_checkpoints=False):
+                                    finite_spool_bound, source_domains, error, execution=None, _operator_checkpoints=False,
+                                    check_deadline=None):
     """Select the restricted candidate after the universal (any) proof failed.
 
     Only consumers whose every input is a proved native shared edge may use
@@ -2180,7 +2189,8 @@ def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, 
     try:
         physical = _select_physical_dataflow(relieved, snapshots, splits, policy=policy, hosts=hosts,
             bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, execution=execution, _operator_checkpoints=_operator_checkpoints)
+            source_domains=source_domains, execution=execution,
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     except DataflowError as second:
         if second.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
@@ -2372,7 +2382,7 @@ def _validate_execution_progress(graph, physical, *, bound=True):
 
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
-    source_domains=None, execution=None, _operator_checkpoints=False,
+    source_domains=None, execution=None, _operator_checkpoints=False, check_deadline=None,
 ) -> PhysicalDataflow:
     """Select and seal one physical layout.
 
@@ -2388,7 +2398,7 @@ def _select_physical_dataflow(
     """
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
                      finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
-                     _operator_checkpoints=_operator_checkpoints)
+                     _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     if (_operator_checkpoints and policy.durability != 'durable'
             and (policy.max_active_workers is None or policy.max_active_workers >= 4)
             and min(policy.default_partitions, policy.max_replicas, bounds.max_partitions) > 1):
@@ -2502,11 +2512,17 @@ def _ordered_union_material_edges(graph, snapshots, *, all_ordered=False):
     return selected
 
 
+@dataclass
+class _WholeAttempt:
+    """Only a layout that actually fused a finite suffix has an unfused alternative."""
+    fused_suffix: bool = False
+
+
 def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False, source_domains=None,
-                      execution=None, _operator_checkpoints=False) -> PhysicalDataflow:
+                      execution=None, _operator_checkpoints=False, check_deadline=None) -> PhysicalDataflow:
     """Compare complete whole/chunk layouts for this bounded search point.
 
     Whole keeps precedence on a tie. A chunk may remove a parked handoff or
@@ -2517,17 +2533,17 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
         finite_spool_bound=finite_spool_bound, _allow_specialized_relations=_allow_specialized_relations,
         _measured_relational=_measured_relational, _source_width=_source_width,
         _ordered_finite=_ordered_finite, _measured_terminal=_measured_terminal, source_domains=source_domains,
-        execution=execution, _operator_checkpoints=_operator_checkpoints)
+        execution=execution,
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     finite_candidate = (not graph.jobs and policy.durability != 'durable'
         and any(node.kernel.inputs and all(port.requirement == 'finite_complete'
             for port in node.kernel.inputs) for node in graph.nodes))
     def compile_whole(**overrides):
+        trial = _WholeAttempt()
         try:
-            return _compile_whole_physical(graph, snapshots, splits, **arguments, **overrides)
+            return _compile_whole_physical(graph, snapshots, splits, **arguments, **overrides, _trial=trial)
         except DataflowError as error:
-            if (not (_operator_checkpoints and not graph.jobs and policy.fusion)
-                    or not any(node.kernel.inputs and all(port.requirement == 'finite_complete'
-                        for port in node.kernel.inputs) for node in graph.nodes)
+            if (not trial.fused_suffix
                     or error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED', 'UNSUPPORTED_CAPABILITY')):
                 raise
             # Co-location is optional. A combined business grant may fit a
@@ -2619,7 +2635,10 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
                       _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False,
-                      _preserve_finite_suffix=False, _adaptive_edge=None) -> PhysicalDataflow:
+                      _preserve_finite_suffix=False, _adaptive_edge=None,
+                      check_deadline=None, _trial=None) -> PhysicalDataflow:
+    if check_deadline is not None:
+        check_deadline()
     _check_bounds(bounds)
     snapshot_ids = {snapshot.source_id for snapshot in snapshots}
     if snapshot_ids != set(graph.sources):
@@ -2687,8 +2706,11 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             # Keep finite inputs on their original sealed owners. Only the
             # finite kernel and its synchronous consumers share a Worker;
             # each still has its own independent state/progress proof.
-            stages = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
+            fused = fuse_finite_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts,
                 source_domains=source_domains, preserve_occurrences=finite_memory)
+            if _trial is not None and fused != stages:
+                _trial.fused_suffix = True
+            stages = fused
         # Incremental suffix fusion preserves every original kernel owner;
         # only finite-region substitution lacks the independent adapter.
         from .dataflow_thread_fusion import fuse_thread_suffix
@@ -2762,7 +2784,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             if admitted is None or admitted[:2] != (candidate, selected_exchanges):
                 proof = admit_operator_checkpoint_windows(declared_graph, graph, candidate, selected_exchanges,
                     hosts=hosts, bounds=bounds, policy=policy, sources=snapshots, splits=splits,
-                    constants_ref=constants_ref, source_domains=source_domains)
+                    constants_ref=constants_ref, source_domains=source_domains, check_deadline=check_deadline)
                 admitted = (candidate, selected_exchanges, proof)
             return admitted[2]
     try:
@@ -2789,7 +2811,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                                  source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
                                  _finite_memory=_finite_memory, execution=execution,
                                  _finite_finish_material=_finite_finish_material, _operator_checkpoints=_operator_checkpoints,
-                                 _preserve_finite_suffix=_preserve_finite_suffix)
+                                 _preserve_finite_suffix=_preserve_finite_suffix,
+                                 check_deadline=check_deadline, _trial=_trial)
     from .dataflow_training import relax_model_exchanges
     stages, exchanges, residency = relax_model_exchanges(graph, stages, exchanges, residency,
         policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains,
@@ -2917,7 +2940,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             source_domains=source_domains, _preserve_chunk_sources=_preserve_chunk_sources,
             _finite_memory=_finite_memory, execution=execution,
             _capture_preferences=_capture_preferences, _finite_finish_material=True,
-            _operator_checkpoints=_operator_checkpoints, _preserve_finite_suffix=_preserve_finite_suffix)
+            _operator_checkpoints=_operator_checkpoints, _preserve_finite_suffix=_preserve_finite_suffix,
+            check_deadline=check_deadline, _trial=_trial)
     if checkpoint_bytes is None and not _ordered_finite:
         ordered = {node.occurrence_id for node in graph.nodes
                    if node.kernel.kind == 'union' and node.kernel.configuration.get('ordered')}
@@ -2928,7 +2952,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
                 _ordered_finite=True, source_domains=source_domains, execution=execution,
-                _operator_checkpoints=_operator_checkpoints)
+                _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline,
+                _preserve_finite_suffix=_preserve_finite_suffix, _trial=_trial)
     stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
     fixed_costs = {}
     if execution is not None:

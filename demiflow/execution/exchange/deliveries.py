@@ -1760,6 +1760,20 @@ class DeliveryExchange:
         self._check_control_growth(len(document(list(updates.items()))))
         self._target_last.update(updates)
 
+    def _only_finite_registrations(self):
+        """Recognize original finite input offers with no live producer body."""
+        for key, entry in self._inflight.items():
+            offer = entry.offer
+            if (entry.edge is not None or entry.payload is not None or entry.producer is not None
+                    or entry.pending_release or entry.receiver_identity is None or not offer
+                    or offer.get('kind') != 'finite_input' or offer.get('delivery_id') != key):
+                return False
+            spec = self._edges.get(offer.get('edge_id'))
+            if (spec is None or spec.mode != 'finite_sealed'
+                    or entry.registration != identity(dict(payload=offer, producer=None, receiver=entry.receiver_identity))):
+                return False
+        return True
+
     def restore_operator_prefix(self, fact):
         """Install 13-verified forward progress before new physical dispatch.
 
@@ -1780,10 +1794,21 @@ class DeliveryExchange:
         if (producer not in spec.producer_partitions or target not in spec.consumer_partitions
                 or target not in operator_route_targets(spec, producer)
                 or stream['route_epoch'] != spec.route_epoch or type(through) is not int or through < 0
-                or type(fact['finished']) is not bool or self._inflight):
+                or type(fact['finished']) is not bool):
             raise DataflowError('FENCED', 'Independent prefix differs from its original inactive channel')
         key = stream['edge_id'], producer, target
         tail = None if through == 0 else through - 1
+        if self._inflight:
+            # 13 has verified the original producer and coverage again at
+            # dispatch. Other finite inputs may already be registered. Only
+            # acknowledge the existing open memory tail, without installing it.
+            if (spec.mode == 'memory_incremental' and through and not fact['finished']
+                    and fact.get('emitted_eoi') is False and self._target_last.get(key) == tail
+                    and key not in self._target_eoi and not self._output_ended(spec, producer)
+                    and not self.consumers_satisfied(spec.edge_id, (target,))
+                    and self._only_finite_registrations()):
+                return
+            raise DataflowError('FENCED', 'Independent prefix differs from its original inactive channel')
         if key in self._target_last and self._target_last[key] != tail:
             raise DataflowError('FENCED', 'Independent prefix cannot replace observed transport progress')
         if through:

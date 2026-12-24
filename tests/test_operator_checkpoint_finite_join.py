@@ -99,3 +99,62 @@ def test_join_retains_both_original_ports_and_partial_output(
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(reference, execution=execution):
         assert join_rows(left_count) == expected(left_count)
+
+
+def test_two_partition_join_resume(tmp_path, monkeypatch, operator_store_capability):
+    """A cold restore can reinstall a partial output while other seals are registered."""
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.worker import operator_plan
+
+    def source(name, rows):
+        return data.from_items([{'k': i % 8, name: i} for i in range(rows)])
+
+    def task():
+        rows = source('a', 16).join(source('b', 8), on='k').join(
+            source('c', 16), on='k').take_all(max_rows=40, max_bytes=1 << 20)
+        return sorted((row['k'], row['a'], row['b'], row['c']) for row in rows)
+
+    original_limits = operator_plan.operator_checkpoint_limits
+    def small_output(*args, **kwargs):
+        return original_limits(*args, **{**kwargs, 'output_rows': 8})
+
+    pump = dataflow.DataflowExecution._pump_once
+    def interrupt(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        joins = {n.occurrence_id for n in owner._graph.nodes if n.kernel.kind == 'join'}
+        edge, = [e for e in owner._graph.edges if {e.producer, e.consumer} == joins]
+        spec, = [e for e in owner._physical.exchanges if e.edge_id == edge.edge_id]
+        assert spec.mode == 'finite_sealed' and spec.routing == 'hash'
+        assert len(spec.consumer_partitions) == 2
+        with owner._action.context.journal._connection() as db:
+            heads = [json.loads(row[0]) for row in db.execute(
+                'SELECT head FROM runtime_operator_checkpoints WHERE head IS NOT NULL')]
+        for head in heads:
+            if head['candidate']['unit']['occurrence_id'] != edge.consumer:
+                continue
+            if head['completion'] is None and any(o['coverage'] for o in head['outputs']):
+                assert {i['input_port'] for i in head['inputs']} == {'left', 'right'}
+                raise RuntimeError('interrupt second join')
+        return result
+
+    config = ExecutionConfig(workers=8, partitions=2, worker_mode='thread',
+        block_size=4, native_resources={'max_row_bytes': 8192})
+    monkeypatch.setattr(operator_plan, 'operator_checkpoint_limits', small_output)
+    with pytest.raises(RuntimeError, match='interrupt second join'):
+        with RunContext.start(tmp_path / 'run', limits={'memory_bytes': 1 << 30},
+                              execution=config) as run:
+            reference = run.ref
+            with monkeypatch.context() as patch:
+                patch.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+                task()
+    finalizer = getattr(run, '_drain_finalizer', None)
+    if finalizer is not None:
+        finalizer.join(10)
+    assert run._lease is None
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('resume must use the original sealed plan')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(reference, execution=config):
+        assert task() == sorted((a % 8, a, a % 8, c) for a in range(16)
+                                for c in range(16) if a % 8 == c % 8)

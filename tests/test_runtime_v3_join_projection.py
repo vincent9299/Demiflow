@@ -148,6 +148,44 @@ def test_projection_metadata_uses_original_state_window_or_falls_back(tmp_path):
         assert [dict(row.inline) for row in rows] == expected
 
 
+@pytest.mark.parametrize('shortfall', [0, 1])
+def test_borrowed_descriptors_take_priority_over_join_proofs(tmp_path, shortfall):
+    with store_fixture(tmp_path) as (run, store, _):
+        svc, spec = fixture(store)
+        seal, _, expected = make_seal(svc, spec)
+        first, second = validate_finite_members(svc, seal, spec, target='c0')
+        charged = consumed(run)
+
+        # Metadata sizes depend on the interpreter. Measure the required
+        # descriptors without optional proofs, including the port's 64 B reserve.
+        probe = _SpoolPort('input', svc, 4, memory_bytes=svc.bounds.max_resident_bytes // 2, allow_spill=False)
+        probe.adopt(first)
+        probe._clear_borrowed_proofs()
+        probe.adopt(dict(second))
+        window = probe.retained_resident_bytes + 64 - shortfall
+
+        port = _SpoolPort('input', svc, 4, memory_bytes=window, allow_spill=False)
+        port.adopt(first)
+        assert port._borrowed_proofs
+        if shortfall:
+            before = port.snapshot()
+            with pytest.raises(DataflowError, match='borrowed descriptors') as error:
+                port.adopt(second)
+            assert error.value.code == 'BUDGET_EXCEEDED'
+            assert port.snapshot() == before
+            expected = expected[:first['rows']]
+        else:
+            port.adopt(second)
+        assert not port._borrowed_proofs
+        assert port.retained_resident_bytes <= window
+        port.finish()
+        assert [row.inline['key'] for row in port.records().for_join(('key',))] == [row['key'] for row in expected]
+        restored = _SpoolPort('input', svc, 4, memory_bytes=window, allow_spill=False)
+        restored.restore(port.snapshot())
+        assert [dict(row.inline) for row in restored.records()] == expected
+        assert consumed(run) == charged
+
+
 def test_duplicate_declared_keys_keep_original_row_admission(tmp_path):
     with store_fixture(tmp_path) as (_, store, _):
         svc, spec = fixture(store)

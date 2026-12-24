@@ -9,11 +9,13 @@ from contextlib import contextmanager
 
 @contextmanager
 def compilation_proofs():
-    """Scope 06/09's bounded immutable size proofs to one pure compilation."""
+    """Scope 05/06/09's bounded immutable size proofs to one pure compilation."""
     from demiflow.execution.seal.loading import compilation_loading_proofs
+    from demiflow.execution.sources.chunk_metadata import compilation_source_proofs
     from demiflow.execution.worker.operator_plan import compilation_budget_proofs
     from demiflow.execution.worker.physical_composition import compilation_inventory_proofs
-    with compilation_loading_proofs(), compilation_budget_proofs(), compilation_inventory_proofs():
+    with (compilation_source_proofs(), compilation_loading_proofs(),
+          compilation_budget_proofs(), compilation_inventory_proofs()):
         yield
 
 

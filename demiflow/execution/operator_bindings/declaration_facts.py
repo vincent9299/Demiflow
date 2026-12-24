@@ -142,6 +142,8 @@ def declared_output_growth(operation, *, row_bytes):
         return None
     target = declaration.target
     actor = target.__self__ if type(target) is types.MethodType else target
+    if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
+        return None
     from demiflow.operators.lookup import LanceLookup
     from demiflow.kv import Lookup
     if type(actor) in (LanceLookup, Lookup):
@@ -174,6 +176,8 @@ def operator_instance_resident_bytes(operation):
         return 0
     target = declaration.target
     actor = target.__self__ if type(target) is types.MethodType else target
+    if actor is None or type(actor) in (types.FunctionType, types.BuiltinFunctionType):
+        return 0
     from demiflow.operators.lookup import LanceLookup
     if type(actor) is LanceLookup:
         return 8 * 1024**2
