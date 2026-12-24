@@ -2125,11 +2125,27 @@ def compile_physical_dataflow(
     except DataflowError as error:
         if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
             raise
-        physical = _restricted_transport_selection(graph, snapshots, splits, policy=policy, hosts=hosts,
-            bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
-            source_domains=source_domains, error=error, execution=execution,
+        arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
+            finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
             _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
-        restricted = True
+        try:
+            physical = _restricted_transport_selection(graph, snapshots, splits, error=error, **arguments)
+            restricted = True
+        except DataflowError as refused:
+            # Never preempt a feasible native, terminal-only or parked layout.
+            # One final whole layout can measure the row calls and terminal
+            # together, using the original graph, bounds and checkpoint proofs.
+            from .dataflow_budget import can_measure_row_chain
+            if (refused is not error or not _operator_checkpoints or error.code != 'RESOURCE_INFEASIBLE'
+                    or error.context.get('resource') != 'memory_bytes' or not can_measure_row_chain(graph, bounds)):
+                raise
+            try:
+                physical = _compile_whole_physical(graph, snapshots, splits, **arguments,
+                    _measured_terminal=True, _measured_relational=True)
+            except DataflowError as exc:
+                if exc.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+                raise refused from exc
     if source_domains is not None or restricted:
         # Source access is a current deployment proof. Recheck the actual
         # final groups after every optional fusion/parking choice; no fallback

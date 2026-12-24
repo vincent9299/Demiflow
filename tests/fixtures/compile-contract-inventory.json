@@ -674,6 +674,7 @@
     "execution/kernels/operator_image_budget.py",
     "execution/operator_bindings/work.py",
     "execution/worker/diagnostics.py",
+    "planning/dataflow_budget.py",
     "planning/dataflow_configuration.py",
     "planning/dataflow_place.py"
    ],

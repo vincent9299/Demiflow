@@ -483,6 +483,26 @@ def terminal_budget(request, nodes, producer, *, bounds, semantic):
     return TerminalBudget(configuration, profile, False, None, codec)
 
 
+_ROW_FLOOR = 64 << 10
+
+
+def _plain_row_call(kernel):
+    """Use only the binding owner's declaration of a single stateless row call."""
+    from ..execution.contracts.dataflow_kinds import binding_adapter_for
+    config = kernel.configuration
+    facts = config.get('execution_contract') or {}
+    return (kernel.kind in ('MapOp', 'FilterOp')
+            and kernel.state == 'none' and kernel.effect == 'pure' and kernel.resource_role == 'cpu'
+            and config.get('binding_adapter') == binding_adapter_for(kernel.kind)
+            and config.get('execution', 'inline') == 'inline' and config.get('concurrency', 1) == 1
+            and config.get('node_concurrency') is None and config.get('concurrency_group') is None
+            and not config.get('shared_actor') and not config.get('process_lifecycle')
+            and facts.get('state_ownership') == 'none' and not facts.get('pending_image')
+            and facts.get('native_input') != 'preserve_backing'
+            and facts.get('batch_membership') == 'row' and facts.get('instance_scope') == 'work'
+            and facts.get('output_cardinality') in ('one', 'at_most_one'))
+
+
 def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
     """The optional codec slack of one node as a CodecWindow; None when it has none to share."""
     resources = getattr(getattr(operation, 'native_options', None), 'worker_resources', None) or {}
@@ -592,6 +612,13 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
             # and optional slack expands this floor in the same solver. Keep
             # explicit row/batch promises and fixed user grants unchanged.
             minimum = min(minimum, 65536)
+        if (_ROW_FLOOR < minimum == baseline < kernel.profile.requests['memory_bytes']
+                and not resources and not selection_workspace
+                and not {'max_row_bytes', 'max_batch_bytes'} & explicit_limits
+                and _plain_row_call(kernel)):
+            # Declare actual-byte admission, but keep the full row + batch for
+            # all ordinary layouts, including the measured terminal candidate.
+            minimum = _ROW_FLOOR
         if (kernel.kind == 'range' and not kernel.inputs and kernel.state == 'none'
                 and kernel.effect == 'pure' and type(kernel.configuration.get('count')) is int
                 and 0 <= kernel.configuration['count'] < 2**63):
@@ -630,6 +657,17 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
     return CodecWindow(minimum, target, call_input, call_output) if target > minimum else None
 
 
+def _incremental_chain(nodes):
+    """Only a pure transform chain can accumulate multiple independent row windows."""
+    return (sum(n.kind == 'transform' for n in nodes) > 1
+            and sum(n.kind == 'source' for n in nodes) == sum(n.kind == 'terminal' for n in nodes) == 1
+            and all(n.kind != 'relational' and n.kernel.effect == 'pure' and n.kernel.state == 'none'
+                    and n.kernel.configuration.get('concurrency', 1) == 1
+                    and (n.kind != 'transform' or n.kernel.resource_role == 'cpu')
+                    and 'shared_actor' not in n.kernel.configuration and len(n.kernel.inputs) <= 1
+                    and all(port.requirement == 'incremental' for port in n.kernel.inputs) for n in nodes))
+
+
 def declare_codec_windows(nodes, codec_windows, publication_windows, *, bounds=None):
     """Capture proven elastic parts of the compiler's preferred kernel grants.
 
@@ -639,11 +677,17 @@ def declare_codec_windows(nodes, codec_windows, publication_windows, *, bounds=N
     """
     from ..execution.contracts.dataflow import thaw_json
     from demiflow.execution.scheduler.dataflow_publication_budget import FIELD, workspace_bytes
+    chain = _incremental_chain(nodes)
     for index, node in enumerate(nodes):
         fields = {}
         codec = codec_windows.get(index)
         if codec and codec.target == node.kernel.profile.requests['memory_bytes']:
             fields['codec_min_bytes'] = codec.minimum
+            if (not chain and bounds is not None and codec.minimum == _ROW_FLOOR
+                    and _ROW_FLOOR < bounds.max_row_bytes + bounds.max_batch_bytes < codec.target
+                    and _plain_row_call(node.kernel)):
+                # The completed graph disallows this optional candidate.
+                fields['codec_min_bytes'] = bounds.max_row_bytes + bounds.max_batch_bytes
             if codec.call_input_bytes is not None:
                 fields['call_input_min_bytes'] = codec.call_input_bytes
             if codec.call_output_bytes is not None:
@@ -662,6 +706,18 @@ def declare_codec_windows(nodes, codec_windows, publication_windows, *, bounds=N
             nodes[index] = replace(node, kernel=replace(node.kernel, configuration=config))
 
 
+def _measured_row_window(kernel, bounds):
+    return (kernel.kind in ('MapOp', 'FilterOp')
+            and kernel.configuration.get('codec_min_bytes') == _ROW_FLOOR
+            and bounds.max_batch_bytes + bounds.max_row_bytes > _ROW_FLOOR and _plain_row_call(kernel))
+
+
+def can_measure_row_chain(graph, bounds):
+    """A single incremental chain without relational or shared state owners."""
+    return (not graph.jobs and _incremental_chain(graph.nodes)
+            and any(_measured_row_window(node.kernel, bounds) for node in graph.nodes))
+
+
 def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, measured_relational=False):
     """Use real, indivisible demands when testing a physical layout.
 
@@ -670,12 +726,17 @@ def minimum_workspace_graph(graph, bounds, *, allow_measured_terminal=False, mea
     """
     from demiflow.execution.contracts.relational_region import MEASURED_KINDS
     from demiflow.execution.scheduler.dataflow_publication_budget import with_publication_workspace
+    # Only the last-resort pass can use measured kernels. A relational
+    # candidate always keeps the original full windows on its row callbacks.
+    measured_rows = measured_relational and allow_measured_terminal and can_measure_row_chain(graph, bounds)
     nodes = []
     for node in graph.nodes:
         config = node.kernel.configuration
         kernel = node.kernel
         if 'codec_min_bytes' in config and (measured_relational or kernel.kind not in MEASURED_KINDS):
             minimum = config['codec_min_bytes']
+            if not measured_rows and _measured_row_window(kernel, bounds):
+                minimum = min(kernel.profile.requests['memory_bytes'], bounds.max_batch_bytes + bounds.max_row_bytes)
             terminal = config.get('terminal_memory', {})
             if terminal and not allow_measured_terminal and 'publication_workspace' not in config:
                 # A source that can pause may use a later phase. Prefer full
