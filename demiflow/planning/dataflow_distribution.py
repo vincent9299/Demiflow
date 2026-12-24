@@ -69,7 +69,7 @@ def routed_distribution(producer, spec, requirement):
         return Distribution(SCHEMA, 'hash', partitions, spec.keys, encoding, HASH_FUNCTION)
     if spec.routing == 'forward' and len(producer.partitions) == len(partitions):
         return replace(producer, partitions=partitions)
-    if spec.routing == 'broadcast':
+    if spec.routing in ('broadcast', 'adaptive'):
         return Distribution(SCHEMA, 'unknown', partitions)
     if len(partitions) == 1:
         return _plain(partitions)
@@ -212,7 +212,7 @@ def bind_layouts(graph, stages, exchanges, *, optimize=False, seal_windows=True)
     channels = []
     for edge in selected:
         logical = edges[edge.edge_id]
-        references = (edge.routing in {'forward', 'rebalance', 'broadcast'}
+        references = (edge.routing in {'forward', 'rebalance', 'broadcast', 'adaptive'}
             and nodes[logical.producer].kernel.configuration.get('output_carrier') == REF_CARRIER
             and nodes[logical.consumer].kernel.configuration.get('input_carrier') == REF_CARRIER)
         window = edge.credit_bytes if references else min(

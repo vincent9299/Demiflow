@@ -18,7 +18,7 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.recovery_contract import RecoveryContractError, identifier
 
 _MODES = frozenset({"memory_incremental", "durable_incremental", "finite_sealed"})
-_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target"})
+_ROUTINGS = frozenset({"forward", "hash", "rebalance", "broadcast", "target", "adaptive"})
 _EMPTY_LEASES = MappingProxyType({})
 
 
@@ -470,6 +470,13 @@ class ChannelSetState:
             reader = self._reader(channel_id, reader_id)
             return {"rows_left": reader["rows_left"], "bytes_left": reader["bytes_left"],
                     "rows_total": reader["rows_total"], "bytes_total": reader["bytes_total"]}
+
+    def live_credit(self, channel_id, reader_id):
+        """Return a routing hint (rows, bytes) or None for a cancelled reader."""
+        with self._lock:
+            reader = self._reader(channel_id, reader_id)
+            if reader['tombstone'] is None:
+                return reader['rows_left'], reader['bytes_left']
 
     def cancel_reader(self, channel_id, reader_id, reason):
         if not isinstance(reason, str):

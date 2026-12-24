@@ -3230,6 +3230,15 @@ class WorkerGraphRunner:
         from ..contracts.operator_routes import require_operator_incremental
         for spec in (*getattr(self.e, '_input_specs', ()), *getattr(self.e, '_output_specs', ())):
             require_operator_incremental(spec)
+        # Only the producer uses live feedback. Neither a roster nor hints
+        # belong in a checkpoint; sealed stream identities are sufficient.
+        self._adaptive_outputs = {}
+        for spec in getattr(self.e, '_output_specs', ()):
+            if spec.routing == 'adaptive':
+                edge = next(edge for edge in self.e._graph.edges if edge.edge_id == spec.edge_id)
+                if len(self._outgoing[edge.producer]) != 1:
+                    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Adaptive routing needs a single outgoing edge')
+                self._adaptive_outputs[edge.producer] = (spec, spec.producer_partitions.index(self.partition))
         for occurrence, unit in units.items():
             if (type(unit) is not OperatorUnitBinding or unit.slot.unit['occurrence_id'] != occurrence
                     or unit.slot.unit['partition_id'] != self.partition or unit.slot.bounds != self.bounds
@@ -3267,7 +3276,64 @@ class WorkerGraphRunner:
                 return {key: (stream, position) for (key, stream), (_, position)
                         in zip(streams.items(), positions)}
 
-    def _operator_output_routes(self, occurrence, record, edges, routes):
+    def _choose_ready_target(self, spec, start, size):
+        """Pick the least backed-up live reader, preferring a local tie.
+
+        The sole producer iterator owns its staged rows. An ACK can free
+        more room while we inspect it, but only publication consumes credit.
+        """
+        work, epoch = self._work_binding
+        host = self._peer.endpoint.host_id
+        readers = spec.consumer_partitions
+        best = selected = None
+        live = False
+        for offset in range(len(readers)):
+            target = readers[(start + offset) % len(readers)]
+            credit = self.e._channels.live_credit(spec.channel_id, target)
+            if credit is None:
+                continue
+            live = True
+            rows, remaining = credit
+            if not rows or remaining < size:
+                continue
+            pending, staged = self._delivery_blocks.pending_usage(spec.edge_id, target, spec.route_epoch)
+            if rows <= pending or remaining - staged < size:
+                continue
+            route = self.e._transport_routes.get((work.work_id, epoch, spec.edge_id, target, spec.route_epoch))
+            local = route is not None and route[1].host_id == host
+            score = (rows - pending, remaining - staged, local)
+            if best is None or score > best:
+                best, selected = score, target
+                if local and score[0] == spec.credit_rows:
+                    break
+        if not live:
+            raise DataflowError('CANCELLED', 'All adaptive channel readers were cancelled')
+        return selected
+
+    def _adaptive_target_steps(self, spec, offset, size):
+        """Wait without consuming a route ordinal or holding a unit mutation."""
+        if size > spec.credit_bytes:
+            raise DataflowError('BUDGET_EXCEEDED', 'record exceeds the channel byte window')
+        start = offset + self.e._channels.routing.current_ordinal(spec.channel_id)
+        deadline = None
+        while spec.edge_id not in self._closed_outputs:
+            target = self._choose_ready_target(spec, start, size)
+            if target is not None:
+                return target
+            self.services.check_stop()
+            if self.e._cancel_event.is_set():
+                raise DataflowError('CANCELLED', 'business execution cancelled')
+            if deadline is None:
+                deadline = time.monotonic() + self.bounds.timeout_ms / 1000
+            if time.monotonic() >= deadline:
+                raise DataflowError('DEADLINE_EXCEEDED', 'adaptive channel credit deadline')
+            # A partial block can own the last available bytes. Send it
+            # before yielding to the normal ACK/stop/checkpoint control pump.
+            self._flush_delivery_blocks(reason='full', edge_id=spec.edge_id)
+            if not self._advance_local_delivery():
+                yield 0
+
+    def _operator_output_routes(self, occurrence, record, edges, routes, *, selected_target=None):
         """Choose original remote routes once, before retaining or sending output.
 
         Only small target/delivery identities survive a full output window.
@@ -3293,7 +3359,8 @@ class WorkerGraphRunner:
             if self.e._channels.routing.current_ordinal(spec.channel_id) != ordinal:
                 raise DataflowError('FENCED', 'Original routing counter differs from retained producer output')
             selected, _ = self._frame_call(_route_record_document, routed_input, spec=spec,
-                state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition, encode=False)
+                state=self.e._channels.routing, bounds=self.bounds, producer_partition=self.partition,
+                encode=False, selected_target=selected_target)
             routes[edge.edge_id] = tuple((value.reader_id, value.delivery_id) for value in selected)
             self._frame_metadata_bytes = None
             selected = routed_input = row = None
@@ -3348,6 +3415,12 @@ class WorkerGraphRunner:
                 yield 0
             if outgoing and all(edge.edge_id in self._closed_outputs for edge in outgoing):
                 return
+        selected_target = None
+        if getattr(self, '_adaptive_outputs', None) and occurrence in self._adaptive_outputs:
+            spec, offset = self._adaptive_outputs[occurrence]
+            selected_target = yield from self._adaptive_target_steps(spec, offset, record.encoded_bytes)
+            if selected_target is None:
+                return  # Original demand closed while waiting for credit.
         following = self._next_metric(occurrence, 'rows_output', 1)
         active = getattr(self, '_active_outputs', None)
         if active is None:
@@ -3365,7 +3438,7 @@ class WorkerGraphRunner:
                 if not isinstance(owner, _OperatorGraphContinuation):
                     raise DataflowError('FENCED', 'Operator outputs require their original bounded handoff')
                 edges = [edge for edge in outgoing if edge.edge_id not in self._closed_outputs]
-                self._operator_output_routes(occurrence, record, edges, pending[2])
+                self._operator_output_routes(occurrence, record, edges, pending[2], selected_target=selected_target)
                 positions = yield from self._retain_operator_output(occurrence, record, edges, pending[2])
             for edge in self._outgoing.get(occurrence, ()):
                 if edge.edge_id in self._closed_outputs:

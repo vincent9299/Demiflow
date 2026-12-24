@@ -565,6 +565,16 @@ def codec_window(kernel, operation, bounds, *, explicit_limits=frozenset()):
                 and kernel.configuration.get('concurrency', 1) == 1):
             control = max(1, min(bounds.max_control_bytes, bounds.max_resident_bytes // 8))
             minimum = min(minimum, bounds.max_resident_bytes - control)
+        from ..execution.contracts.dataflow_kinds import FIXED_LOOKUP_ADAPTER, binding_adapter_for
+        if (kernel.kind == 'MapOp' and kernel.configuration.get('binding_adapter')
+                == binding_adapter_for(kernel.kind, FIXED_LOOKUP_ADAPTER)
+                and kernel.configuration.get('concurrency', 1) == 1
+                and 'max_batch_bytes' not in explicit_limits):
+            # The pinned lookup takes one row and returns one row. Keep both
+            # rows, the row codec target and every fixed scan/cache owner.
+            # An unrelated default batch may be much larger than both rows.
+            row_window = payload_workspace(replace(bounds, max_batch_bytes=bounds.max_row_bytes))
+            minimum -= max(0, baseline - row_window)
         if kernel.kind == 'LimitOp' and kernel.state == 'none' and kernel.effect == 'pure':
             # Limit passes the identical Record before any row hydration or
             # codec call. Input/output bodies remain charged to their existing

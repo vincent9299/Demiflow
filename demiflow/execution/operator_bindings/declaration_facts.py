@@ -307,7 +307,13 @@ def declaration_facts(operation, *, bounds, concurrency):
     resource_refs, resource_count = request_client_facts(callable_spec)
     resource_bytes = request_resource_bytes(count=resource_count, concurrency=concurrency,
                                             row_bytes=bounds.max_row_bytes)
+    # A version-pinned lookup with at most one match has no observable match
+    # order. Its local LRU is reconstructible. A predicate can own user state.
+    fixed_lookup = (variant is not None and variant.name == 'lookup'
+                    and declaration.constructor_kwargs.get('when') is None
+                    and declaration.constructor_kwargs.get('max_matches') == 1)
     facts = dict(declaration=declaration, model=model, variant=variant, state=state, ownership=ownership,
+                fixed_lookup=fixed_lookup,
                 local_read_roots=local_read_roots(operation),
                 prompt_residency=prompt_residency_declared(declaration),
                 embedding_residency=embedding_residency,

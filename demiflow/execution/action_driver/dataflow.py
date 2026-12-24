@@ -2433,58 +2433,93 @@ class DataflowExecution:
 
     def _retire_phase_workers(self, keep, *, parked_images):
         """Use the original Drain/07 exit/receive-owner chain for either protocol."""
-        for allocation_id, endpoint in self._endpoints.items():
-            retiring = {relation.reader.identity for relation in endpoint.reader_relations()
-                if allocation_id not in keep or relation.reader.allocation_id not in keep}
-            if not endpoint.retire_transport_readers(readers=retiring,
-                    deadline_ms=self._policy.control_timeout_ms):
-                raise DataflowError('CAPACITY_PENDING', 'Retiring phase still has actual transport readers')
+        if not self._retire_worker_readers(self._endpoints.keys() - keep, phase=True):
+            raise DataflowError('CAPACITY_PENDING', 'Retiring phase still has actual transport readers')
         for allocation_id, endpoint in tuple(self._endpoints.items()):
-            if allocation_id in keep:
+            if allocation_id not in keep:
+                self._retire_worker(allocation_id, endpoint,
+                    parked_image=parked_images.get(allocation_id) if endpoint.logical_worker_identity[1] else None)
+
+    def _retire_worker_readers(self, retiring, *, phase=False):
+        for allocation_id, endpoint in self._endpoints.items():
+            readers = {relation.reader.identity for relation in endpoint.reader_relations()
+                if allocation_id in retiring or relation.reader.allocation_id in retiring
+                or phase and relation.reader.allocation_id is None}
+            if readers and not endpoint.retire_transport_readers(readers=readers,
+                    deadline_ms=self._policy.control_timeout_ms):
+                return False
+        return True
+
+    def _retire_released_worker(self):
+        """Try one unused shell on a quiet pump turn, after compatible work had first choice."""
+        if (not self._last_released_work or self._operator_checkpoint is None
+                or self._state != 'running' or self._stopping or self._cancelled
+                or self._durable_residency is not None or len(self._phases) != 1
+                or self._fit is not None or self._chunk_domains or self._publication_future is not None
+                or self._polled_events or self._worker_renewals or not self._current_work_endpoints()):
+            return
+        for allocation_id, released in self._last_released_work.items():
+            if (released[0] not in self._operator_completed_work
+                    or not self._scheduler.can_retire_released_worker(allocation_id,
+                        released=released, pending_partitions=self._whole_pending)):
                 continue
+            endpoint = self._endpoints[allocation_id]
+            assignment = endpoint.execution_view().assignment
+            if (endpoint.logical_worker_identity[1] is not None or assignment.capture_cohort
+                    or len(assignment.stages) != 1 or assignment.restore_index is not None
+                    or not self._exchange.worker_deliveries_drained(endpoint)):
+                continue
+            members = assignment.stages[0].occurrences
+            if any(node.kernel.kind == 'WriteOp' or node.kernel.configuration.get('shared_actor')
+                   or node.kernel.configuration.get('execution_contract', {}).get('instance_scope') == 'shared_owner'
+                   for node in self._graph.nodes if node.occurrence_id in members):
+                continue
+            if self._retire_worker_readers({allocation_id}):
+                self._retire_worker(allocation_id, endpoint, early=True)
+                del self._last_released_work[allocation_id]
+            return
+
+    def _progress_retirement(self, current, deadline):
+        # K3 owns the stopping socket. Unlike final cleanup, ordinary business
+        # data, requests and receipts from every other worker must still run.
+        room = self._bounds.max_pending_events - len(self._polled_events)
+        self._polled_events.extend(current.take_received_events(max_events=max(0, room)))
+        self._poll_control(min(deadline, time.monotonic() + .01), retiring=current)
+
+    def _retire_worker(self, allocation_id, endpoint, *, parked_image=None, early=False):
+        try:
+            endpoint.drain(deadline_ms=self._policy.control_timeout_ms,
+                           progress=self._progress_retirement if early else self._progress_cleanup_controls)
+        except BaseException as error:
             try:
-                # Phase parking uses the same real cleanup pump as final exit.
-                # Late idle/return messages received by K3 still own ingress
-                # holds until the driver consumes them; dropping the retired
-                # endpoint cannot transfer that room to the next phase.
-                endpoint.drain(deadline_ms=self._policy.control_timeout_ms,
-                               progress=self._progress_cleanup_controls)
-            except BaseException as error:
-                try:
-                    self._drain_worker_observations(endpoint)
-                except BaseException as observation_error:
-                    _retain_cleanup_error(error, observation_error, 'Final observations also failed: ')
-                raise
-            else:
                 self._drain_worker_observations(endpoint)
-            # Drain settles business callbacks; only the original scheduler
-            # can join the physical instance and confirm its actual exit.
-            # Receive ownership must survive until that confirmation exists.
-            self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
-                deadline_ms=self._policy.control_timeout_ms,
-                parked_image=parked_images.get(allocation_id) if endpoint.logical_worker_identity[1] is not None else None)
-            endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
-            # Actual exit may leave an interrupted completion writer. Settle
-            # its original inode/publication before retiring producer holds
-            # and forgetting the binding needed to prove that exit.
+            except BaseException as observation_error:
+                _retain_cleanup_error(error, observation_error, 'Final observations also failed: ')
+            raise
+        else:
+            self._drain_worker_observations(endpoint)
+        # Drain settles callbacks. Keep receive ownership and physical capacity
+        # until the scheduler has joined and confirmed the original boot.
+        self._scheduler.retire_worker(self._scheduler.leases[allocation_id],
+            deadline_ms=self._policy.control_timeout_ms, parked_image=parked_image)
+        endpoint.retire_receive_buffers(deadline_ms=self._policy.control_timeout_ms)
+        if not early:
+            # A parked writer can leave interrupted staging. Never run this
+            # phase-wide recovery while siblings are still writing.
             from ..storage.staging import recover_staging
             recover_staging(self._action, bounds=self._bounds,
                 deadline=time.monotonic() + self._policy.control_timeout_ms / 1000)
-            self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
+        self._services.journal_service.retire_worker(endpoint.execution_view().assignment.lease)
+        if not early:
             # A parked work never emitted a natural completion. Its future
-            # completion reservation ends only after this physical owner and
-            # its receive buffers have actually retired. The ACKed snapshot
-            # stays in the separately charged recovery/control state.
+            # completion reservation ends only after the original owner exits.
             for work_id, owner in self._phase_work_assignments.items():
                 if owner[0] == allocation_id and work_id not in self._pending_completions:
                     self._control_residency.retire_completion(work_id)
-            # The provider has now joined/retired this physical host. Sibling
-            # Drain progress must not poll its already removed connector unit.
-            # Remove it only after both original retirement owners confirm.
-            del self._endpoints[allocation_id]
-            self._worker_renewals.pop(allocation_id, None)
-            self._active_worker_allocations.discard(allocation_id)
-            self._current_worker_observations.pop(allocation_id, None)
+        del self._endpoints[allocation_id]
+        self._worker_renewals.pop(allocation_id, None)
+        self._active_worker_allocations.discard(allocation_id)
+        self._current_worker_observations.pop(allocation_id, None)
 
     # -- E005 pump --------------------------------------------------------
     def _validate_event(self, event: WorkerEvent) -> None:
@@ -2580,6 +2615,7 @@ class DataflowExecution:
             # turns with no received event to settle their ended temporaries.
             self._control_residency.finish_control_step()
         if not events and not replies:
+            self._retire_released_worker()
             # Capture savers and the same-process publisher need CPU for their
             # bounded material proofs. Real mailbox arrivals wake this wait;
             # do not repeatedly walk unchanged metadata while they perform IO.
@@ -2636,7 +2672,7 @@ class DataflowExecution:
         else:
             time.sleep(pause)
 
-    def _poll_control(self, deadline, *, draining=False, received_only=False):
+    def _poll_control(self, deadline, *, draining=False, received_only=False, retiring=None):
         max_events = self._bounds.max_pending_events
         control = self._services.journal_service
         replies = control.poll_replies(max_replies=max_events)
@@ -2726,7 +2762,8 @@ class DataflowExecution:
 
         self._update_checkpoint_wait_clock()
         commands = nullcontext() if draining else batch_business_commands(self._endpoints.values())
-        endpoints = tuple(self._endpoints.items())
+        endpoints = (tuple(self._endpoints.items()) if retiring is None else
+                     tuple((key, value) for key, value in self._endpoints.items() if value is not retiring))
         if endpoints:
             offset = self._control_poll_rotation % len(endpoints)
             endpoints = endpoints[offset:] + endpoints[:offset]

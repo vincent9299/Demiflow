@@ -1103,6 +1103,11 @@ class DeliveryExchange:
                      if entry.producer_identity == owner and entry.receiver_identity is None
                      and key in self._parked and entry.operator_custody is None)
 
+    def worker_deliveries_drained(self, endpoint):
+        """A sibling may still own a body. Neither end of this boot may do so."""
+        return (not self._parked and all(entry.producer is not endpoint and entry.receiver is not endpoint
+                                         for entry in self._inflight.values()))
+
     def independent_phase_drained(self):
         """Actual physical deliveries must all settle before phase retirement."""
         return not self._inflight and not self._parked
