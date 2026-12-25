@@ -91,3 +91,64 @@ def test_only_proven_lookup_can_move(kind):
     kernel = compile_kernel_spec(ds._plan.operations[-1], program_ref=None,
         bounds=resolve_runtime_policy({}, {}, provider='local')[1])
     assert _movable_work(SimpleNamespace(kernel=kernel)) == (kind == 'lookup')
+
+
+def test_grouped_fields_feed_independent_adaptive_receivers(tmp_path, monkeypatch, operator_store_capability):
+    import lance
+    import pyarrow as pa
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.operators.lookup import LanceLookup
+
+    uri = str(tmp_path / 'source.lance')
+    lance.write_dataset(pa.table({'x': list(range(16)), 'v': [3 * i for i in range(16)]}), uri)
+    config = ExecutionConfig(workers=12, partitions=2, worker_mode='thread', block_size=4,
+        batch_rows=1, memory_bytes=2 << 30, native_resources={'max_row_bytes': 8192})
+
+    def pipeline():
+        return (data.range(16).select_columns(['id']).rename_columns({'id': 'x'}).select_columns(['x'])
+            .map_lookup({'uri': uri, 'version': 1}, on='x', columns=['v'], concurrency=1,
+                        max_bytes=4096, queue_depth=4))
+
+    checked, plans = set(), []
+    original = LanceLookup.lookup
+    pump = dataflow.DataflowExecution._pump_once
+
+    def lookup(self, row):
+        value = original(self, row)
+        assert value['matches'] == [{'v': 3 * row['x']}]
+        checked.add(row['x'])
+        return value
+
+    def stop(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        if checked and not plans:
+            with owner._action.context.journal._connection() as db:
+                saved = db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE head IS NOT NULL '
+                    'AND stage_id = ? LIMIT 1', (owner._physical.stages[1].stage_id,)).fetchone()
+            if saved:
+                plans.append(owner._physical)
+                raise RuntimeError('interrupt grouped producer')
+        return result
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError('cannot choose a new receiver on resume')
+
+    monkeypatch.setattr(LanceLookup, 'lookup', lookup)
+    with monkeypatch.context() as fault:
+        fault.setattr(dataflow.DataflowExecution, '_pump_once', stop)
+        with pytest.raises(RuntimeError, match='interrupt grouped producer'):
+            with RunContext.start(tmp_path / 'run', execution=config, limits={'memory_bytes': 2 << 30}) as run:
+                ref = run.ref
+                pipeline().run()
+    plan, = plans
+    source, fields, receiver, terminal = plan.stages
+    assert len(fields.occurrences) == 3 and len(receiver.occurrences) == 1
+    adaptive, = [edge for edge in plan.exchanges if edge.routing == 'adaptive']
+    assert adaptive.producer_partitions == fields.partitions
+    assert adaptive.consumer_partitions == receiver.partitions and len(receiver.partitions) == 2
+    assert adaptive.credit_rows == 2 and len(plan.operator_checkpoint['units']) == 6
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    with RunContext.resume(ref, execution=config):
+        result = pipeline().run()
+        assert result.committed_output_rows == 16 and checked == set(range(16))

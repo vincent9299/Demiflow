@@ -68,7 +68,7 @@ def _limited_candidate(graph, physical, *, workers, hosts, source_domains, repli
     return replace(result, plan_id=compute_physical_digest(result))
 
 
-def seal_execution_proofs(graph, physical, *, execution, hosts, source_domains, node_groups):
+def seal_execution_proofs(graph, physical, *, execution, hosts, source_domains, node_groups, full_width=False):
     """Seal v9 with exact owner layout and physical compositions, or refuse.
 
     Search only original physical concurrency. Source/split/partition identity,
@@ -83,7 +83,7 @@ def seal_execution_proofs(graph, physical, *, execution, hosts, source_domains, 
     original, refused = physical, None
     maximum = physical.policy.max_active_workers or sum(stage.replica_max for stage in physical.stages)
     attempts = [(maximum, None)]
-    width = maximum
+    width = 0 if full_width else maximum
     while width:
         attempts.extend(((width, width), (width, 1)))
         width //= 2

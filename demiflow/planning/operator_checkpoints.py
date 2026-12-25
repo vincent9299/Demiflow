@@ -278,7 +278,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
         return selected
     if failure is not None:
         raise failure
-    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent checkpoints lack complete original local owner proofs')
+    raise DataflowError('UNSUPPORTED_CAPABILITY', 'Independent checkpoints lack complete original local owner proofs',
+        context={'resource_scope': 'operator_checkpoint_layout'})
 
 
 def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution, policy, hosts, bounds,
