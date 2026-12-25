@@ -2968,8 +2968,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                 _allow_specialized_relations=_allow_specialized_relations,
                 _measured_relational=_measured_relational, _source_width=_source_width,
                 _ordered_finite=True, source_domains=source_domains, execution=execution,
-                _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline,
-                _preserve_finite_suffix=_preserve_finite_suffix, _trial=_trial)
+                _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
     fixed_costs = {}
     if execution is not None:

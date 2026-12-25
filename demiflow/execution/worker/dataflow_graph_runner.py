@@ -788,11 +788,11 @@ class WorkerGraphRunner:
                 raise DataflowError('FENCED', 'Original runner construction still owns resources')
             executor._assembling_runner = self
         self._direct_context = None
-        # A restored finite cursor can emit without receiving a single live
-        # input. Wait for the original dispatcher's resume or stop command.
+        # First dispatch can carry upstream seals without any local progress.
+        # Only a restored finite cursor needs to wait for resume or stop here.
+        restore = getattr(executor, '_operator_restore', None)
         self._paused = bool(self._source_splits) or (
-            getattr(executor, '_operator_checkpoint_work', None) is not None
-            and executor._work_restore_ref is not None
+            restore is not None and bool(restore['heads'])
             and any(spec.mode == 'finite_sealed' for spec in executor._input_specs))
         from .source_chunks import SourceWindowUse
         self._source_window = SourceWindowUse(bounds=self.bounds, admit=self._admit_source_window)
