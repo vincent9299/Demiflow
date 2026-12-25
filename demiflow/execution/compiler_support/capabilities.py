@@ -21,7 +21,7 @@ def compilation_proofs():
 
 def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                     output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                                    payload_proof=False, demand_proof=False, close_proof=False,
+                                    payload_proof=False, sealed_payload_bytes=None, demand_proof=False, close_proof=False,
                                     format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                     finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
                                     value_dependency_proof=False, attempt_only_proof=False, run_close_proof=False, progress_revision=0):
@@ -30,6 +30,7 @@ def operator_checkpoint_unit_limits(graph, *, stages, exchanges, sources, splits
     return operator_checkpoint_limits(graph, stages=stages, exchanges=exchanges, sources=sources,
         splits=splits, policy=policy, bounds=bounds, output_rows=output_rows, output_segments=output_segments,
         restore_proof=restore_proof, expansion_proof=expansion_proof, payload_proof=payload_proof,
+        sealed_payload_bytes=sealed_payload_bytes,
         demand_proof=demand_proof, close_proof=close_proof,
         format_capacity_bytes=format_capacity_bytes, state_capacity_proof=state_capacity_proof,
         image_capacity_proof=image_capacity_proof, finite_replay_proof=finite_replay_proof,

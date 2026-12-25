@@ -15,8 +15,12 @@ class SourceWindowUse:
     refund. ``admit`` reserves metadata construction in the same worker frame.
     """
 
-    def __init__(self, *, bounds, admit):
+    def __init__(self, *, bounds, admit, row_payload_bytes=None):
         self.bounds, self._admit = bounds, admit
+        # A sealed scalar payload proof bounds the next Record. Requiring a
+        # maximum business row here exhausts an otherwise empty byte grant
+        # after one small row. Acceptance still charges the actual encoding.
+        self._row_bytes = row_payload_bytes or bounds.max_row_bytes
         self._uses = {}
         self._cuts = {}
         self._current = None
@@ -88,7 +92,7 @@ class SourceWindowUse:
         if use is None:
             return False
         rows, size = self.available()
-        return rows > 0 and size >= min(self.bounds.max_row_bytes, use.grant.bytes)
+        return rows > 0 and size >= min(self._row_bytes, use.grant.bytes)
 
     def accept(self, record):
         """Charge the actual accepted Record before output or source ACK.

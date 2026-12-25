@@ -259,22 +259,31 @@ def source_frame_storage_bound(*, source_record_metadata_bytes, bounds):
         metadata_bytes=source_record_metadata_bytes, outer_metadata_bytes=outer)
 
 
-def checkpoint_closed_payload_bound(graph, *, sources, bounds):
-    """Compose exact inline source facts through payload-subset adapters.
+def checkpoint_closed_payload_bound(graph, *, sources, bounds, allow_rename=True):
+    """Compose inline source facts through scalar adapters of bounded growth.
 
     Unknown source or output grammars retain their full nominal row limit.
     The returned bound describes this sealed graph, never sampled data and
     never a change to execution Bounds. All covered rows use scalar frames.
     """
     from ..sources.chunk_metadata import source_inline_payload_bound
-    from ..kernels.operator_image_budget import operator_payload_subset
+    from ..kernels.operator_image_budget import operator_payload_growth
     source_ids = {node.occurrence_id for node in graph.nodes if node.kind == 'source'}
-    if (not source_ids or {source.source_id for source in sources} != source_ids
-            or any(node.kind not in ('source', 'terminal') and not operator_payload_subset(node.kernel)
-                   for node in graph.nodes)):
+    if not source_ids or {source.source_id for source in sources} != source_ids:
         return None
     sizes = [source_inline_payload_bound(source, bounds=bounds) for source in sources]
-    return None if any(size is None for size in sizes) else max(sizes)
+    if None in sizes:
+        return None
+    # One graph-wide maximum must cover all intermediate rows, including
+    # separate branches. Sum positive growth without assuming execution order.
+    size = max(sizes)
+    for node in graph.nodes:
+        if node.kind not in ('source', 'terminal'):
+            extra = operator_payload_growth(node.kernel, allow_rename=allow_rename)
+            if extra is None:
+                return None
+            size += extra
+    return size if size <= bounds.max_row_bytes else None
 
 
 def checkpoint_row_format_bound(graph, *, exchanges, sources, splits, policy, bounds,

@@ -41,7 +41,8 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
     if len(payloads) != 1:
         return None
     payload = next(iter(payloads))
-    if payload is not None and payload != (checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds) or 0):
+    if payload is not None and payload != (checkpoint_closed_payload_bound(graph,
+            sources=sources, bounds=bounds, allow_rename=bool(payload)) or 0):
         return None
     row = checkpoint_row_format_bound(graph, exchanges=exchanges,
         sources=sources, splits=splits, policy=policy,

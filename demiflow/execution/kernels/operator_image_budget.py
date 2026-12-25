@@ -3,6 +3,7 @@
 Only sealed declarations cross this query. No callable, live state or sample
 record is constructed to infer a smaller checkpoint grant.
 """
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from ..contracts import state_codec
@@ -194,15 +195,26 @@ def _image_capacity(encoded, workspace, *, bounds, format_capacity_bytes):
     return encoded, workspace
 
 
-def operator_payload_subset(spec):
-    """Whether the original scalar adapter only drops rows or mapping fields.
-
-    This proves neither an arbitrary callable's output nor native parent size.
-    Filter returns its original Record; Select/Drop use existing keys/values.
-    Renaming, map callbacks and batch/native adapters have no subset proof.
-    """
-    return spec.kind in ('union', 'FilterOp', 'LimitOp', 'RandomSampleOp',
-                         'SelectColumnsOp', 'DropColumnsOp')
+def operator_payload_growth(spec, *, allow_rename):
+    """Maximum added scalar payload bytes per original row, or no proof."""
+    if spec.kind in ('union', 'FilterOp', 'LimitOp', 'RandomSampleOp', 'SelectColumnsOp', 'DropColumnsOp'):
+        return 0
+    if not allow_rename or spec.kind != 'RenameColumnsOp':
+        return None
+    from ..contracts.record_codec import json_encoding_shape
+    names = spec.configuration.get('names')
+    if not isinstance(names, (Mapping, tuple, list)):
+        return None
+    # Record encoding changes only the JSON keys. An absent key adds nothing,
+    # and a shorter key cannot pay for another column that may be absent.
+    # A positional rename knows only the new names. Charge against empty keys.
+    pairs = names.items() if isinstance(names, Mapping) else (('', name) for name in names)
+    extra = 0
+    for old, new in pairs:
+        if type(old) is not str or type(new) is not str:
+            return None
+        extra += max(0, json_encoding_shape(new)[1] - json_encoding_shape(old)[1])
+    return extra
 
 
 def operator_scalar_layout(spec):

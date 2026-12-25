@@ -168,7 +168,7 @@ class OperatorCheckpointWork:
             if source:
                 from .source_chunks import SourceWindowUse
                 self._hold(limits['source_window_bytes'])
-                source_window = SourceWindowUse(bounds=self.bounds,
+                source_window = SourceWindowUse(bounds=self.bounds, row_payload_bytes=limits.get('row_payload_bytes'),
                     admit=partial(_source_metadata, limit=limits['source_window_bytes']))
             from ..contracts.operator_checkpoint_spec import STATE_CAPACITY_SCHEMA, IMAGE_CAPACITY_SCHEMAS
             from ..kernels.operator_image_budget import measured_operator_state

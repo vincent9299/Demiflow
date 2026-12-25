@@ -71,7 +71,7 @@ def _demand_limits(graph, stages, exchanges, sources, splits, *, bounds, policy,
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                               payload_proof=False, demand_proof=False, close_proof=False,
+                               payload_proof=False, sealed_payload_bytes=None, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
                                value_dependency_proof=False, attempt_only_proof=False, run_close_proof=False, progress_revision=0):
@@ -177,7 +177,8 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     # Record formats below. Do not replace that proof with a scalar-kind list.
     from dataclasses import replace
     from .checkpoint_budget import checkpoint_closed_payload_bound
-    payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds) if payload_proof else None
+    payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds,
+        allow_rename=sealed_payload_bytes != 0) if payload_proof else None
     row_bounds = bounds if payload is None else replace(bounds, max_row_bytes=payload)
     prior_row = None if cache is None else cache.get('row')
     if prior_row is not None and prior_row[0] == row_bounds:

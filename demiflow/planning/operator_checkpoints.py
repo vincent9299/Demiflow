@@ -446,6 +446,9 @@ def validate_operator_checkpoint_resources(graph, physical, *, completion_bound=
         raise DataflowError('FENCED', 'Operator input progress mixes proof revisions')
     expected = operator_checkpoint_unit_limits(graph, stages=physical.stages, exchanges=physical.exchanges,
         sources=physical.sources, splits=physical.splits, policy=physical.policy, bounds=physical.bounds,
+        # Zero is the original full-row proof, including plans sealed before
+        # rename had a bounded encoding. Recompute every limit in either case.
+        sealed_payload_bytes=next(iter(actual.values())).get('row_payload_bytes'),
         output_rows=next(iter(rows)), restore_proof=spec['schema'] in RESTORE_SCHEMAS,
         expansion_proof=spec['schema'] in EXPANSION_SCHEMAS, payload_proof=spec['schema'] in PAYLOAD_SCHEMAS,
         demand_proof=spec['schema'] in DEMAND_SCHEMAS, close_proof=spec['schema'] in CLOSE_SCHEMAS,
