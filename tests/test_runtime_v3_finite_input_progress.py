@@ -17,8 +17,11 @@ from test_runtime_v3_finite_borrow import fixture, make_seal
 def reader(services, spec):
     rows = []
     edge = NS(edge_id=spec.edge_id, consumer='terminal', input_port='input')
-    runner = NS(services=services, bounds=services.bounds, partition='c0',
-        _exchange={spec.edge_id: spec}, e=NS(_graph=NS(edges=(edge,)), _node_specs={'terminal': None}, _kernels={}),
+    runner = WorkerGraphRunner.__new__(WorkerGraphRunner)
+    vars(runner).update(services=services, bounds=services.bounds, partition='c0',
+        _exchange={spec.edge_id: spec}, e=NS(_graph=NS(edges=(edge,)), _node_specs={'terminal': None},
+            _input_specs=(spec,), _kernels={}),
+        _source_readers={}, _busy_owner=None, _active_input_handoff=None,
         _finished_inputs=set(), _finished=set(), _closed_inputs=set(), _paused=False, _cut=None,
         _park_requested=False, _park_mode=False, _park_finish_pending=False,
         _queue=[],
@@ -29,10 +32,12 @@ def reader(services, spec):
     from functools import partial
     runner._peer.bind_native_accounting(
         partial(runner.e._frame_workspace.account_native, bounds=services.bounds), bounds=services.bounds)
-    runner.input_ready = WorkerGraphRunner.input_ready.__get__(runner)
+    runner._work_binding = runner.e._work_binding = services.work, services.assignment_epoch
     runner._edge_eoi = lambda edge, producer: runner._finished_inputs.add((edge, producer))
-    runner._frame_call = WorkerGraphRunner._frame_call.__get__(runner)
-    runner._push = lambda occurrence, port, record: rows.append(dict(record.inline))
+    def push_steps(occurrence, port, record, *, input_position=None):
+        rows.append(dict(record.inline))
+        return iter(())
+    runner._push_steps = push_steps
     runner._finite_input = FiniteInputDrain(runner)
     return runner._finite_input, runner, rows
 

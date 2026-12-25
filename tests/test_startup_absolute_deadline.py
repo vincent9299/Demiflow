@@ -5,25 +5,34 @@ import sys
 
 import pytest
 
+from demiflow.execution import ExecutionConfig
 from demiflow.execution.action_driver.dataflow import DataflowExecution
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.hosts.endpoints import _EndpointBase, LocalHostEndpoint, NativeHostEndpoint
 from demiflow.execution.hosts.thread import ThreadHostEndpoint
 
 
+def _activation_case(send):
+    from test_module_16_unified_decisions import physical_pair
+    _, assignment, grant = physical_pair()
+    endpoint = NS(_send_k3=send, _activated=False, _physical_binding=assignment.physical_binding,
+        _original_grant=grant, _scope_id=grant['scope_id'], _allocation_id=assignment.lease.allocation_id,
+        _boot_id=assignment.lease.boot_id, _state=NS(read_allocation=lambda *args: {'phase': 'RUNNING'}),
+        _provider=NS(confirm_running_observation=lambda *args: None))
+    return endpoint, assignment, grant, {'manifest_id': 'manifest', 'sha256': 'a' * 64}
+
+
 def test_all_k3_steps_spend_the_original_deadline(monkeypatch):
-    from demiflow.execution.contracts import worker
     clock = [100.0]
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(worker, 'make_worker_control_assignment',
-        lambda *args, **kwargs: {'restore_point': None, 'ready_deadline_ms': kwargs['ready_deadline_ms']})
     calls = []
     def send(kind, payload, *, timeout_ms):
         calls.append((kind, timeout_ms, payload))
         clock[0] += .2
-    endpoint = NS(_send_k3=send, _activated=False)
-    _EndpointBase._activate_assignment(endpoint, NS(action_id='action', attempt=1),
-        {'grant_id': 'grant'}, {}, deadline=101.0)
+        if kind == 'Restore':
+            return dict(kind='Restored', state='READY', state_checksums=[])
+    endpoint, *args = _activation_case(send)
+    _EndpointBase._activate_assignment(endpoint, *args, deadline=101.0)
     assert [value[0] for value in calls] == ['VerifyArtifactAndCapabilities', 'Restore', 'Activate', 'Assign']
     assert [value[1] for value in calls] == pytest.approx([1000, 800, 600, 400], abs=1)
     assert calls[-1][2]['assignment']['ready_deadline_ms'] <= 400
@@ -32,17 +41,16 @@ def test_all_k3_steps_spend_the_original_deadline(monkeypatch):
 
 @pytest.mark.parametrize('stop_at', [1, 2, 3, 4])
 def test_late_k3_reply_cannot_authorize_the_next_step(monkeypatch, stop_at):
-    from demiflow.execution.contracts import worker
     clock, calls = [100.0], []
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
-    monkeypatch.setattr(worker, 'make_worker_control_assignment', lambda *a, **k: {'restore_point': None})
     def send(kind, payload, *, timeout_ms):
         calls.append(kind)
         clock[0] += 2 if len(calls) == stop_at else .1
-    endpoint = NS(_send_k3=send, _activated=False)
+        if kind == 'Restore':
+            return dict(kind='Restored', state='READY', state_checksums=[])
+    endpoint, *args = _activation_case(send)
     with pytest.raises(DataflowError) as error:
-        _EndpointBase._activate_assignment(endpoint, NS(action_id='action', attempt=1),
-            {'grant_id': 'grant'}, {}, deadline=101.0)
+        _EndpointBase._activate_assignment(endpoint, *args, deadline=101.0)
     assert error.value.code == 'DEADLINE_EXCEEDED'
     assert len(calls) == stop_at and not endpoint._activated
 
@@ -70,30 +78,44 @@ def test_scheduler_passes_remaining_prepare_time_and_does_not_apply_late(monkeyp
     assert scheduler._pending_apply[1] == seen[0][0]
 
 
-@pytest.mark.parametrize('failure', ['late_activation', 'activation_error'])
+@pytest.mark.parametrize('failure', ['late_activation', 'activation_error', 'late_confirmation'])
 def test_driver_closes_loading_window_and_does_not_renew_transport_timeout(monkeypatch, failure):
     clock, flags, probes = [100.0], [], []
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
+    lease, stage = NS(allocation_id='allocation'), NS(occurrences=())
+    view = NS(lease=lease, activated=False, assignment=NS(
+        stages=(stage,), restore_index=None, physical_binding={'original': True}))
+    def validate(original):
+        assert original is view
     def activate(assignment, *, deadline_ms):
-        assert deadline_ms <= 1000
-        clock[0] += 2
+        assert assignment is view.assignment and deadline_ms <= 1000
+        clock[0] += .25 if failure == 'late_confirmation' else 2
         if failure == 'activation_error':
             raise DataflowError('UNKNOWN_EFFECT', 'original control reply missing')
-    endpoint = NS(_activated=False, _assignment=object(), activate=activate,
+        view.activated = True
+    def confirm(current, binding, *, deadline_ms):
+        assert failure == 'late_confirmation' and deadline_ms == 750
+        assert current is lease and binding is view.assignment.physical_binding
+        clock[0] += 1
+    endpoint = NS(execution_view=lambda: view, validate_execution_view=validate, activate=activate,
         transport_endpoint=lambda **kwargs: probes.append(kwargs))
     journal = NS(register_worker=lambda *args, **kwargs: flags.append(kwargs))
     execution = DataflowExecution.__new__(DataflowExecution)
     execution._endpoints = {'allocation': endpoint}
     execution._services = NS(journal_service=journal)
+    execution._scheduler = NS(confirm_physical_binding=confirm)
     execution._active_worker_allocations = set()
     execution._peak_active_workers = 0
     with pytest.raises(DataflowError) as error:
-        execution._activate(NS(allocation_id='allocation'), NS(occurrences=()), deadline_ms=1000)
+        execution._activate(lease, stage, deadline_ms=1000)
     assert error.value.code == ('UNKNOWN_EFFECT' if failure == 'activation_error' else 'DEADLINE_EXCEEDED')
     assert flags == [{'business_enabled': False, 'program_loading': True}, {'business_enabled': False}]
     assert not probes
-    # A late successful receipt still means a physically resident worker.
-    assert bool(execution._active_worker_allocations) == (failure == 'late_activation')
+    # Even a late successful host reply leaves a physical cleanup obligation.
+    # Only a confirmed binding enters the driver's active worker count.
+    assert view.activated == (failure != 'activation_error')
+    assert execution._endpoints[lease.allocation_id] is endpoint
+    assert bool(execution._active_worker_allocations) == (failure == 'late_confirmation')
 
 
 def test_native_registration_uses_the_callers_absolute_deadline(monkeypatch):
@@ -112,10 +134,50 @@ def test_native_registration_uses_the_callers_absolute_deadline(monkeypatch):
     assert error.value.code == 'DEADLINE_EXCEEDED' and reads == [100.01]
 
 
+def test_driver_deadline_interrupts_checkpoint_window_search(tmp_path, monkeypatch):
+    from demiflow import data
+    from demiflow.execution.action_driver import dataflow as driver
+    from demiflow.execution.compiler_support import capabilities
+    from demiflow.planning import operator_checkpoints
+
+    search = operator_checkpoints.admit_operator_checkpoint_windows
+    limits = capabilities.operator_checkpoint_unit_limits
+    trials, interrupted = [], []
+
+    def observe_search(*args, **kwargs):
+        # Advance only the Driver clock, after a real candidate has been
+        # evaluated. The original deadline must stop the next trial here.
+        expired = time.monotonic() + kwargs['policy'].control_timeout_ms / 1000
+        with monkeypatch.context() as scoped:
+            def evaluate(*a, **kw):
+                assert not trials, 'another window was evaluated after expiry'
+                trials.append(kw['output_rows'])
+                result = limits(*a, **kw)
+                scoped.setattr(driver, 'time', NS(monotonic=lambda: expired))
+                return result
+            scoped.setattr(capabilities, 'operator_checkpoint_unit_limits', evaluate)
+            try:
+                return search(*args, **kwargs)
+            except DataflowError as error:
+                interrupted.append(error.code)
+                raise
+
+    monkeypatch.setattr(operator_checkpoints, 'admit_operator_checkpoint_windows', observe_search)
+    monkeypatch.setattr(driver, 'seal_dataflow', lambda *a, **kw: pytest.fail('expired plan was sealed'))
+    config = ExecutionConfig(workers=8, partitions=2, worker_mode='thread', block_size=4,
+                             native_resources={'max_row_bytes': 8192})
+    def source(column):
+        return data.from_items([{'k': i, column: i} for i in range(16)])
+    joined = source('a').join(source('b'), on='k').join(source('c'), on='k')
+    with pytest.raises(DataflowError) as error:
+        joined.run(execution=config, directory=tmp_path / 'run')
+    assert error.value.code == 'DEADLINE_EXCEEDED'
+    assert len(trials) == 1 and interrupted == ['DEADLINE_EXCEEDED']
+
+
 @pytest.mark.parametrize('mode', ['thread', 'process'])
 def test_actual_startup_timeout_keeps_resources_until_physical_exit(tmp_path, monkeypatch, mode):
     from demiflow import data
-    from demiflow.execution.pipeline.local_kernel import local_execution
     from demiflow.execution.pipeline.run_context import RunContext
     from demiflow.execution.hosts.dataflow_worker_host import HostedDataflowWorker
     trace = tmp_path / 'business-called'
@@ -167,7 +229,7 @@ def test_actual_startup_timeout_keeps_resources_until_physical_exit(tmp_path, mo
         trace.write_text('called')
         return row
     with pytest.raises(DataflowError) as error:
-        with RunContext.start(tmp_path / 'run'), local_execution(worker_mode=mode, workers=1):
+        with RunContext.start(tmp_path / 'run', execution=ExecutionConfig(worker_mode=mode, workers=1)):
             data.range(1).map(mark).take_all(max_rows=1, max_bytes=65536)
     assert error.value.code == 'DEADLINE_EXCEEDED'
     assert len(captures) == 1 and not trace.exists()
@@ -192,6 +254,7 @@ def test_ray_k3_wait_is_capped_by_the_original_remaining_time(monkeypatch):
     clock, waits, commands = [100.0], [], []
     monkeypatch.setattr(time, 'monotonic', lambda: clock[0])
     endpoint = ray_endpoints.RayHostEndpoint.__new__(ray_endpoints.RayHostEndpoint)
+    endpoint._transport_deadline = endpoint._pending_k3_command = None
     endpoint._services = NS(policy=NS(control_timeout_ms=1000), bounds=NS(max_pending_events=4))
     endpoint._allocation_id = 'allocation'
     endpoint._connector = NS(_actor=lambda allocation: NS(handle=NS(
@@ -209,6 +272,8 @@ def test_ray_k3_wait_is_capped_by_the_original_remaining_time(monkeypatch):
         endpoint._send_k3('VerifyArtifactAndCapabilities', {}, timeout_ms=5)
     assert error.value.code == 'DEADLINE_EXCEEDED'
     assert len(commands) == len(waits) == 1 and waits[0] == pytest.approx(.005)
+    assert endpoint._transport_deadline is None
+    assert endpoint._pending_k3_command['future'] == 'original-ref'
 
 
 def test_late_launch_artifact_cannot_stage_a_new_host(monkeypatch):

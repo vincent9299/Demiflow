@@ -54,7 +54,7 @@ def operator_workspace_kernel(kernel, limits, *, bounds, declared):
 
 
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
-                                      sources, splits, constants_ref=None, source_domains=None):
+                                      sources, splits, constants_ref=None, source_domains=None, check_deadline=None):
     """Fit original unit windows and serial verification before optional slack.
 
     Only physical buffering decreases during this search. Business batches,
@@ -91,8 +91,25 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     while capacity >= 4096:
         capacities.append(capacity)
         capacity //= 2
+    floor_nodes = {node.occurrence_id: node for node in floor_graph.nodes}
+    declared_kernels = {node.occurrence_id: node.kernel for node in graph.nodes}
+    run_close = any(kernel.kind == 'run' for kernel in declared_kernels.values())
+    unit_counts = {occ: len(stage.partitions) for stage in stages for occ in stage.occurrences}
+    memberships = None
+    stage_groups = {stage.stage_id: _stage_group_indices(stage, groups) for stage in stages}
+
+    trials = 0
+
     def fit(capacity, rows):
-        nonlocal failure
+        nonlocal failure, memberships, trials
+        if check_deadline is not None:
+            try:
+                check_deadline()
+            except DataflowError as error:
+                reason = failure.code if failure is not None else 'no admission yet'
+                error.add_note(f'Checkpoint window search completed {trials} trials, last refusal: {reason}')
+                raise
+        trials += 1
         limits = operator_checkpoint_unit_limits(graph, stages=stages, exchanges=exchanges,
             sources=sources, splits=splits, policy=policy, bounds=bounds, output_rows=rows,
             expansion_proof=True, payload_proof=True, demand_proof=True, close_proof=True,
@@ -100,27 +117,25 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             image_capacity_proof=capacity is not None, finite_replay_proof=capacity is not None,
             input_capacity_proof=capacity is not None, spool_index_proof=capacity is not None,
             value_dependency_proof=bool(graph.jobs) and capacity is not None,
-            attempt_only_proof=capacity is not None, run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes), progress_revision=5)
+            attempt_only_proof=capacity is not None, run_close_proof=run_close, progress_revision=5)
         if limits is None:
             return None
         # Revision 4 uses the existing per-work restore lifetime for every
         # action. Older sealed budgets keep their original aggregate proof.
+        per_work = (next(iter(limits.values())).get('progress_revision', 0) >= 4 or graph.jobs or run_close)
+        if per_work and memberships is None:
+            memberships = _restore_memberships(graph, stages, exchanges)
         operation = operator_checkpoint_verification_memory(limits, bounds=bounds,
-            unit_counts={occ: len(stage.partitions) for stage in stages for occ in stage.occurrences},
-            restore_memberships=_restore_memberships(graph, stages, exchanges)
-                if next(iter(limits.values())).get('progress_revision', 0) >= 4
-                    or graph.jobs or any(node.kernel.kind == 'run' for node in graph.nodes) else None)
+            unit_counts=unit_counts, restore_memberships=memberships if per_work else None)
         if operation is None:
             failure = DataflowError('RESOURCE_INFEASIBLE',
                 'Independent checkpoint verification cannot fit its original resident budget')
             return None
         proposed = []
-        floor_kernels = {node.occurrence_id: node.kernel for node in floor_graph.nodes}
-        declared_kernels = {node.occurrence_id: node.kernel for node in graph.nodes}
         for stage in stages:
             saving, windows = 0, dict(stage.kernel_memory_bytes or {})
             for occurrence in stage.occurrences:
-                kernel = floor_kernels[occurrence]
+                kernel = floor_nodes[occurrence].kernel
                 bounded = operator_workspace_kernel(kernel, limits[occurrence], bounds=bounds,
                     declared=declared_kernels[occurrence])
                 reduction = kernel.profile.requests['memory_bytes'] - bounded.profile.requests['memory_bytes']
@@ -128,14 +143,14 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                     windows[occurrence] = windows.get(occurrence, kernel.profile.requests['memory_bytes']) - reduction
                     saving += reduction
             additional = sum(operator_checkpoint_stage_memory([limits[occ] for occ in stage.occurrences],
-                groups=_stage_group_indices(stage, groups)).values())
+                groups=stage_groups[stage.stage_id]).values())
             candidate = replace(stage, kernel_memory_bytes=windows or stage.kernel_memory_bytes)
             work = stage.work_buffer_bytes - saving + additional
             # A shared business stage can retain one state allowance while a
             # complete nominal checkpoint format still proves per-occurrence
             # ownership. Admit that same declaration floor here, before the
             # residency solver, instead of rejecting its later declaration.
-            business = _operator_business_bytes({node.occurrence_id: node for node in floor_graph.nodes},
+            business = _operator_business_bytes(floor_nodes,
                 candidate, bounds=bounds,
                 shared_state=all('input_resident_bytes' in limits[occ] for occ in stage.occurrences))
             missing = max(0, business + additional - work)
@@ -156,13 +171,13 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
                 # then its final window table adds a few KiB beyond the grant.
                 # These maxima size metadata only; no such grant is emitted.
                 ceiling = max(bounds.max_resident_bytes, stage.resident_bytes)
-                inventory = replace(stage, kernel_memory_bytes={occ: ceiling for occ in stage.occurrences},
-                    resident_bytes=ceiling,
-                    work_buffer_bytes=(None if stage.work_buffer_bytes is None else
-                                       ceiling - stage.instance_resident_bytes),
-                    profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': ceiling}))
                 key = stage.stage_id, ceiling
                 if key not in shell_costs:
+                    inventory = replace(stage, kernel_memory_bytes={occ: ceiling for occ in stage.occurrences},
+                        resident_bytes=ceiling,
+                        work_buffer_bytes=(None if stage.work_buffer_bytes is None else
+                                           ceiling - stage.instance_resident_bytes),
+                        profile=replace(stage.profile, requests={**stage.profile.requests, 'memory_bytes': ceiling}))
                     shell_costs[key] = physical_instance_overhead(
                         graph, (inventory,), bounds=bounds, constants_ref=constants_ref)
                 memory = stage.resident_bytes + shell_costs[key]
@@ -180,7 +195,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             storage = operator_checkpoint_storage_requirement(limits, graph=graph, stages=stages,
                 exchanges=exchanges, sources=sources, splits=splits, policy=policy, bounds=bounds,
                 finite_tails=_uses_demand_proof(graph, limits),
-                run_close_proof=any(node.kernel.kind == 'run' for node in graph.nodes))
+                run_close_proof=run_close)
             if storage is None:
                 # Unit and verification owners already proved this candidate.
                 # A rejected storage window is a resource failure; preserve it
@@ -267,7 +282,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
 
 
 def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution, policy, hosts, bounds,
-                                         constants_ref, source_domains=None, finite_spool_bound=None, node_groups=None):
+                                         constants_ref, source_domains=None, finite_spool_bound=None, node_groups=None,
+                                         check_deadline=None):
     """Compile an explicit independent-protocol plan through original placement.
 
     This explicit internal entry shares the ordinary compiler default. It has
@@ -277,7 +293,8 @@ def compile_operator_checkpoint_dataflow(graph, snapshots, splits, *, execution,
     from .dataflow_place import compile_physical_dataflow
     return compile_physical_dataflow(graph, snapshots, splits, execution=execution, policy=policy,
         hosts=hosts, bounds=bounds, constants_ref=constants_ref, source_domains=source_domains,
-        finite_spool_bound=finite_spool_bound, node_groups=node_groups, _operator_checkpoints=True)
+        finite_spool_bound=finite_spool_bound, node_groups=node_groups, _operator_checkpoints=True,
+        check_deadline=check_deadline)
 
 
 def validate_operator_checkpoint_topology(graph, physical):

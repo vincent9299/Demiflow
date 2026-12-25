@@ -5,7 +5,8 @@ import pytest
 
 import compile_contract_corpus as corpus
 from demiflow import data
-from demiflow.execution.contracts.dataflow import Distribution, ActionRequest
+from demiflow.execution.contracts.dataflow import Distribution
+from demiflow.execution.compiler_support.dataflow_compile_inputs import CompileAction, CompileInputs
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.planning.dataflow_compile import lower_action
 from demiflow.planning.dataflow_distribution import infer_output_distribution, routed_distribution
@@ -17,10 +18,9 @@ HASH = Distribution('demiflow.distribution.v1', 'hash', ('a0', 'a1'), ('k',),
 
 
 def node(dataset):
-    request = ActionRequest(kind='take', source=dataset._source, plan=dataset._plan,
-        arguments={'limit': 1}, sink=None, programs=(),
-        action=type('Action', (), {'action_id': 'distribution'})(), provider='local')
-    graph = lower_action(request, bounds=corpus.bounds()).graph
+    request = CompileAction(kind='take', source=dataset._source, plan=dataset._plan,
+        arguments={'limit': 1}, action_id='distribution')
+    graph = lower_action(request, bounds=corpus.bounds(), inputs=CompileInputs()).graph
     return next(n for n in graph.nodes if n.kind == 'transform')
 
 
@@ -30,7 +30,9 @@ def node(dataset):
     (lambda ds: ds.select_columns(['x']), ('unknown', ())),
     (lambda ds: ds.drop_columns(['x']), ('hash', ('k',))),
     (lambda ds: ds.drop_columns(['k']), ('unknown', ())),
-    (lambda ds: ds.rename_columns({'k': '新.键'}), ('hash', ('新.键',))),
+    (lambda ds: ds.rename_columns({'k': '新.键'}), ('unknown', ())),
+    (lambda ds: ds.rename_columns({'x': 'k'}), ('unknown', ())),
+    (lambda ds: ds.rename_columns({'x': '新.键'}), ('hash', ('k',))),
     (lambda ds: ds.map(corpus.identity), ('unknown', ())),
     (lambda ds: ds.map_batches(corpus.identity, batch_size=4, batch_format='rows'), ('unknown', ())),
 ])
@@ -96,12 +98,14 @@ def test_forward_route_uses_authenticated_producer_ordinal():
 
 
 def test_real_plan_seals_derived_layout_and_rejects_forged_claims(tmp_path):
-    from test_checkpoint_work_window import prepared, identity_row
+    from test_checkpoint_work_window import identity_row
+    from test_checkpoint_plan_storage import prepared
     from demiflow.planning.dataflow_place import validate_physical_dataflow
     from demiflow.execution.contracts.dataflow_codec import compute_physical_digest
-    with prepared(tmp_path, data.range(8).map(identity_row), limits={'max_row_bytes': 128}) as execution:
+    with prepared(tmp_path, data.range(8).map(identity_row), control_bytes=64 << 20,
+                  memory_bytes=1 << 30, scratch_bytes=2 << 30) as (execution, _):
         physical = execution._physical
-        assert physical.schema == 'demiflow.physical_dataflow.v8'
+        assert physical.schema == 'demiflow.physical_dataflow.v9'
         validate_physical_dataflow(execution._graph, physical)
         for stage in physical.stages:
             assert set(stage.output_distributions) == set(stage.occurrences)
@@ -119,10 +123,9 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
     from demiflow.planning.dataflow_distribution import infer_layouts
     from test_runtime_v3_e import make_physical
     dataset = data.from_items([{'k': 'a'}]).filter(corpus.keep).filter(corpus.keep)
-    request = ActionRequest(kind='take', source=dataset._source, plan=dataset._plan,
-        arguments={'limit': 1}, sink=None, programs=(),
-        action=type('Action', (), {'action_id': 'hash-reuse'})(), provider='local')
-    graph = lower_action(request, bounds=corpus.bounds()).graph
+    request = CompileAction(kind='take', source=dataset._source, plan=dataset._plan,
+        arguments={'limit': 1}, action_id='hash-reuse')
+    graph = lower_action(request, bounds=corpus.bounds(), inputs=CompileInputs()).graph
     nodes = []
     for value in graph.nodes:
         if value.kind == 'transform':
@@ -157,53 +160,44 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
 
 
 def test_stored_join_write_plan_keeps_logical_credit_and_physical_workspace_separate(tmp_path):
-    from demiflow.execution.pipeline.run_context import RunContext
-    from demiflow.execution.action_driver.dataflow import DataflowExecution
-    from demiflow.execution.action_driver.services import make_driver_services
     from demiflow.execution.contracts.dataflow import REF_CARRIER
-    from demiflow.execution.executors.dataflow_api import make_action_request
+    from demiflow.planning.dataflow_place import partition_stages
+    from demiflow.planning.dataflow_budget import minimum_workspace_graph
     from demiflow.lance.model import LanceWriteSpec
     from demiflow.planning.dataflow_place import plan_exchanges
     from demiflow.planning.dataflow_policy import resolve_runtime_policy
-    from test_runtime_v3_real_seams import PreparationOnly
 
     dataset = data.from_items([{'k': 1, 'value': b'payload'}]).join(
         data.from_items([{'k': 1, 'tag': 'a'}]), on='k', how='left')
     dataset = dataset.write(LanceWriteSpec(str(tmp_path / 'out.lance'), mode='create'), mode='create')
-    with pytest.raises(PreparationOnly), RunContext.start(tmp_path / 'run', limits={
-            'memory_bytes': 64 * 1024**2, 'max_row_bytes': 16 * 1024**2,
-            'max_batch_bytes': 32 * 1024**2}) as run:
-        request = make_action_request(dataset._executor, dataset._source, dataset._plan,
-                                      kind='run', arguments={})
-        policy, bounds = resolve_runtime_policy({'fusion': False}, run.limits, provider='local')
-        execution = DataflowExecution(request, services=make_driver_services(
-            request.action, policy=policy, bounds=bounds))
-        try:
-            execution.prepare()
-            graph, physical = execution._graph, execution._physical
-            nodes = {node.occurrence_id: node for node in graph.nodes}
-            owners = {occ: stage for stage in physical.stages for occ in stage.occurrences}
-            logical = {edge.edge_id: edge for edge in graph.edges}
-            _, original = plan_exchanges(graph, physical.stages, policy=physical.policy,
-                                         bounds=physical.bounds, seal_windows=False)
-            original = {edge.edge_id: edge for edge in original}
-            reference_edges = []
-            for edge in physical.exchanges:
-                link = logical[edge.edge_id]
-                producer, consumer = nodes[link.producer], nodes[link.consumer]
-                if (producer.kernel.configuration.get('output_carrier') == REF_CARRIER
-                        and consumer.kernel.configuration.get('input_carrier') == REF_CARRIER):
-                    reference_edges.append(edge)
-                    assert edge.credit_bytes == original[edge.edge_id].credit_bytes
-                    assert edge.credit_bytes > owners[link.consumer].work_buffer_bytes
-                else:
-                    assert edge.credit_bytes <= min(owners[link.producer].work_buffer_bytes,
-                                                    owners[link.consumer].work_buffer_bytes)
-            assert len(reference_edges) == 2  # Original join → WriteOp → run.
-            assert physical.bounds.max_resident_bytes == 64 * 1024**2
-        finally:
-            execution.close()
-        raise PreparationOnly()
+    # Bind the actual minimum workspaces before run admission. At this
+    # deliberately small ceiling the separate checkpoint owners do not fit.
+    policy, bounds = resolve_runtime_policy({'fusion': False}, {
+        'memory_bytes': 64 << 20, 'max_row_bytes': 16 << 20, 'max_batch_bytes': 32 << 20}, provider='local')
+    request = CompileAction(kind='run', source=dataset._source, plan=dataset._plan,
+                            arguments={}, action_id='reference-credit')
+    graph = lower_action(request, bounds=bounds, inputs=CompileInputs()).graph
+    graph = minimum_workspace_graph(graph, bounds)
+    stages = partition_stages(graph, policy=policy, bounds=bounds)
+    _, original = plan_exchanges(graph, stages, policy=policy, bounds=bounds, seal_windows=False)
+    stages, channels = plan_exchanges(graph, stages, policy=policy, bounds=bounds)
+    nodes = {node.occurrence_id: node for node in graph.nodes}
+    owners = {occ: stage for stage in stages for occ in stage.occurrences}
+    logical = {edge.edge_id: edge for edge in graph.edges}
+    reference_edges = []
+    for edge, before in zip(channels, original, strict=True):
+        link = logical[edge.edge_id]
+        producer, consumer = nodes[link.producer], nodes[link.consumer]
+        if (producer.kernel.configuration.get('output_carrier') == REF_CARRIER
+                and consumer.kernel.configuration.get('input_carrier') == REF_CARRIER):
+            reference_edges.append(edge)
+            assert edge.credit_bytes == before.credit_bytes
+            assert edge.credit_bytes > owners[link.consumer].work_buffer_bytes
+        else:
+            assert edge.credit_bytes <= min(owners[link.producer].work_buffer_bytes,
+                                            owners[link.consumer].work_buffer_bytes)
+    assert len(reference_edges) == 2  # Original join → WriteOp → run.
+    assert bounds.max_resident_bytes == 64 << 20
 
 
 def test_relational_key_v1_retains_fixed_original_bytes_and_partition():
@@ -214,3 +208,27 @@ def test_relational_key_v1_retains_fixed_original_bytes_and_partition():
     digest = sha256(raw).digest()
     assert digest.hex() == '2789e8db169cfe6689ba52c4d1d9b4098a4a94b44280899a6fd6df6182c30a3b'
     assert int.from_bytes(digest[:8], 'big') % 29 == 6
+
+
+@pytest.mark.parametrize('mutation', ['right_on', 'right_type', 'bucket_order', 'width', 'graph_route'])
+def test_join_does_not_invent_a_left_key_proof(mutation):
+    from test_module_04_layouts import compiled
+    left = data.from_items([{'k': 1}])
+    right = data.from_items([{'k': 1, 'other': 1}])
+    right_key = 'other' if mutation == 'right_on' else 'k'
+    graph, *_ = compiled(left.join(right, on='k', right_on=right_key), default_partitions=2)
+    join, = [n for n in graph.nodes if n.kernel.kind == 'join']
+    if mutation == 'graph_route':
+        from demiflow.execution.contracts.dataflow import thaw_json
+        cfg = {**thaw_json(join.kernel.configuration), 'graph_route': {'routing': 'target'}}
+        join = replace(join, kernel=replace(join.kernel, configuration=cfg))
+    second = replace(HASH, keys=(right_key,))
+    if mutation == 'right_type':
+        second = replace(second, key_encoding_version='typed-record-v3')
+    if mutation == 'bucket_order':
+        second = replace(second, partitions=HASH.partitions[::-1])
+    if mutation == 'width':
+        second = replace(second, partitions=(*HASH.partitions, 'extra'))
+    layout = infer_output_distribution(join, {'left': HASH, 'right': second},
+                                       output_partitions=HASH.partitions)
+    assert layout.kind == 'unknown' and not layout.keys

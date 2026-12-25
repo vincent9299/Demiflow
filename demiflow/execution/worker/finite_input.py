@@ -227,7 +227,7 @@ class FiniteInputDrain:
         return {edge: {'seal_ref': dict(state['seal_ref']), 'positions': dict(state['positions'])}
                 for edge, state in self._states.items()}
 
-    def _borrowed_checkpoint_entries(self, spec):
+    def _borrowed_checkpoint_entries(self, spec, *, active_frontier=False):
         """Authenticate the original kernel-owned finite input and its progress.
 
         A reference handoff ends the transport input but does not process its
@@ -256,15 +256,28 @@ class FiniteInputDrain:
         if edge.edge_id in runner._closed_inputs and not stopped:
             raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
         complete = edge.consumer in runner._finished and (edge.edge_id in runner._finished_ports or stopped)
-        partial = (not complete and edge.consumer not in runner._finished
-            and edge.edge_id not in runner._finished_ports and cursor is not None
-            and cursor.get('port') == edge.input_port
-            and type(cursor.get('emitted')) is int and cursor['emitted'] > 0
-            and kernel.finish_replayable and kernel.checkpoint_ready)
-        if not complete and not partial:
-            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
-        if not port.eoi or complete and cursor is not None and not stopped:
-            raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input still has an original live owner')
+        if active_frontier and edge.consumer not in runner._finished:
+            # A stop report can arrive before finish, on a sibling port's
+            # cursor or just after it drains. The borrowed manifest stays at
+            # frame zero until completion. The operator's absorbed rows and
+            # output cursor remain untouched.
+            if any((spec.edge_id, p) not in runner._finished_inputs for p in spec.producer_partitions):
+                raise DataflowError('FENCED', 'Borrowed finite frontier lacks an original producer EOI')
+            if not kernel.finish_replayable or not kernel.checkpoint_ready:
+                raise DataflowError('CAPACITY_PENDING', 'Borrowed finite frontier needs a replayable owner')
+            if cursor is not None and (cursor.get('port') not in kernel._ports
+                    or type(cursor.get('emitted')) is not int or cursor['emitted'] < 0
+                    or not all(item.eoi for item in kernel._ports.values())):
+                raise DataflowError('FENCED', 'Borrowed finite frontier changed its finish cursor')
+        else:
+            partial = (edge.consumer not in runner._finished and edge.edge_id not in runner._finished_ports
+                and cursor is not None and cursor.get('port') == edge.input_port
+                and type(cursor.get('emitted')) is int and cursor['emitted'] > 0
+                and kernel.finish_replayable and kernel.checkpoint_ready)
+            if not complete and not partial:
+                raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input awaits its original business finish')
+            if not port.eoi or complete and cursor is not None and not stopped:
+                raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input still has an original live owner')
         seal = runner.e._channels.seal_ref(spec.channel_id)
         if seal is None:
             raise DataflowError('CAPACITY_PENDING', 'Borrowed finite input lacks its original adopted seal')
@@ -289,7 +302,7 @@ class FiniteInputDrain:
         return {producer: position for producer, position in positions.items()
                 if self.runner.partition in exchange_stream_targets(spec, producer)}
 
-    def checkpoint_inputs(self):
+    def checkpoint_inputs(self, *, active_frontier=False):
         """Read only this drain's adopted manifests and actual consumed cursors."""
         from demiflow.execution.exchange.finite_boundary import project_finite_input_boundary
         values = []
@@ -301,7 +314,7 @@ class FiniteInputDrain:
         if self._chunk is None:
             for spec in self.runner.e._input_specs:
                 if spec.mode == 'finite_sealed' and spec.edge_id not in self._states:
-                    entries, complete = self._borrowed_checkpoint_entries(spec)
+                    entries, complete = self._borrowed_checkpoint_entries(spec, active_frontier=active_frontier)
                     states.append((spec.edge_id, entries,
                                    {entry['producer']: entry['total_rows'] if complete else 0 for entry in entries}))
         from ..exchange.streams import exchange_stream_targets

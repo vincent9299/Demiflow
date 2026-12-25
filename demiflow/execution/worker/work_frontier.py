@@ -20,20 +20,20 @@ def at_frontier_boundary(runner):
     still being handed off. Other reader adapters and legacy captures keep
     their existing boundary requirement.
     """
-    units = getattr(runner, '_operator_units', None)
-    if units is None or not active_frontier_supported(runner):
+    if not active_frontier_supported(runner):
         return at_common_boundary(runner)
     handoff = getattr(runner, '_active_input_handoff', None)
     return ((handoff is None or handoff.reader is runner._finite_input)
-        and all(unit.active is None for unit in units.values()
+        and all(unit.active is None for unit in runner._operator_units.values()
                 if unit.slot.unit['scope_kind'] == 'source'))
 
 
 def active_frontier_supported(runner):
     """Old sealed plans keep their original pending-input and frontier proof."""
     from ..contracts.operator_checkpoint_spec import DEMAND_SCHEMAS
-    return (getattr(getattr(runner.e, '_physical', None), 'operator_checkpoint', None) or {}).get(
-        'schema') in DEMAND_SCHEMAS
+    return (getattr(runner, '_operator_units', None) is not None
+        and (getattr(getattr(runner.e, '_physical', None), 'operator_checkpoint', None) or {}).get(
+            'schema') in DEMAND_SCHEMAS)
 
 
 def receive_work_frontier(runner, command):
@@ -96,7 +96,8 @@ def capture_frontier(runner):
         if any(source.pending_records for source in sources):
             raise DataflowError('CAPACITY_PENDING', 'Frontier cannot mark an unprocessed source row consumed')
         inputs, _, _, _ = capture_boundary_facts(runner, sources=sources, state_ids=(),
-            chunk_mode=runner._work_binding[0].chunk is not None, prefix=runner._checkpoint_prefix)
+            chunk_mode=runner._work_binding[0].chunk is not None, prefix=runner._checkpoint_prefix,
+            active_frontier=active_frontier_supported(runner))
         replay = getattr(runner, '_checkpoint_replay', None)
         pending, _ = replay.remaining() if replay is not None else ((), ())
         return freeze_boundary_frontier(dict(inputs=sorted(inputs, key=lambda item: item['input_id']),

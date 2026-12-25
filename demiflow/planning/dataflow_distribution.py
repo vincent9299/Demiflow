@@ -12,6 +12,26 @@ def _plain(partitions, *, order='none'):
                         tuple(partitions), order=order)
 
 
+def _join_distribution(config, inputs, partitions):
+    """A native equijoin keeps its left key, including unmatched NULLs.
+
+    A match requires every key on both sides. The merge keeps the left
+    values or rejects a column collision. Unmatched, semi and anti outputs
+    carry the original left row. Do not infer a sort order from a join.
+    """
+    keys = tuple(config.get('on') or ())
+    if (len(partitions) > 1 and set(inputs) == {'left', 'right'}
+            and config.get('how', 'inner') in ('inner', 'left', 'semi', 'anti')
+            and config.get('graph_route') is None and config.get('graph_reader') is None
+            and keys and tuple(config.get('right_on') or keys) == keys
+            and all(layout.kind == 'hash' and layout.keys == keys
+                    and layout.key_encoding_version == 'relational-key-v1'
+                    and layout.partition_function == HASH_FUNCTION and layout.partitions == partitions
+                    for layout in inputs.values())):
+        return replace(inputs['left'], order='none')
+    return _plain(partitions)
+
+
 def infer_output_distribution(node, input_distributions, *, output_partitions):
     """Transfer only proven key lineage and order to the final stage buckets."""
     spec = node.kernel
@@ -22,6 +42,8 @@ def infer_output_distribution(node, input_distributions, *, output_partitions):
     output_partitions = tuple(output_partitions)
     if node.kind == 'source':
         return _plain(output_partitions, order='source_partition')
+    if spec.kind == 'join':
+        return _join_distribution(spec.configuration, input_distributions, output_partitions)
     ordered = spec.configuration.get('ordered_output', False)
     if len(input_distributions) != 1:
         return _plain(output_partitions)
@@ -42,8 +64,9 @@ def infer_output_distribution(node, input_distributions, *, output_partitions):
         names = spec.configuration['names']
         if not isinstance(names, Mapping):
             return _plain(output_partitions)
-        keys = tuple(names.get(key, key) for key in keys)
-        keep = len(keys) == len(set(keys))
+        # An absent key hashes as NULL. Renaming it to an existing field
+        # (or another field to it) can silently change the key on sparse rows.
+        keep = all(old == new or (old not in keys and new not in keys) for old, new in names.items())
     elif lineage is not None:
         reverse = {}
         for output, original in lineage.items():
@@ -99,7 +122,7 @@ def _validate_input_distribution(requirement, layout, partitions):
         raise DataflowError('INVALID_CONTRACT', 'Selected route does not satisfy the sealed input distribution')
 
 
-def infer_layouts(graph, stages, exchanges, *, optimize=False):
+def infer_layouts(graph, stages, exchanges, *, optimize=False, _legacy_joins=False):
     """Recompute every occurrence and channel after the final route selection."""
     from .dataflow_place import _topo_order
     owners = {occ: stage for stage in stages for occ in stage.occurrences}
@@ -140,18 +163,24 @@ def infer_layouts(graph, stages, exchanges, *, optimize=False):
             if requirement.get('kind') == 'range':
                 raise DataflowError('UNSUPPORTED_CAPABILITY', 'Range partition execution is not implemented')
             if (optimize and original.routing == 'hash' and producer.kind == 'hash'
+                    and route is None and reader is None and node.kernel.configuration.get('graph_route') is None
+                    and requirement.get('kind') == 'hash' and tuple(requirement['keys']) == original.keys
                     and producer.partitions == original.producer_partitions
                     and len(producer.partitions) == len(original.consumer_partitions)
                     and producer.keys == original.keys
                     and producer.key_encoding_version == requirement.get('key_encoding_version')
                     and producer.partition_function == requirement.get('partition_function')):
                 original = replace(original, routing='forward', keys=(),
-                                   distribution=replace(producer, partitions=original.consumer_partitions))
+                    reason=original.reason.replace('/hash:', '/forward:reuse_hash,', 1),
+                    distribution=replace(producer, partitions=original.consumer_partitions))
                 channels[edge.edge_id] = original
             layout = routed_distribution(producer, original, requirement)
             _validate_input_distribution(requirement, layout, owners[occ].partitions)
             inputs[edge.input_port] = routed[edge.edge_id] = layout
-        outputs[occ] = infer_output_distribution(node, inputs, output_partitions=owners[occ].partitions)
+        if _legacy_joins and node.kernel.kind == 'join':
+            outputs[occ] = _plain(owners[occ].partitions)
+        else:
+            outputs[occ] = infer_output_distribution(node, inputs, output_partitions=owners[occ].partitions)
     return outputs, routed, tuple(channels[edge.edge_id] for edge in exchanges)
 
 
@@ -226,6 +255,13 @@ def validate_layouts(graph, physical):
     """Check the sealed claims against original operations and actual routes."""
     outputs, routed, _ = infer_layouts(graph, physical.stages, physical.exchanges)
     nodes = {node.occurrence_id: node for node in graph.nodes}
+    # Older v8/v9 plans declared every multi-input Join output unknown.
+    # Re-derive that entire graph, never combine old and new claims per edge.
+    # Both paths validate original requirements, partitions and actual routes.
+    if any(nodes[occ].kernel.kind == 'join' and outputs[occ].kind == 'hash'
+           and stage.output_distributions.get(occ) == _plain(stage.partitions)
+           for stage in physical.stages for occ in stage.occurrences):
+        outputs, routed, _ = infer_layouts(graph, physical.stages, physical.exchanges, _legacy_joins=True)
     channels = {edge.edge_id: edge for edge in physical.exchanges}
     for edge in graph.edges:
         selected = channels[edge.edge_id]

@@ -65,6 +65,38 @@ def key_exclusion_input(source, columns):
     return narrow_to_keys(source, columns), tuple(source.query.columns)
 
 
+def fixed_scan_projection(snapshot, columns, *, bounds):
+    """Prove a strict subset of an original, explicitly versioned full scan."""
+    from ..contracts.record_schema import KEY, decode
+
+    fixed = snapshot.immutable_identity
+    # 05 supplies this proof only for a plain scan without filter, limit,
+    # expressions or source columns. An unpinned head can change before seal.
+    if (snapshot.kind != 'lance' or not fixed.get('fixed_dataset_source') or KEY not in fixed
+            or fixed.get('position_schema') != 'lance-scan-v1'
+            or fixed['query']['version'] != fixed['version']):
+        return None
+    from ..contracts.record_codec import fixed_row_upper
+    schema = decode(fixed[KEY], bounds=bounds)
+    names, available, wanted = schema.names, set(schema.names), set(columns)
+    if (not wanted or len(wanted) != len(columns) or len(available) != len(names)
+            or not wanted < available or not all(name.isidentifier() for name in names)):
+        return None
+    # A dropped column must not hide a row-codec failure.
+    row = fixed_row_upper(schema)
+    if row is None or row > min(bounds.max_row_bytes, bounds.max_batch_bytes):
+        return None
+    # Keep headroom for 05's original one-row native layout (array, two
+    # spans, element and mapping per flat field) and 06's constants envelope.
+    # Never use a narrower read to bypass a tight descriptor budget.
+    if (bounds.max_depth < 6 or len(schema) * 64 > min(bounds.max_nodes, 65536)
+            or 2048 * (len(schema) + 1) + len(fixed[KEY]) > min(bounds.max_control_bytes, 1 << 20)
+            or 512 + len(fixed[KEY]) > bounds.max_state_bytes):
+        return None
+    # The original SelectColumnsOp still owns the requested output order.
+    return [name for name in names if name in wanted]
+
+
 def publishes_natively(sink) -> bool:
     """A datasink publishes through the common native output path."""
     return True

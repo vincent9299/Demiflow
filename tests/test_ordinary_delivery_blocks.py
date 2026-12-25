@@ -90,6 +90,10 @@ def test_pending_broadcast_keeps_shells_but_counts_native_backing_once():
     producer, consumer = pair(bounds, shared=True)
     try:
         value = record({'array': np.arange(100000, dtype='uint8')})
+        # Compare the same resident shell on both sides. Publication also
+        # fills the encoded-size cache, which itself owns a Python integer.
+        from demiflow.execution.contracts.record_codec import record_body_facts
+        record_body_facts(value, bounds, need='all')
         pending = producer.pending_record_bytes((value,))
         locator = producer.put((value,), format='records', row_count=1,
             encoded_bytes=value.encoded_bytes, carriers=('local_channel',), deadline_ms=1000)

@@ -25,13 +25,14 @@ def test_compile_proofs_reuse_only_unchanged_layout_facts(tmp_path, monkeypatch)
                  (3, 2, physical.bounds), (3, 2, changed_bounds)]
         expected = [query(*case) for case in cases]
         assert all(value is not None for value in expected)
-        counts = dict(wire=0, source=0)
+        counts = dict(wire=0, source=0, demand=0)
         def counted(key, callback):
             def invoke(*args, **kwargs):
                 counts[key] += 1
                 return callback(*args, **kwargs)
             return invoke
         monkeypatch.setattr(operator_plan, 'encode_wire', counted('wire', operator_plan.encode_wire))
+        monkeypatch.setattr(operator_plan, '_demand_limits', counted('demand', operator_plan._demand_limits))
         monkeypatch.setattr(chunk_metadata, 'source_chunk_metadata_bounds',
             counted('source', chunk_metadata.source_chunk_metadata_bounds))
         with operator_plan.compilation_budget_proofs():
@@ -41,6 +42,7 @@ def test_compile_proofs_reuse_only_unchanged_layout_facts(tmp_path, monkeypatch)
             assert query(*cases[1]) == expected[1] and counts == first
             assert query(*cases[2]) == expected[2]
             assert counts['wire'] > first['wire'] and counts['source'] == first['source']
+            assert counts['demand'] > first['demand']
             third = dict(counts)
             assert query(*cases[3]) == expected[3]
             assert all(counts[key] > third[key] for key in counts)
@@ -154,3 +156,26 @@ def test_independent_compilation_admits_real_worker_driver_and_storage_proofs(tm
             validate_physical_dataflow(graph, replace(plan, schema='demiflow.physical_dataflow.v8', control_layout=None))
         # Compilation is passive; the already prepared old action stays old.
         assert execution._physical is original and original.operator_checkpoint is None
+
+
+def test_infeasible_unfused_join_does_not_repeat_the_same_layout(monkeypatch):
+    from demiflow.execution.contracts.dataflow import SourceSnapshot
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    from demiflow.planning import dataflow_finite_fusion, dataflow_place
+    from test_module_04_layouts import compiled, dataset
+
+    ds = dataset()
+    graph, policy, bounds, _ = compiled(ds.join(ds, on='k'), default_partitions=2)
+    snapshots = tuple(SourceSnapshot(source, 'items', {}, True, 'seek', None) for source in graph.sources)
+    attempted = []
+
+    def refuse(graph, stages, **kwargs):
+        attempted.append(stages)
+        raise DataflowError('RESOURCE_INFEASIBLE', 'test refusal')
+
+    monkeypatch.setattr(dataflow_finite_fusion, 'fuse_finite_suffix', lambda graph, stages, **kw: stages)
+    monkeypatch.setattr(dataflow_place, 'plan_exchanges', refuse)
+    with pytest.raises(DataflowError, match='test refusal'):
+        dataflow_place._compile_physical(graph, snapshots, (), policy=policy, bounds=bounds,
+            hosts=(), constants_ref=None, _operator_checkpoints=True)
+    assert len(attempted) == 1

@@ -1456,23 +1456,20 @@ class DataflowExecution:
                     target_partitions=self._policy.default_partitions, bounds=self._bounds,
                     required_domain=self._source_access_domains[snapshot.source_id])
                 splits.extend(source_splits)
-            from ...planning.dataflow_relational_regions import exclusion_read_bindings
-            from demiflow.execution.contracts.record_schema import KEY, decode
-            scan_columns = (
-                (source.source_id, decode(source.immutable_identity[KEY], bounds=self._bounds).names)
-                for source in snapshots
-                if source.kind == 'lance' and KEY in source.immutable_identity
-                and source.immutable_identity['query']['kind'] == 'scan'
-            )
+            from ...planning.dataflow_relational_regions import source_read_bindings
             constants_ref = resolve_execution_constants(
                 graph, action=self._action, store=self._store, bounds=self._bounds, policy=self._policy,
-                column_bindings=exclusion_read_bindings(graph, scan_columns))
+                column_bindings=source_read_bindings(graph, snapshots, bounds=self._bounds))
             _startup_remaining(self._preparation_deadline)
             from ..storage.segments import finite_spool_storage_bound
+            def check_compilation_deadline():
+                if time.monotonic() >= self._preparation_deadline:
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Physical plan search exceeded the startup deadline')
+
             physical = compile_physical_dataflow(
                 graph, tuple(snapshots), tuple(splits), policy=self._policy, hosts=self._services.hosts,
                 bounds=self._bounds, constants_ref=constants_ref,
-                finite_spool_bound=finite_spool_storage_bound,
+                finite_spool_bound=finite_spool_storage_bound, check_deadline=check_compilation_deadline,
                 source_domains=self._source_access_domains,
                 execution=execution_config,
                 node_groups=execution_config.node_groups if execution_config is not None else {})
@@ -1489,7 +1486,7 @@ class DataflowExecution:
                 self._policy = replace(self._policy, checkpoint_rows=context.limits['checkpoint_unconfirmed_rows'])
                 physical = compile_physical_dataflow(graph, tuple(snapshots), tuple(splits), policy=self._policy,
                     hosts=self._services.hosts, bounds=self._bounds, constants_ref=constants_ref,
-                    finite_spool_bound=finite_spool_storage_bound,
+                    finite_spool_bound=finite_spool_storage_bound, check_deadline=check_compilation_deadline,
                     source_domains=self._source_access_domains,
                     execution=execution_config,
                     node_groups=execution_config.node_groups if execution_config is not None else {})
@@ -2335,6 +2332,15 @@ class DataflowExecution:
             if seal is not None:
                 self._deliver_finite(spec, seal)
         if self._draining_operator_demand():
+            # A recovered terminal can already be final. Its replacement will
+            # never start to send the original close to these new producers.
+            if self._restored_input_demands:
+                producers = {self._works[w].partition_id: self._endpoints[self._phase_work_assignments[w][0]]
+                             for w in started}
+                for spec in self._physical.exchanges:
+                    for target, command in self._exchange.close_satisfied_outputs(spec, producers):
+                        target.send_business(command)
+                        self._idle.discard(target.worker_identity[0])
             for work_id in started:
                 allocation, _, _ = self._phase_work_assignments[work_id]
                 self._stop_work(self._endpoints[allocation])

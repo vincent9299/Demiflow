@@ -710,7 +710,7 @@ def persist_work_completion(runner, capture):
     return ref
 
 
-def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
+def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix, active_frontier=False):
     """Project the one already-frozen business boundary without storage or a cut.
 
     Active capture and natural completion must use the same original cursors,
@@ -730,7 +730,10 @@ def capture_boundary_facts(runner, *, sources, state_ids, chunk_mode, prefix):
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=dict(kind='source', through=source.cursor.next_sequence, complete=[]),
             cursor=cursor_json(source.cursor), state_ids=states))
-    for port, stream, coverage, gap in runner._finite_input.checkpoint_inputs():
+    finite = (runner._finite_input.checkpoint_inputs(active_frontier=True)
+              if active_frontier and any(spec.mode == 'finite_sealed' for spec in e._input_specs)
+              else runner._finite_input.checkpoint_inputs())
+    for port, stream, coverage, gap in finite:
         inputs.append(dict(input_id=boundary_contract.checkpoint_input_id(work.work_id, port, stream),
             port=port, stream=stream, coverage=coverage, cursor=None, state_ids=states))
         if gap is not None:
