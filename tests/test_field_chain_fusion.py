@@ -151,7 +151,9 @@ def even(row):
     return row['id'] % 2 == 0
 
 
-@pytest.mark.parametrize(('kind', 'mode'), [('filter', 'process'), ('maps', 'process'), ('maps', 'thread')])
+@pytest.mark.parametrize(('kind', 'mode'), [
+    ('filter', 'process'), ('maps', 'process'), ('maps', 'thread'),
+    ('pair', 'process'), ('segment', 'process')])
 def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeypatch, kind, mode):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -162,7 +164,10 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         ds = data.range(17)
         if kind == 'filter':
             return ds.select_columns(['id']).filter(even).select_columns(['id'])
-        return ds.map(plus_one).filter(even).map(plus_one)
+        if kind == 'pair':
+            return ds.map(plus_one).map(plus_one)
+        chain = ds.map(plus_one).filter(even).map(plus_one)
+        return chain.select_columns(['id']) if kind == 'segment' else chain
 
     pump = dataflow.DataflowExecution._pump_once
     plans = []
@@ -195,11 +200,17 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         plan, = plans
         # Thread mode already co-locates the complete asynchronous suffix.
         shape = [1, 4] if mode == 'thread' else [1, 3, 1]
+        if kind == 'pair':
+            shape = [1, 2, 1]
+        if kind == 'segment':
+            shape = [1, 3, 1, 1]
         assert [len(s.occurrences) for s in plan.stages] == shape
-        assert len(plan.operator_checkpoint['units']) == 5
+        assert len(plan.operator_checkpoint['units']) == sum(shape)
         if mode == 'process':
-            assert plan.stages[1].profile.requests['cpu_millis'] == (1000 if kind == 'filter' else 3000)
+            cpu = {'filter': 1000, 'pair': 2000}.get(kind, 3000)
+            assert plan.stages[1].profile.requests['cpu_millis'] == cpu
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
         with RunContext.resume(ref, execution=config):
             rows = pipeline().take_all(max_rows=17, max_bytes=1 << 20)
-        assert rows == [{'id': i} for i in (range(0, 17, 2) if kind == 'filter' else range(3, 19, 2))]
+        expected = {'filter': range(0, 17, 2), 'pair': range(2, 19)}.get(kind, range(3, 19, 2))
+        assert rows == [{'id': i} for i in expected]

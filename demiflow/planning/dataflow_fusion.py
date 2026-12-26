@@ -148,6 +148,31 @@ def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=
     return tuple(replacements.get(s.occurrences[0], s) for s in stages if s.occurrences[0] not in absorbed)
 
 
+def _segments(path, nodes):
+    """Take maximal field runs and only the supported single-stream callback shapes."""
+    kinds = [nodes[o].kernel.kind for o in path]
+    start = 0
+    while start < len(path):
+        end = start + 1
+        if kinds[start] == 'MapOp':
+            if kinds[start:end + 2] == ['MapOp', 'FilterOp', 'MapOp']:
+                end += 2
+            elif (end < len(path) and kinds[end] == 'MapOp'
+                  and kinds[end:end + 3] != ['MapOp', 'FilterOp', 'MapOp']):
+                end += 1
+        else:
+            seen_filter = kinds[start] == 'FilterOp'
+            while end < len(path) and kinds[end] != 'MapOp':
+                if kinds[end] == 'FilterOp':
+                    if seen_filter:
+                        break
+                    seen_filter = True
+                end += 1
+        if end - start >= 2:
+            yield tuple(path[start:end])
+        start = end
+
+
 def local_segments(graph, base, *, hosts, source_domains):
     """Walk actual one-to-one memory edges. Other branches keep their own placements."""
     from .dataflow_place import _adjacency, _node_map, _routing, _stage_of_occurrence
@@ -163,12 +188,15 @@ def local_segments(graph, base, *, hosts, source_domains):
     channels = {e.edge_id: e for e in base.exchanges}
     task = {o: n.kernel.configuration.get('task_group') for o, n in nodes.items()}
     sizes = Counter(t for t in task.values() if t)
+    # A finite writer remains a separate ordered owner. Only exact,
+    # cardinality-preserving projections are transparent to that boundary.
+    writes = any(n.kernel.kind == 'WriteOp' for n in graph.nodes)
     eligible = set()
     for o, node in nodes.items():
         if (o not in owners or len(owners[o].occurrences) != 1
                 or len(incoming[o]) != 1 or len(outgoing[o]) != 1
                 or not _local_member(node)
-                or node.kernel.kind not in _FIELD_OPS
+                or (node.kernel.kind not in _FIELD_OPS and (writes or len(owners[o].partitions) != 1))
                 or channels[outgoing[o][0].edge_id].routing == 'adaptive'
                 or channels[incoming[o][0].edge_id].routing == 'adaptive'):
             continue
@@ -192,13 +220,13 @@ def local_segments(graph, base, *, hosts, source_domains):
         path = [first]
         while path[-1] in following:
             path.append(following[path[-1]])
-        chain = tuple(path)
-        # A Filter's task identity can extend through projections outside this segment.
-        inside = Counter(task[o] for o in chain if task[o])
-        if any(sizes[t] != count for t, count in inside.items()):
-            continue
-        if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains):
-            groups.append(chain)
+        for chain in _segments(path, nodes):
+            # A Filter's task identity can extend through projections outside this segment.
+            inside = Counter(task[o] for o in chain if task[o])
+            if any(sizes[t] != count for t, count in inside.items()):
+                continue
+            if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains):
+                groups.append(chain)
     return tuple(groups)
 
 

@@ -68,6 +68,22 @@ def test_existing_boundaries_are_not_absorbed(change):
     assert segments(graph, plan) == (right,)
 
 
+def test_callback_shapes_respect_task_ownership_and_independent_concurrency():
+    def keep(row):
+        return True
+
+    ds = dataset().map(identity_row)
+    assert len(segments(*layout(ds.map(identity_row)))[0]) == 2
+    graph, plan = layout(ds.map(identity_row).filter(keep).map(identity_row))
+    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[2:5]),)
+    assert len(segments(*layout(ds.filter(keep).map(identity_row).select_columns(['k'])))[0]) == 3
+    assert not segments(*layout(ds.map(identity_row, concurrency=2)))
+    assert not segments(*layout(ds.map(identity_row, queue_depth=1)))
+    assert not segments(*layout(ds.map(identity_row, catch=(ValueError,))))
+    # A non-origin Filter must not be sliced out of another task.
+    assert not segments(*layout(dataset().filter(keep).filter(keep).select_columns(['k'])))
+
+
 def config(width=2):
     return ExecutionConfig(workers=20, partitions=width, worker_mode='process', memory_bytes=4 << 30,
                            native_resources={'max_row_bytes': 8192})
