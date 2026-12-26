@@ -2888,6 +2888,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         exchanges = tuple(replace(e, storage_bytes=caps[e.edge_id])
                           if e.mode == 'finite_sealed' and caps[e.edge_id] < e.storage_bytes else e
                           for e in exchanges)
+    if _local_baseline is not None:
+        # A larger combined work buffer must not silently increase prefetch
+        # at an external endpoint. Final layout binding may still refuse it.
+        prior = {e.edge_id: e for e in _local_baseline.exchanges}
+        exchanges = tuple(replace(e, credit_bytes=min(e.credit_bytes, prior[e.edge_id].credit_bytes),
+                                  credit_rows=min(e.credit_rows, prior[e.edge_id].credit_rows))
+                          if e.producer_partitions != e.consumer_partitions else e for e in exchanges)
     graph_requested_exchanges = exchanges
     checkpoint_fit = None
     if _operator_checkpoints:

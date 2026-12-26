@@ -1,4 +1,4 @@
-"""Place compatible incremental kernels together on the existing business runner.
+"""Place compatible kernels together on the existing business runner.
 
 Logical occurrences and their observations remain intact. This only chooses
 physical co-location in the existing GraphRunner. It creates no executor or
@@ -16,8 +16,31 @@ _TERMINALS = frozenset(terminal_registry())
 _FIELD_OPS = frozenset({'SelectColumnsOp', 'RenameColumnsOp', 'DropColumnsOp'})
 
 
-def _local_member(node):
+_PROJECT_PRODUCERS = frozenset({'join', 'RepartitionOp', 'MapBatchesOp'})
+
+
+def _plain_cpu(k):
+    """One ordinary work-local binding, without a separate resource grant."""
     from ..execution.contracts.dataflow_kinds import binding_adapter_for
+
+    config = k.configuration
+    facts = config.get('execution_contract', {})
+    lifecycle = facts.get('lifecycle', {})
+    return (k.effect == 'pure' and k.state == 'none' and k.resource_role == 'cpu'
+            and facts.get('instance_scope') == 'work' and facts.get('state_ownership') == 'none'
+            and config.get('binding_adapter') == binding_adapter_for(k.kind)
+            and config.get('concurrency', 1) == 1 and not config.get('catch')
+            and not config.get('thread_attempt') and not config.get('process_lifecycle')
+            and not config.get('shared_actor') and not config.get('ordered_output')
+            and not any(lifecycle.get('hooks', {}).values())
+            and not any(config.get(key) is not None for key in (
+                'node_concurrency', 'concurrency_group', 'fixed_worker_min_bytes', 'flush_interval',
+                'predict_step', 'resource_budget', 'request_policy_ref', 'request_policy_refs',
+                'explicit_request_resources', 'request_budgets', 'local_read_roots', 'queue_depth',
+                'hard_timeout', 'request_policy')))
+
+
+def _local_member(node):
     from .dataflow_configuration import task_scope_eligible
     from .dataflow_place import _independent_row_work
 
@@ -25,15 +48,8 @@ def _local_member(node):
     config = k.configuration
     facts = config.get('execution_contract', {})
     if (node.kind != 'transform' or (k.kind not in _FIELD_OPS and k.kind not in ('FilterOp', 'MapOp'))
-            or k.effect != 'pure' or k.state != 'none' or not k.mergeable or k.resource_role != 'cpu' or len(k.inputs) != 1
-            or k.inputs[0].requirement != 'incremental' or k.inputs[0].ordering != 'none'
-            or facts.get('instance_scope') != 'work' or config.get('concurrency', 1) != 1
-            or config.get('binding_adapter') != binding_adapter_for(k.kind)
-            or config.get('thread_attempt') or config.get('process_lifecycle')
-            or any(config.get(key) is not None for key in (
-                'node_concurrency', 'concurrency_group', 'fixed_worker_min_bytes', 'flush_interval',
-                'predict_step', 'resource_budget', 'request_policy_ref', 'request_policy_refs',
-                'explicit_request_resources', 'request_budgets', 'local_read_roots', 'queue_depth'))):
+            or not k.mergeable or len(k.inputs) != 1 or k.inputs[0].requirement != 'incremental'
+            or k.inputs[0].ordering != 'none' or not _plain_cpu(k)):
         return False
     if k.kind in _FIELD_OPS:
         return (_independent_row_work(node) and facts.get('replay_equivalence') == 'exact'
@@ -41,9 +57,8 @@ def _local_member(node):
     # Ordinary callbacks are not movable row work. Only share an existing
     # single stream, preserving its task owner or stage-local call queue.
     lifecycle = facts.get('lifecycle', {})
-    if (facts.get('batch_membership') != 'row' or facts.get('state_ownership') != 'none'
+    if (facts.get('batch_membership') != 'row'
             or facts.get('output_cardinality') != 'at_most_one' or lifecycle.get('resolution') != 'static'
-            or any(lifecycle.get('hooks', {}).values()) or config.get('catch')
             or any(v['kind'] != 'unknown' for v in facts['input_distribution'].values())):
         return False
     if k.kind == 'FilterOp':
@@ -52,6 +67,31 @@ def _local_member(node):
     return (k.kind == 'MapOp' and config.get('streaming_map') and config.get('execution') == 'inline'
             and config.get('callable_scope') == 'stage' and config.get('row_result') == 'mapping'
             and not config.get('task_group'))
+
+
+def _projection_head(node, inputs, channels):
+    """Attach a projection to an intact producer, never absorb its inputs."""
+    k = node.kernel
+    c = k.configuration
+    facts = c.get('execution_contract', {})
+    if (k.kind not in _PROJECT_PRODUCERS or not _plain_cpu(k) or c.get('task_group')
+            or facts.get('lifecycle', {}).get('resolution') != 'static'
+            or len(k.inputs) != len(inputs) or any(p.ordering != 'none' for p in k.inputs)):
+        return False
+    if k.kind == 'MapBatchesOp':
+        return (len(inputs) == 1 and k.inputs[0].requirement == 'incremental'
+                and channels[inputs[0].edge_id].mode == 'memory_incremental'
+                and channels[inputs[0].edge_id].routing in ('forward', 'rebalance')
+                and facts.get('batch_membership') == 'fixed' and bool(c.get('batch_size'))
+                and c.get('batch_format') == 'rows' and not c.get('zero_copy_batch'))
+    if (any(p.requirement != 'finite_complete' for p in k.inputs)
+            or any(channels[e.edge_id].mode != 'finite_sealed' for e in inputs)):
+        return False
+    if k.kind == 'join':
+        return (c.get('kind') == 'keyed' and c.get('how') == 'inner'
+                and len(inputs) == 2 and {e.input_port for e in inputs} == {'left', 'right'}
+                and all(channels[e.edge_id].routing in ('hash', 'forward') for e in inputs))
+    return len(inputs) == 1 and c.get('shuffle') is True and not c.get('sort')
 
 
 def local_chain(graph, adaptive):
@@ -113,7 +153,8 @@ def _local_profile(nodes, members, *, hosts, source_domains):
         return None
     chain = tuple(s.occurrences[0] for s in members)
     memory = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)
-    overlap = any(_overlapping_calls(nodes[occ].kernel) for occ in chain)
+    overlap = (nodes[chain[0]].kernel.kind in _PROJECT_PRODUCERS
+               or any(_overlapping_calls(nodes[occ].kernel) for occ in chain))
     cpu = (sum if overlap else max)(s.profile.requests['cpu_millis'] for s in members)
     profile = ResourceProfile(requests={'cpu_millis': cpu, 'memory_bytes': memory})
     if any(memory <= host.logical_resources.get('memory_bytes', 0)
@@ -238,7 +279,7 @@ def local_segments(graph, base, *, hosts, source_domains):
                 and _routing(nodes[nxt], edge.input_port) == ('forward', ())
                 and len(owners[o].partitions) == len(owners[nxt].partitions)):
             following[o] = nxt
-    starts = following.keys() - set(following.values())
+    starts = eligible - set(following.values())
     groups = []
     for first in nodes:  # stable graph order, independent of edge enumeration
         if first not in starts:
@@ -246,6 +287,23 @@ def local_segments(graph, base, *, hosts, source_domains):
         path = [first]
         while path[-1] in following:
             path.append(following[path[-1]])
+        # A multi-input producer is only a head. Never cross its input
+        # boundary, move a projection through a callback, or split a task.
+        edge, = incoming[first]
+        head = edge.producer
+        if (not writes and nodes[first].kernel.kind in _FIELD_OPS and head in owners
+                and len(owners[head].occurrences) == len(outgoing[head]) == 1
+                and channels[edge.edge_id].mode == 'memory_incremental'
+                and channels[edge.edge_id].routing == 'forward'
+                and _projection_head(nodes[head], incoming[head], channels)):
+            end = 0
+            while end < len(path) and nodes[path[end]].kernel.kind in _FIELD_OPS and not task[path[end]]:
+                end += 1
+            prefix = (head, *path[:end])
+            if (any(nodes[o].kernel.kind != 'RenameColumnsOp' for o in prefix[1:])
+                    and _local_profile(nodes, [owners[o] for o in prefix], hosts=hosts, source_domains=source_domains)):
+                groups.append(prefix)
+                path = path[end:]
         for chain in _segments(path, nodes, task, sizes):
             if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains):
                 groups.append(chain)

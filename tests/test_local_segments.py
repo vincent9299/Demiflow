@@ -171,9 +171,10 @@ def test_projection_segments_keep_external_owners_and_results(tmp_path, monkeypa
     assert sorted(r['k' if kind == 'write' else 'id'] for r in rows) == list(range(18))
     if kind == 'write':
         assert sorted(pq.read_table(tmp_path / 'target.parquet')['k'].to_pylist()) == list(range(18))
-    expected = {'join': 3, 'batch': 2, 'repartition': 2, 'write': 1}[kind]
+    expected = {'join': 4, 'batch': 2, 'repartition': 2, 'write': 1}[kind]
     assert len(before.stages) - len(after.stages) == expected
-    assert [len(s.occurrences) for s in after.stages if len(s.occurrences) > 1] == [2] * expected
+    sizes = [len(s.occurrences) for s in after.stages if len(s.occurrences) > 1]
+    assert sizes == ([2, 2, 3] if kind == 'join' else [2] * expected)
     assert len(before.exchanges) == len(after.exchanges)
     assert before.operator_checkpoint['units'].keys() == after.operator_checkpoint['units'].keys()
     for key, previous in before.operator_checkpoint['units'].items():
@@ -220,3 +221,18 @@ def test_driver_control_refusal_only_returns_a_proved_plan(tmp_path, monkeypatch
     if fatal:
         assert info.value.code == trial_error and not accepted
     assert attempts == [False, True] + ([False] if trial_error == 'RESOURCE_INFEASIBLE' else [])
+
+
+def test_only_adjacent_fields_can_join_an_intact_producer():
+    source = data.from_items([{'id': 1, 'v': 2}])
+    other = data.from_items([{'id': 1, 'y': 3}])
+    for ds in (source.join(other, on='id'), source.repartition(2, shuffle=True, keys=['id']),
+               source.map_batches(identity_row, batch_size=4, batch_format='rows')):
+        graph, plan = layout(ds.select_columns(['id']))
+        assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[-3:-1]),)
+    for ds in (source.join(other, on='id', how='left'),
+               source.repartition(2, shuffle=True, keys=['id'], sort=True),
+               source.map_batches(identity_row, batch_size=4, batch_format='rows', concurrency=2)):
+        assert not segments(*layout(ds.select_columns(['id'])))
+    graph, plan = layout(source.join(other, on='id').map(identity_row).select_columns(['id']))
+    assert all(graph.nodes[-4].occurrence_id not in group for group in segments(graph, plan))
