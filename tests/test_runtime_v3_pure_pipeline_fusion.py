@@ -1,7 +1,6 @@
 """Automatic pure linear co-location keeps asynchronous progress independent."""
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
 from dataclasses import replace
-from pathlib import Path
 import asyncio
 import time
 
@@ -14,8 +13,31 @@ from demiflow.resources.contracts import ResourceProfile
 from test_runtime_v3_default_suffix_fusion import compiled, HOSTS
 
 
+def _capture(monkeypatch):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+    plans, allocations = [], []
+    prepare, launch = DataflowExecution.prepare, DataflowExecution._prepare_launch
+
+    def preparing(execution):
+        result = prepare(execution)
+        plans.append((execution._graph, execution._physical))
+        return result
+
+    def launching(execution, *args, **kwargs):
+        result = launch(execution, *args, **kwargs)
+        allocations.append(result)
+        return result
+
+    monkeypatch.setattr(DataflowExecution, 'prepare', preparing)
+    monkeypatch.setattr(DataflowExecution, '_prepare_launch', launching)
+    return plans, allocations
+
+
 def simple():
-    return data.range(7).map(lambda r:{'v':r['id']*3+1}).filter(lambda r:r['v']%2==0).map(lambda r:r)
+    # Map owns a streaming call queue. Use genuine synchronous operators
+    # for the blocking-source co-location proof.
+    return (data.from_items([{'id': 3 * i + 1} for i in range(7)]).rename_columns({'id':'v'})
+            .filter(lambda r:r['v']%2==0).select_columns(['v']))
 
 
 @pytest.mark.parametrize('provider',['local','ray_core'])
@@ -40,6 +62,8 @@ def test_automatic_linear_fusion_preserves_all_original_admission_boundaries(cha
         from demiflow.execution.contracts.dataflow import thaw_json
         nodes=list(graph.nodes);node=nodes[1];kernel=node.kernel
         config = thaw_json(kernel.configuration)
+        if change in ('state', 'effect'):
+            config['execution_contract'].update(row_local=False, replay_equivalence='unproven')
         if change=='state':
             config['execution_contract'].update(state_ownership='semantic_owner',
                 instance_scope='shared_owner', snapshot_mode='quiescent')
@@ -75,7 +99,6 @@ def test_shared_source_and_multi_source_are_never_folded_into_the_pure_chain():
 @pytest.mark.parametrize('mode',['process','thread'])
 @pytest.mark.parametrize('kind',['async','timer'])
 def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result(tmp_path,monkeypatch,mode,kind):
-    from test_runtime_v3_stream_suffix import _capture
     plans,allocations=_capture(monkeypatch)
     gate,eoi=tmp_path/'consumer-read-first',tmp_path/'source-eoi'
     def source():
@@ -89,18 +112,20 @@ def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result
     async def echo(row):
         await asyncio.sleep(.02)
         return row
-    ds=data.from_iter(source)
-    if kind=='async':ds=ds.map(echo,concurrency=1)
-    else:ds=ds.map_batches(lambda batch:batch,batch_size=8,flush_interval=.04,concurrency=1, batch_format='rows')
-    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}),_local_execution(workers=4,worker_mode=mode):
-        cursor=ds.iter_rows()
-        try:
-            assert next(cursor)=={'v':1}
-            assert not eoi.exists()
-            gate.touch()
-            assert list(cursor)==[{'v':2}]
-        finally:
-            gate.touch();cursor.close()
+    with RunContext.start(tmp_path/'run',limits={'timeout_s':25}, execution=ExecutionConfig(workers=4,worker_mode=mode)):
+        ds=data.from_iter(source)
+        if kind=='async':ds=ds.map(echo,concurrency=1)
+        else:ds=ds.map_batches(lambda batch:batch,batch_size=8,flush_interval=.04,concurrency=1, batch_format='rows')
+        from _source_access_fixture import local_source_access
+        with local_source_access(ds, tmp_path / 'capacity'):
+            cursor=ds.iter_rows()
+            try:
+                assert next(cursor)=={'v':1}
+                assert not eoi.exists()
+                gate.touch()
+                assert list(cursor)==[{'v':2}]
+            finally:
+                gate.touch();cursor.close()
     graph,physical=plans[0]
     source_stage=next(s for s in physical.stages if graph.sources[0] in s.occurrences)
     assert source_stage.occurrences==graph.sources
@@ -111,12 +136,13 @@ def test_blocking_source_cannot_starve_async_or_timer_before_first_public_result
 def test_resume_uses_original_unfused_seal_instead_of_new_automatic_layout(tmp_path,monkeypatch):
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.planning import dataflow_fusion
-    from test_runtime_v3_stream_suffix import _capture
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     plans,_=_capture(monkeypatch)
     fuse=dataflow_fusion.fuse_single_worker_pipeline
     commit=DataflowCheckpointCoordinator.commit
     class AfterOriginalAck(Exception):pass
-    def previous_layout(graph,stages,*,policy,bounds,hosts=None):
+    def previous_layout(graph,stages,*,policy,bounds,hosts=None,source_domains=None):
         # The previous automatic rule only fused explicitly requested workers=1.
         # Keep the actual unchanged policy, compiler, execution and commit path.
         return fuse(graph,stages,policy=policy,bounds=bounds)
@@ -125,14 +151,14 @@ def test_resume_uses_original_unfused_seal_instead_of_new_automatic_layout(tmp_p
         if not image.cut.final:raise AfterOriginalAck()
         return image
     limits={'checkpoint_rows':2,'checkpoint_interval_ms':60000,'timeout_s':30}
-    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits) as run,_local_execution(workers=4):
+    with pytest.raises(AfterOriginalAck),RunContext.start(tmp_path/'run',limits=limits, execution=ExecutionConfig(workers=4)) as run:
         ref=run.ref
         with monkeypatch.context() as patch:
             patch.setattr(dataflow_fusion,'fuse_single_worker_pipeline',previous_layout)
             patch.setattr(DataflowCheckpointCoordinator,'commit',interrupt)
             simple().take_all(max_rows=1_000_000, max_bytes=1024**3)
     assert len(plans[0][1].stages)==2
-    with RunContext.resume(ref) as resumed,_local_execution(workers=4):
+    with RunContext.resume(ref) as resumed:
         before=resumed.journal.execution_commits('action-1')
         assert simple().take_all(max_rows=1_000_000, max_bytes=1024**3)==[{'v':4},{'v':10},{'v':16}]
         after=resumed.journal.execution_commits('action-1')
