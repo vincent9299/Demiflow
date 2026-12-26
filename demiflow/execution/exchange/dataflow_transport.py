@@ -34,6 +34,7 @@ from ..contracts.buffer_layout import (borrow_records, layout_bytes, retained_bu
 from ..contracts.transport import endpoint_document, endpoint_from_document, validate_peer_locator, validate_probe_descriptor
 from ..contracts.record_codec import record_body_facts, retained_records_bytes
 from ..contracts.dataflow_errors import DataflowError
+from .native_holdings import release_or_defer
 
 MAX_PEER_BATCH = 32
 _REGISTRY = weakref.WeakValueDictionary()
@@ -301,14 +302,11 @@ class BorrowedBlock:
                 transport._holding_changed()
                 self.body = self._owner = None
                 raise
-        self._root_finalizer = weakref.finalize(self, self._release_root, transport, owner.entry)
+        self._root_finalizer = weakref.finalize(self, release_or_defer, transport, self._release_root, owner.entry)
 
     @staticmethod
     def _release_root(transport, entry):
-        with transport._lock:
-            entry.roots -= 1
-            transport._holding_changed()
-
+        entry.roots -= 1
 
     def bind_release(self, callback):
         self._transport._bind_release(self._token, callback)
@@ -400,8 +398,8 @@ class PeerBuffers:
         self._query_bytes = 0
         self._query_snapshot = None
         # Its small header fits the original fixed transport shell. Each
-        # queued finalizer retains its existing 512-byte pin/query charge
-        # until the ordinary release pump consumes that exact record.
+        # finalized owner keeps its original charge until the release pump
+        # applies its single notification under the peer lock.
         self._native_releases = queue.SimpleQueue()
         self._native_account = None
         self._native_dirty = False
@@ -1006,7 +1004,7 @@ class PeerBuffers:
             entry.owner_ref, entry.layout, entry.format = weakref.ref(owner), layout, format
             self._borrows[token] = entry
             if reservation is not None: self._receiving.pop(reservation)
-            weakref.finalize(owner, self._borrow_ready, token)
+            weakref.finalize(owner, release_or_defer, self, PeerBuffers._mark_ready, self._borrows, token)
             try:
                 # Admit actual shared parents and ordinary wrapper space on
                 # the complete snapshot before constructing exported views.
@@ -1143,14 +1141,13 @@ class PeerBuffers:
                 _fail('INVALID_CONTRACT', 'borrow callback cannot be rebound')
             entry.callback = callback
 
-    def _borrow_ready(self, token):
-        with self._lock:
-            entry = self._borrows.get(token)
-            if entry is not None:
-                entry.ready = True
-                entry.snapshot_value = None
-                self._holding_changed()
-        self._wake()
+    def _mark_ready(self, owners, key):
+        # The last exported view can disappear under a codec workspace lock.
+        # Only mark it here. The normal drain still checks pins and cleanup.
+        entry = owners.get(key)
+        if entry is not None:
+            entry.ready = True
+            entry.snapshot_value = None
 
     def drain_releases(self, *, limit=64):
         if type(limit) is not int or limit <= 0:
@@ -1562,13 +1559,7 @@ class PeerBuffers:
         return None
 
     def _output_ready(self, key):
-        with self._lock:
-            state = self._allocations.get(key)
-            if state is not None:
-                state.ready = True
-                state.snapshot_value = None
-                self._holding_changed()
-        self._wake()
+        release_or_defer(self, PeerBuffers._mark_ready, self._allocations, key)
 
     def _close_output(self, key):
         with self._lock:
@@ -1631,16 +1622,13 @@ class _OutputViewPin:
         self.body = state.body
         state.view_pins += 1
         transport._holding_changed()
-        weakref.finalize(self, self._release, transport, state)
+        weakref.finalize(self, release_or_defer, transport, self._release, state)
 
     @staticmethod
     def _release(transport, state):
-        with transport._lock:
-            state.view_pins -= 1
-            if state.ready and not state.view_pins: state.snapshot_value = None
-            transport._holding_changed()
-            transport._lock.notify_all()
-        transport._wake()
+        state.view_pins -= 1
+        if state.ready and not state.view_pins:
+            state.snapshot_value = None
 
 
 class WritableOutput:

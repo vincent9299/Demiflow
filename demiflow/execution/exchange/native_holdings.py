@@ -20,7 +20,7 @@ class _SnapshotPin:
 
     @staticmethod
     def _release(peer, entry, cost):
-        _release_or_defer(peer, entry, cost)
+        release_or_defer(peer, _apply_release, entry, cost)
 
 
 def _apply_release(peer, entry, cost):
@@ -33,17 +33,18 @@ def _apply_release(peer, entry, cost):
         peer._snapshot_layout_bytes -= cost - 512
 
 
-def _release_or_defer(peer, entry, cost):
+def release_or_defer(peer, apply, *args):
+    """Finalize bounded owner metadata under the peer lock, never the body or ACK."""
     # A finalizer can run while 09 holds its codec-account lock. The peer's
     # synchronous accounting callback takes that lock in the other direction.
     # Never wait here. A contended release stays fully charged to its original
-    # pin/query until this peer's existing release pump applies it.
+    # owner until this peer's existing release pump applies it.
     if not peer._lock.acquire(blocking=False):
-        peer._native_releases.put((entry, cost))
+        peer._native_releases.put((apply, args))
         peer._wake()
         return
     try:
-        _apply_release(peer, entry, cost)
+        apply(peer, *args)
         peer._holding_changed()
         peer._lock.notify_all()
     finally:
@@ -52,13 +53,13 @@ def _release_or_defer(peer, entry, cost):
 
 
 def drain_native_releases(peer):
-    """Apply finalized pins under the original peer lock; release no body."""
+    """Apply owner changes under the original peer lock; release no body."""
     changed = False
     # Only the locked owner consumes; finalizers only append. Queue entries
-    # replace the finalized pin's already charged descriptor, not a new hold.
+    # replace the finalized owner's already charged descriptor, not a new hold.
     while not peer._native_releases.empty():
-        entry, cost = peer._native_releases.get_nowait()
-        _apply_release(peer, entry, cost)
+        apply, args = peer._native_releases.get_nowait()
+        apply(peer, *args)
         changed = True
     return changed
 
@@ -217,4 +218,4 @@ def native_holdings(peer, *, bounds, query=True):
 
 
 def _release_query(peer, cost):
-    _release_or_defer(peer, None, cost)
+    release_or_defer(peer, _apply_release, None, cost)

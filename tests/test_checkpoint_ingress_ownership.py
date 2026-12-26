@@ -1,5 +1,5 @@
 """Material admission is not execution, and two real roots share one ACK."""
-from types import SimpleNamespace
+from dataclasses import replace
 
 import pytest
 
@@ -7,40 +7,54 @@ from demiflow.execution.contracts.dataflow import TransferBlock
 from demiflow.execution.exchange.dataflow_transport import read_peer
 from demiflow.execution.exchange.deliveries import DeliveryExchange
 from demiflow.execution.worker.transport import _ConsumerRelease
-from test_d11_transports import bounds, pair, record
+from test_d11_transports import pair, record
+from test_module_11_delivery_identity import Endpoint
+from test_runtime_v3_artifact_accounting import store_fixture
+from test_whole_channel_completion import _channel, _physical
 from test_d14_gap_capture import capture, payload
 
 
+@pytest.fixture
+def store(tmp_path):
+    with store_fixture(tmp_path) as (_, opened, _):
+        yield opened
+
+
 @pytest.mark.parametrize('save_root_first', (False, True))
-def test_material_admission_counts_zero_and_last_real_root_releases_once(bounds, save_root_first):
+def test_material_admission_counts_zero_and_last_real_root_releases_once(store, save_root_first):
+    bounds = store._bounds
     producer_peer, receiver_peer = pair(bounds, shared=True)
     rows = (record({'n': 1}), record({'n': 2}))
     size = sum(row.encoded_bytes for row in rows)
     locator = producer_peer.put(rows, format='records', row_count=2, encoded_bytes=size,
         carriers=('local_channel',), deadline_ms=500)
     value = payload(TransferBlock('demiflow.transfer_block.v1', '1' * 64, 2,
-                                 size, None, locator))
-    commands = []
-    producer = SimpleNamespace(_transport_endpoint=producer_peer.endpoint,
-        logical_worker_identity=(('producer', 'birth-p'), ('work-p', 1)),
-        send_business=commands.append)
-    receiver = SimpleNamespace(logical_worker_identity=(('receiver', 'birth-c'), ('work-c', 2)),
-        send_business=lambda command: None)
-    spec = SimpleNamespace(edge_id=value['edge_id'], route_epoch=1,
-        mode='memory_incremental', producer_partitions=('p',), consumer_partitions=('c',))
-    exchange = DeliveryExchange(bounds=bounds)
+                                 size, None, locator), bounds=bounds)
+    producer, receiver = Endpoint('p'), Endpoint('c')
+    for worker, peer in ((producer, producer_peer), (receiver, receiver_peer)):
+        worker._transport_endpoint = peer.endpoint
+        worker.logical_worker_identity = ((peer.endpoint.allocation_id, peer.endpoint.boot_id),
+                                          worker.logical_worker_identity[1])
+    work, epoch = receiver.logical_worker_identity[1]
+    commands = producer.sent
+    spec = replace(_channel('stream', 'p', 'c', mode='memory_incremental'),
+                   edge_id=value['edge_id'], route_epoch=1, storage_bytes=0)
+    exchange = DeliveryExchange(bounds=bounds, physical=_physical(store, (), spec), store=store)
     exchange.route(value, spec, producer, {'c': receiver}, parking=False, bounds=bounds)
+    queued = dict(schema='demiflow.receiver_admission.v1', phase='queue_accepted',
+                  delivery_id=value['delivery_id'], producer_partition='p', revision=1)
+    exchange.receive_admission(queued, receiver, work_id=work, assignment_epoch=epoch)
 
     class OriginalAckRoute:
         def send_ack(self, owner, ack):
-            assert owner == ('work-c', 2)
+            assert owner == (work, epoch)
             assert ack['phase'] == 'consumer'
             exchange.acknowledge(ack['delivery_id'], receiver, work_id=owner[0],
                 assignment_epoch=owner[1], **{key: ack[key] for key in
                     ('producer_partition', 'consumed_rows', 'admitted', 'released')})
 
     route = OriginalAckRoute()
-    ack = _ConsumerRelease(route, owner=('work-c', 2), delivery=value['delivery_id'],
+    ack = _ConsumerRelease(route, owner=(work, epoch), delivery=value['delivery_id'],
                            producer_partition='p', rows=2)
     business = read_peer(locator, bounds=bounds, receiver=receiver_peer.endpoint,
         transport=receiver_peer, deadline_ms=500, on_released=ack.release)
@@ -70,7 +84,7 @@ def test_material_admission_counts_zero_and_last_real_root_releases_once(bounds,
         assert [command['phase'] for command in commands] == ['input_admitted', 'release_body']
         assert not exchange.can_cut()  # Producer has not released its real outbox yet.
         producer_peer.release(locator['key'])
-        exchange.confirm_release(value['delivery_id'], producer, work_id='work-p',
+        exchange.confirm_release(value['delivery_id'], producer, work_id=producer.logical_worker_identity[1][0],
                                  assignment_epoch=1, producer_partition='p')
         ack.admit(2)
         assert exchange.can_cut()
