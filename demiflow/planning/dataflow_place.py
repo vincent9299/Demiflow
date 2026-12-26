@@ -2166,7 +2166,7 @@ def compile_physical_dataflow(
             if not unsupported and error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             return None
-        return sealed if reference is None or preserves_boundaries(reference, sealed, groups) else None
+        return sealed if reference is None or preserves_boundaries(reference, sealed, groups, graph=graph) else None
 
     # The whole-chain fast path may be the only feasible plan. Keep its
     # precedence and spend the optional attempt at most once per action.
@@ -2823,7 +2823,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     if _local_groups:
         from .dataflow_fusion import group_local_stages
         stages = group_local_stages(graph, stages, _local_groups, hosts=hosts, source_domains=source_domains,
-                                    partial=_local_baseline is not None)
+                                    partial=_local_baseline is not None, reference=_local_baseline)
         if stages is None:
             return None
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges

@@ -141,13 +141,66 @@ def local_chain(graph, adaptive):
     return tuple(chain) if kinds.count('FilterOp') <= 1 else ()
 
 
-def _local_profile(nodes, members, *, hosts, source_domains):
+def _aligned_tail(graph, base):
+    """Prove the one implicit 1 -> P -> 1 detour into a count-only terminal.
+
+    Only exact field operators lose buckets. Callback ownership, its input
+    route and every user-requested shuffle stay put. Re-derive this proof
+    from the reference layout at assembly and verification, never from a hint.
+    """
+    from .dataflow_place import _adjacency, _node_map, _routing, _stage_of_occurrence
+
+    if (len(graph.terminals) != 1 or len(graph.sources) != 1 or graph.jobs or graph.value_edges
+            or base.chunk_policies or not base.operator_checkpoint
+            or any(e.routing == 'adaptive' for e in base.exchanges)
+            or any(n.kernel.kind in ('WriteOp', 'LimitOp', 'take') or n.kernel.configuration.get('shared_actor')
+                   or 'graph_route' in n.kernel.configuration or n.kernel.configuration.get('ordered_output')
+                   or any(p.ordering != 'none' for p in n.kernel.inputs) for n in graph.nodes)):
+        return ()
+    nodes, owners = _node_map(graph), _stage_of_occurrence(base.stages)
+    current, = graph.terminals
+    sink = nodes[current]
+    if (sink.kernel.kind != 'run' or len(owners[current].partitions) != 1
+            or len(owners[current].occurrences) != 1):
+        return ()
+    outgoing, incoming, _ = _adjacency(graph)
+    channels = {e.edge_id: e for e in base.exchanges}
+    fields = []
+    while len(incoming[current]) == 1:
+        edge, = incoming[current]
+        spec = channels[edge.edge_id]
+        prev = edge.producer
+        stage = owners[prev]
+        if (len(outgoing[prev]) != 1 or len(stage.occurrences) != 1
+                or edge.input_port != 'main' or edge.output_port != 'main'
+                or spec.mode != 'memory_incremental' or spec.keys
+                or _routing(nodes[current], edge.input_port) != ('forward', ())):
+            return ()
+        width = len(stage.partitions)
+        if width == 1:
+            if (not fields or spec.routing != 'rebalance' or nodes[prev].kernel.kind != 'MapOp'
+                    or not _local_member(nodes[prev])):
+                return ()
+            return (prev, *reversed(fields))
+        k = nodes[prev].kernel
+        if (k.kind not in _FIELD_OPS or not _local_member(nodes[prev]) or k.configuration.get('task_group')
+                or stage.replica_target != width or stage.replica_min != 1
+                or spec.routing != ('forward' if fields else 'rebalance')
+                or fields and width != len(owners[current].partitions)):
+            return ()
+        fields.append(prev)
+        current = prev
+    return ()
+
+
+def _local_profile(nodes, members, *, hosts, source_domains, aligned=()):
     """A necessary host bound. The residency solver still proves all live windows."""
     from .dataflow_place import _host_profile_capable, _source_hosts
     from .dataflow_thread_fusion import _overlapping_calls
 
     width = len(members[0].partitions)
-    if any(len(s.occurrences) != 1 or len(s.partitions) != width or s.replica_target != width
+    if any(len(s.occurrences) != 1 or s.replica_target != len(s.partitions)
+           or (len(s.partitions) != width and s.occurrences[0] not in aligned)
            or s.profile.limits or s.profile.requirements
            or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members):
         return None
@@ -164,19 +217,21 @@ def _local_profile(nodes, members, *, hosts, source_domains):
     return None
 
 
-def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=False):
+def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=False, reference=None):
     """Assemble disjoint groups once, on fresh workspace floors, before placement."""
     from .dataflow_place import _node_map, _stage_of_occurrence
 
     if not partial and any(len(s.occurrences) != 1 for s in stages):
         return None  # The whole-chain fast path never replaces a specialized layout.
     nodes, owners = _node_map(graph), _stage_of_occurrence(stages)
+    tail = _aligned_tail(graph, reference) if reference is not None else ()
     replacements, absorbed = {}, set()
     for chain in groups:
         if any(o not in owners or o in replacements or o in absorbed for o in chain):
             return None
         members = [owners[occ] for occ in chain]
-        profile = _local_profile(nodes, members, hosts=hosts, source_domains=source_domains)
+        aligned = frozenset(tail[1:]) if tail and chain[-len(tail):] == tail else ()
+        profile = _local_profile(nodes, members, hosts=hosts, source_domains=source_domains, aligned=aligned)
         if profile is None:
             return None
         head = members[0]
@@ -268,6 +323,26 @@ def local_segments(graph, base, *, hosts, source_domains):
                 or channels[incoming[o][0].edge_id].routing == 'adaptive'):
             continue
         eligible.add(o)
+    groups = []
+    tail = _aligned_tail(graph, base)
+    if tail:
+        # Include adjacent default maps when they already form one stream.
+        head = tail[0]
+        preceding = []
+        while len(incoming[head]) == 1:
+            edge, = incoming[head]
+            prev = edge.producer
+            channel = channels[edge.edge_id]
+            if (prev not in eligible or nodes[prev].kernel.kind != 'MapOp'
+                    or channel.mode != 'memory_incremental' or channel.routing != 'forward'):
+                break
+            preceding.append(prev)
+            head = prev
+        chain = (*reversed(preceding), *tail)
+        if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains,
+                          aligned=frozenset(tail[1:])):
+            groups.append(chain)
+            eligible.difference_update(chain)
     following = {}
     for o in eligible:
         edge, = outgoing[o]
@@ -280,7 +355,6 @@ def local_segments(graph, base, *, hosts, source_domains):
                 and len(owners[o].partitions) == len(owners[nxt].partitions)):
             following[o] = nxt
     starts = eligible - set(following.values())
-    groups = []
     for first in nodes:  # stable graph order, independent of edge enumeration
         if first not in starts:
             continue
@@ -318,8 +392,8 @@ def local_segments(graph, base, *, hosts, source_domains):
     return tuple(groups)
 
 
-def preserves_boundaries(base, trial, groups):
-    """Compare only layout deltas. Both plans have already passed the same v9 verifier."""
+def preserves_boundaries(base, trial, groups, *, graph=None):
+    """Compare a verified trial with the reference, which may lack control space."""
     from .dataflow_place import _stage_of_occurrence
 
     if (not trial.operator_checkpoint or trial.policy != base.policy or trial.recovery != base.recovery
@@ -328,21 +402,37 @@ def preserves_boundaries(base, trial, groups):
         return False
     before = _stage_of_occurrence(base.stages)
     heads = {group[0]: group for group in groups}
+    aligned, touched = set(), set()
+    if any(len(before[o].partitions) != len(before[g[0]].partitions) for g in groups for o in g):
+        tail = _aligned_tail(graph, base) if graph is not None else ()
+        if not tail or not any(g[-len(tail):] == tail for g in groups):
+            return False
+        aligned = set(tail[1:])
+        touched = {e.edge_id for e in graph.edges if e.producer in aligned or e.consumer in aligned}
     if len(trial.stages) != len(base.stages) - sum(len(group) - 1 for group in groups):
         return False
     for stage in trial.stages:
         head = stage.occurrences[0]
         if (stage.occurrences != heads.get(head, before[head].occurrences)
                 or stage.partitions != before[head].partitions
-                or any(stage.replica_target != before[o].replica_target for o in stage.occurrences)):
+                or any(stage.replica_target != (1 if o in aligned else before[o].replica_target)
+                       or len(stage.partitions) != (1 if o in aligned else len(before[o].partitions))
+                       for o in stage.occurrences)):
             return False
     # Validation binds each distribution to its ordered partition vector and
     # each checkpoint unit to its original occurrence, inputs, outputs and scope.
     # A merged member now uses its head's partition names at the same ordinals.
     original = {e.edge_id: e for e in base.exchanges}
+    after = _stage_of_occurrence(trial.stages)
+    edges = {e.edge_id: e for e in graph.edges} if graph is not None else {}
     for e in trial.exchanges:
         old = original[e.edge_id]
-        if (e.routing != old.routing or e.keys != old.keys or e.mode != old.mode
+        edge = edges.get(e.edge_id)
+        if edge and (e.producer_partitions != after[edge.producer].partitions
+                     or e.consumer_partitions != after[edge.consumer].partitions):
+            return False
+        changed = e.edge_id in touched
+        if (e.routing != ('forward' if changed else old.routing) or e.keys != old.keys or e.mode != old.mode
                 or e.route_epoch != old.route_epoch or e.scope_id != old.scope_id
                 or e.read_domain != old.read_domain or e.storage_bytes != old.storage_bytes
                 or e.transport_requirement != old.transport_requirement):
@@ -350,7 +440,13 @@ def preserves_boundaries(base, trial, groups):
         if e.producer_partitions != e.consumer_partitions and (
                 e.credit_rows != old.credit_rows or e.credit_bytes != old.credit_bytes):
             return False
-        if e.distribution != old.distribution and (
+        if changed:
+            # validate_layouts has independently recomputed lineage. These
+            # streams must all now have exactly one producer and one reader.
+            if (len(e.producer_partitions) != 1 or len(e.consumer_partitions) != 1
+                    or not e.distribution or e.distribution.kind != 'single'):
+                return False
+        elif e.distribution != old.distribution and (
                 not e.distribution or not old.distribution
                 or replace(e.distribution, partitions=old.distribution.partitions) != old.distribution):
             return False
