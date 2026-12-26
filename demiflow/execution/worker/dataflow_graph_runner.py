@@ -2001,6 +2001,33 @@ class WorkerGraphRunner:
         self._frame_call(admit_workspace, size, self.bounds)
         self._frame_metadata_bytes = None
 
+    def _source_output_ready(self, source):
+        # Do not pin a source cursor in publish while its single receiver
+        # needs the preceding source checkpoint to return credit. This hint
+        # never chooses a route or reserves space. On an empty channel let
+        # the first real row determine whether it fits, as in parked work.
+        if not self._credits:
+            return True
+        from ..exchange.streams import exchange_stream_targets
+        for edge in self._outgoing.get(source, ()):
+            if edge.consumer in self.e._node_specs or edge.edge_id in self._closed_outputs:
+                continue
+            spec = self._exchange[edge.edge_id]
+            if spec.mode != 'memory_incremental':
+                continue
+            readers = exchange_stream_targets(spec, self.partition)
+            if len(readers) != 1:
+                continue
+            if len(self._credits) >= self._credit_limit or not self.e._transport.has_capacity:
+                return False
+            target, = readers
+            credit = self.e._channels.live_credit(spec.channel_id, target)
+            if credit is not None:
+                rows, size = self._delivery_blocks.pending_usage(edge.edge_id, target, spec.route_epoch)
+                if credit[0] <= rows or credit[1] - size < self.bounds.max_row_bytes:
+                    return False
+        return True
+
     def _before_source_read(self, *, source=None):
         unit = (getattr(self, '_operator_units', None) or {}).get(source)
         if unit is not None:
@@ -2013,7 +2040,7 @@ class WorkerGraphRunner:
                 # Saving remains asynchronous; quiet_heads waits for the actual
                 # confirmation before the original driver may retire this work.
                 self._paused = True
-            return ready
+            return ready and (self._park_mode or self._source_output_ready(source))
         if self._source_window.can_read():
             return True
         self._paused = True

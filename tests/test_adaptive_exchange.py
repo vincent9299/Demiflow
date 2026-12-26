@@ -238,3 +238,21 @@ def test_asymmetric_counts_and_empty_target_are_valid_but_sparse_streams_are_not
     for bad in (((0, 3),), ((0, 2), (3, 4))):
         with pytest.raises(DataflowError, match='CORRUPT_ARTIFACT'):
             validate_operator_output_counts([{**output, 'coverage': bad}], **kwargs)
+
+
+@pytest.mark.parametrize('routing', ['forward', 'adaptive'])
+def test_blocked_forward_reader_keeps_source_at_its_checkpoint_boundary(routing):
+    # The other partition still has room. A forward producer cannot use it.
+    spec = replace(exchange(rows=2, size=2 * bounds().max_row_bytes), routing=routing)
+    runner, _, _ = runner_for(spec)
+    runner._park_mode, runner._credit_limit = False, 4
+    runner.e._transport = NS(has_capacity=True)
+    runner._operator_units['A'] = NS(slot=NS(lock=nullcontext()), ready_for_input=lambda: True,
+                                     source_window=NS(can_read=lambda: True))
+    ledger = runner.e._channels
+    runner._credits = {'active': channels.reserve_credit(spec.channel_id, 'b0', rows=2,
+        size_bytes=10, operation_id='a' * 64, state=ledger)}
+    assert runner._before_source_read(source='A') == (routing == 'adaptive')
+    assert ledger.routing.current_ordinal(spec.channel_id) == 0
+    ledger.release(runner._credits.pop('active'))
+    assert runner._before_source_read(source='A')
