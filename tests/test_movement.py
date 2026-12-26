@@ -82,7 +82,7 @@ def test_compare_protects_edges_outside_the_aligned_tail(tmp_path, monkeypatch):
         chain().run()
 
 
-@pytest.mark.parametrize('kind', ['map'])
+@pytest.mark.parametrize('kind', ['map', 'batch', 'shuffle'])
 def test_aligned_tail_cold_resume(tmp_path, monkeypatch, operator_store_capability, kind):
     plans = []
     pump = dataflow.DataflowExecution._pump_once
@@ -95,9 +95,9 @@ def test_aligned_tail_cold_resume(tmp_path, monkeypatch, operator_store_capabili
         assert sum(e.routing == 'rebalance' for e in p.exchanges) == 1
         with owner._action.context.journal._connection() as db:
             saved = db.execute("SELECT 1 FROM runtime_operator_checkpoints WHERE stage_id=? AND head IS NOT NULL "
-                               "AND json_extract(head, '$.completion') IS NULL "
+                               "AND (json_extract(head, '$.completion') IS NULL OR ?) "
                                "AND json_array_length(json_extract(head, '$.outputs[0].coverage')) > 0 LIMIT 1",
-                               (stage.stage_id,)).fetchone()
+                               (stage.stage_id, kind == 'shuffle')).fetchone()
         if saved and not plans:
             plans.append(p)
             raise RuntimeError('interrupt aligned segment')

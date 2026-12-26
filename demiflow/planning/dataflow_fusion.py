@@ -178,8 +178,15 @@ def _aligned_tail(graph, base):
             return ()
         width = len(stage.partitions)
         if width == 1:
-            if (not fields or spec.routing != 'rebalance' or nodes[prev].kernel.kind != 'MapOp'
-                    or not _local_member(nodes[prev])):
+            if not fields or spec.routing != 'rebalance':
+                return ()
+            producer = nodes[prev]
+            if producer.kernel.kind == 'MapOp':
+                if not _local_member(producer):
+                    return ()
+            elif (producer.kernel.kind not in ('MapBatchesOp', 'RepartitionOp')
+                  or not any(nodes[o].kernel.kind != 'RenameColumnsOp' for o in fields)
+                  or not _projection_head(producer, incoming[prev], channels)):
                 return ()
             return (prev, *reversed(fields))
         k = nodes[prev].kernel
@@ -329,7 +336,7 @@ def local_segments(graph, base, *, hosts, source_domains):
         # Include adjacent default maps when they already form one stream.
         head = tail[0]
         preceding = []
-        while len(incoming[head]) == 1:
+        while nodes[head].kernel.kind == 'MapOp' and len(incoming[head]) == 1:
             edge, = incoming[head]
             prev = edge.producer
             channel = channels[edge.edge_id]
