@@ -202,19 +202,25 @@ def source_read_bindings(graph, snapshots, *, bounds):
         )
         return _exclusion_read_bindings(graph, scan_columns)
 
-    # No second reader, callback, batch boundary or key/routing dependency.
-    if (len(snapshots) != 1 or len(graph.nodes) != 3 or len(graph.edges) != 2
-            or len(graph.terminals) != 1 or graph.sources != (snapshots[0].source_id,)):
+    # Only a single direct projection may narrow the reader. Downstream
+    # transformations still receive its original ordered result. Never infer
+    # column dependencies by examining a callback or a different branch.
+    if (len(snapshots) != 1 or snapshots[0].kind != 'lance' or len(graph.terminals) != 1
+            or graph.sources != (snapshots[0].source_id,) or len(graph.edges) != len(graph.nodes) - 1
+            or graph.value_edges):
         return {}
     nodes = {node.occurrence_id: node for node in graph.nodes}
     source, terminal = graph.sources[0], graph.terminals[0]
-    project = next((n for n in graph.nodes if n.kernel.kind == 'SelectColumnsOp'), None)
-    if (project is None or project.kernel.effect != 'pure' or nodes[source].kernel.kind != 'lance'
-            or nodes[terminal].kernel.kind not in ('iter_rows', 'take', 'take_all')
+    outgoing = {edge.producer: edge.consumer for edge in graph.edges}
+    if (len(outgoing) != len(graph.edges) or nodes[source].kernel.kind != 'lance'
+            or nodes[terminal].kernel.kind not in ('iter_rows', 'take', 'take_all', 'run')
             or any('graph_route' in n.kernel.configuration for n in graph.nodes)
-            or any(e.output_port != 'main' or e.input_port != 'main' for e in graph.edges)
-            or {(e.producer, e.consumer) for e in graph.edges} != {
-                (source, project.occurrence_id), (project.occurrence_id, terminal)}):
+            or any(e.output_port != 'main' or e.input_port != 'main' for e in graph.edges)):
+        return {}
+    project = nodes.get(outgoing.get(source))
+    if (project is None or project.kernel.kind != 'SelectColumnsOp' or project.kernel.effect != 'pure'
+            or any(n.kind == 'transform' and n.kernel.kind not in (
+                'SelectColumnsOp', 'DropColumnsOp', 'RenameColumnsOp', 'MapOp', 'FilterOp') for n in graph.nodes)):
         return {}
     from ..execution.compiler_support.dataflow_native import fixed_scan_projection
     columns = fixed_scan_projection(snapshots[0], project.kernel.configuration['columns'], bounds=bounds)
