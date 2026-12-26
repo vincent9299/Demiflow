@@ -548,8 +548,12 @@ def test_finite_delivery_replay_keeps_the_original_ack_and_refuses_a_new_seal(tm
 
 @pytest.fixture
 def unfused_runtime(monkeypatch):
+    # Both historical fixtures inspect execution_commits and original cut
+    # custody. The ordinary compiler now tracks independent operator heads.
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
     from demiflow.execution.action_driver import services
 
+    select_legacy_checkpoint(monkeypatch)
     resolve = services.resolve_action_runtime
 
     def unfused(request):
@@ -648,9 +652,9 @@ def test_one_local_worker_transfers_actual_parked_roots_and_next_wave_consumes_t
             transferred[key] = park['payload']['block']['row_count']
 
     def observe_ack(exchange, key, receiver, *, work_id=None, assignment_epoch=None,
-                    producer_partition=None, consumed_rows=None, admitted=True, released=True):
+                    producer_partition=None, consumed_rows=None, admitted=None, released=None, dispatch=True):
         result = acknowledge(exchange, key, receiver, work_id=work_id, assignment_epoch=assignment_epoch,
-            producer_partition=producer_partition, consumed_rows=consumed_rows, admitted=admitted, released=released)
+            producer_partition=producer_partition, consumed_rows=consumed_rows, admitted=admitted, released=released, dispatch=dispatch)
         if key in parked and admitted and key not in consumed:
             consumed.add(key)
         return result

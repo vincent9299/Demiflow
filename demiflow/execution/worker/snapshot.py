@@ -450,7 +450,7 @@ def _capture_demand_channels(runner, channels, *, retained=0):
 
 def capture_completion_state(runner, *, reason, channels, frontier, source_chunk=False, deadline=None):
     """Freeze actual whole facts once, before any completion storage write."""
-    from demiflow.execution.kernels.operator import kernel_image_bound, measured_finite_capture
+    from demiflow.execution.kernels.operator import kernel_image_bound, kernel_working_bytes, measured_finite_capture
     from demiflow.execution.sources.source_readers import capture_source_state
     from demiflow.execution.contracts.record_codec import metadata_bytes
     from .terminal_stop import terminal_stop_for_completion
@@ -505,9 +505,13 @@ def capture_completion_state(runner, *, reason, channels, frontier, source_chunk
         runner._frame_call(admit_workspace, workspace, bounds,
                           _frame_retained=sum(len(raw) for raw in images.values()))
     for key, kernel in kernels.items():
-        raw = (kernel.snapshot(capture_bytes=image_bounds[key[0]],
-                    capture_workspace=encoding_workspace if dynamic is not None else e._frame_workspace.business_limit,
-                    capture_admit=admit_image))
+        workspace = encoding_workspace if dynamic is not None else e._frame_workspace.business_limit
+        # A whole-work completion may have more room than an individual
+        # measured kernel. Respect the same bound used to start that kernel.
+        if kernel.spec.uses_measured_workspace(e._physical.bounds):
+            workspace = min(workspace, kernel_working_bytes(kernel.spec))
+        raw = kernel.snapshot(capture_bytes=image_bounds[key[0]], capture_workspace=workspace,
+                              capture_admit=admit_image)
         if type(raw) is not bytes or len(raw) > image_bounds[key[0]]:
             raise DataflowError('INVALID_CONTRACT', 'Natural kernel image exceeds its original passive proof')
         images[key[0]] = raw
