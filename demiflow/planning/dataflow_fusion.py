@@ -148,7 +148,7 @@ def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=
     return tuple(replacements.get(s.occurrences[0], s) for s in stages if s.occurrences[0] not in absorbed)
 
 
-def _segments(path, nodes):
+def _fallback_segments(path, nodes):
     """Take maximal field runs and only the supported single-stream callback shapes."""
     kinds = [nodes[o].kernel.kind for o in path]
     start = 0
@@ -171,6 +171,32 @@ def _segments(path, nodes):
         if end - start >= 2:
             yield tuple(path[start:end])
         start = end
+
+
+def _segments(path, nodes, task, sizes):
+    """Pack a single stream without cutting any task or joining two filters."""
+    start = 0
+    filtered = False
+    for i, occ in enumerate(path):
+        group = task[occ]
+        # The origin and all its relays must be on this very path. A second
+        # filter in the same task is ineligible and cannot be split off.
+        if group and (i == 0 or task[path[i - 1]] != group):
+            end = i + 1
+            while end < len(path) and task[path[end]] == group:
+                end += 1
+            if end - i != sizes[group]:
+                if i - start >= 2:
+                    yield tuple(path[start:i])
+                start, filtered = end, False
+        if i >= start and nodes[occ].kernel.kind == 'FilterOp':
+            if filtered:
+                if i - start >= 2:
+                    yield tuple(path[start:i])
+                start = i
+            filtered = True
+    if len(path) - start >= 2:
+        yield tuple(path[start:])
 
 
 def local_segments(graph, base, *, hosts, source_domains):
@@ -220,13 +246,17 @@ def local_segments(graph, base, *, hosts, source_domains):
         path = [first]
         while path[-1] in following:
             path.append(following[path[-1]])
-        for chain in _segments(path, nodes):
-            # A Filter's task identity can extend through projections outside this segment.
-            inside = Counter(task[o] for o in chain if task[o])
-            if any(sizes[t] != count for t, count in inside.items()):
-                continue
+        for chain in _segments(path, nodes, task, sizes):
             if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains):
                 groups.append(chain)
+            elif len(chain) > 2:
+                # Static preflight only. Keep smaller proven groups on a
+                # constrained host without another whole-plan search.
+                for part in _fallback_segments(chain, nodes):
+                    inside = Counter(task[o] for o in part if task[o])
+                    if all(sizes[t] == count for t, count in inside.items()) and _local_profile(
+                            nodes, [owners[o] for o in part], hosts=hosts, source_domains=source_domains):
+                        groups.append(part)
     return tuple(groups)
 
 

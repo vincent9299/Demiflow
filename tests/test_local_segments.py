@@ -75,8 +75,8 @@ def test_callback_shapes_respect_task_ownership_and_independent_concurrency():
     ds = dataset().map(identity_row)
     assert len(segments(*layout(ds.map(identity_row)))[0]) == 2
     graph, plan = layout(ds.map(identity_row).filter(keep).map(identity_row))
-    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[2:5]),)
-    assert len(segments(*layout(ds.filter(keep).map(identity_row).select_columns(['k'])))[0]) == 3
+    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[1:5]),)
+    assert len(segments(*layout(ds.filter(keep).map(identity_row).select_columns(['k'])))[0]) == 4
     assert not segments(*layout(ds.map(identity_row, concurrency=2)))
     assert not segments(*layout(ds.map(identity_row, queue_depth=1)))
     assert not segments(*layout(ds.map(identity_row, catch=(ValueError,))))
