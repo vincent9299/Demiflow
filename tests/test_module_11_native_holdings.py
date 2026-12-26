@@ -382,3 +382,39 @@ def test_new_borrow_keeps_closing_native_charge_until_actual_cleanup_exits(bound
     assert entry.closed and entry.cleanup_resident_bytes == 0 and not b._borrows
     a.release(first['key']); a.release(second['key'])
     a.close(); b.close()
+
+
+def test_last_borrowed_view_never_waits_for_peer_during_codec_cleanup(bounds):
+    import threading
+
+    sender, receiver = pair(bounds, shared=True)
+    row = record({'array': np.arange(1024)})
+    locator = sender.put((row,), format='records', row_count=1, encoded_bytes=row.encoded_bytes,
+                         carriers=('local_channel',), deadline_ms=500)
+    acks = []
+    root = read_peer(locator, bounds=bounds, receiver=receiver.endpoint, transport=receiver,
+                     deadline_ms=500, on_released=lambda: acks.append(1))
+    # A codec can keep the final native child after its borrow root closes.
+    child = [root.body[0].inline['array'][1:]]
+    root.close()
+    finished = threading.Event()
+
+    def drop():
+        child.clear()
+        finished.set()
+
+    worker = threading.Thread(target=drop)
+    try:
+        with receiver._lock:
+            worker.start()
+            assert finished.wait(3)
+            assert not receiver._native_releases.empty()
+            assert not acks
+        worker.join(3)
+        assert receiver.drain_releases() == 1 and acks == [1]
+        assert receiver.drain_releases() == 0
+        assert sender.try_release(locator['key'])
+    finally:
+        worker.join(3)
+        receiver.close(cancelled=True)
+        sender.close(cancelled=True)

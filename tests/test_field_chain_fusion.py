@@ -203,11 +203,11 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         if kind == 'pair':
             shape = [1, 2, 1]
         if kind == 'segment':
-            shape = [1, 3, 1, 1]
+            shape = [1, 4, 1]
         assert [len(s.occurrences) for s in plan.stages] == shape
         assert len(plan.operator_checkpoint['units']) == sum(shape)
         if mode == 'process':
-            cpu = {'filter': 1000, 'pair': 2000}.get(kind, 3000)
+            cpu = {'filter': 1000, 'pair': 2000, 'segment': 4000}.get(kind, 3000)
             assert plan.stages[1].profile.requests['cpu_millis'] == cpu
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
         with RunContext.resume(ref, execution=config):

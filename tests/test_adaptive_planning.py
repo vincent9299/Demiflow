@@ -154,7 +154,8 @@ def test_grouped_fields_feed_independent_adaptive_receivers(tmp_path, monkeypatc
         assert result.committed_output_rows == 16 and checked == set(range(16))
 
 
-def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monkeypatch, operator_store_capability):
+@pytest.mark.parametrize('extra', [0, 3])
+def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monkeypatch, operator_store_capability, extra):
     from dataset_run_fixture import identity_row
     import lance
     import pyarrow as pa
@@ -166,13 +167,16 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
 
     uri = str(tmp_path / 'lookup.lance')
     lance.write_dataset(pa.table({'key': range(32), 'v': [3 * i for i in range(32)]}), uri)
-    config = ExecutionConfig(workers=16, partitions=2, worker_mode='thread', memory_bytes=4 << 30,
+    config = ExecutionConfig(workers=20 if extra else 16, partitions=2, worker_mode='thread', memory_bytes=4 << 30,
         block_size=4, batch_rows=1, native_resources={'max_row_bytes': 8192})
     limits = {'memory_bytes': 4 << 30, 'max_control_bytes': 192 << 20, 'checkpoint_unconfirmed_rows': 2}
 
     def pipeline():
-        return (data.range(32).select_columns(['id']).rename_columns({'id': 'x'}).map(identity_row, concurrency=2)
-                .select_columns(['x']).rename_columns({'x': 'key'}).map(identity_row, concurrency=2)
+        rows = (data.range(32).select_columns(['id']).rename_columns({'id': 'x'}).map(identity_row, concurrency=2)
+                .select_columns(['x']).rename_columns({'x': 'key'}))
+        for _ in range(extra):
+            rows = rows.map(identity_row)
+        return (rows.map(identity_row, concurrency=2)
                 .map_lookup({'uri': uri, 'version': 1}, on='key', columns=['v'],
                             concurrency=1, max_bytes=4096, queue_depth=4))
 
@@ -182,7 +186,10 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
     pump = dataflow.DataflowExecution._pump_once
 
     def observe(*args, **kwargs):
-        plans.append(seal(*args, **kwargs))
+        # Before a width retry the reference itself may lack driver space.
+        # Observe that layout but only accept an actually sealed result.
+        plans.append(args[1])
+        plans[-1] = seal(*args, **kwargs)
         return plans[-1]
 
     def check(self, row):
@@ -216,10 +223,10 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
                 ref = run.ref
                 pipeline().run()
     base, selected = plans
-    assert len(base.stages) == 9
-    assert [len(s.occurrences) for s in selected.stages] == [1, 2, 1, 2, 1, 1, 1]
-    assert [sum(len(s.partitions) for s in p.stages) for p in plans] == [15, 11]
-    assert len(selected.exchanges) == 8 and len(selected.operator_checkpoint['units']) == 9
+    assert len(base.stages) == 9 + extra
+    assert [len(s.occurrences) for s in selected.stages] == [1, 2, 1, 2, *([extra] if extra else []), 1, 1, 1]
+    assert [sum(len(s.partitions) for s in p.stages) for p in plans] == [15 + extra, 11 + int(bool(extra))]
+    assert len(selected.exchanges) == 8 + extra and len(selected.operator_checkpoint['units']) == 9 + extra
     adaptive, = [e for e in selected.exchanges if e.routing == 'adaptive']
     assert len(adaptive.consumer_partitions) == 2
     assert adaptive == next(e for e in base.exchanges if e.routing == 'adaptive')
