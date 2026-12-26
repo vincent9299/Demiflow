@@ -4,6 +4,7 @@ Logical occurrences and their observations remain intact. This only chooses
 physical co-location in the existing GraphRunner. It creates no executor or
 recovery authority. Resource grants cover the sum of all live kernel windows.
 """
+from collections import Counter
 from dataclasses import replace
 
 from ..resources.contracts import ResourceProfile
@@ -23,7 +24,9 @@ def _local_member(node):
     k = node.kernel
     config = k.configuration
     facts = config.get('execution_contract', {})
-    if (node.kind != 'transform' or not k.mergeable or k.resource_role != 'cpu' or len(k.inputs) != 1
+    if (node.kind != 'transform' or (k.kind not in _FIELD_OPS and k.kind not in ('FilterOp', 'MapOp'))
+            or k.effect != 'pure' or k.state != 'none' or not k.mergeable or k.resource_role != 'cpu' or len(k.inputs) != 1
+            or k.inputs[0].requirement != 'incremental' or k.inputs[0].ordering != 'none'
             or facts.get('instance_scope') != 'work' or config.get('concurrency', 1) != 1
             or config.get('binding_adapter') != binding_adapter_for(k.kind)
             or config.get('thread_attempt') or config.get('process_lifecycle')
@@ -98,34 +101,172 @@ def local_chain(graph, adaptive):
     return tuple(chain) if kinds.count('FilterOp') <= 1 else ()
 
 
-def group_local_stages(graph, stages, chain, *, hosts, source_domains):
-    """Preserve all memory and the CPU of calls that may overlap."""
+def _local_profile(nodes, members, *, hosts, source_domains):
+    """A necessary host bound. The residency solver still proves all live windows."""
     from .dataflow_place import _host_profile_capable, _source_hosts
     from .dataflow_thread_fusion import _overlapping_calls
-    if any(len(s.occurrences) != 1 for s in stages):
-        return None  # Keep any more specialized layout intact.
-    owners = {s.occurrences[0]: s for s in stages}
-    members = [owners[occ] for occ in chain]
-    head = members[0]
-    width = len(head.partitions)
-    if any(len(s.partitions) != width or s.replica_target != width
+
+    width = len(members[0].partitions)
+    if any(len(s.occurrences) != 1 or len(s.partitions) != width or s.replica_target != width
            or s.profile.limits or s.profile.requirements
            or set(s.profile.requests) - {'cpu_millis', 'memory_bytes'} for s in members):
         return None
+    chain = tuple(s.occurrences[0] for s in members)
     memory = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) for s in members)
-    selected = set(chain)
-    overlap = any(_overlapping_calls(n.kernel) for n in graph.nodes if n.occurrence_id in selected)
+    overlap = any(_overlapping_calls(nodes[occ].kernel) for occ in chain)
     cpu = (sum if overlap else max)(s.profile.requests['cpu_millis'] for s in members)
     profile = ResourceProfile(requests={'cpu_millis': cpu, 'memory_bytes': memory})
-    if not any(memory <= host.logical_resources.get('memory_bytes', 0)
-               and cpu <= host.logical_resources.get('cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
-               and _host_profile_capable(profile, host) for host in _source_hosts(hosts, chain, source_domains)):
-        return None
-    group = replace(head, occurrences=chain, profile=profile, resident_bytes=memory,
-        replica_min=max(s.replica_min for s in members), replica_max=width,
-        output_bytes=sum(s.output_bytes for s in members), state_bytes=sum(s.state_bytes for s in members),
-        kernel_refs=tuple(dict.fromkeys(ref for s in members for ref in s.kernel_refs)))
-    return tuple(group if s is head else s for s in stages if s is head or s.occurrences[0] not in selected)
+    if any(memory <= host.logical_resources.get('memory_bytes', 0)
+           and cpu <= host.logical_resources.get('cpu_millis', host.logical_resources.get('cpu', 0) * 1000)
+           and _host_profile_capable(profile, host) for host in _source_hosts(hosts, chain, source_domains)):
+        return profile
+    return None
+
+
+def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=False):
+    """Assemble disjoint groups once, on fresh workspace floors, before placement."""
+    from .dataflow_place import _node_map, _stage_of_occurrence
+
+    if not partial and any(len(s.occurrences) != 1 for s in stages):
+        return None  # The whole-chain fast path never replaces a specialized layout.
+    nodes, owners = _node_map(graph), _stage_of_occurrence(stages)
+    replacements, absorbed = {}, set()
+    for chain in groups:
+        if any(o not in owners or o in replacements or o in absorbed for o in chain):
+            return None
+        members = [owners[occ] for occ in chain]
+        profile = _local_profile(nodes, members, hosts=hosts, source_domains=source_domains)
+        if profile is None:
+            return None
+        head = members[0]
+        replacements[chain[0]] = replace(head, occurrences=chain, profile=profile,
+            resident_bytes=profile.requests['memory_bytes'],
+            replica_min=max(s.replica_min for s in members), replica_max=len(head.partitions),
+            output_bytes=sum(s.output_bytes for s in members), state_bytes=sum(s.state_bytes for s in members),
+            kernel_refs=tuple(dict.fromkeys(ref for s in members for ref in s.kernel_refs)))
+        absorbed.update(chain[1:])
+    return tuple(replacements.get(s.occurrences[0], s) for s in stages if s.occurrences[0] not in absorbed)
+
+
+def _segments(path, nodes):
+    """Take maximal field runs and only the supported single-stream callback shapes."""
+    kinds = [nodes[o].kernel.kind for o in path]
+    start = 0
+    while start < len(path):
+        end = start + 1
+        if kinds[start] == 'MapOp':
+            if kinds[start:end + 2] == ['MapOp', 'FilterOp', 'MapOp']:
+                end += 2
+            elif (end < len(path) and kinds[end] == 'MapOp'
+                  and kinds[end:end + 3] != ['MapOp', 'FilterOp', 'MapOp']):
+                end += 1
+        else:
+            seen_filter = kinds[start] == 'FilterOp'
+            while end < len(path) and kinds[end] != 'MapOp':
+                if kinds[end] == 'FilterOp':
+                    if seen_filter:
+                        break
+                    seen_filter = True
+                end += 1
+        if end - start >= 2:
+            yield tuple(path[start:end])
+        start = end
+
+
+def local_segments(graph, base, *, hosts, source_domains):
+    """Walk actual one-to-one memory edges. Other branches keep their own placements."""
+    from .dataflow_place import _adjacency, _node_map, _routing, _stage_of_occurrence
+
+    if (graph.jobs or graph.value_edges or base.chunk_policies or not base.operator_checkpoint
+            or any(n.kernel.kind in ('LimitOp', 'take') or n.kernel.configuration.get('shared_actor')
+                   or 'graph_route' in n.kernel.configuration
+                   or (n.kernel.kind != 'WriteOp' and (n.kernel.configuration.get('ordered_output')
+                       or any(p.ordering != 'none' for p in n.kernel.inputs))) for n in graph.nodes)):
+        return ()
+    nodes, owners = _node_map(graph), _stage_of_occurrence(base.stages)
+    outgoing, incoming, _ = _adjacency(graph)
+    channels = {e.edge_id: e for e in base.exchanges}
+    task = {o: n.kernel.configuration.get('task_group') for o, n in nodes.items()}
+    sizes = Counter(t for t in task.values() if t)
+    # A finite writer remains a separate ordered owner. Only exact,
+    # cardinality-preserving projections are transparent to that boundary.
+    writes = any(n.kernel.kind == 'WriteOp' for n in graph.nodes)
+    eligible = set()
+    for o, node in nodes.items():
+        if (o not in owners or len(owners[o].occurrences) != 1
+                or len(incoming[o]) != 1 or len(outgoing[o]) != 1
+                or not _local_member(node)
+                or (node.kernel.kind not in _FIELD_OPS and (writes or len(owners[o].partitions) != 1))
+                or channels[outgoing[o][0].edge_id].routing == 'adaptive'
+                or channels[incoming[o][0].edge_id].routing == 'adaptive'):
+            continue
+        eligible.add(o)
+    following = {}
+    for o in eligible:
+        edge, = outgoing[o]
+        nxt = edge.consumer
+        if nxt not in eligible:
+            continue
+        channel = channels[edge.edge_id]
+        if (channel.routing == 'forward' and channel.mode == 'memory_incremental'
+                and _routing(nodes[nxt], edge.input_port) == ('forward', ())
+                and len(owners[o].partitions) == len(owners[nxt].partitions)):
+            following[o] = nxt
+    starts = following.keys() - set(following.values())
+    groups = []
+    for first in nodes:  # stable graph order, independent of edge enumeration
+        if first not in starts:
+            continue
+        path = [first]
+        while path[-1] in following:
+            path.append(following[path[-1]])
+        for chain in _segments(path, nodes):
+            # A Filter's task identity can extend through projections outside this segment.
+            inside = Counter(task[o] for o in chain if task[o])
+            if any(sizes[t] != count for t, count in inside.items()):
+                continue
+            if _local_profile(nodes, [owners[o] for o in chain], hosts=hosts, source_domains=source_domains):
+                groups.append(chain)
+    return tuple(groups)
+
+
+def preserves_boundaries(base, trial, groups):
+    """Compare only layout deltas. Both plans have already passed the same v9 verifier."""
+    from .dataflow_place import _stage_of_occurrence
+
+    if (not trial.operator_checkpoint or trial.policy != base.policy or trial.recovery != base.recovery
+            or trial.sources != base.sources or trial.splits != base.splits
+            or trial.operator_checkpoint['schema'] != base.operator_checkpoint['schema']):
+        return False
+    before = _stage_of_occurrence(base.stages)
+    heads = {group[0]: group for group in groups}
+    if len(trial.stages) != len(base.stages) - sum(len(group) - 1 for group in groups):
+        return False
+    for stage in trial.stages:
+        head = stage.occurrences[0]
+        if (stage.occurrences != heads.get(head, before[head].occurrences)
+                or stage.partitions != before[head].partitions
+                or any(stage.replica_target != before[o].replica_target for o in stage.occurrences)):
+            return False
+    # Validation binds each distribution to its ordered partition vector and
+    # each checkpoint unit to its original occurrence, inputs, outputs and scope.
+    # A merged member now uses its head's partition names at the same ordinals.
+    original = {e.edge_id: e for e in base.exchanges}
+    for e in trial.exchanges:
+        old = original[e.edge_id]
+        if (e.routing != old.routing or e.keys != old.keys or e.mode != old.mode
+                or e.route_epoch != old.route_epoch or e.scope_id != old.scope_id
+                or e.read_domain != old.read_domain or e.storage_bytes != old.storage_bytes
+                or e.transport_requirement != old.transport_requirement):
+            return False
+        if e.producer_partitions != e.consumer_partitions and (
+                e.credit_rows != old.credit_rows or e.credit_bytes != old.credit_bytes):
+            return False
+        if e.distribution != old.distribution and (
+                not e.distribution or not old.distribution
+                or replace(e.distribution, partitions=old.distribution.partitions) != old.distribution):
+            return False
+    return True
 
 
 def fuse_single_worker_pipeline(graph, stages, *, policy, bounds, hosts=None, source_domains=None):

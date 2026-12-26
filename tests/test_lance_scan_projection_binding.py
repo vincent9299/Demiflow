@@ -166,3 +166,19 @@ def test_unused_oversized_column_still_fails(tmp_path, variable, operator_store_
     with pytest.raises(DataflowError, match='BUDGET_EXCEEDED|byte budget|max_row_bytes'):
         with RunContext.start(tmp_path / 'run', limits=limits(), execution=config):
             list(data.read_lance(src.uri, version=1).select_columns(['key']).iter_rows())
+
+
+def test_direct_scan_projection_survives_multiple_transforms(tmp_path, monkeypatch, operator_store_capability):
+    from dataset_run_fixture import identity_row
+
+    table = pa.table({'id': range(24), 'unused': pa.array([b'x' * 1024] * 24, type=pa.binary(1024))})
+    src = lance.write_dataset(table, tmp_path / 'fixed')
+    scans = observe_scans(monkeypatch)
+    config = ExecutionConfig(workers=8, partitions=1, worker_mode='thread', memory_bytes=4 << 30)
+    with RunContext.start(tmp_path / 'run', limits=limits(), execution=config):
+        rows = (data.read_lance(src.uri, version=1, batch_size=4)
+                .select_columns(['id']).rename_columns({'id': 'x'}).map(identity_row, concurrency=2)
+                .take_all(max_rows=24, max_bytes=65536))
+    assert sorted(row['x'] for row in rows) == list(range(24))
+    assert scans and all(version == 1 and names == ['id'] for version, names, _ in scans)
+    assert sum(size for _, _, size in scans) < table.nbytes // 50

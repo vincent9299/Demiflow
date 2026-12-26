@@ -23,7 +23,7 @@ def test_field_chain_preserves_every_partition_and_workspace(width):
     graph, _, _, stages = compiled(fields(), default_partitions=width, max_replicas=8)
     chain = local_chain(replace(graph, edges=graph.edges[::-1]), None)
     assert chain == tuple(n.occurrence_id for n in graph.nodes if n.kind == 'transform')
-    source, group, sink = group_local_stages(graph, stages, chain, hosts=HOSTS, source_domains=None)
+    source, group, sink = group_local_stages(graph, stages, (chain,), hosts=HOSTS, source_domains=None)
     assert (source, sink) == (stages[0], stages[-1])
     assert group.occurrences == chain and group.partitions == stages[1].partitions
     assert group.replica_max == group.replica_target == width
@@ -39,12 +39,12 @@ def test_no_pooling_grants_across_hosts_or_buckets():
     chain = local_chain(graph, None)
     hosts = tuple(replace(HOSTS[0], host_id=str(i),
         logical_resources={'memory_bytes': 200 << 20, 'cpu_millis': 4000}) for i in range(4))
-    assert group_local_stages(graph, stages, chain, hosts=hosts, source_domains=None) is None
-    assert group_local_stages(graph, stages, chain, hosts=HOSTS, source_domains={chain[1]: 'private'}) is None
+    assert group_local_stages(graph, stages, (chain,), hosts=hosts, source_domains=None) is None
+    assert group_local_stages(graph, stages, (chain,), hosts=HOSTS, source_domains={chain[1]: 'private'}) is None
     middle = stages[2]
     for incompatible in (replace(middle, partitions=middle.partitions[:1], replica_target=1),
                          replace(middle, profile=replace(middle.profile, limits=middle.profile.requests))):
-        assert group_local_stages(graph, (*stages[:2], incompatible, *stages[3:]), chain,
+        assert group_local_stages(graph, (*stages[:2], incompatible, *stages[3:]), (chain,),
                                   hosts=HOSTS, source_domains=None) is None
 
 
@@ -71,7 +71,7 @@ def test_process_field_chain_keeps_logical_streams_and_checkpoint_heads(tmp_path
     original, attempts = place._compile_whole_physical, []
 
     def observed(*args, **kwargs):
-        attempts.append(kwargs.get('_local_chain'))
+        attempts.append(kwargs.get('_local_groups'))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(place, '_compile_whole_physical', observed)
@@ -81,7 +81,7 @@ def test_process_field_chain_keeps_logical_streams_and_checkpoint_heads(tmp_path
                 .take_all(max_rows=31, max_bytes=1 << 20))
         assert sorted(row['x'] for row in rows) == list(range(31))
         p = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
-        assert attempts == [p.stages[1].occurrences]
+        assert attempts == [(p.stages[1].occurrences,)]
         assert [(len(s.partitions), len(s.occurrences)) for s in p.stages] == [(2, 1), (2, 3), (1, 1)]
         assert len(p.exchanges) == 4 and all(e.mode == 'memory_incremental' for e in p.exchanges)
         internal = [e for e in p.exchanges if e.producer_partitions == e.consumer_partitions]
@@ -151,7 +151,9 @@ def even(row):
     return row['id'] % 2 == 0
 
 
-@pytest.mark.parametrize(('kind', 'mode'), [('filter', 'process'), ('maps', 'process'), ('maps', 'thread')])
+@pytest.mark.parametrize(('kind', 'mode'), [
+    ('filter', 'process'), ('maps', 'process'), ('maps', 'thread'),
+    ('pair', 'process'), ('segment', 'process')])
 def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeypatch, kind, mode):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
@@ -162,7 +164,10 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         ds = data.range(17)
         if kind == 'filter':
             return ds.select_columns(['id']).filter(even).select_columns(['id'])
-        return ds.map(plus_one).filter(even).map(plus_one)
+        if kind == 'pair':
+            return ds.map(plus_one).map(plus_one)
+        chain = ds.map(plus_one).filter(even).map(plus_one)
+        return chain.select_columns(['id']) if kind == 'segment' else chain
 
     pump = dataflow.DataflowExecution._pump_once
     plans = []
@@ -195,11 +200,17 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         plan, = plans
         # Thread mode already co-locates the complete asynchronous suffix.
         shape = [1, 4] if mode == 'thread' else [1, 3, 1]
+        if kind == 'pair':
+            shape = [1, 2, 1]
+        if kind == 'segment':
+            shape = [1, 3, 1, 1]
         assert [len(s.occurrences) for s in plan.stages] == shape
-        assert len(plan.operator_checkpoint['units']) == 5
+        assert len(plan.operator_checkpoint['units']) == sum(shape)
         if mode == 'process':
-            assert plan.stages[1].profile.requests['cpu_millis'] == (1000 if kind == 'filter' else 3000)
+            cpu = {'filter': 1000, 'pair': 2000}.get(kind, 3000)
+            assert plan.stages[1].profile.requests['cpu_millis'] == cpu
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
         with RunContext.resume(ref, execution=config):
             rows = pipeline().take_all(max_rows=17, max_bytes=1 << 20)
-        assert rows == [{'id': i} for i in (range(0, 17, 2) if kind == 'filter' else range(3, 19, 2))]
+        expected = {'filter': range(0, 17, 2), 'pair': range(2, 19)}.get(kind, range(3, 19, 2))
+        assert rows == [{'id': i} for i in expected]
