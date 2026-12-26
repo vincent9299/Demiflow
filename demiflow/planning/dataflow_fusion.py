@@ -14,8 +14,6 @@ from .dataflow_registry import terminal_registry
 _SOURCES = frozenset({'items', 'range', 'file', 'lance', 'materialized', 'iterable', 'literal_empty'})
 _TERMINALS = frozenset(terminal_registry())
 _FIELD_OPS = frozenset({'SelectColumnsOp', 'RenameColumnsOp', 'DropColumnsOp'})
-
-
 _PROJECT_PRODUCERS = frozenset({'join', 'RepartitionOp', 'MapBatchesOp'})
 
 
@@ -141,14 +139,22 @@ def local_chain(graph, adaptive):
     return tuple(chain) if kinds.count('FilterOp') <= 1 else ()
 
 
-def _aligned_tail(graph, base):
+def _local_index(graph, base):
+    from .dataflow_place import _adjacency, _node_map, _stage_of_occurrence
+
+    outgoing, incoming, _ = _adjacency(graph)
+    return (_node_map(graph), _stage_of_occurrence(base.stages), outgoing, incoming,
+            {e.edge_id: e for e in base.exchanges})
+
+
+def _aligned_tail(graph, base, *, index=None):
     """Prove the one implicit 1 -> P -> 1 detour into a count-only terminal.
 
     Only exact field operators lose buckets. Callback ownership, its input
     route and every user-requested shuffle stay put. Re-derive this proof
     from the reference layout at assembly and verification, never from a hint.
     """
-    from .dataflow_place import _adjacency, _node_map, _routing, _stage_of_occurrence
+    from .dataflow_place import _routing
 
     if (len(graph.terminals) != 1 or len(graph.sources) != 1 or graph.jobs or graph.value_edges
             or base.chunk_policies or not base.operator_checkpoint
@@ -157,14 +163,12 @@ def _aligned_tail(graph, base):
                    or 'graph_route' in n.kernel.configuration or n.kernel.configuration.get('ordered_output')
                    or any(p.ordering != 'none' for p in n.kernel.inputs) for n in graph.nodes)):
         return ()
-    nodes, owners = _node_map(graph), _stage_of_occurrence(base.stages)
+    nodes, owners, outgoing, incoming, channels = index or _local_index(graph, base)
     current, = graph.terminals
     sink = nodes[current]
     if (sink.kernel.kind != 'run' or len(owners[current].partitions) != 1
             or len(owners[current].occurrences) != 1):
         return ()
-    outgoing, incoming, _ = _adjacency(graph)
-    channels = {e.edge_id: e for e in base.exchanges}
     fields = []
     while len(incoming[current]) == 1:
         edge, = incoming[current]
@@ -231,13 +235,17 @@ def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=
     if not partial and any(len(s.occurrences) != 1 for s in stages):
         return None  # The whole-chain fast path never replaces a specialized layout.
     nodes, owners = _node_map(graph), _stage_of_occurrence(stages)
-    tail = _aligned_tail(graph, reference) if reference is not None else ()
     replacements, absorbed = {}, set()
     for chain in groups:
         if any(o not in owners or o in replacements or o in absorbed for o in chain):
             return None
         members = [owners[occ] for occ in chain]
-        aligned = frozenset(tail[1:]) if tail and chain[-len(tail):] == tail else ()
+        aligned = ()
+        if any(len(s.partitions) != len(members[0].partitions) for s in members):
+            tail = _aligned_tail(graph, reference) if reference is not None else ()
+            if not tail or chain[-len(tail):] != tail:
+                return None
+            aligned = frozenset(tail[1:])
         profile = _local_profile(nodes, members, hosts=hosts, source_domains=source_domains, aligned=aligned)
         if profile is None:
             return None
@@ -304,7 +312,7 @@ def _segments(path, nodes, task, sizes):
 
 def local_segments(graph, base, *, hosts, source_domains):
     """Walk actual one-to-one memory edges. Other branches keep their own placements."""
-    from .dataflow_place import _adjacency, _node_map, _routing, _stage_of_occurrence
+    from .dataflow_place import _routing
 
     if (graph.jobs or graph.value_edges or base.chunk_policies or not base.operator_checkpoint
             or any(n.kernel.kind in ('LimitOp', 'take') or n.kernel.configuration.get('shared_actor')
@@ -312,9 +320,8 @@ def local_segments(graph, base, *, hosts, source_domains):
                    or (n.kernel.kind != 'WriteOp' and (n.kernel.configuration.get('ordered_output')
                        or any(p.ordering != 'none' for p in n.kernel.inputs))) for n in graph.nodes)):
         return ()
-    nodes, owners = _node_map(graph), _stage_of_occurrence(base.stages)
-    outgoing, incoming, _ = _adjacency(graph)
-    channels = {e.edge_id: e for e in base.exchanges}
+    index = _local_index(graph, base)
+    nodes, owners, outgoing, incoming, channels = index
     task = {o: n.kernel.configuration.get('task_group') for o, n in nodes.items()}
     sizes = Counter(t for t in task.values() if t)
     # A finite writer remains a separate ordered owner. Only exact,
@@ -331,7 +338,7 @@ def local_segments(graph, base, *, hosts, source_domains):
             continue
         eligible.add(o)
     groups = []
-    tail = _aligned_tail(graph, base)
+    tail = _aligned_tail(graph, base, index=index)
     if tail:
         # Include adjacent default maps when they already form one stream.
         head = tail[0]
