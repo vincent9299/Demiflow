@@ -1251,7 +1251,7 @@ def _prefer_completion_feasible(graph, current, candidate, *, preferred, executi
 
 def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, residency, *,
         snapshots, splits, policy, hosts, bounds, constants_ref, jobs, values, capability,
-        finite_spool_bound, source_domains, execution=None, checkpoint_fit=None):
+        finite_spool_bound, source_domains, execution=None, checkpoint_fit=None, full_width=False):
     """Fit owner-proved completion floors before optional checkpoint/codec room.
 
     A tentative whole layout is also the input to chunk search. If its full
@@ -1305,9 +1305,9 @@ def _fit_whole_completion_workspace(graph, floor_graph, stages, exchanges, resid
                 floor_graph, snapshots, grown, exchanges, hosts=hosts, bounds=bounds, policy=policy,
                 finite_spool_bound=finite_spool_bound, source_domains=source_domains,
                 constants_ref=constants_ref if execution is not None else None, composition_graph=graph,
-                checkpoint_fit=checkpoint_fit)
+                checkpoint_fit=checkpoint_fit, full_width=full_width)
         except DataflowError as error:
-            if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+            if full_width or error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             return original
     raise _error('INTERNAL_PROTOCOL', 'Whole completion workspace proof did not converge')
@@ -1747,7 +1747,7 @@ def _bounded_resident_handoffs(graph, snapshots, stages, exchanges, bounds, fini
 
 def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bounds, policy,
                               finite_spool_bound=None, source_domains=None, constants_ref=None, composition_graph=None,
-                              checkpoint_fit=None):
+                              checkpoint_fit=None, full_width=False):
     """Choose new-plan transport; never reinterpret an already sealed exchange.
 
     Return selected stages, exchanges and residency together. Smaller activity
@@ -1830,7 +1830,7 @@ def _select_budgeted_residency(graph, snapshots, stages, exchanges, *, hosts, bo
                                          max_cpu_millis=cpu_ceiling, publication_workspace_bytes=publication,
                                          publication_reservation=reservation, source_domains=source_domains, source_snapshots=snapshots)
     except DataflowError as original:
-        if original.code != "RESOURCE_INFEASIBLE" or any(e.routing == 'adaptive' for e in exchanges):
+        if full_width or original.code != "RESOURCE_INFEASIBLE" or any(e.routing == 'adaptive' for e in exchanges):
             raise
         # Target is simultaneous instance preference, not logical membership.
         # Keep every original partition and route while trying each smaller
@@ -2091,6 +2091,7 @@ def compile_physical_dataflow(
     execution=None,
     _operator_checkpoints=True,
     check_deadline=None,
+    _try_local=True,
 ) -> PhysicalDataflow:
     """Select the original resource layout, then prove shared-call progress.
 
@@ -2115,6 +2116,58 @@ def compile_physical_dataflow(
     # Refuse an impossible original C before querying program loading facts.
     from demiflow.execution.scheduler.driver_control import control_base_capacity, control_budget_layout
     control_budget_layout(capacity_bytes=control_base_capacity(bounds), raw_window_bytes=0)
+
+    def prove_hosts(physical):
+        # Source access is a current deployment proof. Recheck the actual
+        # final groups after every optional fusion/parking choice; no fallback
+        # may silently place a source on a host lacking its original access.
+        from demiflow.execution.contracts.transport_requirements import transport_stage_groups
+        from .dataflow_transport_candidates import shared_stage_ids
+        stage_by_id = {stage.stage_id: stage for stage in physical.stages}
+        _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
+                                for group in physical.residency.simultaneous_groups),
+                           hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges),
+                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges),
+                           source_widths=_source_widths(physical.stages, physical.sources),
+                           chunk_stages={stage.stage_id for stage in physical.stages
+                               if any(set(stage.occurrences).intersection(chunk.occurrences)
+                                      for chunk in physical.chunk_policies.values())})
+
+    from .dataflow_control import seal_execution_proofs
+
+    def finish(candidate, *, full_width=False):
+        if check_deadline is not None:
+            check_deadline()
+        return seal_execution_proofs(graph, candidate, execution=execution, hosts=hosts,
+            source_domains=source_domains, node_groups=execution.node_groups, full_width=full_width)
+
+    # The optional layout gets one attempt at the original width and deadline.
+    # Never trade an adaptive receiver, live exchange or reader for fewer Works.
+    if (_try_local and _operator_checkpoints and policy.fusion and policy.durability != 'durable'
+            and policy.max_active_workers != 1 and len(graph.nodes) >= 4 and len(graph.sources) == 1):
+        from .dataflow_fusion import local_chain
+        adaptive = _preferred_adaptive_input(graph, policy, bounds)
+        chain = local_chain(graph, adaptive)
+        if chain:
+            try:
+                candidate = _compile_whole_physical(graph, snapshots, splits, policy=policy,
+                    hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
+                    source_domains=source_domains, execution=execution, _operator_checkpoints=True,
+                    check_deadline=check_deadline, _adaptive_edge=adaptive, _measured_terminal=adaptive is not None,
+                    _local_chain=chain)
+                if (candidate is not None and candidate.operator_checkpoint is not None
+                        and all(e.mode == _MEMORY_MODE for e in candidate.exchanges)
+                        and (adaptive is None or any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
+                                                    for e in candidate.exchanges))
+                        and all(s.replica_target == len(s.partitions) for s in candidate.stages)):
+                    prove_hosts(candidate)
+                    return finish(candidate, full_width=True)
+            except DataflowError as error:
+                unsupported_layout = (error.code == 'UNSUPPORTED_CAPABILITY'
+                    and error.context.get('resource_scope') == 'operator_checkpoint_layout')
+                if not unsupported_layout and error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+
     restricted = False
     try:
         # D11: the universal (any) candidate is always proved first.
@@ -2147,26 +2200,9 @@ def compile_physical_dataflow(
                     raise
                 raise refused from exc
     if source_domains is not None or restricted:
-        # Source access is a current deployment proof. Recheck the actual
-        # final groups after every optional fusion/parking choice; no fallback
-        # may silently place a source on a host lacking its original access.
-        from demiflow.execution.contracts.transport_requirements import transport_stage_groups
-        from .dataflow_transport_candidates import shared_stage_ids
-        stage_by_id = {stage.stage_id: stage for stage in physical.stages}
-        _prove_host_groups(tuple(tuple(stage_by_id[key] for key in group)
-                                for group in physical.residency.simultaneous_groups),
-                           hosts=hosts, source_domains=source_domains, transport_groups=transport_stage_groups(physical.stages, physical.exchanges),
-                           shared_stages=shared_stage_ids(physical.stages, physical.exchanges),
-                           source_widths=_source_widths(physical.stages, physical.sources),
-                           chunk_stages={stage.stage_id for stage in physical.stages
-                               if any(set(stage.occurrences).intersection(chunk.occurrences)
-                                      for chunk in physical.chunk_policies.values())})
-    from .dataflow_control import seal_execution_proofs
-    if check_deadline is not None:
-        check_deadline()
+        prove_hosts(physical)
     try:
-        return seal_execution_proofs(graph, physical, execution=execution, hosts=hosts,
-            source_domains=source_domains, node_groups=execution.node_groups)
+        return finish(physical)
     except DataflowError as error:
         width = policy.max_active_workers or sum(stage.replica_max for stage in physical.stages)
         if (not _operator_checkpoints or error.code != 'RESOURCE_INFEASIBLE'
@@ -2182,7 +2218,7 @@ def compile_physical_dataflow(
             hosts=hosts, bounds=bounds, constants_ref=constants_ref,
             finite_spool_bound=finite_spool_bound, node_groups=node_groups,
             source_domains=source_domains, execution=execution,
-            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
+            _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline, _try_local=False)
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
@@ -2396,6 +2432,14 @@ def _validate_execution_progress(graph, physical, *, bound=True):
             or plain(physical.residency.execution_group_progress) != plain(group_progress)):
         raise _error('INVALID_CONTRACT', 'Sealed execution progress differs from its original declarations')
 
+def _preferred_adaptive_input(graph, policy, bounds):
+    if (policy.durability != 'durable'
+            and (policy.max_active_workers is None or policy.max_active_workers >= 4)
+            and min(policy.default_partitions, policy.max_replicas, bounds.max_partitions) > 1):
+        return _adaptive_input(graph)
+    return None
+
+
 def _select_physical_dataflow(
     graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, finite_spool_bound=None,
     source_domains=None, execution=None, _operator_checkpoints=False, check_deadline=None,
@@ -2415,10 +2459,8 @@ def _select_physical_dataflow(
     arguments = dict(policy=policy, hosts=hosts, bounds=bounds, constants_ref=constants_ref,
                      finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
                      _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
-    if (_operator_checkpoints and policy.durability != 'durable'
-            and (policy.max_active_workers is None or policy.max_active_workers >= 4)
-            and min(policy.default_partitions, policy.max_replicas, bounds.max_partitions) > 1):
-        adaptive = _adaptive_input(graph)
+    if _operator_checkpoints:
+        adaptive = _preferred_adaptive_input(graph, policy, bounds)
         if adaptive is not None:
             # Try to retain source throughput first. Only the number of
             # concurrent readers changes on retry, never the split identities.
@@ -2652,7 +2694,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
                       _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False,
                       _preserve_finite_suffix=False, _adaptive_edge=None,
-                      check_deadline=None, _trial=None) -> PhysicalDataflow:
+                      check_deadline=None, _trial=None, _local_chain=()) -> PhysicalDataflow | None:
     if check_deadline is not None:
         check_deadline()
     _check_bounds(bounds)
@@ -2732,6 +2774,11 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from .dataflow_thread_fusion import fuse_thread_suffix
         stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = select_fusion_groups(graph, stages, policy=policy, source_domains=source_domains, hosts=hosts)
+    if _local_chain:
+        from .dataflow_fusion import group_local_stages
+        stages = group_local_stages(graph, stages, _local_chain, hosts=hosts, source_domains=source_domains)
+        if stages is None:
+            return None
     from .dataflow_graph_adapter import specialize_graph_stages, specialize_graph_exchanges
     stages = specialize_graph_stages(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = tuple(stage for stage in stages if not refs.intersection(stage.occurrences))
@@ -2808,7 +2855,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
             graph, snapshots, stages, exchanges, hosts=hosts, bounds=bounds, policy=policy,
             finite_spool_bound=finite_spool_bound, source_domains=source_domains,
             constants_ref=constants_ref if execution is not None else None, composition_graph=declared_graph,
-            checkpoint_fit=checkpoint_fit)
+            checkpoint_fit=checkpoint_fit, full_width=bool(_local_chain))
     except DataflowError as exc:
         from ..execution.contracts.relational_region import (
             JOIN_PROBE_SUFFIX, KEY_BATCH_ARROW_SUFFIX, OFFSET_PREFIX, TYPED_JOIN_SUFFIX,
@@ -2861,7 +2908,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         snapshots=snapshots, splits=splits, policy=policy, hosts=hosts, bounds=bounds,
         constants_ref=constants_ref, jobs=jobs, values=values, capability=capability,
         finite_spool_bound=finite_spool_bound, source_domains=source_domains, execution=execution,
-        checkpoint_fit=checkpoint_fit)
+        checkpoint_fit=checkpoint_fit, full_width=bool(_local_chain))
     # The saver and its immutable capture coexist with business. Keep their
     # proven owner windows in the same original Worker grant before allocating
     # optional codec slack; do not enlarge a kernel's per-call business window.

@@ -3262,7 +3262,12 @@ class DataflowExecution:
                     raise DataflowError('CAPACITY_PENDING',
                         'Original delivery awaits its assigned receiver startup', retryable=True)
                 peer = payload.get('block', {}).get('peer')
+                # A source can block on its next pull until its previous
+                # output is consumed. Never queue that delivery back onto
+                # the source business thread. The receiver can borrow the
+                # same local block independently through local_channel.
                 direct = (peer is not None and receiver is not None and 'local_ref' in peer['offers']
+                    and not work.source_split_ids
                     and (relation := endpoint.reader_relation(receiver.binding_snapshot().installed_transport)) is not None
                     and relation.shared_allowed is True)
                 target = self._exchange.route(payload, spec, endpoint, self._by_partition,

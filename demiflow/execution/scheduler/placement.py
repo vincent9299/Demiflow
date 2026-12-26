@@ -279,10 +279,7 @@ class DataflowScheduler(CompositionPlacement):
         host = next((host for host in self._hosts if host.host_id == host_id), None)
         return host is not None and required <= set(host.source_domains)
 
-    def _host_allowed(self, stage_id, profile, host, *, input_refs=(), provider=None):
-        from ...resources.contracts import required_isolation
-        if host.provider != ('local' if stage_id not in self._stages else self._policy.provider):
-            return False
+    def _required_runtime_revision(self):
         read_revision = getattr(self._resources.state, 'runtime_revision', None)
         if not callable(read_revision):
             raise DataflowError('FENCED', 'Original resource state has no runtime revision proof')
@@ -292,7 +289,13 @@ class DataflowScheduler(CompositionPlacement):
             raise DataflowError(error.code, error.reason) from error
         if not isinstance(revision, str) or not revision:
             raise DataflowError('FENCED', 'Original resource state has no runtime revision proof')
-        if host.runtime_revision != revision:
+        return revision
+
+    def _host_allowed(self, stage_id, profile, host, *, input_refs=(), provider=None):
+        from ...resources.contracts import required_isolation
+        if host.provider != ('local' if stage_id not in self._stages else self._policy.provider):
+            return False
+        if host.runtime_revision != self._required_runtime_revision():
             return False
         roots = [self._physical.constants_ref]
         if self._sealed is not None:
@@ -391,6 +394,13 @@ class DataflowScheduler(CompositionPlacement):
                 else:
                     if failure is not None:
                         raise failure
+                    # Only diagnose after exhausting the original candidates.
+                    # Mixed pools may still have a matching worker.
+                    revisions = {h.runtime_revision for h in self._hosts if h.provider == self._policy.provider}
+                    if revisions and (required := self._required_runtime_revision()) not in revisions:
+                        raise DataflowError('CODE_MISMATCH',
+                            f'No worker matches the original runtime revision {required}. '
+                            'Resume with the original DemiFlow build or start a new run.')
                     raise DataflowError('RESOURCE_INFEASIBLE', 'No original composition fits the placement preview')
             else:
                 if not self._lease_host_allowed(lease, input_refs=work.input_refs):

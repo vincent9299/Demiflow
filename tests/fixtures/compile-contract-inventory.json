@@ -363,6 +363,7 @@
    "graph_route": [
     "execution/seal/plan.py",
     "planning/dataflow_distribution.py",
+    "planning/dataflow_fusion.py",
     "planning/dataflow_graph_adapter.py",
     "planning/dataflow_place.py",
     "planning/dataflow_relational_regions.py",
@@ -477,6 +478,7 @@
     "planning/dataflow_training.py"
    ],
    "names": [
+    "execution/kernels/operator_image_budget.py",
     "operators/relational.py",
     "planning/dataflow_distribution.py",
     "planning/dataflow_relational_regions.py"
@@ -536,6 +538,7 @@
    "ordered_output": [
     "execution/kernels/operator.py",
     "planning/dataflow_distribution.py",
+    "planning/dataflow_fusion.py",
     "planning/dataflow_place.py"
    ],
    "output": [
@@ -676,6 +679,7 @@
     "execution/worker/diagnostics.py",
     "planning/dataflow_budget.py",
     "planning/dataflow_configuration.py",
+    "planning/dataflow_fusion.py",
     "planning/dataflow_place.py"
    ],
    "shared_auxiliary_state": [
@@ -767,7 +771,8 @@
    ],
    "task_group": [
     "execution/kernels/operator.py",
-    "planning/dataflow_compile.py"
+    "planning/dataflow_compile.py",
+    "planning/dataflow_fusion.py"
    ],
    "task_load_bytes": [
     "execution/worker/diagnostics.py",

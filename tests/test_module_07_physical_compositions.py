@@ -223,6 +223,18 @@ def test_unconfirmed_actual_observation_never_opens_work(kind):
     assert scheduler._resident_used == 5*MIB and len(resources.applied) == 1
 
 
+def test_placement_identifies_runtime_drift_without_granting_a_foreign_worker():
+    scheduler, resources, ready = fixture(two_hosts=True)
+    pending = ((scheduler._stages['stage-0'], ready),)
+    resources.state.runtime_revision = lambda: 'original-build'
+    with pytest.raises(DataflowError, match='original runtime revision original-build') as error:
+        scheduler.place_hosts(pending)
+    assert error.value.code == 'CODE_MISMATCH' and not resources.applied
+    first, second = scheduler._hosts
+    scheduler._hosts = (first, replace(second, runtime_revision='original-build'))
+    assert scheduler.place_hosts(pending) == {ready.operation_id: second.host_id}
+
+
 def test_all_composition_members_require_verified_source_host_before_request():
     scheduler, resources, ready = fixture(two_hosts=True, source_domains={'occurrence-1': 'second-source'})
     hosts = scheduler.place_hosts(((scheduler._stages['stage-0'], ready),))

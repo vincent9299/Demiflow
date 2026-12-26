@@ -187,3 +187,46 @@ def test_live_delivery_bounds_can_only_tighten_the_original_plan():
     with pytest.raises(DataflowError, match='sealed plan, store and original bounds'):
         DeliveryExchange(bounds=expanded, physical=physical,
             store=SimpleNamespace(store_id=physical.policy.store_id))
+
+
+def test_fused_edge_uses_no_physical_slot_beside_the_terminal():
+    graph, physical, works = plan(limit=1)
+    stage = replace(physical.stages[0], occurrences=(sha('p'), sha('c')))
+    edge = replace(physical.exchanges[0], consumer_partitions=stage.partitions)
+    physical = replace(physical, stages=(stage,), exchanges=(edge,))
+    exchange = DeliveryExchange(bounds=physical.bounds, physical=physical,
+        store=SimpleNamespace(store_id=physical.policy.store_id))
+    exchange.bind_admission(physical, graph, (works['p'],))
+    assert exchange._admission_lanes == {('terminal', 'p')}
+
+
+def test_parked_output_can_enter_beside_an_empty_live_lane():
+    # A live upstream can finish before a producer emits its first parked
+    # output. An unoccupied live lane must still leave room for that output.
+    from test_module_11_delivery_identity import Endpoint
+    graph, physical, works = plan(limit=2)
+    downstream = make('GraphEdge', edge_id=sha('parked'), producer=sha('c'), consumer=sha('end'))
+    graph = replace(graph, terminals=(sha('end'),), edges=(*graph.edges, downstream),
+        nodes=(*graph.nodes, make('GraphNode', occurrence_id=sha('end'), kind='terminal')))
+    parked = replace(physical.exchanges[0], edge_id=downstream.edge_id, channel_id='parked',
+        producer_partitions=('c',), consumer_partitions=('end',), mode='durable_incremental')
+    physical = replace(physical, stages=(*physical.stages,
+        make('StageSpec', stage_id='end', occurrences=(sha('end'),), partitions=('end',))),
+        exchanges=(*physical.exchanges, parked))
+    exchange = DeliveryExchange(bounds=physical.bounds, physical=physical,
+        store=SimpleNamespace(store_id=physical.policy.store_id, retain=lambda ref, owner: None))
+    exchange.bind_admission(physical, graph, works)
+    producer = Endpoint('c')
+    producer.logical_worker_identity = (('c', 'boot-c'), (works['c'].work_id, 1))
+    def send(i):
+        key = sha(str(i))
+        block = TransferBlock('demiflow.transfer_block.v1', key, 1, 10, make('ArtifactRef'), None)
+        payload = dict(delivery_id=key, producer_partition='c', target_partition='end',
+            edge_id=parked.edge_id, route_epoch=parked.route_epoch,
+            block=transfer_document(block, bounds=physical.bounds),
+            first_route_sequence=i, last_route_sequence=i)
+        exchange.route(payload, parked, producer, {}, parking=True, bounds=physical.bounds)
+    send(0)
+    assert exchange.operator_park_pending(producer)
+    with pytest.raises(DataflowError, match='preserves downstream progress'):
+        send(1)

@@ -137,3 +137,16 @@ def test_default_budget_cold_restore_uses_the_original_closed_forest_proof(
     with RunContext.resume(reference, execution=config):
         assert pipeline().take_all(max_rows=300, max_bytes=1 << 20) == [
             {'id': index} for index in range(257)]
+
+
+@pytest.mark.parametrize('name', ['x', 'other_name', '键"\\'])
+def test_rename_growth_covers_every_intermediate_key_and_original_proof(tmp_path, name):
+    from demiflow.execution.contracts.record_codec import row_bytes
+    ds = data.range(9).rename_columns({'id': name}).rename_columns({name: 'z'})
+    with prepared(tmp_path, ds) as (execution, _):
+        graph, p = execution._graph, execution._physical
+        size = checkpoint_closed_payload_bound(graph, sources=p.sources, bounds=p.bounds)
+        assert size == max(row_bytes({key: 8}, max_bytes=p.bounds.max_row_bytes) for key in ('id', name, 'z'))
+        assert checkpoint_closed_payload_bound(graph, sources=p.sources, bounds=p.bounds, allow_rename=False) is None
+        assert checkpoint_closed_payload_bound(graph, sources=p.sources,
+            bounds=replace(p.bounds, max_row_bytes=size - 1)) is None

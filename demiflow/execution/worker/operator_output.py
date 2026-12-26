@@ -340,7 +340,10 @@ class FrozenOperatorOutputs:
         self.unit_id, self.bounds = owner.unit_id, owner.bounds
         self.save_bytes = (owner.limits['save_bytes'] if owner.limits is not None
             and 'format_capacity_bytes' in owner.limits else None)
-        self.frame_capacity_bytes = None if owner.limits is None else owner.limits.get('format_capacity_bytes')
+        capacity = None if owner.limits is None else owner.limits.get('format_capacity_bytes')
+        # The sealed reader ceiling applies to all stages. A producer with a
+        # tighter local grant can write only frames that fit both bounds.
+        self.frame_capacity_bytes = None if capacity is None else min(capacity, self.bounds.max_resident_bytes)
         self.descriptor_bytes = owner.metadata + 128 + 16 * len(rows)
         self.holding = self.writer = None
         self.accepted = self.closed = False

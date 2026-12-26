@@ -7,7 +7,7 @@ adapters return no proof, preserving the distinction from an empty state.
 from ..contracts.dataflow import ArtifactRef, PartitionWork
 from ..contracts.dataflow_codec import encode_wire
 from ..contracts.dataflow_errors import DataflowError
-from .operator_budget import operator_unit_memory, terminal_snapshot_memory
+from .operator_budget import manifest_events, operator_unit_memory, terminal_snapshot_memory
 
 
 from contextlib import contextmanager
@@ -33,15 +33,22 @@ def compilation_budget_proofs():
         _compilation_proofs.reset(token)
 
 
+def _has_demand(graph, *, close_proof, run_close_proof):
+    kinds = ('LimitOp', 'take')
+    if close_proof:
+        kinds += ('iter_rows', 'iter_batches')
+    if run_close_proof:
+        kinds += ('run',)
+    return any(node.kernel.kind in kinds for node in graph.nodes)
+
+
 def _demand_limits(graph, stages, exchanges, sources, splits, *, bounds, policy,
                    demand_proof, delivery_blocks, close_proof, run_close_proof, progress_revision):
     """Report bounds depend on layout and grammar, never the trial's buffer sizes."""
     from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
     from ..contracts.completion_bounds import control_value_format_bound
     demands = {}
-    has_demand = any(node.kernel.kind in (('run',) if run_close_proof else ()) + (
-        ('LimitOp', 'take', 'iter_rows', 'iter_batches') if close_proof else ('LimitOp', 'take'))
-        for node in graph.nodes)
+    has_demand = _has_demand(graph, close_proof=close_proof, run_close_proof=run_close_proof)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
         bounds=bounds, policy=policy, finite_extents=demand_proof,
         delivery_blocks=delivery_blocks) if has_demand else None)
@@ -71,7 +78,7 @@ def _demand_limits(graph, stages, exchanges, sources, splits, *, bounds, policy,
 
 def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, policy, bounds,
                                output_rows=16, output_segments=8, restore_proof=True, expansion_proof=False,
-                               payload_proof=False, demand_proof=False, close_proof=False,
+                               payload_proof=False, sealed_payload_bytes=None, demand_proof=False, close_proof=False,
                                format_capacity_bytes=None, state_capacity_proof=False, image_capacity_proof=False,
                                finite_replay_proof=False, input_capacity_proof=False, spool_index_proof=False,
                                value_dependency_proof=False, attempt_only_proof=False, run_close_proof=False, progress_revision=0):
@@ -177,7 +184,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     # Record formats below. Do not replace that proof with a scalar-kind list.
     from dataclasses import replace
     from .checkpoint_budget import checkpoint_closed_payload_bound
-    payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds) if payload_proof else None
+    # A nominal demand frontier retains per-delivery provenance. Taking
+    # a newly proved rename bound there can select a larger control image
+    # before the measured format is even tried. Keep the original nominal
+    # trial and apply the refinement to the bounded format. Replay always
+    # reconstructs the proof selected by the sealed plan.
+    allow_rename = (sealed_payload_bytes != 0 if sealed_payload_bytes is not None else
+        format_capacity_bytes is not None or not _has_demand(
+            graph, close_proof=close_proof, run_close_proof=run_close_proof))
+    payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds,
+        allow_rename=allow_rename) if payload_proof else None
     row_bounds = bounds if payload is None else replace(bounds, max_row_bytes=payload)
     prior_row = None if cache is None else cache.get('row')
     if prior_row is not None and prior_row[0] == row_bounds:
@@ -456,6 +472,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             output_ranges = (outgoing + min(output_rows * segments,
                 finite_outputs_count[occurrence] * outgoing)) if outgoing else 0
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
+        borrowed_only = False
         finite_outputs = sum(exchange.mode == 'finite_sealed' for exchange in output_exchanges[occurrence])
         if node.kind == 'source':
             source_proof = None if cache is None else cache['sources'].get(occurrence)
@@ -560,6 +577,18 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # Remote inputs and sealed revisions 0/1 retain the general proof.
             input_ranges = (incoming if progress_revision >= 2 and not remote_inputs[occurrence]
                 else 0 if not incoming else 2 * (incoming + pending + output_rows))
+            if (progress_revision >= 5 and node.kernel.kind == 'join' and borrowed_only
+                    and not pending and dense and outgoing == 1
+                    and manifest_events(incoming, input_ranges, pending, outgoing, output_ranges, segments)
+                    > bounds.max_pending_events):
+                # An ordered finite input resumes at represented_prefix. Its
+                # borrowed blocks never introduce a gap inside that stream.
+                # Dense output has one interval per segment. Coverage and
+                # selection have separate ceilings, already charged by the
+                # manifest proof. Only refine an otherwise impossible envelope
+                # so earlier sealed plans keep exactly their original limits.
+                input_ranges = incoming
+                output_ranges = outgoing + segments
             result[occurrence] = operator_unit_memory(bounds=bounds,
                 input_streams=incoming, input_ranges=input_ranges,
                 pending_inputs=pending, output_streams=outgoing, output_rows=output_rows,

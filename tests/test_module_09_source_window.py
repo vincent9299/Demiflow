@@ -211,3 +211,19 @@ def source_openings():
     yield owners
     for owner in reversed(owners):
         owner.close()
+
+
+def test_proved_next_row_still_charges_actual_bytes_and_never_overdraws():
+    bounds = make_bounds(max_row_bytes=128)
+    grant = SourceWindowGrant('1', 4, 32)
+    unknown = SourceWindowUse(bounds=bounds, admit=lambda size: None)
+    known = SourceWindowUse(bounds=bounds, row_payload_bytes=12, admit=lambda size: None)
+    for use in (known, unknown):
+        use.install(grant)
+        use.accept(row(11))
+    assert not unknown.can_read() and known.can_read()
+    known.accept(row(12))
+    assert known.available() == (2, 9) and not known.can_read()
+    with pytest.raises(DataflowError, match='exceeds'):
+        known.accept(row(10))
+    assert known.available() == (2, 9)

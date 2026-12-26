@@ -203,6 +203,11 @@ class DeliveryExchange:
                     continue
                 targets = (spec.consumer_partitions[index],) if spec.routing == 'forward' else spec.consumer_partitions
                 for consumer in targets:
+                    # GraphRunner hands an internal edge directly to the
+                    # next kernel of this Work. No physical delivery can ever
+                    # fill a reserved slot for that logical checkpoint stream.
+                    if consumer == producer:
+                        continue
                     if consumer in by_partition and edge.consumer in by_partition[consumer].occurrences:
                         lanes.add(('edge', spec.edge_id, producer, consumer))
         if len(lanes) > self._peer_history_limit:
@@ -286,7 +291,9 @@ class DeliveryExchange:
         lane = self._lane(payload)
         live = self._inflight.keys() | self._parked.keys()
         occupied = self._live_lanes()
-        reserved = self._admission_lanes | occupied
+        # A parked target may be absent at bind time. Include the current
+        # delivery in the divisor even when all live lanes are still empty.
+        reserved = self._admission_lanes | occupied | {lane}
         missing_others = len(reserved - occupied - {lane})
         if len(live) + 1 + missing_others > self._peer_history_limit:
             raise DataflowError('CAPACITY_PENDING', 'Original delivery window preserves downstream progress', retryable=True)

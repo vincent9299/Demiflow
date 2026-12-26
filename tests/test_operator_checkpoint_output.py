@@ -56,6 +56,21 @@ def test_original_delta_transfers_once_and_replays_each_fanout_selection(tmp_pat
             frozen.close(); live.close()
 
 
+@pytest.mark.parametrize('reader_bytes', [512, 2 << 20])
+def test_output_save_enforces_both_reader_and_worker_limits(reader_bytes):
+    bounds = make_bounds(max_resident_bytes=1 << 20)
+    limits = {'format_capacity_bytes': reader_bytes, 'save_bytes': 65536, 'output_streams': 1}
+    live = OperatorOutputBuffer(unit_id='a'*64, bounds=bounds, memory_bytes=65536,
+        max_rows=2, frame_call=lambda fn, *a, **k: fn(*a, **k), limits=limits)
+    frozen = live.capture()
+    try:
+        assert frozen.frame_capacity_bytes == min(reader_bytes, bounds.max_resident_bytes)
+        assert limits['format_capacity_bytes'] == reader_bytes
+    finally:
+        frozen.close()
+        live.close()
+
+
 def test_rejected_capture_keeps_live_delta_and_full_buffer_backpressures():
     bounds = make_bounds(); live = buffer(bounds, max_rows=2)
     original = make_record(7, {'x': 1}, bounds)
