@@ -23,7 +23,7 @@ def test_field_chain_preserves_every_partition_and_workspace(width):
     graph, _, _, stages = compiled(fields(), default_partitions=width, max_replicas=8)
     chain = local_chain(replace(graph, edges=graph.edges[::-1]), None)
     assert chain == tuple(n.occurrence_id for n in graph.nodes if n.kind == 'transform')
-    source, group, sink = group_local_stages(graph, stages, chain, hosts=HOSTS, source_domains=None)
+    source, group, sink = group_local_stages(graph, stages, (chain,), hosts=HOSTS, source_domains=None)
     assert (source, sink) == (stages[0], stages[-1])
     assert group.occurrences == chain and group.partitions == stages[1].partitions
     assert group.replica_max == group.replica_target == width
@@ -39,12 +39,12 @@ def test_no_pooling_grants_across_hosts_or_buckets():
     chain = local_chain(graph, None)
     hosts = tuple(replace(HOSTS[0], host_id=str(i),
         logical_resources={'memory_bytes': 200 << 20, 'cpu_millis': 4000}) for i in range(4))
-    assert group_local_stages(graph, stages, chain, hosts=hosts, source_domains=None) is None
-    assert group_local_stages(graph, stages, chain, hosts=HOSTS, source_domains={chain[1]: 'private'}) is None
+    assert group_local_stages(graph, stages, (chain,), hosts=hosts, source_domains=None) is None
+    assert group_local_stages(graph, stages, (chain,), hosts=HOSTS, source_domains={chain[1]: 'private'}) is None
     middle = stages[2]
     for incompatible in (replace(middle, partitions=middle.partitions[:1], replica_target=1),
                          replace(middle, profile=replace(middle.profile, limits=middle.profile.requests))):
-        assert group_local_stages(graph, (*stages[:2], incompatible, *stages[3:]), chain,
+        assert group_local_stages(graph, (*stages[:2], incompatible, *stages[3:]), (chain,),
                                   hosts=HOSTS, source_domains=None) is None
 
 
@@ -71,7 +71,7 @@ def test_process_field_chain_keeps_logical_streams_and_checkpoint_heads(tmp_path
     original, attempts = place._compile_whole_physical, []
 
     def observed(*args, **kwargs):
-        attempts.append(kwargs.get('_local_chain'))
+        attempts.append(kwargs.get('_local_groups'))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(place, '_compile_whole_physical', observed)
@@ -81,7 +81,7 @@ def test_process_field_chain_keeps_logical_streams_and_checkpoint_heads(tmp_path
                 .take_all(max_rows=31, max_bytes=1 << 20))
         assert sorted(row['x'] for row in rows) == list(range(31))
         p = load_execution_plan(run.directory, 'action-1', purpose='confirmed_results')['physical']
-        assert attempts == [p.stages[1].occurrences]
+        assert attempts == [(p.stages[1].occurrences,)]
         assert [(len(s.partitions), len(s.occurrences)) for s in p.stages] == [(2, 1), (2, 3), (1, 1)]
         assert len(p.exchanges) == 4 and all(e.mode == 'memory_incremental' for e in p.exchanges)
         internal = [e for e in p.exchanges if e.producer_partitions == e.consumer_partitions]

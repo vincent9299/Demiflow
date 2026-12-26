@@ -54,7 +54,8 @@ def operator_workspace_kernel(kernel, limits, *, bounds, declared):
 
 
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
-                                      sources, splits, constants_ref=None, source_domains=None, check_deadline=None):
+                                      sources, splits, constants_ref=None, source_domains=None, check_deadline=None,
+                                      fixed_window=None):
     """Fit original unit windows and serial verification before optional slack.
 
     Only physical buffering decreases during this search. Business batches,
@@ -239,6 +240,15 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             failure = error
             return None
         return proposed, selected_exchanges, residency, limits, operation, storage
+    if fixed_window is not None:
+        # Optional co-location must pay the full cost of the original buffer
+        # under its new owners. Do not trade a smaller window for fewer Works.
+        selected = fit(*fixed_window)
+        if selected is None:
+            if failure is not None:
+                raise failure
+            raise DataflowError('RESOURCE_INFEASIBLE', 'Cannot preserve the original operator save window')
+        return selected
     # Rows and bytes describe retained buffers, never a save trigger.
     for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (128, 64, 32, 16, 8, 4, 2, 1)):
         if rows > bounds.max_pending_events:

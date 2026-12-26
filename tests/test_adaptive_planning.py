@@ -152,3 +152,79 @@ def test_grouped_fields_feed_independent_adaptive_receivers(tmp_path, monkeypatc
     with RunContext.resume(ref, execution=config):
         result = pipeline().run()
         assert result.committed_output_rows == 16 and checked == set(range(16))
+
+
+def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monkeypatch, operator_store_capability):
+    from dataset_run_fixture import identity_row
+    import lance
+    import pyarrow as pa
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.operators.lookup import LanceLookup
+    from demiflow.planning import dataflow_control, dataflow_fusion
+
+    uri = str(tmp_path / 'lookup.lance')
+    lance.write_dataset(pa.table({'key': range(32), 'v': [3 * i for i in range(32)]}), uri)
+    config = ExecutionConfig(workers=16, partitions=2, worker_mode='thread', memory_bytes=4 << 30,
+        block_size=4, batch_rows=1, native_resources={'max_row_bytes': 8192})
+    limits = {'memory_bytes': 4 << 30, 'max_control_bytes': 192 << 20, 'checkpoint_unconfirmed_rows': 2}
+
+    def pipeline():
+        return (data.range(32).select_columns(['id']).rename_columns({'id': 'x'}).map(identity_row, concurrency=2)
+                .select_columns(['x']).rename_columns({'x': 'key'}).map(identity_row, concurrency=2)
+                .map_lookup({'uri': uri, 'version': 1}, on='key', columns=['v'],
+                            concurrency=1, max_bytes=4096, queue_depth=4))
+
+    checked, plans = set(), []
+    lookup = LanceLookup.lookup
+    seal = dataflow_control.seal_execution_proofs
+    pump = dataflow.DataflowExecution._pump_once
+
+    def observe(*args, **kwargs):
+        plans.append(seal(*args, **kwargs))
+        return plans[-1]
+
+    def check(self, row):
+        result = lookup(self, row)
+        assert result['matches'] == [{'v': row['key'] * 3}]
+        checked.add(row['key'])
+        return result
+
+    def interrupt(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        if checked:
+            with owner._action.context.journal._connection() as db:
+                saved = db.execute('SELECT 1 FROM runtime_operator_checkpoints WHERE head IS NOT NULL '
+                    'AND stage_id = ? LIMIT 1', (owner._physical.stages[1].stage_id,)).fetchone()
+            if saved:
+                assert owner._physical.plan_id == plans[-1].plan_id
+                raise RuntimeError('interrupt live segment')
+        return result
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('no full cut or physical reselection')
+
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'begin', forbidden)
+    monkeypatch.setattr(DataflowCheckpointCoordinator, 'recover', forbidden)
+    monkeypatch.setattr(LanceLookup, 'lookup', check)
+    with monkeypatch.context() as fault:
+        fault.setattr(dataflow_control, 'seal_execution_proofs', observe)
+        fault.setattr(dataflow.DataflowExecution, '_pump_once', interrupt)
+        with pytest.raises(RuntimeError, match='interrupt live segment'):
+            with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
+                ref = run.ref
+                pipeline().run()
+    base, selected = plans
+    assert len(base.stages) == 9
+    assert [len(s.occurrences) for s in selected.stages] == [1, 2, 1, 2, 1, 1, 1]
+    assert [sum(len(s.partitions) for s in p.stages) for p in plans] == [15, 11]
+    assert len(selected.exchanges) == 8 and len(selected.operator_checkpoint['units']) == 9
+    adaptive, = [e for e in selected.exchanges if e.routing == 'adaptive']
+    assert len(adaptive.consumer_partitions) == 2
+    assert adaptive == next(e for e in base.exchanges if e.routing == 'adaptive')
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
+    monkeypatch.setattr(dataflow_fusion, 'local_segments', forbidden)
+    with RunContext.resume(ref, execution=config):
+        result = pipeline().run()
+        assert result.committed_output_rows == 32 and checked == set(range(32))
