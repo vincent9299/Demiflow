@@ -2141,7 +2141,7 @@ def compile_physical_dataflow(
         return seal_execution_proofs(graph, candidate, execution=execution, hosts=hosts,
             source_domains=source_domains, node_groups=execution.node_groups, full_width=full_width)
 
-    def try_groups(groups, adaptive, *, base=None):
+    def try_groups(groups, adaptive, *, reference=None):
         # One optional physical solve. A local refusal must not trigger the
         # normal control-width search, change transport, or displace a reader.
         from .dataflow_fusion import preserves_boundaries
@@ -2150,10 +2150,10 @@ def compile_physical_dataflow(
                 hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 source_domains=source_domains, execution=execution, _operator_checkpoints=True,
                 check_deadline=check_deadline, _adaptive_edge=adaptive, _measured_terminal=adaptive is not None,
-                _local_groups=groups, _local_baseline=base)
+                _local_groups=groups, _local_baseline=reference)
             if candidate is None or candidate.operator_checkpoint is None:
-                return base
-            if base is None and (any(e.mode != _MEMORY_MODE for e in candidate.exchanges)
+                return None
+            if reference is None and (any(e.mode != _MEMORY_MODE for e in candidate.exchanges)
                     or any(s.replica_target != len(s.partitions) for s in candidate.stages)
                     or (adaptive is not None and not any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
                                                         for e in candidate.exchanges))):
@@ -2165,8 +2165,8 @@ def compile_physical_dataflow(
                 and error.context.get('resource_scope') == 'operator_checkpoint_layout')
             if not unsupported and error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
-            return base
-        return sealed if base is None or preserves_boundaries(base, sealed, groups) else base
+            return None
+        return sealed if reference is None or preserves_boundaries(reference, sealed, groups) else None
 
     # The whole-chain fast path may be the only feasible plan. Keep its
     # precedence and spend the optional attempt at most once per action.
@@ -2215,6 +2215,28 @@ def compile_physical_dataflow(
                 if exc.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                     raise
                 raise refused from exc
+
+    def optional_local(base):
+        # This reference may still lack a feasible driver control layout.
+        # Only a separately sealed trial can be returned from this function.
+        if not allow_local or base.policy != policy or any(e.mode == 'durable_incremental' for e in base.exchanges):
+            return None
+        # Do not replace a finite-memory algorithm or retry adaptive admission.
+        if any(port.requirement == 'finite_complete' for n in graph.nodes for port in n.kernel.inputs):
+            finite = {e.edge_id for e in base.exchanges if e.mode == 'finite_sealed'}
+            nodes = _node_map(graph)
+            if any(e.edge_id not in finite and _input_port(nodes[e.consumer], e.input_port).requirement == 'finite_complete'
+                   for e in graph.edges):
+                return None
+        if adaptive is not None and not any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
+                                            for e in base.exchanges):
+            return None
+        from .dataflow_fusion import local_segments
+        if check_deadline is not None:
+            check_deadline()
+        groups = local_segments(graph, base, hosts=hosts, source_domains=source_domains)
+        return try_groups(groups, adaptive, reference=base) if groups else None
+
     if source_domains is not None or restricted:
         prove_hosts(physical)
     try:
@@ -2225,6 +2247,11 @@ def compile_physical_dataflow(
                 or error.context.get('resource_scope') != 'driver_control_layout'
                 or width <= 1):
             raise
+        # Co-location can remove enough simultaneous completion work to
+        # keep the requested width. Never retry local groups in the recursion.
+        trial = optional_local(physical)
+        if trial is not None:
+            return trial
         # A smaller worker ceiling cannot retain an earlier, wider memory
         # cohort. Reselect it through the original pure compiler instead of
         # rejecting a legal staged layout. The finite halving search changes
@@ -2236,21 +2263,8 @@ def compile_physical_dataflow(
             source_domains=source_domains, execution=execution,
             _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline, _try_local=False)
 
-    if not allow_local or base.policy != policy or any(e.mode == 'durable_incremental' for e in base.exchanges):
-        return base
-    # Do not replace a finite-memory algorithm or retry adaptive admission.
-    if any(port.requirement == 'finite_complete' for n in graph.nodes for port in n.kernel.inputs):
-        finite = {e.edge_id for e in base.exchanges if e.mode == 'finite_sealed'}
-        nodes = _node_map(graph)
-        if any(e.edge_id not in finite and _input_port(nodes[e.consumer], e.input_port).requirement == 'finite_complete'
-               for e in graph.edges):
-            return base
-    if adaptive is not None and not any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
-                                        for e in base.exchanges):
-        return base
-    from .dataflow_fusion import local_segments
-    groups = local_segments(graph, base, hosts=hosts, source_domains=source_domains)
-    return try_groups(groups, adaptive, base=base) if groups else base
+    trial = optional_local(base)
+    return trial if trial is not None else base
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,

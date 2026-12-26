@@ -84,6 +84,14 @@ def test_callback_shapes_respect_task_ownership_and_independent_concurrency():
     assert not segments(*layout(dataset().filter(keep).filter(keep).select_columns(['k'])))
 
 
+def test_mixed_stream_and_three_maps_share_the_original_single_stream():
+    ds = data.from_items([{'k': 1}]).select_columns(['k']).map(identity_row).map(identity_row).map(identity_row)
+    graph, plan = layout(ds.rename_columns({'k': 'out'}))
+    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[1:-1]),)
+    graph, plan = layout(ds, 2)
+    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[2:-1]),)
+
+
 def config(width=2):
     return ExecutionConfig(workers=20, partitions=width, worker_mode='process', memory_bytes=4 << 30,
                            native_resources={'max_row_bytes': 8192})
@@ -179,3 +187,36 @@ def test_projection_segments_keep_external_owners_and_results(tmp_path, monkeypa
             new.edge_id, new.routing, new.keys, new.mode, new.storage_bytes)
     if kind == 'join':
         assert sum(e.routing == 'hash' and e.mode == 'finite_sealed' for e in after.exchanges) == 2
+
+
+@pytest.mark.parametrize('trial_error', [None, 'RESOURCE_INFEASIBLE', 'FENCED', 'DEADLINE_EXCEEDED'])
+def test_driver_control_refusal_only_returns_a_proved_plan(tmp_path, monkeypatch, trial_error):
+    class Planned(Exception):
+        pass
+
+    attempts, accepted = [], []
+    original = dataflow_control.seal_execution_proofs
+
+    def seal(graph, candidate, **kw):
+        local = kw['full_width']
+        attempts.append(local)
+        if len(attempts) == 1 or local and trial_error:
+            code = trial_error if local else 'RESOURCE_INFEASIBLE'
+            raise DataflowError(code, 'control refusal', context={'resource_scope': 'driver_control_layout'})
+        accepted.append(original(graph, candidate, **kw))
+        return accepted[-1]
+
+    def start(owner):
+        assert owner._physical.plan_id == accepted[-1].plan_id
+        assert owner._physical.policy.max_active_workers == (20 if trial_error is None else 10)
+        raise Planned()
+
+    monkeypatch.setattr(dataflow_control, 'seal_execution_proofs', seal)
+    monkeypatch.setattr(dataflow.DataflowExecution, 'start', start)
+    fatal = trial_error in ('FENCED', 'DEADLINE_EXCEEDED')
+    with pytest.raises(DataflowError if fatal else Planned) as info, RunContext.start(
+            tmp_path / 'run', execution=config(), limits=LIMITS):
+        sandwich(data.range(9)).run()
+    if fatal:
+        assert info.value.code == trial_error and not accepted
+    assert attempts == [False, True] + ([False] if trial_error == 'RESOURCE_INFEASIBLE' else [])
