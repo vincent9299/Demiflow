@@ -7,7 +7,7 @@ adapters return no proof, preserving the distinction from an empty state.
 from ..contracts.dataflow import ArtifactRef, PartitionWork
 from ..contracts.dataflow_codec import encode_wire
 from ..contracts.dataflow_errors import DataflowError
-from .operator_budget import operator_unit_memory, terminal_snapshot_memory
+from .operator_budget import manifest_events, operator_unit_memory, terminal_snapshot_memory
 
 
 from contextlib import contextmanager
@@ -457,6 +457,7 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             output_ranges = (outgoing + min(output_rows * segments,
                 finite_outputs_count[occurrence] * outgoing)) if outgoing else 0
         cursor_bytes = cursor_nodes = state_capture = state_save = pending = image = image_workspace = 0
+        borrowed_only = False
         finite_outputs = sum(exchange.mode == 'finite_sealed' for exchange in output_exchanges[occurrence])
         if node.kind == 'source':
             source_proof = None if cache is None else cache['sources'].get(occurrence)
@@ -561,6 +562,18 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
             # Remote inputs and sealed revisions 0/1 retain the general proof.
             input_ranges = (incoming if progress_revision >= 2 and not remote_inputs[occurrence]
                 else 0 if not incoming else 2 * (incoming + pending + output_rows))
+            if (progress_revision >= 5 and node.kernel.kind == 'join' and borrowed_only
+                    and not pending and dense and outgoing == 1
+                    and manifest_events(incoming, input_ranges, pending, outgoing, output_ranges, segments)
+                    > bounds.max_pending_events):
+                # An ordered finite input resumes at represented_prefix. Its
+                # borrowed blocks never introduce a gap inside that stream.
+                # Dense output has one interval per segment. Coverage and
+                # selection have separate ceilings, already charged by the
+                # manifest proof. Only refine an otherwise impossible envelope
+                # so earlier sealed plans keep exactly their original limits.
+                input_ranges = incoming
+                output_ranges = outgoing + segments
             result[occurrence] = operator_unit_memory(bounds=bounds,
                 input_streams=incoming, input_ranges=input_ranges,
                 pending_inputs=pending, output_streams=outgoing, output_rows=output_rows,

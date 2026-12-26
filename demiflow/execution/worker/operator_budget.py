@@ -9,6 +9,12 @@ from ..contracts.dataflow_errors import DataflowError
 from ..contracts.operator_checkpoint import operator_input_progress_bound
 
 
+def manifest_events(input_streams, input_ranges, pending_inputs, output_streams, output_ranges, output_segments):
+    """Count the combined envelope, including all five output range arrays."""
+    return (input_streams + 2 * input_ranges + 2 * pending_inputs + output_streams
+            + 5 * output_ranges + output_segments + 1)
+
+
 def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
                          output_streams, output_rows, output_ranges, output_segments,
                          row_bytes, row_codec_bytes, image_bytes, image_workspace_bytes,
@@ -45,8 +51,8 @@ def operator_unit_memory(*, bounds, input_streams, input_ranges, pending_inputs,
             or bool(cursor_bytes) != bool(cursor_nodes)
             or bool(image_bytes) != bool(image_workspace_bytes)):
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator window requires complete original format limits')
-    if (input_streams + 2 * input_ranges + 2 * pending_inputs + output_streams
-            + 5 * output_ranges + output_segments + 1 > bounds.max_pending_events):
+    if manifest_events(input_streams, input_ranges, pending_inputs, output_streams,
+                       output_ranges, output_segments) > bounds.max_pending_events:
         raise DataflowError('RESOURCE_INFEASIBLE', 'Operator manifest ranges exceed the original combined envelope')
     progress = operator_input_progress_bound(streams=input_streams, ranges=input_ranges,
         pending=pending_inputs, bounds=bounds, revision=progress_revision)
