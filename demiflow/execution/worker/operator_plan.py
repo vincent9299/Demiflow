@@ -33,15 +33,22 @@ def compilation_budget_proofs():
         _compilation_proofs.reset(token)
 
 
+def _has_demand(graph, *, close_proof, run_close_proof):
+    kinds = ('LimitOp', 'take')
+    if close_proof:
+        kinds += ('iter_rows', 'iter_batches')
+    if run_close_proof:
+        kinds += ('run',)
+    return any(node.kernel.kind in kinds for node in graph.nodes)
+
+
 def _demand_limits(graph, stages, exchanges, sources, splits, *, bounds, policy,
                    demand_proof, delivery_blocks, close_proof, run_close_proof, progress_revision):
     """Report bounds depend on layout and grammar, never the trial's buffer sizes."""
     from .completion_budget import _satisfaction_member_limit, _natural_frontier_bounds
     from ..contracts.completion_bounds import control_value_format_bound
     demands = {}
-    has_demand = any(node.kernel.kind in (('run',) if run_close_proof else ()) + (
-        ('LimitOp', 'take', 'iter_rows', 'iter_batches') if close_proof else ('LimitOp', 'take'))
-        for node in graph.nodes)
+    has_demand = _has_demand(graph, close_proof=close_proof, run_close_proof=run_close_proof)
     frontiers = (_natural_frontier_bounds(graph, stages, exchanges, sources, splits,
         bounds=bounds, policy=policy, finite_extents=demand_proof,
         delivery_blocks=delivery_blocks) if has_demand else None)
@@ -177,8 +184,16 @@ def operator_checkpoint_limits(graph, *, stages, exchanges, sources, splits, pol
     # Record formats below. Do not replace that proof with a scalar-kind list.
     from dataclasses import replace
     from .checkpoint_budget import checkpoint_closed_payload_bound
+    # A nominal demand frontier retains per-delivery provenance. Taking
+    # a newly proved rename bound there can select a larger control image
+    # before the measured format is even tried. Keep the original nominal
+    # trial and apply the refinement to the bounded format. Replay always
+    # reconstructs the proof selected by the sealed plan.
+    allow_rename = (sealed_payload_bytes != 0 if sealed_payload_bytes is not None else
+        format_capacity_bytes is not None or not _has_demand(
+            graph, close_proof=close_proof, run_close_proof=run_close_proof))
     payload = checkpoint_closed_payload_bound(graph, sources=sources, bounds=bounds,
-        allow_rename=sealed_payload_bytes != 0) if payload_proof else None
+        allow_rename=allow_rename) if payload_proof else None
     row_bounds = bounds if payload is None else replace(bounds, max_row_bytes=payload)
     prior_row = None if cache is None else cache.get('row')
     if prior_row is not None and prior_row[0] == row_bounds:

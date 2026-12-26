@@ -119,6 +119,30 @@ def test_only_optional_capacity_failures_retry_original_selection(tmp_path, monk
         assert attempts == [(True, 3), (False, 4)]
 
 
+def test_run_with_many_deliveries_preserves_control_admission(tmp_path, monkeypatch):
+    """A smaller row must not opt run into a larger delivery frontier."""
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+
+    class Planned(Exception):
+        pass
+
+    def inspect(owner):
+        p = owner._physical
+        assert [len(s.occurrences) for s in p.stages] == [1, 3, 1]
+        assert len(p.stages[1].partitions) == 2
+        for unit in p.operator_checkpoint['units'].values():
+            limits = unit['limits']
+            assert 0 < limits['row_payload_bytes'] < 65536
+            assert limits['format_capacity_bytes'] > 0
+        raise Planned()
+
+    monkeypatch.setattr(DataflowExecution, 'start', inspect)
+    config = ExecutionConfig(workers=10, partitions=2, memory_bytes=2 << 30, worker_mode='process')
+    limits = {'memory_bytes': 2 << 30, 'max_row_bytes': 65536, 'max_batch_bytes': 524288}
+    with pytest.raises(Planned), RunContext.start(tmp_path / 'run', execution=config, limits=limits):
+        data.range(2048).select_columns(['id']).rename_columns({'id': 'x'}).select_columns(['x']).run()
+
+
 def plus_one(row):
     return {'id': row['id'] + 1}
 
