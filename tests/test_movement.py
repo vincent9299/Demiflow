@@ -119,3 +119,40 @@ def test_aligned_tail_cold_resume(tmp_path, monkeypatch, operator_store_capabili
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     with RunContext.resume(ref, execution=cfg):
         assert chain(kind).run().committed_output_rows == 18
+
+
+def test_projection_does_not_change_a_saved_partial_batch(tmp_path, monkeypatch, operator_store_capability):
+    from test_operator_checkpoint_state import hold_source_after
+
+    def members(rows):
+        return [{'ids': [r['id'] for r in rows], 'discard': 1}]
+
+    def read():
+        return (data.range(10).map_batches(members, batch_size=4, batch_format='rows')
+                .select_columns(['ids']).take_all(max_rows=10, max_bytes=1 << 20))
+
+    pump = dataflow.DataflowExecution._pump_once
+
+    def stop(owner, **kw):
+        result = pump(owner, **kw)
+        stage = owner._physical.stages[-2]
+        assert len(stage.occurrences) == 2
+        with owner._action.context.journal._connection() as db:
+            pending = db.execute("SELECT 1 FROM runtime_operator_checkpoints WHERE stage_id=? "
+                                 "AND json_extract(head, '$.inputs[0].pending[0][1]') = 2 LIMIT 1",
+                                 (stage.stage_id,)).fetchone()
+        if pending:
+            raise RuntimeError('interrupt after two of four')
+        return result
+
+    cfg = config(1)
+    with monkeypatch.context() as fault:
+        hold_source_after(fault, 2, max_grant_rows=2)
+        fault.setattr(dataflow.DataflowExecution, '_pump_once', stop)
+        with pytest.raises(RuntimeError, match='interrupt after two of four'):
+            with RunContext.start(tmp_path / 'run', execution=cfg,
+                                  limits=dict(LIMITS, checkpoint_unconfirmed_rows=2, timeout_s=75)) as run:
+                ref = run.ref
+                read()
+    with RunContext.resume(ref, execution=cfg):
+        assert read() == [{'ids': [0, 1, 2, 3]}, {'ids': [4, 5, 6, 7]}, {'ids': [8, 9]}]
