@@ -996,7 +996,7 @@ class DataflowExecution:
                 self._bind_transport(producer.transport_endpoint(deadline_ms=remaining()),
                     self._controller_transport.endpoint, deadline_ms=remaining())
 
-    def _bind_live_transport(self, *, deadline):
+    def _bind_live_transport(self, *, deadline, starting=()):
         """Install only the sealed routes of the currently assigned work."""
         if self._policy.provider == 'ray_core' and self._control_residency is not None:
             from ..contracts.recovery_contract import MAX_DOCUMENT_BYTES
@@ -1034,6 +1034,12 @@ class DataflowExecution:
             return value
         from ..exchange.streams import exchange_stream_targets
         installed = set()
+        # Only choose new peer routes for an entire component starting
+        # together. A later assignment can never upgrade a running stream.
+        candidates = self._exchange.direct_candidates(self._graph, starting, {
+            work.partition_id: self._by_partition[work.partition_id].execution_view().assignment.lease.host_id
+            for work in works}) if self._exchange.wait_routes else set()
+        addresses = {}
         for spec in self._physical.exchanges:
             if spec.mode == 'finite_sealed':
                 continue
@@ -1049,8 +1055,16 @@ class DataflowExecution:
                     pair = producer.worker_identity[0], receiver.worker_identity[0]
                     if pair in installed:
                         continue
-                    self._bind_transport(producer.transport_endpoint(deadline_ms=remaining()),
-                        receiver.transport_endpoint(deadline_ms=remaining()), deadline_ms=remaining())
+                    source = producer.transport_endpoint(deadline_ms=remaining())
+                    dest = receiver.transport_endpoint(deadline_ms=remaining())
+                    control = self._exchange.live_control((spec.edge_id, partition, target))
+                    if control is None and (partition, target) in candidates:
+                        import secrets
+                        if source.process_key != dest.process_key and dest.identity not in addresses:
+                            addresses[dest.identity] = receiver.prepare_peer_control(deadline=deadline)
+                        control = (addresses.get(dest.identity) if source.process_key != dest.process_key
+                                   else None, secrets.token_hex(32))
+                    self._bind_transport(source, dest, deadline_ms=remaining(), peer_control=control)
                     installed.add(pair)
         if self._terminal.closed:
             # An early consumer close still drains independent owners, even
@@ -1067,7 +1081,7 @@ class DataflowExecution:
             self._bind_transport(producer.transport_endpoint(deadline_ms=remaining()),
                 self._controller_transport.endpoint, deadline_ms=remaining())
 
-    def _bind_transport(self, producer, receiver, *, deadline_ms):
+    def _bind_transport(self, producer, receiver, *, deadline_ms, peer_control=None):
         """Install one authenticated physical pair and its actual work routes."""
         deadline = _startup_deadline(deadline_ms)
         sender = self._endpoints.get(producer.allocation_id)
@@ -1120,10 +1134,13 @@ class DataflowExecution:
                 target_partition=target_work.partition_id, producer_work_id=source_binding[0],
                 producer_assignment_epoch=source_binding[1], receiver_work_id=target_binding[0],
                 receiver_assignment_epoch=target_binding[1]))
-        consumer.bind_transport(producer, receiver, shared_allowed=shared,
-            routes=tuple(routes), deadline_ms=_startup_remaining(deadline))
-        sender.bind_transport(producer, receiver, shared_allowed=shared,
-            routes=tuple(routes), deadline_ms=_startup_remaining(deadline))
+        if peer_control is not None:
+            for route in routes:
+                route['producer_partition'] = source_work.partition_id
+            self._exchange.bind_direct(producer, receiver, routes, control=peer_control)
+        for endpoint in (consumer, sender):
+            endpoint.bind_transport(producer, receiver, shared_allowed=shared,
+                routes=tuple(routes), deadline_ms=_startup_remaining(deadline), peer_control=peer_control)
 
     def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None, lease=None):
         if self._operator_checkpoint is not None:
@@ -1299,6 +1316,7 @@ class DataflowExecution:
         if startup_deadline is not None:
             _startup_remaining(startup_deadline)
         endpoint.assign_work(work, assignment_epoch=epoch, restore_ref=restore_ref,
+            **({'wait_routes': True} if self._exchange.wait_routes else {}),
             **({'whole_inputs': whole_inputs} if whole_inputs is not None else {}))
         self._by_partition[work.partition_id] = endpoint
         return True
@@ -1512,6 +1530,7 @@ class DataflowExecution:
         # No delivery exists before prepare/start. Install the intersected live
         # ceiling, including the remaining timeout on a resumed host attempt.
         self._exchange = DeliveryExchange(bounds=self._bounds, physical=physical, store=self._store)
+        self._exchange.prepare_routes(graph)
         self._native_limits = intersect_native_limits(physical.policy.native_limits, self._native_limits)
         self._native_guard = NativeBudgetGuard(self._native_limits)
         limits = [v for v in (self._active_worker_limit, physical.policy.max_active_workers) if v is not None]
@@ -2321,7 +2340,12 @@ class DataflowExecution:
         if not started:
             return
         self._await_work_starts(started, deadline=deadline)
-        self._bind_live_transport(deadline=deadline)
+        self._bind_live_transport(deadline=deadline, starting=tuple(self._works[k] for k in started))
+        if self._exchange.wait_routes:
+            for work_id in started:
+                allocation, _, epoch = self._phase_work_assignments[work_id]
+                self._endpoints[allocation].send_business(dict(kind='activate_routes',
+                    work_id=work_id, assignment_epoch=epoch))
         if self._durable_residency is not None and not self._chunk_domains:
             for work_id in started:
                 allocation, _, _ = self._phase_work_assignments[work_id]
@@ -2757,7 +2781,10 @@ class DataflowExecution:
                 except DataflowError as exc:
                     if event.kind in {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished', 'work_released'} and exc.code == 'CAPACITY_PENDING' and exc.retryable:
                         events.append(event)
-                        if event.kind in {'data', 'terminal', 'eoi', 'chunk_ready', 'work_finished'}:
+                        # The same original idle proof cannot borrow the serial
+                        # checkpoint workspace again for each endpoint in this
+                        # poll. Preserve ordered events and keep pumping ACKs.
+                        if event.kind in {'data', 'terminal', 'eoi', 'idle', 'chunk_ready', 'work_finished'}:
                             blocked.add(owner)
                     elif not draining:
                         raise

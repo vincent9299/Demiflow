@@ -216,7 +216,8 @@ def reject_runtime_transport(value):
             if item.peer is not None:
                 _fail('live peer cannot enter a recovery image')
         elif isinstance(item, Mapping):
-            if (item.get('schema') == 'demiflow.peer.v2'
+            if (item.get('schema') in ('demiflow.peer.v2', 'demiflow.transport_binding.v4')
+                    or 'peer_grant' in item or 'peer_address' in item
                     or item.get('schema') == 'demiflow.transfer_block.v1' and item.get('peer') is not None):
                 _fail('live peer cannot enter a recovery image')
             pending.extend(item.values())
@@ -283,6 +284,20 @@ def validate_control_limits(value):
         _fail('thread control has no encoded raw window')
 
 
+def _control_address(value):
+    from ipaddress import IPv4Address
+    if not isinstance(value, Mapping) or set(value) != {'host', 'port'}:
+        _fail('invalid peer control endpoint')
+    try:
+        if str(IPv4Address(value['host'])) != value['host']:
+            _fail('invalid peer control host')
+    except ValueError:
+        _fail('invalid peer control host')
+    _integer(value['port'], 'peer control port', minimum=1)
+    if value['port'] > 65535:
+        _fail('invalid peer control port')
+
+
 def decode_transport_binding(command):
     """Validate an authenticated bind command; it does not grant that binding."""
     from .dataflow import _ident, _sha256, _json_map, thaw_json
@@ -290,9 +305,17 @@ def decode_transport_binding(command):
     versioned = isinstance(command, Mapping) and 'schema' in command
     if versioned:
         fields.add('schema')
-        if command['schema'] not in ('demiflow.transport_binding.v2', 'demiflow.transport_binding.v3'):
+        if command['schema'] not in ('demiflow.transport_binding.v2', 'demiflow.transport_binding.v3',
+                                     'demiflow.transport_binding.v4'):
             _fail('unsupported transport binding schema')
-        if command['schema'] == 'demiflow.transport_binding.v3':
+        if command['schema'] == 'demiflow.transport_binding.v4':
+            fields.update(('peer_address', 'peer_grant'))
+            _sha256(command.get('peer_grant'), 'peer control grant')
+            if command.get('peer_address') is not None:
+                _control_address(command['peer_address'])
+            if not command.get('routes'):
+                _fail('peer control requires actual work routes')
+        if command['schema'] != 'demiflow.transport_binding.v2':
             fields.add('control_limits')
             validate_control_limits(command.get('control_limits'))
     if not isinstance(command, Mapping) or set(command) != fields or command['kind'] != 'bind_transport':
@@ -309,7 +332,7 @@ def decode_transport_binding(command):
     routes, seen = [], set()
     route_fields = {'edge_id', 'route_epoch', 'target_partition', 'producer_work_id',
         'producer_assignment_epoch', 'receiver_work_id', 'receiver_assignment_epoch'}
-    partitioned = versioned and command['schema'] == 'demiflow.transport_binding.v2'
+    partitioned = versioned and command['schema'] != 'demiflow.transport_binding.v3'
     if partitioned:
         route_fields.add('producer_partition')
     for route in command['routes']:
@@ -426,6 +449,22 @@ def validate_transport_ack(payload):
             _fail('released acknowledgement requires admission')
 
 
+def validate_control_frame(payload):
+    """The private lane accepts only DATA, reverse ACK or a checked EOF echo."""
+    if type(payload) is not dict:
+        _fail('control frame must be a plain object')
+    if 'phase' not in payload:
+        return validate_transfer_payload(payload)
+    if payload['phase'] == 'stream_end':
+        if set(payload) != {'phase', 'tail'}:
+            _fail('invalid control stream end')
+        validate_edge_eoi(payload['tail'])
+    elif payload['phase'] in ('consumer', 'queue_accepted', 'queue_deferred', 'receiver_capacity'):
+        validate_transport_ack(payload)
+    else:
+        _fail('unknown peer control phase')
+
+
 def validate_event_transport(kind, payload, *, work_id, assignment_epoch):
     """Apply transport checks at the original WorkerEvent construction/codec."""
     from .dataflow import _sha256
@@ -496,9 +535,14 @@ def validate_transport_business_command(command, *, bounds):
             _integer(command['activity_generation'], 'stop activity generation', minimum=1)
         decode_terminal_satisfied_command({key: value for key, value in command.items()
             if key != 'activity_generation'}, bounds=bounds)
+    elif kind == 'activate_routes':
+        if set(command) != {'kind', 'work_id', 'assignment_epoch'}:
+            _fail('invalid original transport activation')
+        _sha256(command['work_id'], 'activation work')
+        _integer(command['assignment_epoch'], 'activation epoch', minimum=1)
     elif kind == 'bind_transport':
         decode_transport_binding(command)
-    elif kind in {'prepare_transport_probe', 'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer'}:
+    elif kind in {'prepare_peer_control', 'prepare_transport_probe', 'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer'}:
         decode_transport_instance_command(command)
     elif kind == 'data' and 'block' in command:
         _sha256(command.get('work_id'), 'data receiver original work')
@@ -562,6 +606,8 @@ def validate_transport_result(kind, value):
     elif kind in {'check_transport_probe', 'retire_transport_peer'}:
         if type(value) is not bool:
             _fail('transport probe/retirement must return an actual boolean')
+    elif kind == 'prepare_peer_control':
+        _control_address(value)
     elif kind == 'prepare_transport_probe':
         validate_probe_descriptor(value)
     else:
@@ -585,9 +631,10 @@ def validate_transport_birth_result(value):
 
 
 def decode_transport_instance_command(command):
-    """Decode the four instance-only probe/retirement operations for 09/08."""
+    """Decode the instance-only transport operations for 09/08."""
     from .dataflow import _sha256
-    fields = {'prepare_transport_probe': {'reader', 'deadline_ms'},
+    fields = {'prepare_peer_control': {'deadline_ms'},
+              'prepare_transport_probe': {'reader', 'deadline_ms'},
               'check_transport_probe': {'producer', 'descriptor', 'deadline_ms'},
               'finish_transport_probe': {'probe_operation_id', 'deadline_ms'},
               'retire_transport_peer': {'peer'}}
@@ -600,6 +647,8 @@ def decode_transport_instance_command(command):
     operation = _sha256(command['operation_id'], 'transport instance operation')
     if 'deadline_ms' in command:
         _integer(command['deadline_ms'], 'transport instance deadline', minimum=1)
+    if kind == 'prepare_peer_control':
+        return operation, 'prepare_peer_control', {}
     if kind == 'prepare_transport_probe':
         return operation, 'prepare_shared_probe', dict(reader=endpoint_from_document(command['reader']),
             operation_id=operation, deadline_ms=command['deadline_ms'])

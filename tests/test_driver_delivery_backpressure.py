@@ -46,6 +46,33 @@ def test_deferred_data_preserves_eoi_order_and_original_global_ack_slot():
     assert polls == [1, 1]
 
 
+def test_busy_independent_idle_retries_once_per_poll_and_keeps_ack_live():
+    driver = DataflowExecution.__new__(DataflowExecution)
+    idle, finished, ack = event('idle'), event('work_finished'), event('ack')
+    driver._polled_events = deque((idle, finished))
+    driver._control_poll_rotation = 0
+    driver._control_residency = None
+    driver._bounds = SimpleNamespace(max_pending_events=4)
+    driver._services = SimpleNamespace(execution_shares=None, journal_service=SimpleNamespace(
+        poll_replies=lambda **kw: ()))
+    replies, attempts = [ack], []
+    driver._endpoints = {'producer': SimpleNamespace(poll=lambda **kw: [replies.pop()] if replies else []),
+                         'receiver': SimpleNamespace(poll=lambda **kw: [])}
+    driver._validate_event = lambda value: None
+    driver._update_checkpoint_wait_clock = lambda: None
+
+    def handle(value):
+        attempts.append(value)
+        if value is idle and len(attempts) == 1:
+            raise DataflowError('CAPACITY_PENDING', 'workspace busy', retryable=True)
+
+    driver._handle_event = handle
+    driver._poll_control(time.monotonic() + 1)
+    assert attempts == [idle, ack] and list(driver._polled_events) == [idle, finished]
+    driver._poll_control(time.monotonic() + 1)
+    assert attempts == [idle, ack, idle, finished] and not driver._polled_events
+
+
 def test_received_only_control_turn_never_rearms_mailbox_but_handles_original_event():
     driver = DataflowExecution.__new__(DataflowExecution)
     driver._polled_events = deque()
@@ -82,7 +109,8 @@ def test_ray_route_binding_settles_original_receive_window_without_extending_dea
     driver._endpoints = driver._by_partition = {}
     driver._physical = SimpleNamespace(operator_checkpoint=object(), stages=(), exchanges=())
     observed = []
-    driver._exchange = SimpleNamespace(bind_admission=lambda *args, **kwargs: observed.append('bound'))
+    driver._terminal = SimpleNamespace(closed=False)
+    driver._exchange = SimpleNamespace(wait_routes=False, bind_admission=lambda *args, **kwargs: observed.append('bound'))
     driver._graph = SimpleNamespace(terminals=())
     deadline = time.monotonic() + 1
     def settle(until, *, received_only):

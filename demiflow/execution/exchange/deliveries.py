@@ -108,6 +108,8 @@ class DeliveryExchange:
         self._partition_stages = {part: stage for stage in physical.stages for part in stage.partitions}
         self._domains = {spec.chunk_domain_id for spec in physical.exchanges if spec.chunk_domain_id is not None}
         self._inflight = {}
+        self.wait_routes = False
+        self._direct_streams = {}
         self._whole_inputs = {}
         self._released_peers = {}
         self._released_metadata_bytes = 0
@@ -230,6 +232,79 @@ class DeliveryExchange:
         self._checkpoint_output_works = proved
         self._trim_recent()
 
+    def prepare_routes(self, graph):
+        physical = self._physical
+        self.wait_routes = (physical.policy.provider in ('local', 'ray_core')
+            and physical.operator_checkpoint is not None and not physical.chunk_policies
+            and not graph.jobs and not any(n.kind == 'terminal' and n.kernel.kind != 'run'
+                or n.kernel.kind == 'LimitOp' for n in graph.nodes)
+            and not any(s.mode == 'durable_incremental' for s in physical.exchanges)
+            and any(s.mode == 'memory_incremental' and s.producer_partitions != s.consumer_partitions
+                    for s in physical.exchanges))
+
+    def direct_candidates(self, graph, works, hosts):
+        """Only entire co-resident memory components with full demand.
+
+        A component cannot need an intermediate park to let an absent
+        producer run. Finite seals can start a new component; a live
+        durable reader, early demand or ordered merge cannot.
+        """
+        physical = self._physical
+        if not self.wait_routes:
+            return set()
+        live = {w.partition_id for w in works if w.chunk is None}
+        nodes = {n.occurrence_id: n for n in graph.nodes}
+        specs = {s.edge_id: s for s in physical.exchanges}
+        excluded = set()
+        adjacent = {}
+        for edge in graph.edges:
+            spec = specs[edge.edge_id]
+            if spec.mode != 'memory_incremental' or spec.producer_partitions == spec.consumer_partitions:
+                continue
+            both = set(spec.producer_partitions + spec.consumer_partitions)
+            consumer = nodes[edge.consumer].kernel
+            if (not both <= live or len({hosts[p] for p in both}) != 1
+                    or consumer.kind == 'WriteOp' or spec.chunk_domain_id is not None
+                    or any(p.ordering != 'none' for p in consumer.inputs)
+                    or consumer.configuration.get('execution_contract', {}).get('batch_membership') == 'fixed'):
+                excluded.update(both)
+            for p in both:
+                adjacent.setdefault(p, []).append(both)
+        from collections import Counter
+        pairs = {
+            (lane[2], lane[3]) for lane in self._admission_lanes if lane[0] == 'edge'}
+        for part, count in Counter(p for pair in pairs for p in pair).items():
+            # Include listeners, wake sockets, outstanding body fetches and
+            # at least one response slot per live physical neighbour.
+            if (count > 32 or 2 * count + 12 > self._bounds.max_open_files
+                    or 2 * count + 4 > self._bounds.max_pending_events
+                    or (count + 1) * (256 << 10) > min(self._bounds.max_control_bytes,
+                                                       self._bounds.max_resident_bytes // 8)):
+                excluded.add(part)
+        pending = list(excluded)
+        while pending:
+            for group in adjacent.pop(pending.pop(), ()):
+                pending.extend(group - excluded)
+                excluded.update(group)
+        return {(p, q) for p, q in pairs if p in adjacent and q in adjacent}
+
+    def live_control(self, key):
+        binding = self._direct_streams.get(key)
+        return binding[-1] if binding is not None else None
+
+    def bind_direct(self, producer, receiver, routes, *, control):
+        for route in routes:
+            key = route['edge_id'], route['producer_partition'], route['target_partition']
+            if ('edge', *key) not in self._admission_lanes:
+                raise DataflowError('FENCED', 'Direct stream outside admitted physical group')
+            value = (producer.identity, receiver.identity, route, control)
+            old = self._direct_streams.get(key)
+            if old is not None and old != value:
+                raise DataflowError('FENCED', 'Live stream cannot change its physical binding')
+            if old is None:
+                self._check_control_growth(2048)
+                self._direct_streams[key] = value
+
     def _trim_recent(self):
         live_receivers = {entry.receiver_identity for entry in self._inflight.values()}
         self._receiver_status = {key: value for key, value in self._receiver_status.items()
@@ -269,6 +344,7 @@ class DeliveryExchange:
         amount += len(document([
             [], list(self._receiver_status.items()),
             list(self._target_eoi.items()), list(self._target_last.items()),
+            [(k, v[:3]) for k, v in self._direct_streams.items()],
             [(key, payload) for key, (_, payload) in self._pending_eoi.items()],
             self._edge_acks, self._acked, sorted(self._credited), sorted(self._custody_transfers),
             sorted(self.edge_eoi), sorted(self._output_stops), sorted(self.satisfied_inputs),
@@ -461,6 +537,8 @@ class DeliveryExchange:
             # Each full output is one original work-local range, not a new
             # whole-stream sequence. Its tail lives exactly as long as its body.
             tail_key = ('chunk', key)
+        if tail_key in self._direct_streams:
+            raise DataflowError('FENCED', 'Direct delivery cannot be registered twice')
         if tail_key in self._target_eoi or output in self._output_stops:
             raise DataflowError('FENCED', 'delivery follows the original target tail')
         previous_tail = self._target_last.get(tail_key)
@@ -764,11 +842,9 @@ class DeliveryExchange:
                 or not self._matches(receiver, entry.receiver_identity, work_id, assignment_epoch)
                 or receiver is None and key in self._parked):
             raise DataflowError('FENCED', 'ack is not from original consumer binding')
-        if (type(consumed_rows) is not int or not entry.consumed_rows <= consumed_rows <= entry.row_count
-                or type(admitted) is not bool or type(released) is not bool
-                or released and not admitted or entry.admitted and not admitted
-                or entry.released and not released):
-            raise DataflowError('INVALID_CONTRACT', 'delivery acknowledgement is not a monotonic prefix')
+        from .delivery_rules import check_prefix
+        check_prefix(entry.consumed_rows, entry.row_count, entry.admitted, entry.released,
+                     consumed_rows, admitted, released)
         if entry.pending_whole is not None:
             previous = entry.pending_ack
             if previous is not None and (consumed_rows < previous[0] or previous[1] and not admitted
@@ -1125,6 +1201,7 @@ class DeliveryExchange:
             raise DataflowError('FENCED', 'Independent receiver retirement still owns physical deliveries')
         self._receiver_status.clear()
         self._whole_inputs.clear()
+        self._direct_streams.clear()
 
     def parked_snapshot(self):
         return copy.deepcopy(self._parked)
@@ -1630,6 +1707,22 @@ class DeliveryExchange:
             if previous != payload:
                 raise DataflowError('FENCED', 'EOI changed the original target tail')
             return
+        if key in self._direct_streams:
+            # The live sender has retired every credit up to this tail. The
+            # receiver verifies its own contiguous frontier before applying EOF.
+            _, _, route, _ = self._direct_streams[key]
+            if any(by_partition[p].logical_worker_identity[1] != (
+                    route[role + '_work_id'], route[role + '_assignment_epoch'])
+                    for role, p in (('producer', producer), ('receiver', target_id))):
+                raise DataflowError('FENCED', 'Direct tail changed its original work')
+            tail = payload['last_route_sequence']
+            before = self._target_last.get(key)
+            if before is not None and (tail is None or tail < before):
+                raise DataflowError('FENCED', 'Direct tail precedes its recovered frontier')
+            delta = (0 if tail is None else tail + 1) - (0 if before is None else before + 1)
+            self._acked += delta
+            self._edge_acks[spec.edge_id] = self._edge_acks.get(spec.edge_id, 0) + delta
+            self._target_last[key] = tail
         if payload['last_route_sequence'] != self._target_last.get(key):
             raise DataflowError('FENCED', 'EOI tail differs from issued target deliveries')
         self._check_control_growth(2 * len(document([key, payload])) + 256)

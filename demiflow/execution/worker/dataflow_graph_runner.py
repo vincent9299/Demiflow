@@ -788,6 +788,7 @@ class WorkerGraphRunner:
                 raise DataflowError('FENCED', 'Original runner construction still owns resources')
             executor._assembling_runner = self
         self._direct_context = None
+        self._direct = None
         # First dispatch can carry upstream seals without any local progress.
         # Only a restored finite cursor needs to wait for resume or stop here.
         restore = getattr(executor, '_operator_restore', None)
@@ -1512,6 +1513,8 @@ class WorkerGraphRunner:
             self._condition.notify_all()
 
     def _send(self, kind, payload=None, ref=None):
+        if kind == 'ack' and getattr(self, '_direct', None) and self._direct.reply(payload):
+            return
         self.e._mailbox.send(self.e._event(kind, payload=payload, payload_ref=ref,
                                           work_binding=self._work_binding or (None, None)))
 
@@ -2145,6 +2148,11 @@ class WorkerGraphRunner:
                                                         work_binding=self._work_binding))
             while not self.e._cancel_event.is_set() and not self._business_failed:
                 with self._condition:
+                    # Recovery may already own replayable output. A missing
+                    # route is not permission to start sending via the Driver.
+                    if self.e._waiting_routes is not None:
+                        self._condition.wait(.05)
+                        continue
                     generation = self._wake_generation
                 processed = self._step_ready()
                 reason = self._drained_reason if self._storage_pause_id is None else None
@@ -2692,7 +2700,12 @@ class WorkerGraphRunner:
         if admission is not None:
             with self._condition:
                 capacity = admission.capacity()
-            if capacity is not None:
+                peers = (self._direct.capacity_waiters() if capacity is not None
+                         and getattr(self, '_direct', None) is not None else ())
+            if peers:
+                for grant in peers:
+                    self._peer.control.send(grant, capacity)
+            elif capacity is not None:
                 self._send('ack', capacity)
         return result
 
@@ -2881,6 +2894,8 @@ class WorkerGraphRunner:
             elif command['kind'] == 'finite_input':
                 self._receive_finite(command)
             elif command['kind'] == 'edge_eoi':
+                if self._direct is not None:
+                    self._direct.check_end(self, command)
                 self._edge_eoi(command['edge_id'], command['producer_partition'])
             elif command['kind'] == 'input_drained':
                 self._input_drained(command['edge_id'], command['producer_partition'])
@@ -2993,11 +3008,19 @@ class WorkerGraphRunner:
                      and getattr(self.e, '_operator_checkpoint_work', None) is not None)
         self._flush_delivery_blocks(reason='eoi' if done else
                                     'pause' if self._cut or self._paused and not receiving else 'latency')
+        if self._direct is not None:
+            self._direct.flush_tails(self)
         with self._condition:
             # Late business belongs to the next generation. It neither
             # changes the sealed frontier nor blocks its receipt/final recut.
             quiet = ((self._sealed_cut is not None or not self._queue)
                      and not self._delivery_blocks
+                     # A live source can renew its input window while an
+                     # adopted native view is still held downstream. Every
+                     # actual receiver must validate EOF before phase exit.
+                     and (self._direct is None or self._direct.drained()
+                          or (self._source_splits and not done and not self._direct.inputs
+                              and not self._park_requested and not self._direct.tails))
                      and not self._cut_controls and not self._replaying_checkpoint
                      and (not self._credits or self._parkable_credits())
                      and not (getattr(self, '_park_requested', False)
@@ -3084,7 +3107,8 @@ class WorkerGraphRunner:
     def _whole_drained(self):
         from .whole_inputs import whole_inputs_pending
         from .work_frontier import frontier_authorizations_pending
-        if (whole_inputs_pending(self) or frontier_authorizations_pending(self)
+        if (getattr(self, '_direct', None) is not None and not self._direct.drained()
+                or whole_inputs_pending(self) or frontier_authorizations_pending(self)
                 or getattr(self, '_authorized_closes', None)):
             # A control callback may install stop authority after the step's
             # closure pass. The business owner must apply it before freezing
@@ -4019,13 +4043,19 @@ class WorkerGraphRunner:
                 self._credit_payloads[delivery] = payload
         if edge is not None:
             self._remember_checkpoint_block(payload, output=True)
-        self._send('terminal' if edge is None else 'data', payload)
+        if edge is None or self._direct is None or not self._direct.publish(payload):
+            self._send('terminal' if edge is None else 'data', payload)
         if spec is None:
             self._terminal_delivery_sequence += row_count
         else:
             self._transport_tails[(edge.edge_id, target)] = last_sequence
 
     def _transfer_descriptor_fits(self, payload, *, terminal):
+        if not terminal and self._direct is not None:
+            key = payload['edge_id'], payload['target_partition']
+            if key in self._direct.outputs:
+                from ..exchange.peer_control import MAX_FRAME
+                return len(json.dumps(payload, separators=(',', ':'), allow_nan=False)) <= MAX_FRAME
         from .control_delivery import transfer_event_fits
         limits = self.e._driver_control_limits
         if limits is None:
@@ -5741,10 +5771,12 @@ class WorkerGraphRunner:
                     spec = self._exchange[edge.edge_id]
                     self._flush_delivery_blocks(reason='eoi', edge_id=edge.edge_id)
                     for target in spec.consumer_partitions:
-                        self._send('eoi', {'scope': 'edge', 'edge_id': edge.edge_id,
+                        tail = {'scope': 'edge', 'edge_id': edge.edge_id,
                             'producer_partition': self.partition, 'target_partition': target,
                             'route_epoch': spec.route_epoch,
-                            'last_route_sequence': self._transport_tails.get((edge.edge_id, target))})
+                            'last_route_sequence': self._transport_tails.get((edge.edge_id, target))}
+                        if self._direct is None or not self._direct.finish(tail):
+                            self._send('eoi', tail)
                     self._emitted_eoi.add(edge.edge_id)
 
         # A failed flush/seal/send still owns its original output. Retrying

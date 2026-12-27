@@ -123,6 +123,8 @@ class DataflowWorkerExecutor:
         self._peer = None
         self._transport = None
         self._transport_routes = {}
+        self._wait_routes = False
+        self._waiting_routes = None
         self._transport_inputs = {}
         self._terminal_transport = None
         self._driver_control_limits = None
@@ -432,6 +434,9 @@ class DataflowWorkerExecutor:
         if self._peer is not None:
             completed = self._peer.drain_releases(limit=64)
             if self._transport is not None:
+                direct = self._transport.direct
+                if direct is not None and not self._cancel_event.is_set():
+                    direct.drain(getattr(self, '_runner', None))
                 self._transport.drain_confirmations()
             if completed == 64:
                 self._wake_transport()
@@ -967,6 +972,8 @@ class DataflowWorkerExecutor:
 
         identity = self._identity()
         headers = {'kind', 'work', 'assignment_epoch', 'restore_ref', *identity}
+        if command.get('wait_routes') is True:
+            headers.add('wait_routes')
         if (set(command) not in (headers, headers | {'whole_inputs'})
                 or any(command[key] != value or type(command[key]) is not type(value)
                        for key, value in identity.items())):
@@ -1011,13 +1018,13 @@ class DataflowWorkerExecutor:
                 raise _dataflow_error('FENCED', 'Physical Worker cannot admit the work command')
             pending = self._pending_work_command
             if self._work_binding is not None and epoch == self._work_binding[1]:
-                if (binding, restore, registration) != (self._work_binding, self._work_restore_ref,
-                                                        self._whole_input_registration):
+                if (binding, restore, registration, command.get('wait_routes', False)) != (
+                        self._work_binding, self._work_restore_ref, self._whole_input_registration, self._wait_routes):
                     raise _dataflow_error('INVALID_CONTRACT', 'Work dispatch changed at the original epoch')
                 replay = self._work_started_event
             else:
                 if pending is not None and pending[0] == 'assign_work' and pending[1][1] == epoch:
-                    if request != pending:
+                    if request != pending or command.get('wait_routes', False) != self._wait_routes:
                         raise _dataflow_error('INVALID_CONTRACT', 'Pending work dispatch changed at the original epoch')
                     return
                 if epoch <= self._highest_work_epoch or (self._last_released is not None
@@ -1025,6 +1032,8 @@ class DataflowWorkerExecutor:
                     raise _dataflow_error('FENCED', 'Original work is already assigned or released')
                 if pending is not None or self._work_binding is not None or self._state not in ('loaded', 'restored'):
                     raise _dataflow_error('CAPACITY_PENDING', 'Worker has no vacant slot for this work', retryable=True)
+                self._wait_routes = command.get('wait_routes', False)
+                self._waiting_routes = (work.work_id, epoch) if self._wait_routes else None
                 self._pending_work_command = request
                 self._work_condition.notify_all()
                 return
@@ -1995,6 +2004,9 @@ class DataflowWorkerExecutor:
             self._last_delivery_acks = runner._settled_delivery_acks
             self._transport_routes = {key: value for key, value in self._transport_routes.items()
                                       if key[:2] != (work_id, assignment_epoch)}
+            if self._transport.direct is not None:
+                self._peer.control.retire()
+                self._transport.direct = None
             self._transport_inputs = {key: value for key, value in self._transport_inputs.items()
                                       if key[:2] != (work_id, assignment_epoch)}
             self._snapshot_contributions.clear()
@@ -2082,7 +2094,7 @@ class DataflowWorkerExecutor:
             return self._bind_transport(command)
         if kind == 'deliver_local':
             return self._receive_local_delivery(command)
-        if kind in ('prepare_transport_probe', 'check_transport_probe',
+        if kind in ('prepare_peer_control', 'prepare_transport_probe', 'check_transport_probe',
                     'finish_transport_probe', 'retire_transport_peer'):
             return self._transport_instance_command(command)
         if kind == 'ack' and command.get('phase') in ('input_admitted', 'release_body'):
@@ -2101,6 +2113,13 @@ class DataflowWorkerExecutor:
             return
         if kind == 'assign_work':
             self._start_work(command)
+            return
+        if kind == 'activate_routes':
+            with self._control_lock:
+                if (command['work_id'], command['assignment_epoch']) != self._waiting_routes:
+                    raise _dataflow_error('FENCED', 'Route activation requires its original waiting work')
+                self._waiting_routes = None
+                self._runner.wake()
             return
         if kind == 'work_completion_accepted':
             self._accept_work_completion(command)
@@ -2268,6 +2287,17 @@ class DataflowWorkerExecutor:
                 self._terminal_transport = (receiver, shared_allowed)
             if limits is not None:
                 self._driver_control_limits = limits
+            if 'peer_grant' in command:
+                from .peer_delivery import PeerDeliveries
+                if (self._physical.operator_checkpoint is None or work is None or work.chunk is not None
+                        or not self._wait_routes or (self._waiting_routes is None and self._transport.direct is None)):
+                    raise _dataflow_error('FENCED', 'Direct streams require independent whole work')
+                other = receiver if is_producer else producer
+                self._peer.bind_control(command['peer_grant'], command['peer_address'], other, sender=is_producer)
+                if self._transport.direct is None:
+                    self._transport.direct = PeerDeliveries(self._transport)
+                self._transport.direct.bind(routes, other, command['peer_grant'], sender=is_producer)
+                self._runner._direct = self._transport.direct
             self._transport_routes.update(additions)
             self._transport_inputs.update(inputs)
 

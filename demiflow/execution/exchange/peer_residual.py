@@ -77,6 +77,8 @@ def ordinary_body_bytes(value, *, bounds):
 def non_native_retained_bytes(peer, *, entries=None):
     """Called under the original peer lock at the snapshot's own revision."""
     amount = peer._snapshot_metadata_bytes + peer._query_bytes
+    if peer.control is not None:
+        amount += peer.control.charge
     if entries is None: entries = (*peer._buffers.values(), *peer._borrows.values())
     for entry in entries:
         if getattr(entry, 'cleanup_resident_bytes', 0) and not entry.closed:

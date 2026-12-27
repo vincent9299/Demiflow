@@ -68,6 +68,13 @@ class _Published:
     releasing: bool = False
     park_receipt_id: str | None = None
     release_failed: bool = False
+    stream: object = None
+    description: object = None
+    descriptor_size: int = 0
+    queued: bool = False
+    rows: int = 0
+    consumed: int = 0
+    revision: int = 0
 
 
 class _ConsumerRelease:
@@ -93,6 +100,12 @@ class _ConsumerRelease:
             self.consumed = consumed
             self.admitted = admitted
             payload = self._payload()
+            # A release callback must not overtake the first full admission.
+            # The peer lane is nonblocking; the Driver mailbox may wait.
+            manager = self._manager()
+            if manager is not None and getattr(manager, 'direct', None) is not None:
+                if manager.direct.reply(payload):
+                    return
         self._send(payload)
 
     def release(self):
@@ -125,12 +138,14 @@ class WorkerTransport:
         self._maximum = executor._instance_services.bounds.max_pending_events
         self._published = {}
         self._settled = {}
+        self.direct = None
         self._lock = threading.RLock()
 
     @property
     def has_capacity(self):
         with self._lock:
-            return len(self._published) < self._maximum
+            return (len(self._published) < self._maximum
+                    and (self.direct is None or self.peer.control.has_descriptor_room))
 
     def publish(self, delivery, *, owner, partition, key, lease, channels, notify,
                 payload=None, receiver=None, on_released=None):
@@ -207,13 +222,21 @@ class WorkerTransport:
                         entry.lease = entry.channels = None
                         notify = entry.notify()
                         entry.notify = lambda: None
-                        if notify is not None:
-                            notify(delivery)
-                    return
-                if not entry.admitted:
+                        if entry.stream is not None:
+                            self.peer.control.descriptions -= entry.descriptor_size
+                            entry.description = None
+                            entry.descriptor_size = 0
+                    else:
+                        return
+                elif not entry.admitted:
                     raise DataflowError('INVALID_CONTRACT', 'Body release precedes input admission')
-                entry.release_requested = True
+                else:
+                    entry.release_requested = True
         if phase == 'input_admitted':
+            # Source admission checks transport capacity under the runner
+            # condition. Never acquire that condition while holding _lock.
+            if entry is not None and notify is not None:
+                notify(delivery)
             return
         if entry is None:
             # Its original confirmation has already entered the sole reliable
@@ -303,7 +326,7 @@ class WorkerTransport:
             payload = dict(phase='producer_released', delivery_id=delivery, producer_partition=entry.partition)
             if entry.park_receipt_id is not None:
                 payload.update(phase='producer_handed_off', park_receipt_id=entry.park_receipt_id)
-            sent = self.send_ack(entry.owner, payload, wait=wait)
+            sent = entry.stream is not None or self.send_ack(entry.owner, payload, wait=wait)
         except BaseException:
             with self._lock:
                 entry.ack_sending = False
@@ -313,6 +336,8 @@ class WorkerTransport:
             if not sent:
                 return  # Retained in this same bounded original published table.
             self._published.pop(delivery, None)
+            if entry.stream is not None:
+                entry.stream.outstanding -= 1
             self._settled[delivery] = (*entry.owner, entry.partition)
             if entry.park_receipt_id is not None:
                 self._settled[delivery] += (entry.park_receipt_id, entry.payload_digest)
@@ -331,6 +356,8 @@ class WorkerTransport:
                 self._confirm_released(delivery, entry, wait=True)
 
     def send_ack(self, owner, payload, *, wait=True):
+        if self.direct is not None and self.direct.reply(payload):
+            return True
         executor = self._executor()
         if executor is None:
             raise DataflowError('UNKNOWN_EFFECT', 'Physical Worker is unavailable')

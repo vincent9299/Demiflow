@@ -165,6 +165,17 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
     from demiflow.operators.lookup import LanceLookup
     from demiflow.planning import dataflow_control, dataflow_fusion
 
+    # A passing cold resume on the central path would not exercise the
+    # fresh work bindings required before direct replay.
+    from demiflow.execution.exchange.deliveries import DeliveryExchange
+    bindings = []
+    install = DeliveryExchange.bind_direct
+
+    def record(owner, producer, receiver, routes, *, control):
+        install(owner, producer, receiver, routes, control=control)
+        bindings.extend((route['edge_id'], control[1]) for route in routes)
+
+    monkeypatch.setattr(DeliveryExchange, 'bind_direct', record)
     uri = str(tmp_path / 'lookup.lance')
     lance.write_dataset(pa.table({'key': range(32), 'v': [3 * i for i in range(32)]}), uri)
     config = ExecutionConfig(workers=20 if extra else 16, partitions=2, worker_mode='thread', memory_bytes=4 << 30,
@@ -232,6 +243,10 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
     assert adaptive == next(e for e in base.exchanges if e.routing == 'adaptive')
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
     monkeypatch.setattr(dataflow_fusion, 'local_segments', forbidden)
+    previous = {grant for e, grant in bindings if e == adaptive.edge_id}
+    bindings.clear()
     with RunContext.resume(ref, execution=config):
         result = pipeline().run()
         assert result.committed_output_rows == 32 and checked == set(range(32))
+    current = {grant for e, grant in bindings if e == adaptive.edge_id}
+    assert previous and current and previous.isdisjoint(current)
