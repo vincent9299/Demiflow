@@ -2672,6 +2672,9 @@ class WorkerGraphRunner:
                 replay = getattr(self, '_operator_replay', None)
                 if (replay is not None and not replay.closed
                         and (self._storage_pause_id is None or self._active_graph is not None)):
+                    # Local replay bypasses _step_owned. A partial block must
+                    # still release its output window when the deadline expires.
+                    self._flush_delivery_blocks(reason='latency')
                     count = replay.step()
                     result = WorkerStep(count or 0, not bool(count), False, ())
                 elif publish_frontiers(self):

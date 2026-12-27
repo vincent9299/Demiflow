@@ -92,5 +92,10 @@ def test_route_selection_falls_back_for_the_entire_connected_component():
     assert exchange.direct_candidates(graph, works, hosts) == {('a', 'b'), ('b', 'c')}
     assert not exchange.direct_candidates(graph, works, dict(hosts, c='other'))
     assert not exchange.direct_candidates(graph, works[:-1], hosts)
+    # A complete-input consumer keeps ordinary records alive through
+    # kernel close. The connected upstream must share the fallback.
+    graph.nodes[-1].kernel.inputs = [NS(requirement='finite_complete', ordering='none')]
+    assert not exchange.direct_candidates(graph, works, hosts)
+    graph.nodes[-1].kernel.inputs = []
     exchange._bounds.max_open_files = 8
     assert not exchange.direct_candidates(graph, works, hosts)

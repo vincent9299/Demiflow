@@ -259,10 +259,17 @@ class DeliveryExchange:
         adjacent = {}
         for edge in graph.edges:
             spec = specs[edge.edge_id]
-            if spec.mode != 'memory_incremental' or spec.producer_partitions == spec.consumer_partitions:
+            if spec.mode != 'memory_incremental':
+                continue
+            consumer = nodes[edge.consumer].kernel
+            # Finite ports may retain borrowed records until kernel close.
+            # Live control waits for real releases before closing that work.
+            # Include fused ports when excluding the connected component.
+            if any(p.requirement == 'finite_complete' for p in consumer.inputs):
+                excluded.update(spec.consumer_partitions)
+            if spec.producer_partitions == spec.consumer_partitions:
                 continue
             both = set(spec.producer_partitions + spec.consumer_partitions)
-            consumer = nodes[edge.consumer].kernel
             if (not both <= live or len({hosts[p] for p in both}) != 1
                     or consumer.kind == 'WriteOp' or spec.chunk_domain_id is not None
                     or any(p.ordering != 'none' for p in consumer.inputs)
