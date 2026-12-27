@@ -2040,7 +2040,10 @@ class WorkerGraphRunner:
                 # Saving remains asynchronous; quiet_heads waits for the actual
                 # confirmation before the original driver may retire this work.
                 self._paused = True
-            return ready and (self._park_mode or self._source_output_ready(source))
+            # A parked plan can still have live memory streams before a
+            # finite writer. Keep the cursor at a save boundary while their
+            # reader waits for this source's preceding confirmed output.
+            return ready and self._source_output_ready(source)
         if self._source_window.can_read():
             return True
         self._paused = True

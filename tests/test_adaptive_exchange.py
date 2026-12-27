@@ -240,12 +240,19 @@ def test_asymmetric_counts_and_empty_target_are_valid_but_sparse_streams_are_not
             validate_operator_output_counts([{**output, 'coverage': bad}], **kwargs)
 
 
-@pytest.mark.parametrize('routing', ['forward', 'adaptive'])
-def test_blocked_forward_reader_keeps_source_at_its_checkpoint_boundary(routing):
-    # The other partition still has room. A forward producer cannot use it.
-    spec = replace(exchange(rows=2, size=2 * bounds().max_row_bytes), routing=routing)
+@pytest.mark.parametrize('parked', [False, True])
+@pytest.mark.parametrize('routing', ['forward', 'adaptive', 'rebalance'])
+def test_blocked_forward_reader_keeps_source_at_its_checkpoint_boundary(routing, parked):
+    # Static sources here have just one reachable reader. Only adaptive
+    # dispatch can choose a different live reader without moving the cursor.
+    spec = exchange(rows=2, size=2 * bounds().max_row_bytes)
+    if routing == 'rebalance':
+        spec = replace(spec, routing=routing, consumer_partitions=('b0',),
+                       distribution=replace(spec.distribution, kind='single', partitions=('b0',)))
+    else:
+        spec = replace(spec, routing=routing)
     runner, _, _ = runner_for(spec)
-    runner._park_mode, runner._credit_limit = False, 4
+    runner._park_mode, runner._credit_limit = parked, 4
     runner.e._transport = NS(has_capacity=True)
     runner._operator_units['A'] = NS(slot=NS(lock=nullcontext()), ready_for_input=lambda: True,
                                      source_window=NS(can_read=lambda: True))
