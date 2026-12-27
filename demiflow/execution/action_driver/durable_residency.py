@@ -110,9 +110,14 @@ class DurableResidency:
             # The bounded park policy was installed before the first resume.
             source_stages = {stage.stage_id for stage in self._physical.stages
                              if self._sources.intersection(stage.occurrences)}
+            # A bound live component drains in place. Parking it here can
+            # stop its finite input or replay before the first row, while
+            # its receivers require EOF before reporting phase retirement.
+            direct = self._exchange.direct_partitions()
             for endpoint, _ in assignments:
                 work_id, epoch = endpoint.logical_worker_identity[1]
-                if active_work_assignments[work_id][0].stage_id not in source_stages:
+                work = active_work_assignments[work_id][0]
+                if work.stage_id not in source_stages and work.partition_id not in direct:
                     endpoint.send_business({'kind': 'park', 'work_id': work_id, 'assignment_epoch': epoch})
             # Saved rows use their independent replay adapter. Original
             # directed stop/tail controls still belong to 11 across rotations.

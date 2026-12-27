@@ -288,6 +288,11 @@ class DeliveryExchange:
                 excluded.update(group)
         return {(p, q) for p, q in pairs if p in adjacent and q in adjacent}
 
+    def direct_partitions(self):
+        """Partitions bound to a fully resident live component in this phase."""
+        return {part for _, producer, receiver in self._direct_streams
+                for part in (producer, receiver)}
+
     def live_control(self, key):
         binding = self._direct_streams.get(key)
         return binding[-1] if binding is not None else None

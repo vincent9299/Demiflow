@@ -95,6 +95,24 @@ def test_finite_launch_keeps_idle_shell_out_of_original_exchange_controls():
     assert messages == [{'kind': 'park', 'work_id': work.work_id, 'assignment_epoch': 3}]
 
 
+@pytest.mark.parametrize('direct', [True, False])
+def test_only_bound_live_component_can_drain_sealed_input_without_initial_park(direct):
+    state = residency()
+    state._physical.operator_checkpoint = {}
+    state._exchange.direct_partitions = lambda: {'active', 'next'} if direct else set()
+    state._exchange.close_satisfied_outputs = lambda *args: ()
+    state._exchange.replay_stopped_outputs = lambda *args: ()
+    messages = []
+    owner = ('original-allocation', 'original-boot')
+    endpoint = SimpleNamespace(logical_worker_identity=(owner, ('active-work', 3)),
+        worker_identity=owner, binding_snapshot=lambda: SimpleNamespace(work_started=True),
+        send_business=messages.append)
+
+    list(state.launched({'active': endpoint}, {'active': endpoint},
+                        active_work_assignments=assignments('active')))
+    assert messages == ([] if direct else [dict(kind='park', work_id='active-work', assignment_epoch=3)])
+
+
 def test_unsealed_finite_prerequisite_runs_before_independent_live_input():
     def edge(name, producer, consumer, mode):
         return SimpleNamespace(edge_id=name, channel_id=name, mode=mode,
