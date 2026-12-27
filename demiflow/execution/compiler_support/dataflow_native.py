@@ -65,8 +65,8 @@ def key_exclusion_input(source, columns):
     return narrow_to_keys(source, columns), tuple(source.query.columns)
 
 
-def fixed_scan_projection(snapshot, columns, *, bounds):
-    """Prove a strict subset of an original, explicitly versioned full scan."""
+def fixed_scan_schema(snapshot, *, bounds):
+    """Return the complete original schema only for a provably safe pinned scan."""
     from ..contracts.record_schema import KEY, decode
 
     fixed = snapshot.immutable_identity
@@ -78,9 +78,8 @@ def fixed_scan_projection(snapshot, columns, *, bounds):
         return None
     from ..contracts.record_codec import fixed_row_upper
     schema = decode(fixed[KEY], bounds=bounds)
-    names, available, wanted = schema.names, set(schema.names), set(columns)
-    if (not wanted or len(wanted) != len(columns) or len(available) != len(names)
-            or not wanted < available or not all(name.isidentifier() for name in names)):
+    names = schema.names
+    if len(set(names)) != len(names) or not all(name.isidentifier() for name in names):
         return None
     # A dropped column must not hide a row-codec failure.
     row = fixed_row_upper(schema)
@@ -92,6 +91,17 @@ def fixed_scan_projection(snapshot, columns, *, bounds):
     if (bounds.max_depth < 6 or len(schema) * 64 > min(bounds.max_nodes, 65536)
             or 2048 * (len(schema) + 1) + len(fixed[KEY]) > min(bounds.max_control_bytes, 1 << 20)
             or 512 + len(fixed[KEY]) > bounds.max_state_bytes):
+        return None
+    return schema
+
+
+def fixed_scan_projection(snapshot, columns, *, bounds):
+    """Prove a strict subset of an original, explicitly versioned full scan."""
+    schema = fixed_scan_schema(snapshot, bounds=bounds)
+    if schema is None:
+        return None
+    names, wanted = schema.names, set(columns)
+    if not wanted or len(wanted) != len(columns) or not wanted < set(names):
         return None
     # The original SelectColumnsOp still owns the requested output order.
     return [name for name in names if name in wanted]
