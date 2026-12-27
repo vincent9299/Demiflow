@@ -65,6 +65,14 @@ def key_exclusion_input(source, columns):
     return narrow_to_keys(source, columns), tuple(source.query.columns)
 
 
+def fixed_row_fits(schema, *, bounds):
+    """Prove the unpruned scan, renamed row or joined row fits both original limits."""
+    from ..contracts.record_codec import fixed_row_upper
+
+    size = fixed_row_upper(schema)
+    return size is not None and size <= min(bounds.max_row_bytes, bounds.max_batch_bytes)
+
+
 def fixed_scan_schema(snapshot, *, bounds):
     """Return the complete original schema only for a provably safe pinned scan."""
     from ..contracts.record_schema import KEY, decode
@@ -76,14 +84,12 @@ def fixed_scan_schema(snapshot, *, bounds):
             or fixed.get('position_schema') != 'lance-scan-v1'
             or fixed['query']['version'] != fixed['version']):
         return None
-    from ..contracts.record_codec import fixed_row_upper
     schema = decode(fixed[KEY], bounds=bounds)
     names = schema.names
     if len(set(names)) != len(names) or not all(name.isidentifier() for name in names):
         return None
     # A dropped column must not hide a row-codec failure.
-    row = fixed_row_upper(schema)
-    if row is None or row > min(bounds.max_row_bytes, bounds.max_batch_bytes):
+    if not fixed_row_fits(schema, bounds=bounds):
         return None
     # Keep headroom for 05's original one-row native layout (array, two
     # spans, element and mapping per flat field) and 06's constants envelope.

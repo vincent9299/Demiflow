@@ -332,14 +332,13 @@ def _structural_projection(graph, snapshots, bounds):
 def _original_fields_fit(schema, steps, bounds):
     """Only a rename can increase the original per-row field-name footprint."""
     import pyarrow as pa
-    from ..execution.contracts.record_codec import fixed_row_upper
+    from ..execution.compiler_support.dataflow_native import fixed_row_fits
     for node, _, fields in steps:
         if node.kernel.kind == 'RenameColumnsOp':
             if not all(name.isidentifier() for name in fields):
                 return False
             row = pa.schema([schema.field(origin).with_name(name) for name, origin in fields.items()])
-            upper = fixed_row_upper(row)
-            if upper is None or upper > min(bounds.max_row_bytes, bounds.max_batch_bytes):
+            if not fixed_row_fits(row, bounds=bounds):
                 return False
     return True
 
@@ -347,7 +346,7 @@ def _original_fields_fit(schema, steps, bounds):
 def _relation_columns(kernel, paths, selected, bounds):
     """Keep every key. Resolve the full output namespace before pruning either side."""
     import pyarrow as pa
-    from ..execution.contracts.record_codec import fixed_row_upper
+    from ..execution.compiler_support.dataflow_native import fixed_row_fits
     c = kernel.configuration
     wanted = set(selected)
     if not wanted or len(wanted) != len(selected):
@@ -373,9 +372,7 @@ def _relation_columns(kernel, paths, selected, bounds):
         return None
     fields = [ls.field(origin).with_name(name) for name, origin in left.items()]
     fields.extend(rs.field(origin).with_name(name) for name, origin in right.items() if name not in left)
-    upper = fixed_row_upper(pa.schema(fields))
-    if (upper is None or upper > min(bounds.max_row_bytes, bounds.max_batch_bytes)
-            or len(fields) * 64 > min(bounds.max_nodes, 65536)):
+    if len(fields) * 64 > min(bounds.max_nodes, 65536) or not fixed_row_fits(pa.schema(fields), bounds=bounds):
         return None
     return {'left': set(keys) | (wanted & left.keys()), 'right': set(keys) | (wanted & right.keys())}
 
