@@ -118,7 +118,8 @@ def test_real_plan_seals_derived_layout_and_rejects_forged_claims(tmp_path):
             validate_physical_dataflow(execution._graph, changed)
 
 
-def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
+@pytest.mark.parametrize('first, second', [(('k',), ('k',)), (('k', 'v'), ('k', 'v')), (('k', 'v'), ('v', 'k'))])
+def test_redundant_hash_exchange_keeps_distribution_and_required_transport(first, second):
     from demiflow.execution.contracts.dataflow import thaw_json
     from demiflow.planning.dataflow_distribution import infer_layouts
     from test_runtime_v3_e import make_physical
@@ -127,11 +128,12 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
         arguments={'limit': 1}, action_id='hash-reuse')
     graph = lower_action(request, bounds=corpus.bounds(), inputs=CompileInputs()).graph
     nodes = []
-    for value in graph.nodes:
+    keys = (first, second, second)
+    for i, value in enumerate(graph.nodes):
         if value.kind == 'transform':
             config = thaw_json(value.kernel.configuration)
             facts = dict(config['execution_contract'])
-            facts['input_distribution'] = {'main': dict(kind='hash', keys=['k'],
+            facts['input_distribution'] = {'main': dict(kind='hash', keys=list(keys[i-1]),
                 key_encoding_version='relational-key-v1', partition_function='sha256_u64be_mod_v1')}
             config['execution_contract'] = facts
             value = replace(value, kernel=replace(value.kernel, configuration=config))
@@ -143,14 +145,14 @@ def test_redundant_hash_exchange_keeps_distribution_and_required_transport():
         for i, value in enumerate(nodes))
     owners = {value.occurrences[0]: value for value in stages}
     channels = tuple(make('ExchangeSpec', edge_id=edge.edge_id, mode='memory_incremental',
-        routing='hash', keys=('k',), producer_partitions=owners[edge.producer].partitions,
+        routing='hash', keys=keys[i], producer_partitions=owners[edge.producer].partitions,
         consumer_partitions=owners[edge.consumer].partitions,
-        distribution=replace(HASH, partitions=owners[edge.consumer].partitions),
-        transport_requirement='same_host_shared') for edge in graph.edges)
+        distribution=replace(HASH, keys=keys[i], order='none', partitions=owners[edge.consumer].partitions),
+        transport_requirement='same_host_shared') for i, edge in enumerate(graph.edges))
     outputs, routed, selected = infer_layouts(graph, stages, channels, optimize=True)
-    # The first hash establishes the layout; the next identical hash is redundant.
+    # The first hash establishes the layout. Reuse requires the same ordered key vector.
     assert selected[0].routing == 'hash'
-    assert selected[1].routing == 'forward'
+    assert selected[1].routing == ('forward' if second == first else 'hash')
     assert selected[1].transport_requirement == 'same_host_shared'
     assert selected[1].distribution == routed[selected[1].edge_id]
     assert selected[1].distribution.kind == 'hash'

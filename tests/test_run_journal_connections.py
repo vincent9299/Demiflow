@@ -244,3 +244,37 @@ def test_reader_opens_after_a_writer_was_killed_inside_a_transaction(tmp_path):
     assert journal.recovery_identity()['run_id'] == ready.read_text()
     with journal._connection() as db:
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='unfinished'").fetchone() is None
+
+
+@pytest.mark.parametrize('lease_time,maintenance,available', [(0.25, None, 4.75), (4.75, None, 0.25), (1, 1.5, 0.5)])
+def test_checkpoint_writers_share_one_finite_wait_with_storage(
+        tmp_path, monkeypatch, lease_time, maintenance, available):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from demiflow.execution.journal import run_journal
+    from demiflow.execution.storage import lease
+
+    clock = [100.]
+    budget = None if maintenance is None else clock[0] + maintenance
+    journal = RunJournal(tmp_path, _maintenance_deadline=budget)
+    observed = []
+
+    @contextmanager
+    def held(*args, wait_ms, **kwargs):
+        assert wait_ms == (5000 if maintenance is None else int(maintenance * 1000))
+        clock[0] += lease_time
+        yield
+
+    class Busy:
+        def acquire(self, timeout):
+            observed.append(timeout)
+            return False
+
+    monkeypatch.setattr(run_journal, 'time', SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(lease, 'shared_access', held)
+    monkeypatch.setattr(journal, '_connection_lock', Busy())
+    with pytest.raises(sqlite3.OperationalError, match='Timed out waiting for journal connection'):
+        with journal._transaction():
+            pytest.fail('A busy writer cannot enter a transaction')
+    assert observed == [available]
+    assert not journal.path.exists()

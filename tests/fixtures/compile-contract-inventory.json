@@ -772,14 +772,16 @@
    "task_group": [
     "execution/kernels/operator.py",
     "planning/dataflow_compile.py",
-    "planning/dataflow_fusion.py"
+    "planning/dataflow_fusion.py",
+    "planning/dataflow_relational_regions.py"
    ],
    "task_load_bytes": [
     "execution/worker/diagnostics.py",
     "planning/dataflow_place.py"
    ],
    "task_origin": [
-    "execution/kernels/operator.py"
+    "execution/kernels/operator.py",
+    "planning/dataflow_fusion.py"
    ],
    "terminal_memory": [
     "execution/worker/dataflow_graph_runner.py",

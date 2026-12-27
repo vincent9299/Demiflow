@@ -147,12 +147,15 @@ class RunJournal:
             raise ExecutionConflict('Create a new RunJournal after fork')
 
     @contextmanager
-    def _connection_access(self, write):
+    def _connection_access(self, write, deadline):
         # Native sinks can pull Arrow batches on a callback thread while the
         # publishing thread holds the writer transaction. Its read-only stop
         # polls must remain independent of the writer's Python lock as well.
         lock = self._connection_lock if write else self._reader_lock
-        if not lock.acquire(timeout=1 if write else 5):
+        timeout = 1 if write else 5
+        if deadline is not None:
+            timeout = max(0, deadline - time.monotonic())
+        if not lock.acquire(timeout=timeout):
             raise sqlite3.OperationalError('Timed out waiting for journal connection')
         try:
             yield
@@ -160,9 +163,9 @@ class RunJournal:
             lock.release()
 
     @contextmanager
-    def _connection(self, *, write=False):
+    def _connection(self, *, write=False, deadline=None):
         self._check_process()
-        with self._connection_access(write):
+        with self._connection_access(write, deadline):
             scoped = self._connections is not None
             db = self._connections.get(write) if scoped else None
             if db is None:
@@ -413,9 +416,16 @@ class RunJournal:
         # GC is optional maintenance, not loss of this supervisor's attempt.
         # Wait before taking the writer connection/transaction; the original
         # inode and the attempt below are still checked after acquisition. This
-        # separate, finite 5 s lease window changes neither SQLite nor run limits.
+        # single budget covers both the lease and the local writer queue.
+        # A busy checkpoint writer can otherwise lose its turn after just
+        # one second even when the storage lease was available immediately.
+        start = time.monotonic()
+        wait_ms = 5000
+        if self._maintenance_deadline is not None:
+            wait_ms = min(wait_ms, max(0, int((self._maintenance_deadline - start) * 1000)))
         with shared_access(self.directory / '.dataflow-store', journal_identity(protocol) if protocol else None,
-                           require_protocol=bool(protocol and protocol[2]), wait_ms=5000), self._connection(write=True) as db:
+                           require_protocol=bool(protocol and protocol[2]), wait_ms=wait_ms), \
+                self._connection(write=True, deadline=start + wait_ms / 1000) as db:
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 if self.attempt is not None:

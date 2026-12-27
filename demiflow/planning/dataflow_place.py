@@ -2820,8 +2820,13 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         from .dataflow_thread_fusion import fuse_thread_suffix
         stages = fuse_thread_suffix(graph, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     stages = select_fusion_groups(graph, stages, policy=policy, source_domains=source_domains, hosts=hosts)
+    aligned_scan = None
     if _local_groups:
-        from .dataflow_fusion import group_local_stages
+        from .dataflow_fusion import group_local_stages, single_split_fields
+        if _local_baseline is None and _adaptive_edge is None:
+            aligned_scan = single_split_fields(graph, stages, _local_groups, splits, snapshots, policy, bounds)
+            if aligned_scan is not None:
+                stages = aligned_scan
         stages = group_local_stages(graph, stages, _local_groups, hosts=hosts, source_domains=source_domains,
                                     partial=_local_baseline is not None, reference=_local_baseline)
         if stages is None:
@@ -2837,6 +2842,9 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
     jobs, values = physical_values(graph, stages)
     stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
                                       seal_windows=False, adaptive_input=_adaptive_edge)
+    if aligned_scan is not None and (len(stages) != 3 or any(len(s.partitions) != 1 for s in stages)
+            or any(e.routing != 'forward' or e.keys for e in exchanges)):
+        return None
     ordered_material = _ordered_union_material_edges(graph, snapshots, all_ordered=_ordered_finite)
     finite_finish_stages = {stage.stage_id for stage in stages if any(
         node.occurrence_id in stage.occurrences and any(
@@ -2914,7 +2922,7 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
                 proof = admit_operator_checkpoint_windows(declared_graph, graph, candidate, selected_exchanges,
                     hosts=hosts, bounds=bounds, policy=policy, sources=snapshots, splits=splits,
                     constants_ref=constants_ref, source_domains=source_domains, check_deadline=check_deadline,
-                    fixed_window=fixed_window)
+                    fixed_window=fixed_window, bounded_format=aligned_scan is not None)
                 admitted = (candidate, selected_exchanges, proof)
             return admitted[2]
     try:

@@ -152,7 +152,7 @@ def even(row):
 
 
 @pytest.mark.parametrize(('kind', 'mode'), [
-    ('filter', 'process'), ('maps', 'process'), ('maps', 'thread'),
+    ('filter', 'process'), ('filters', 'process'), ('maps', 'process'), ('maps', 'thread'),
     ('pair', 'process'), ('segment', 'process')])
 def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeypatch, kind, mode):
     from demiflow.execution.action_driver import dataflow
@@ -162,6 +162,8 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
 
     def pipeline():
         ds = data.range(17)
+        if kind == 'filters':
+            return ds.filter(even).select_columns(['id']).filter(even)
         if kind == 'filter':
             return ds.select_columns(['id']).filter(even).select_columns(['id'])
         if kind == 'pair':
@@ -207,10 +209,10 @@ def test_single_stream_callbacks_resume_after_partial_progress(tmp_path, monkeyp
         assert [len(s.occurrences) for s in plan.stages] == shape
         assert len(plan.operator_checkpoint['units']) == sum(shape)
         if mode == 'process':
-            cpu = {'filter': 1000, 'pair': 2000, 'segment': 4000}.get(kind, 3000)
+            cpu = {'filter': 1000, 'filters': 1000, 'pair': 2000, 'segment': 4000}.get(kind, 3000)
             assert plan.stages[1].profile.requests['cpu_millis'] == cpu
         monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
         with RunContext.resume(ref, execution=config):
             rows = pipeline().take_all(max_rows=17, max_bytes=1 << 20)
-        expected = {'filter': range(0, 17, 2), 'pair': range(2, 19)}.get(kind, range(3, 19, 2))
+        expected = {'filter': range(0, 17, 2), 'filters': range(0, 17, 2), 'pair': range(2, 19)}.get(kind, range(3, 19, 2))
         assert rows == [{'id': i} for i in expected]

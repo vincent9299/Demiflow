@@ -53,9 +53,18 @@ def operator_workspace_kernel(kernel, limits, *, bounds, declared):
         memory != bounded.profile.requests['memory_bytes']) else bounded
 
 
+def initial_format_capacity(bounds):
+    # Small business rows still carry independently bounded Record/control
+    # metadata. Do not cap every codec trial at payload bytes alone. This is
+    # only the first placement trial: the existing solver must reserve the
+    # whole window and actual codecs still admit every allocation within it.
+    return min(bounds.max_resident_bytes,
+        max(bounds.max_row_bytes + bounds.max_batch_bytes, bounds.max_control_bytes))
+
+
 def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, hosts, bounds, policy,
                                       sources, splits, constants_ref=None, source_domains=None, check_deadline=None,
-                                      fixed_window=None):
+                                      fixed_window=None, bounded_format=False):
     """Fit original unit windows and serial verification before optional slack.
 
     Only physical buffering decreases during this search. Business batches,
@@ -82,13 +91,11 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     # the original runtime's measured byte windows when their complete nominal
     # maxima do not fit. The same solver admits every window beside business;
     # no callback is sampled and no business row/state ceiling is changed.
+    # A narrower scan has fewer live replicas. Spending that slack on the
+    # nominal maximum format can overflow the driver's completion lane.
+    # Use the original bounded codec trials for this optional layout.
     capacities = [None]
-    # Small business rows still carry independently bounded Record/control
-    # metadata. Do not cap every codec trial at payload bytes alone. This is
-    # only the first placement trial: the existing solver must reserve the
-    # whole window and actual codecs still admit every allocation within it.
-    capacity = min(bounds.max_resident_bytes,
-        max(bounds.max_row_bytes + bounds.max_batch_bytes, bounds.max_control_bytes))
+    capacity = initial_format_capacity(bounds)
     while capacity >= 4096:
         capacities.append(capacity)
         capacity //= 2
@@ -250,7 +257,8 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             raise DataflowError('RESOURCE_INFEASIBLE', 'Cannot preserve the original operator save window')
         return selected
     # Rows and bytes describe retained buffers, never a save trigger.
-    for capacity, rows in ((capacity, rows) for capacity in capacities for rows in (128, 64, 32, 16, 8, 4, 2, 1)):
+    options = capacities[1:] if bounded_format else capacities
+    for capacity, rows in ((capacity, rows) for capacity in options for rows in (128, 64, 32, 16, 8, 4, 2, 1)):
         if rows > bounds.max_pending_events:
             continue
         selected = fit(capacity, rows)

@@ -87,7 +87,8 @@ def test_narrow_scan_retains_original_snapshot_and_select_order(tmp_path, monkey
 
 
 @pytest.mark.parametrize('legacy', [False, True])
-def test_narrow_scan_cold_resume_uses_original_binding(tmp_path, monkeypatch, operator_store_capability, legacy):
+@pytest.mark.parametrize('method', ['select', 'drop'])
+def test_narrow_scan_cold_resume_uses_original_binding(tmp_path, monkeypatch, operator_store_capability, legacy, method):
     from demiflow.execution.action_driver.dataflow import DataflowExecution
     from demiflow.planning import dataflow_relational_regions
 
@@ -106,8 +107,9 @@ def test_narrow_scan_cold_resume_uses_original_binding(tmp_path, monkeypatch, op
         return result
 
     def pipeline():
-        return data.read_lance(src.uri, version=1, batch_size=4).select_columns(['key']).take_all(
-            max_rows=64, max_bytes=65536)
+        ds = data.read_lance(src.uri, version=1, batch_size=4)
+        projected = ds.drop_columns(['aux']) if method == 'drop' else ds.select_columns(['key'])
+        return projected.take_all(max_rows=64, max_bytes=65536)
 
     scans = observe_scans(monkeypatch)
     expected = ['key', 'aux'] if legacy else ['key']
@@ -182,3 +184,75 @@ def test_direct_scan_projection_survives_multiple_transforms(tmp_path, monkeypat
     assert sorted(row['x'] for row in rows) == list(range(24))
     assert scans and all(version == 1 and names == ['id'] for version, names, _ in scans)
     assert sum(size for _, _, size in scans) < table.nbytes // 50
+
+
+@pytest.mark.parametrize('kind', ['drop', 'rename', 'selects', 'shuffle', 'write', 'inner', 'collision'])
+def test_structural_projection_keeps_original_keys_and_failures(
+        tmp_path, monkeypatch, operator_store_capability, kind):
+    left = {'id': [1, 2, 3], 'body': pa.array([b'x' * 128] * 3, type=pa.binary(128)), 'k': [4, 5, 6]}
+    right = {'id': [1, 1, 2], 'extra': [4, 5, 6], 'label': [7, 8, 9]}
+    if kind == 'selects':
+        left['other'] = [7, 8, 9]
+    if kind == 'collision':
+        left['a'] = left['a_right'] = right['a'] = [1, 2, 3]
+    src = lance.write_dataset(pa.table(left), tmp_path / 'left')
+    if kind in ('inner', 'collision'):
+        other = lance.write_dataset(pa.table(right), tmp_path / 'right')
+    scans = observe_scans(monkeypatch)
+    config = ExecutionConfig(workers=8, partitions=2, memory_bytes=4 << 30, worker_mode='thread')
+    from contextlib import nullcontext
+    outcome = (pytest.raises(ValueError, match='join column collision')
+               if kind == 'collision' else nullcontext())
+    budget = dict(limits(), max_batch_bytes=524288) if kind == 'shuffle' else limits()
+    with outcome, RunContext.start(tmp_path / 'run', limits=budget, execution=config):
+        x = data.read_lance(src.uri, version=1)
+        if kind == 'drop':
+            x = x.drop_columns(['body'])
+        elif kind == 'rename':
+            x = x.rename_columns(['id', 'skip', 'k']).select_columns(['k', 'id'])
+        elif kind == 'selects':
+            x = x.select_columns(['body', 'k', 'id']).select_columns(['k', 'id'])
+        elif kind == 'shuffle':
+            x = x.repartition(2, shuffle=True, keys=['id']).select_columns(['k'])
+        elif kind == 'write':
+            import pyarrow.parquet as pq
+            out = tmp_path / 'output.parquet'
+            x.select_columns(['id', 'k']).write_parquet(str(out), mode='create').run()
+            rows = pq.read_table(out).to_pylist()
+        else:
+            x = x.join(data.read_lance(other.uri, version=1), on='id').select_columns(['k', 'label'])
+        if kind != 'write':
+            rows = x.take_all(max_rows=8, max_bytes=1 << 20)
+    columns = {tuple(names) for _, names, _ in scans}
+    if kind == 'collision':
+        assert columns == {tuple(left), tuple(right)}
+    elif kind == 'inner':
+        assert columns == {('id', 'k'), ('id', 'label')}
+        assert sorted((r['k'], r['label']) for r in rows) == [(4, 7), (4, 8), (5, 9)]
+    else:
+        assert columns == {('id', 'k')}
+        assert sorted(r['k'] for r in rows) == [4, 5, 6]
+        if kind in ('rename', 'selects'):
+            assert all(list(r) == ['k', 'id'] for r in rows)
+
+
+def test_join_projection_must_fit_original_combined_row(tmp_path):
+    from demiflow.planning.dataflow_relational_regions import source_read_bindings
+    from types import SimpleNamespace
+    from demiflow.execution.sources.snapshots import snapshot_source
+    from test_module_04_layouts import compiled
+    from test_runtime_v3_s import FakeStore, source_policy
+
+    def table(name):
+        src = lance.write_dataset(pa.table({'id': [1], name: [2]}), tmp_path / name)
+        return data.read_lance(src.uri, version=1)
+
+    left, right = table('x'), table('y')
+    graph, _, bounds, _ = compiled(left.join(right, on='id').select_columns(['id']))
+    sources = [snapshot_source(ds._source, action=SimpleNamespace(action_id=graph.action_id),
+                               source_id=occ, store=FakeStore(), bounds=bounds, policy=source_policy())
+               for ds, occ in zip((left, right), graph.sources)]
+    merged = fixed_row_upper(pa.schema([(k, pa.int64()) for k in ('id', 'x', 'y')]))
+    expected = {occ: {'read_columns': ['id']} for occ in graph.sources}
+    assert source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged)) == expected
+    assert not source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged - 1))
