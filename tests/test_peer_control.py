@@ -156,3 +156,25 @@ def test_new_deferral_on_the_same_peer_keeps_its_own_capacity_wakeup():
     assert direct.reply(dict(deferred, revision=3))
     assert first == {GRANT} and direct.capacity_waiters() == {GRANT}
     assert not direct.capacity_waiters()
+
+
+@pytest.mark.parametrize('frontier, last, valid', [
+    (None, None, True), (-1, None, True), (0, 0, True),
+    (-1, 0, False), (0, None, False), (1, 0, False), (0, 1, False),
+])
+def test_live_tail_checks_empty_restored_and_nonempty_prefixes(frontier, last, valid):
+    sent = []
+    control = SimpleNamespace(send=lambda grant, payload: sent.append((grant, payload)))
+    direct = PeerDeliveries(SimpleNamespace(peer=SimpleNamespace(control=control)))
+    route = dict(edge_id=EDGE, producer_partition='p', target_partition='q', route_epoch=2)
+    direct.bind([route], object(), GRANT, sender=False)
+    command = dict(route, scope='edge', last_route_sequence=last)
+    runner = SimpleNamespace(_memory_frontiers={} if frontier is None else {EDGE: {'p': frontier}})
+    if valid:
+        direct.check_end(runner, command)
+        assert sent == [(GRANT, dict(phase='stream_end', tail=command))]
+        assert direct.inputs[EDGE, 'p'].ended
+    else:
+        with pytest.raises(DataflowError, match='consumed prefix'):
+            direct.check_end(runner, command)
+        assert not sent and not direct.inputs[EDGE, 'p'].ended

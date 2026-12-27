@@ -214,7 +214,11 @@ class PeerDeliveries:
         edge, producer = command['edge_id'], command['producer_partition']
         stream = self.inputs.get((edge, producer))
         if stream is not None:
-            if runner._memory_frontiers.get(edge, {}).get(producer) != command['last_route_sequence']:
+            # Restore stores the inclusive frontier as through - 1, even
+            # for zero rows. The wire represents that empty prefix as None.
+            consumed = runner._memory_frontiers.get(edge, {}).get(producer, -1)
+            last = command['last_route_sequence']
+            if consumed != (-1 if last is None else last):
                 raise DataflowError('FENCED', 'Direct EOF disagrees with consumed prefix')
             stream.ended = True
             tail = {k: command[k] for k in ('edge_id', 'producer_partition', 'target_partition',
