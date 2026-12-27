@@ -71,9 +71,11 @@ def test_partial_block_deadline_is_original_first_row_not_last_append(tmp_path, 
         produce(1)
         assert not [event for event in _events(producer) if event.kind == 'data']
         now[0] = .009
+        assert 0 < producer.worker._runner._delivery_blocks.wait_timeout(.005) < .002
         produce(2)
         assert not [event for event in _events(producer) if event.kind == 'data']
         now[0] = .010
+        assert producer.worker._runner._delivery_blocks.wait_timeout(.005) == 0
         producer.worker._runner._flush_delivery_blocks(reason='latency')
         values = [event.payload for event in _events(producer) if event.kind == 'data']
         assert len(values) == 1 and values[0]['block']['row_count'] == 2

@@ -2006,7 +2006,7 @@ class WorkerGraphRunner:
         # needs the preceding source checkpoint to return credit. This hint
         # never chooses a route or reserves space. On an empty channel let
         # the first real row determine whether it fits, as in parked work.
-        if not self._credits:
+        if not self._credits and not self._delivery_blocks:
             return True
         from ..exchange.streams import exchange_stream_targets
         for edge in self._outgoing.get(source, ()):
@@ -2207,7 +2207,8 @@ class WorkerGraphRunner:
                         # lock. Remember that wake instead of sleeping over it.
                         if (generation == self._wake_generation
                                 and not self.e._cancel_event.is_set()):
-                            self._condition.wait(None if self._storage_pause_ready else .005)
+                            self._condition.wait(None if self._storage_pause_ready else
+                                                 self._delivery_blocks.wait_timeout(.005))
         except BaseException as exc:
             try:
                 if not self.e._cancel_event.is_set():
@@ -2985,12 +2986,18 @@ class WorkerGraphRunner:
         if time.monotonic() - self._metrics_at >= .5:
             self._flush_metrics()
         done = set(self.e._node_specs).issubset(self._finished)
-        self._flush_delivery_blocks(reason='pause' if self._paused or self._cut else
-                                    'eoi' if done else 'latency')
+        # A resident non-source keeps its park request throughout normal
+        # processing. Only a source pause or an actual barrier must force a
+        # short block. Until the oldest tail expires we cannot claim idle.
+        receiving = (self._park_mode and getattr(self, "_park_requested", False) and not self._source_splits
+                     and getattr(self.e, '_operator_checkpoint_work', None) is not None)
+        self._flush_delivery_blocks(reason='eoi' if done else
+                                    'pause' if self._cut or self._paused and not receiving else 'latency')
         with self._condition:
             # Late business belongs to the next generation. It neither
             # changes the sealed frontier nor blocks its receipt/final recut.
             quiet = ((self._sealed_cut is not None or not self._queue)
+                     and not self._delivery_blocks
                      and not self._cut_controls and not self._replaying_checkpoint
                      and (not self._credits or self._parkable_credits())
                      and not (getattr(self, '_park_requested', False)
