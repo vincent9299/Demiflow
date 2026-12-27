@@ -483,6 +483,34 @@ def _routing(node, input_port="main"):
     return "forward", ()
 
 
+def _full_map_input(graph):
+    # A linear all-rows demand, not just a 'run' action. Preserve the
+    # original prefetch contract for limits, branches and native calls.
+    if (graph.jobs or graph.value_edges or len(graph.sources) != 1
+            or len(graph.edges) != len(graph.nodes) - 1
+            or len({e.producer for e in graph.edges}) != len(graph.edges)
+            or len({e.consumer for e in graph.edges}) != len(graph.edges)):
+        return None
+    for node in graph.nodes:
+        k = node.kernel
+        c = k.configuration
+        if (k.kind not in ('materialized', 'range', 'MapOp', 'SelectColumnsOp',
+                           'RenameColumnsOp', 'WriteOp', 'run')
+                or (node.kind == 'terminal' and k.kind != 'run')
+                or c.get('graph_route') or c.get('task_batch_rows')
+                or (c.get('ordered_output') and k.kind != 'WriteOp')
+                or c.get('write_selection') or c.get('output_ref')
+                or (k.kind != 'WriteOp' and k.effect != 'pure')):
+            return None
+        if k.kind == 'MapOp' and (not c.get('streaming_map') or c.get('execution') != 'inline'
+                or c.get('concurrency') != 1 or c.get('queue_depth', 1) is not None
+                or c.get('shared_actor') or c.get('thread_attempt') or k.state != 'none'
+                or any(p.ordering != 'none' or p.requirement != 'incremental' for p in k.inputs)):
+            return None
+    first = next((e for e in graph.edges if e.producer in graph.sources), None)
+    return first if first and _node_map(graph)[first.consumer].kernel.kind == 'MapOp' else None
+
+
 def plan_exchanges(
     graph: DataflowGraph,
     stages: tuple[StageSpec, ...],
@@ -492,6 +520,7 @@ def plan_exchanges(
     exchange_overrides: tuple[ExchangeSpec, ...] | None = None,
     seal_windows: bool = True,
     adaptive_input=None,
+    full_map_input=None,
 ) -> tuple[tuple[StageSpec, ...], tuple[ExchangeSpec, ...]]:
     from .dataflow_distribution import bind_layouts
     if exchange_overrides is not None:
@@ -549,6 +578,16 @@ def plan_exchanges(
                 # Native consumers declare the same concurrency contract;
                 # their admitted external work must also drain on early close.
                 depth = config.get('queue_depth') or config.get('concurrency', 1)
+                if (edge == full_map_input and not task_rows
+                        and _routing(consumer_node, edge.input_port) == ('forward', ())):
+                    # Total across all writers to one target. The byte window,
+                    # native backing grants and operator workspace still bind
+                    # independently. Keep the single-row floor for wide rows.
+                    producers = (1 if len(producer_stage.partitions) == len(consumer_stage.partitions)
+                                 else len(producer_stage.partitions))
+                    rows = min(16, bounds.max_pending_events,
+                               min(credit_bytes, bounds.max_batch_bytes) // bounds.max_row_bytes)
+                    depth = max(depth, rows // producers)
                 edge_credit_rows = min(edge_credit_rows, depth)
         routing, keys = _routing(consumer_node, edge.input_port)
         if adaptive_input == edge:
@@ -2733,7 +2772,22 @@ def _compile_physical(graph, snapshots, splits, *, policy, hosts, bounds, consta
     return selected
 
 
-def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
+def _compile_whole_physical(graph, snapshots, splits, **options):
+    # Try the enlarged transport window through the very same placement,
+    # native-retention, checkpoint and workspace proofs as the original.
+    if (options.get('_operator_checkpoints') and options.get('_adaptive_edge') is None
+            and all(s.replay == 'seek' for s in snapshots)):
+        first = _full_map_input(graph)
+        if first is not None:
+            try:
+                return _place_whole(graph, snapshots, splits, full_map_input=first, **options)
+            except DataflowError as error:
+                if error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
+                    raise
+    return _place_whole(graph, snapshots, splits, full_map_input=None, **options)
+
+
+def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref, full_map_input,
                       finite_spool_bound=None,
                       _allow_specialized_relations=True, _measured_relational=False,
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
@@ -2841,7 +2895,8 @@ def _compile_whole_physical(graph, snapshots, splits, *, policy, hosts, bounds, 
         stages = place_typed_join(graph, snapshots, splits, stages, policy=policy, bounds=bounds, hosts=hosts, source_domains=source_domains)
     jobs, values = physical_values(graph, stages)
     stages, exchanges = plan_exchanges(graph, stages, policy=policy, bounds=bounds,
-                                      seal_windows=False, adaptive_input=_adaptive_edge)
+                                      seal_windows=False, adaptive_input=_adaptive_edge,
+                                      full_map_input=full_map_input)
     if aligned_scan is not None and (len(stages) != 3 or any(len(s.partitions) != 1 for s in stages)
             or any(e.routing != 'forward' or e.keys for e in exchanges)):
         return None
