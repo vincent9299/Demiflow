@@ -121,14 +121,18 @@ def test_aligned_tail_cold_resume(tmp_path, monkeypatch, operator_store_capabili
         assert chain(kind).run().committed_output_rows == 18
 
 
-def test_projection_does_not_change_a_saved_partial_batch(tmp_path, monkeypatch, operator_store_capability):
+@pytest.mark.parametrize('fmt', ['rows', 'pyarrow'])
+def test_projection_does_not_change_a_saved_partial_batch(tmp_path, monkeypatch, operator_store_capability, fmt):
     from test_operator_checkpoint_state import hold_source_after
 
     def members(rows):
+        if fmt == 'pyarrow':
+            import pyarrow as pa
+            return pa.table({'ids': [rows['id'].to_pylist()], 'discard': [1]})
         return [{'ids': [r['id'] for r in rows], 'discard': 1}]
 
     def read():
-        return (data.range(10).map_batches(members, batch_size=4, batch_format='rows')
+        return (data.range(10).map_batches(members, batch_size=4, batch_format=fmt)
                 .select_columns(['ids']).take_all(max_rows=10, max_bytes=1 << 20))
 
     pump = dataflow.DataflowExecution._pump_once

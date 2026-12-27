@@ -80,8 +80,13 @@ def test_callback_shapes_respect_task_ownership_and_independent_concurrency():
     assert not segments(*layout(ds.map(identity_row, concurrency=2)))
     assert not segments(*layout(ds.map(identity_row, queue_depth=1)))
     assert not segments(*layout(ds.map(identity_row, catch=(ValueError,))))
-    # A non-origin Filter must not be sliced out of another task.
-    assert not segments(*layout(dataset().filter(keep).filter(keep).select_columns(['k'])))
+    # The complete task can share a Work. A relay cannot be sliced out of it.
+    graph, plan = layout(dataset().filter(keep).filter(keep).select_columns(['k']))
+    assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[1:-1]),)
+    edge = graph.edges[1]
+    plan.exchanges = tuple(replace(e, routing='rebalance') if e.edge_id == edge.edge_id else e
+                           for e in plan.exchanges)
+    assert not segments(graph, plan)
 
 
 def test_mixed_stream_and_three_maps_share_the_original_single_stream():
@@ -226,11 +231,13 @@ def test_driver_control_refusal_only_returns_a_proved_plan(tmp_path, monkeypatch
 def test_only_adjacent_fields_can_join_an_intact_producer():
     source = data.from_items([{'id': 1, 'v': 2}])
     other = data.from_items([{'id': 1, 'y': 3}])
-    for ds in (source.join(other, on='id'), source.repartition(2, shuffle=True, keys=['id']),
+    for ds in (source.join(other, on='id'), source.join(other, on='id', how='left'),
+               source.map_batches(identity_row, batch_size=4, batch_format='pyarrow'),
+               source.repartition(2, shuffle=True, keys=['id']),
                source.map_batches(identity_row, batch_size=4, batch_format='rows')):
         graph, plan = layout(ds.select_columns(['id']))
         assert segments(graph, plan) == (tuple(n.occurrence_id for n in graph.nodes[-3:-1]),)
-    for ds in (source.join(other, on='id', how='left'),
+    for ds in (source.map_batches(identity_row, batch_size=4, batch_format='pyarrow', zero_copy_batch=True),
                source.repartition(2, shuffle=True, keys=['id'], sort=True),
                source.map_batches(identity_row, batch_size=4, batch_format='rows', concurrency=2)):
         assert not segments(*layout(ds.select_columns(['id'])))

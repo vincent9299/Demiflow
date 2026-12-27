@@ -38,7 +38,7 @@ def _plain_cpu(k):
                 'hard_timeout', 'request_policy')))
 
 
-def _local_member(node):
+def _local_member(node, *, task_member=False):
     from .dataflow_configuration import task_scope_eligible
     from .dataflow_place import _independent_row_work
 
@@ -60,7 +60,8 @@ def _local_member(node):
             or any(v['kind'] != 'unknown' for v in facts['input_distribution'].values())):
         return False
     if k.kind == 'FilterOp':
-        return (task_scope_eligible(k.kind, config) and config.get('task_origin') is True
+        return (task_scope_eligible(k.kind, config)
+                and (config.get('task_origin') is True or task_member and config.get('task_origin') is False)
                 and bool(config.get('task_group')) and bool(config.get('task_batch_rows')))
     return (k.kind == 'MapOp' and config.get('streaming_map') and config.get('execution') == 'inline'
             and config.get('callable_scope') == 'stage' and config.get('row_result') == 'mapping'
@@ -81,15 +82,32 @@ def _projection_head(node, inputs, channels):
                 and channels[inputs[0].edge_id].mode == 'memory_incremental'
                 and channels[inputs[0].edge_id].routing in ('forward', 'rebalance')
                 and facts.get('batch_membership') == 'fixed' and bool(c.get('batch_size'))
-                and c.get('batch_format') == 'rows' and not c.get('zero_copy_batch'))
+                and c.get('batch_format') in ('rows', 'pyarrow') and not c.get('zero_copy_batch'))
     if (any(p.requirement != 'finite_complete' for p in k.inputs)
             or any(channels[e.edge_id].mode != 'finite_sealed' for e in inputs)):
         return False
     if k.kind == 'join':
-        return (c.get('kind') == 'keyed' and c.get('how') == 'inner'
+        return (c.get('kind') == 'keyed' and c.get('how') in ('inner', 'left')
                 and len(inputs) == 2 and {e.input_port for e in inputs} == {'left', 'right'}
                 and all(channels[e.edge_id].routing in ('hash', 'forward') for e in inputs))
     return len(inputs) == 1 and c.get('shuffle') is True and not c.get('sort')
+
+
+def _complete_filter_task(path, nodes):
+    """Every callback after the origin consumes that exact task's original ordinal."""
+    first = nodes[path[0]].kernel
+    config = first.configuration
+    if first.kind != 'FilterOp' or config.get('task_origin') is not True:
+        return False
+    for occ in path[1:]:
+        k = nodes[occ].kernel
+        c = k.configuration
+        if c.get('task_group') != config['task_group']:
+            return False
+        if k.kind not in _FIELD_OPS and (k.kind != 'FilterOp' or c.get('task_origin') is not False
+                                         or c.get('task_batch_rows') != config['task_batch_rows']):
+            return False
+    return True
 
 
 def local_chain(graph, adaptive):
@@ -122,7 +140,7 @@ def local_chain(graph, adaptive):
         if current == end:
             break
         node = nodes[current]
-        if not _local_member(node) or _routing(node, edge.input_port) != ('forward', ()):
+        if not _local_member(node, task_member=True) or _routing(node, edge.input_port) != ('forward', ()):
             return ()
         # Lowering propagates a Filter's original task identity through
         # following projections. Never absorb a different group's relay.
@@ -134,9 +152,13 @@ def local_chain(graph, adaptive):
         kinds.append(node.kernel.kind)
     if current != end or len(chain) < 2 or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
         return ()
+    if kinds.count('FilterOp') > 1:
+        return tuple(chain) if adaptive is None and _complete_filter_task(chain, nodes) else ()
+    if any(nodes[o].kernel.configuration.get('task_origin') is False for o in chain):
+        return ()
     if 'MapOp' in kinds:
         return tuple(chain) if kinds == ['MapOp', 'FilterOp', 'MapOp'] else ()
-    return tuple(chain) if kinds.count('FilterOp') <= 1 else ()
+    return tuple(chain)
 
 
 def _local_index(graph, base):
@@ -202,6 +224,49 @@ def _aligned_tail(graph, base, *, index=None):
         fields.append(prev)
         current = prev
     return ()
+
+
+def single_split_fields(graph, stages, groups, splits, snapshots, policy, bounds):
+    """Avoid a synthetic expansion between a single fixed scan and a count sink."""
+    from .dataflow_place import _node_map, _partition_ids, _replica_bounds, _routing, _stage_of_occurrence
+    from .operator_checkpoints import initial_format_capacity
+
+    if (len(splits) != 1 or len(snapshots) != 1 or snapshots[0].kind != 'lance'
+            or not snapshots[0].immutable_identity.get('fixed_dataset_source')
+            or snapshots[0].immutable_identity.get('position_schema') != 'lance-scan-v1'
+            or snapshots[0].immutable_identity['query']['version'] != snapshots[0].immutable_identity['version']
+            or splits[0].locator.get('global_query') or len(groups) != 1
+            or len(groups[0]) != len(graph.nodes) - 2 or policy.default_partitions <= 1
+            or any(len(s.occurrences) != 1 for s in stages)):
+        return None
+    # Do not turn a memory-constrained, parked pipeline into more live
+    # processes. Preflight the original field group at full width, with
+    # one initial codec window per Work. Placement still proves all grants.
+    works = policy.default_partitions + 2  # scan, field replicas, count
+    floors = sum(max(s.resident_bytes, s.profile.requests['memory_bytes']) * len(s.partitions)
+                 for s in stages)
+    if ((policy.max_active_workers is not None and works > policy.max_active_workers)
+            or floors + works * initial_format_capacity(bounds) > bounds.max_resident_bytes):
+        return None
+    nodes, owners = _node_map(graph), _stage_of_occurrence(stages)
+    source, terminal = graph.sources[0], graph.terminals[0]
+    fields = groups[0]
+    if (nodes[terminal].kernel.kind != 'run' or len(owners[terminal].partitions) != 1
+            or len(owners[source].partitions) != 1 or splits[0].source_id != source
+            or _routing(nodes[terminal]) != ('forward', ())
+            or not any(nodes[o].kernel.kind in ('SelectColumnsOp', 'DropColumnsOp') for o in fields)):
+        return None
+    changed = {}
+    for occ in fields:
+        node, stage = nodes[occ], owners[occ]
+        if (node.kernel.kind not in _FIELD_OPS or node.kernel.configuration.get('task_group')
+                or stage.replica_min != 1 or stage.replica_target != len(stage.partitions)
+                or len(stage.partitions) != policy.default_partitions):
+            return None
+        lo, target, hi = _replica_bounds(node, 1, policy)
+        changed[occ] = replace(stage, partitions=_partition_ids(stage.stage_id, 1),
+                               replica_min=lo, replica_target=target, replica_max=hi)
+    return tuple(changed.get(s.occurrences[0], s) for s in stages)
 
 
 def _local_profile(nodes, members, *, hosts, source_domains, aligned=()):
@@ -285,29 +350,88 @@ def _fallback_segments(path, nodes):
 
 
 def _segments(path, nodes, task, sizes):
-    """Pack a single stream without cutting any task or joining two filters."""
-    start = 0
+    """Pack ordinary streams and keep a multi-filter task indivisible."""
+    start = i = 0
     filtered = False
-    for i, occ in enumerate(path):
-        group = task[occ]
-        # The origin and all its relays must be on this very path. A second
-        # filter in the same task is ineligible and cannot be split off.
-        if group and (i == 0 or task[path[i - 1]] != group):
-            end = i + 1
-            while end < len(path) and task[path[end]] == group:
-                end += 1
-            if end - i != sizes[group]:
-                if i - start >= 2:
-                    yield tuple(path[start:i])
-                start, filtered = end, False
-        if i >= start and nodes[occ].kernel.kind == 'FilterOp':
-            if filtered:
-                if i - start >= 2:
-                    yield tuple(path[start:i])
-                start = i
+    while i < len(path):
+        group = task[path[i]]
+        if not group:
+            i += 1
+            continue
+        end = i + 1
+        while end < len(path) and task[path[end]] == group:
+            end += 1
+        segment = path[i:end]
+        complete = len(segment) == sizes[group] and _complete_filter_task(segment, nodes)
+        multiple = sum(nodes[o].kernel.kind == 'FilterOp' for o in segment) > 1
+        if not complete or multiple or filtered:
+            if i - start >= 2:
+                yield tuple(path[start:i])
+            start = i
+        if not complete or multiple:
+            if complete:
+                yield tuple(segment)
+            start, filtered = end, False
+        else:
             filtered = True
+        i = end
     if len(path) - start >= 2:
         yield tuple(path[start:])
+
+
+def _whole_write(kernel):
+    """An ordinary whole publication with no separate selection or result projection."""
+    c = kernel.configuration
+    if (kernel.kind != 'WriteOp' or len(kernel.inputs) != 1
+            or kernel.inputs[0].requirement != 'finite_complete'
+            or c.get('completion_barrier') != 'authenticated_finite_input'
+            or c.get('commit_scope') != 'whole' or c.get('write_selection') is not False
+            or c.get('on') or c.get('output_ref') is not None or c.get('request_policy') is not None):
+        return False
+    if c.get('target_kind') == 'file':
+        return (c['target'].get('format') == 'parquet' and c.get('reference_kind') is None
+                and c.get('mode') in ('create', 'overwrite'))
+    return (c.get('target_kind') == 'lance_whole' and c.get('reference_kind') == 'lance'
+            and c.get('mode') in ('create', 'append'))
+
+
+def _whole_write_prefix(graph, writers, index):
+    """Walk backwards to an intact producer. Keep the finite writer independent."""
+    from .dataflow_place import _routing
+
+    nodes, owners, outgoing, incoming, channels = index
+    if len(writers) != 1 or len(graph.terminals) != 1:
+        return set()
+    current, = writers
+    end, = graph.terminals
+    if (not _whole_write(nodes[current].kernel) or nodes[end].kernel.kind != 'run'
+            or len(outgoing[current]) != 1 or outgoing[current][0].consumer != end
+            or len(incoming[end]) != 1 or len(owners[current].occurrences) != 1):
+        return set()
+    prefix = set()
+    while len(incoming[current]) == 1:
+        edge, = incoming[current]
+        channel = channels[edge.edge_id]
+        prev = edge.producer
+        if (edge.input_port != 'main' or edge.output_port != 'main' or len(outgoing[prev]) != 1
+                or channel.routing not in ('forward', 'rebalance') or channel.keys
+                or len(owners[prev].occurrences) != 1):
+            break
+        if current == writers[0]:
+            if channel.mode != 'finite_sealed':
+                break
+        elif channel.mode != 'memory_incremental' or _routing(nodes[current], 'main') != ('forward', ()):
+            break
+        node = nodes[prev]
+        if node.kernel.kind in _PROJECT_PRODUCERS:
+            prefix.add(prev)  # _projection_head also checks all original producer inputs.
+            break
+        if (not _local_member(node) or node.kernel.configuration.get('task_group')
+                or node.kernel.kind not in _FIELD_OPS and node.kernel.kind != 'MapOp'):
+            break
+        prefix.add(prev)
+        current = prev
+    return prefix
 
 
 def local_segments(graph, base, *, hosts, source_domains):
@@ -324,15 +448,15 @@ def local_segments(graph, base, *, hosts, source_domains):
     nodes, owners, outgoing, incoming, channels = index
     task = {o: n.kernel.configuration.get('task_group') for o, n in nodes.items()}
     sizes = Counter(t for t in task.values() if t)
-    # A finite writer remains a separate ordered owner. Only exact,
-    # cardinality-preserving projections are transparent to that boundary.
-    writes = any(n.kernel.kind == 'WriteOp' for n in graph.nodes)
+    writes = [o for o, n in nodes.items() if n.kernel.kind == 'WriteOp']
+    prefix_allowed = _whole_write_prefix(graph, writes, index) if writes else None
     eligible = set()
     for o, node in nodes.items():
         if (o not in owners or len(owners[o].occurrences) != 1
                 or len(incoming[o]) != 1 or len(outgoing[o]) != 1
-                or not _local_member(node)
-                or (node.kernel.kind not in _FIELD_OPS and (writes or len(owners[o].partitions) != 1))
+                or not _local_member(node, task_member=True)
+                or (node.kernel.kind not in _FIELD_OPS and (
+                    len(owners[o].partitions) != 1 or writes and o not in prefix_allowed))
                 or channels[outgoing[o][0].edge_id].routing == 'adaptive'
                 or channels[incoming[o][0].edge_id].routing == 'adaptive'):
             continue
@@ -379,7 +503,7 @@ def local_segments(graph, base, *, hosts, source_domains):
         # boundary, move a projection through a callback, or split a task.
         edge, = incoming[first]
         head = edge.producer
-        if (not writes and nodes[first].kernel.kind in _FIELD_OPS and head in owners
+        if ((not writes or head in prefix_allowed) and nodes[first].kernel.kind in _FIELD_OPS and head in owners
                 and len(owners[head].occurrences) == len(outgoing[head]) == 1
                 and channels[edge.edge_id].mode == 'memory_incremental'
                 and channels[edge.edge_id].routing == 'forward'
