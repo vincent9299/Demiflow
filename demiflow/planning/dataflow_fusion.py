@@ -114,7 +114,7 @@ def local_chain(graph, adaptive):
     """A whole linear segment between independent source and output owners."""
     from .dataflow_place import _adjacency, _node_map, _routing
     if (graph.jobs or graph.value_edges or len(graph.sources) != 1 or len(graph.terminals) != 1
-            or len(graph.nodes) < 4 or len(graph.edges) != len(graph.nodes) - 1):
+            or len(graph.nodes) < 3 or len(graph.edges) != len(graph.nodes) - 1):
         return ()
     nodes = _node_map(graph)
     source, terminal = graph.sources[0], graph.terminals[0]
@@ -150,7 +150,10 @@ def local_chain(graph, adaptive):
         task_group = group
         chain.append(current)
         kinds.append(node.kernel.kind)
-    if current != end or len(chain) < 2 or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
+    if current != end or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
+        return ()
+    if len(chain) < 2 and not (adaptive is None and nodes[terminal].kernel.kind == 'run'
+                               and kinds in (['SelectColumnsOp'], ['DropColumnsOp'])):
         return ()
     if kinds.count('FilterOp') > 1:
         return tuple(chain) if adaptive is None and _complete_filter_task(chain, nodes) else ()

@@ -2209,8 +2209,11 @@ def compile_physical_dataflow(
 
     # The whole-chain fast path may be the only feasible plan. Keep its
     # precedence and spend the optional attempt at most once per action.
+    single_field_scan = (len(graph.nodes) == 3 and len(splits) == len(snapshots) == 1
+                         and snapshots[0].kind == 'lance' and policy.default_partitions > 1)
     allow_local = (_try_local and _operator_checkpoints and policy.fusion and policy.durability != 'durable'
-                   and policy.max_active_workers != 1 and len(graph.nodes) >= 4 and not graph.jobs and not graph.value_edges)
+                   and policy.max_active_workers != 1 and (len(graph.nodes) >= 4 or single_field_scan)
+                   and not graph.jobs and not graph.value_edges)
     adaptive = None
     if allow_local and len(graph.sources) == 1:
         from .dataflow_fusion import local_chain
@@ -2881,6 +2884,8 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
             aligned_scan = single_split_fields(graph, stages, _local_groups, splits, snapshots, policy, bounds)
             if aligned_scan is not None:
                 stages = aligned_scan
+            elif len(graph.nodes) == 3:
+                return None
         stages = group_local_stages(graph, stages, _local_groups, hosts=hosts, source_domains=source_domains,
                                     partial=_local_baseline is not None, reference=_local_baseline)
         if stages is None:

@@ -43,7 +43,8 @@ def test_writer_cannot_make_an_independent_callback_mergeable(tmp_path):
     assert not segments(*layout(ds))
 
 
-def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fields', [project, lambda ds: ds.select_columns(['id']), lambda ds: ds.drop_columns(['aux'])])
+def test_split_count_is_not_worker_width(tmp_path, monkeypatch, fields):
     import lance
     import pyarrow as pa
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -67,7 +68,7 @@ def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
         cfg = replace(config(), memory_bytes=memory << 20)
         with pytest.raises(Planned), RunContext.start(tmp_path / f'{parts}-{terminal}-{memory}',
                                                        execution=cfg, limits={'memory_bytes': memory << 20}):
-            x = project(data.read_lance(src.uri, version=1))
+            x = fields(data.read_lance(src.uri, version=1))
             if terminal == 'run':
                 x.run()
             else:
@@ -75,7 +76,7 @@ def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
     one, visible, tight, two = plans
     assert [len(stage.partitions) for stage in one.stages] == [1, 1, 1]
     assert all(e.routing == 'forward' and e.mode == 'memory_incremental' for e in one.exchanges)
-    assert len(one.operator_checkpoint['units']) == 4
+    assert len(one.operator_checkpoint['units']) == (4 if fields is project else 3)
     assert len(visible.stages[1].partitions) == 2
     assert len(tight.stages[1].partitions) == 2
     assert len(two.splits) == 2 and len(two.stages[1].partitions) == 2
