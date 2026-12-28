@@ -128,3 +128,43 @@ def test_direct_collection_driver_byte_limit_aborts_with_live_senders(tmp_path, 
                 max_row_bytes=8192, max_batch_bytes=524288, timeout_s=45)):
         data.range(128).map(passthrough, concurrency=2).take_all(max_rows=128, max_bytes=128)
     assert direct
+
+
+def test_process_collection_resumes_with_fresh_grants_and_original_rows(tmp_path, monkeypatch):
+    from demiflow.execution.action_driver import dataflow
+    config = ExecutionConfig(workers=12, partitions=2, worker_mode='process',
+        memory_bytes=4 << 30, native_resources={'max_row_bytes': 8192})
+    limits = dict(memory_bytes=4 << 30, max_control_bytes=192 << 20, max_row_bytes=8192,
+                  max_batch_bytes=524288, checkpoint_unconfirmed_rows=4)
+    grants = set()
+    bind = DeliveryExchange.bind_direct
+    def installed(owner, source, target, routes, *, control):
+        bind(owner, source, target, routes, control=control)
+        grants.add(control[1])
+    monkeypatch.setattr(DeliveryExchange, 'bind_direct', installed)
+
+    def read():
+        return data.range(48).map(passthrough, concurrency=2).take_all(max_rows=48, max_bytes=1 << 20)
+
+    pump = DataflowExecution._pump_once
+    def interrupt(owner, **kwargs):
+        result = pump(owner, **kwargs)
+        with owner._action.context.journal._connection() as db:
+            if db.execute("SELECT 1 FROM runtime_operator_checkpoints WHERE head IS NOT NULL "
+                          "AND json_extract(head,'$.source_cursor.next_sequence') BETWEEN 1 AND 23 LIMIT 1").fetchone():
+                raise RuntimeError('interrupt a live direct stream')
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(DataflowExecution, '_pump_once', interrupt)
+        with pytest.raises(RuntimeError, match='interrupt a live direct stream'):
+            with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
+                ref = run.ref
+                read()
+    old = grants.copy()
+    grants.clear()
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', lambda *a, **kw: pytest.fail('recompiled'))
+    with RunContext.resume(ref, execution=config):
+        rows = read()
+    assert old and grants and old.isdisjoint(grants)
+    assert sorted(row['id'] for row in rows) == list(range(48))

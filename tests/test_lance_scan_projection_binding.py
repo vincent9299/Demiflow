@@ -249,7 +249,8 @@ def test_structural_projection_keeps_original_keys_and_failures(
             assert all(list(r) == ['k', 'id'] for r in rows)
 
 
-def test_join_projection_must_fit_original_combined_row(tmp_path):
+@pytest.mark.parametrize('rename', [False, True])
+def test_join_projection_must_fit_original_combined_row(tmp_path, rename):
     from demiflow.planning.dataflow_relational_regions import source_read_bindings
     from types import SimpleNamespace
     from demiflow.execution.sources.snapshots import snapshot_source
@@ -261,11 +262,17 @@ def test_join_projection_must_fit_original_combined_row(tmp_path):
         return data.read_lance(src.uri, version=1)
 
     left, right = table('x'), table('y')
-    graph, _, bounds, _ = compiled(left.join(right, on='id').select_columns(['id']))
+    joined = left.join(right, on='id')
+    name = 'discarded_but_large' if rename else 'x'
+    if rename:
+        joined = joined.rename_columns({'x': name})
+    graph, _, bounds, _ = compiled(joined.select_columns(['id']))
     sources = [snapshot_source(ds._source, action=SimpleNamespace(action_id=graph.action_id),
                                source_id=occ, store=FakeStore(), bounds=bounds, policy=source_policy())
                for ds, occ in zip((left, right), graph.sources)]
-    merged = fixed_row_upper(pa.schema([(k, pa.int64()) for k in ('id', 'x', 'y')]))
+    merged = fixed_row_upper(pa.schema([(k, pa.int64()) for k in ('id', name, 'y')]))
     expected = {occ: {'read_columns': ['id']} for occ in graph.sources}
+    if rename:
+        expected[graph.nodes[-3].occurrence_id] = {'column_binding': ['id']}
     assert source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged)) == expected
     assert not source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged - 1))

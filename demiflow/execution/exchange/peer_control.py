@@ -64,7 +64,7 @@ class PeerControl:
     @property
     def charge(self):
         return (self.queued + self.received + self.descriptions
-                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048)
+                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048 + len(self.routes) * 1024)
 
     @property
     def has_descriptor_room(self):
@@ -114,7 +114,7 @@ class PeerControl:
                 raise DataflowError('FENCED', 'Single route needs a fresh socket grant')
             if not self.has_descriptor_room:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer lacks a full control descriptor slot')
-            if len(self.allowed) >= min(128, self.peer._bounds.max_pending_events):
+            if max(len(self.allowed), len(self.routes)) >= min(128, self.peer._bounds.max_pending_events):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer control binding table is full')
             if address is None:
                 if local is None:
@@ -175,7 +175,8 @@ class PeerControl:
                 replace_tail = (receipt is not None and payload.get('released') is True
                                 and dest.replaceable == receipt)
                 previous = len(dest.sent[-1]) if replace_tail else 0
-                if len(raw) > MAX_FRAME - (_ROUTE_BYTES if route is not None else 0) or self.queued - previous + len(raw) + 4 > room:
+                restored = len(raw) + (_ROUTE_BYTES if route is not None else 0)
+                if restored > MAX_FRAME or self.queued - previous + len(raw) + _HEADER.size > room:
                     raise DataflowError('BUDGET_EXCEEDED', 'Peer control send window exhausted')
                 if not dest.sent:
                     dest.expires = time.monotonic() + self.timeout
@@ -211,7 +212,7 @@ class PeerControl:
                 return None
             key, value, size = self.inbox.popleft()
             self.received -= size
-            route = self.routes.get(key)
+            route = self.routes.pop(key, None) if value is None else self.routes.get(key)
         if type(value) is bytes:
             value = decode_peer_frame(value, route=route) if route is not None else json.loads(value)
         return key, value

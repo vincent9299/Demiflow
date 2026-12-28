@@ -349,7 +349,8 @@ class _EndpointBase:
         if peer_control is not None:
             address, grant = peer_control
             from ..contracts.transport import SINGLE_ROUTE_BINDING
-            compact = (carrier == 'socket' and address is not None and len(body['routes']) == 1
+            compact = (policy.provider == 'local' and policy.worker_mode == 'process'
+                       and address is not None and len(body['routes']) == 1
                        and producer.host_id == receiver.host_id and producer.process_key != receiver.process_key)
             body.update(schema=SINGLE_ROUTE_BINDING if compact else 'demiflow.transport_binding.v4',
                         peer_address=address, peer_grant=grant)
