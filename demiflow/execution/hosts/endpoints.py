@@ -1569,6 +1569,12 @@ class LocalHostEndpoint(_EndpointBase):
         if confirm is not None:
             observation = self._services.resources.state.read_allocation(self._scope_id, self._allocation_id)
             confirm(self._provider, self._scope_id, self._allocation_id, self._boot_id, observation or {})
+            # K3 is complete. Missing local authority cannot become ready
+            # by waiting for an idle slot on the same connection.
+            if not self._connector.verifies_running_observation(
+                    self._provider, self._scope_id, self._allocation_id, self._boot_id,
+                    observation or {}, work_authority=True):
+                raise DataflowError('FENCED', 'Worker has no current running physical allocation for this connection')
         _startup_remaining(deadline)
 
     def _receive_registration(self, *, deadline):
