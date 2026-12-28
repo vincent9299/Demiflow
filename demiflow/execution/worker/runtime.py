@@ -520,7 +520,7 @@ class WorkerRuntime:
             if message.get("type") == "dataflow_command":
                 command = message["command"]
                 transport_binding = command.get('kind') == 'bind_transport'
-                transport_probe = command.get('kind') in ('prepare_transport_probe',
+                transport_probe = command.get('kind') in ('prepare_peer_control', 'prepare_transport_probe',
                     'check_transport_probe', 'finish_transport_probe', 'retire_transport_peer')
                 if transport_binding or transport_probe:
                     # This receipt confirms installation, not queue admission.

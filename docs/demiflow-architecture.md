@@ -666,7 +666,7 @@ sequenceDiagram
 | 08　主机适配与资源管理 | 在选定主机准备 endpoint 并派发任务。ResourceManager 向 provider 申请、核对和收回物理资源。 | 按给定 assignment、租约和资源计划记录实际分配、退出或待清理证据。选机归 07。ExecutionUnit 与 ResourceLease 绑定物理实例。每个实例有唯一生命周期所有者及计量记录，按部署域核算 CPU、内存、磁盘、FD 和并发。 同一部署域计入 driver、supervisor、worker 及退出未确认的占用，每个 worker 使用获配额度。后端按实际能力施加限制，部分失败时逐实例对账，未确认退出仍占额度。 | [主机端点](../demiflow/execution/hosts/endpoints.py)、[ResourceManager](../demiflow/resources/manager.py) |
 | 09　Worker 与分区执行 | 执行分区循环，装配并调用算子，处理批次、进度与取消，逐算子冻结局部状态并由同一有界保存器后台合批保存。 接收输入、产生输出和保存状态时核算同时存活的数据。 | 09 驱动行或批的处理，具体算法归 10，跨分区传输和确认归 11。 工作区使用获配额度，任务状态与恢复镜像受 max_state_bytes 约束。 | [分区执行](../demiflow/execution/worker/dataflow_execution.py)、[图推进](../demiflow/execution/worker/dataflow_graph_runner.py)、[算子绑定与调用](../demiflow/execution/kernels/operator.py) |
 | 10　算子实现 | 实现普通函数、Actor、关系计算、模型、检索及媒体操作，经获准的账本或服务端口处理外部效果。 | 同一算子的不同算法遵守相同公开契约。算子确认请求、响应及未明结果，服务管理器持有 service、endpoint、lease 及就绪、观察和停止。搜索与模型操作沿各自的领域协议。 算子内 Agent 受行预算和公开工具契约约束。max_requests 约束节点跨 worker 的新请求，并发与受支持的重试影响实际请求数，结果未明须沿原账本处理。 | [算子实现](../demiflow/operators/)、[关系计算](../demiflow/operators/relational.py)、[原生键匹配](../demiflow/operators/typed_join.py)、[Prompt](../demiflow/operator_llm/runtime.py)、[Embedding](../demiflow/embeddings/)、数据获取类算子（[SearchWeb](../demiflow/collect/operators.py)、[Fetch](../demiflow/collect/fetch_flow.py)、[ReadDocuments](../demiflow/collect/reading.py)、[RegisterDocuments](../demiflow/collect/document_library.py)、[DecodeDocument](../demiflow/collect/documents.py)、[EncodeImage](../demiflow/collect/image_resize.py)、[ParseWikitext](../demiflow/collect/wiki_syntax.py)）、[模型服务](../demiflow/services/manage.py) |
-| 11　Exchange | 管理跨分区投递登记、路由、额度、ACK 和恢复所需的通道进度。 | driver 进程中转通知，Exchange 持有通道进度、原输出引用与按消费范围补发的能力，输出是否提交由 12/13 核实。 融合算子可在分区内传值，物理计划存在跨分区边时才经过 exchange。 | [通道与传输](../demiflow/execution/exchange/)、[投递状态](../demiflow/execution/exchange/deliveries.py) |
+| 11　Exchange | 管理跨分区投递登记、路由、额度、ACK 和恢复所需的通道进度。 | Driver 授权通道并核对流尾。同机常驻且整条链满足条件的内存边由两端 Worker 直接交接描述和回执，其他边保留原路径。恢复按确认范围补发原输出，发布由 12/13 核实。 融合算子可在分区内传值，物理计划存在跨分区边时才经过 exchange。 | [通道与传输](../demiflow/execution/exchange/)、[投递状态](../demiflow/execution/exchange/deliveries.py) |
 | 12　终端结果交付与写出 | 经 Dataset.run 或直接消费接口交付行、物化结果和写入回执；count 保持惰性聚合。需要写出时，由对应 sink 准备输出、检查发布并提交。 | 终端返回值依其公开契约交付，写出状态依目标协议确认。 | [终端](../demiflow/execution/outputs/terminals.py)、[sink](../demiflow/execution/outputs/sinks.py)、[写出契约](../demiflow/data/datasink.py) |
 | 13　Checkpoint 与提交 | 核验各算子局部版本、原材料及直接输入依赖，经 15 原子确认，负责恢复选择和原目标对账。 | 不组织新运行的全图采集轮次；等待依赖时释放保存器和事务。存储成功与传输 ACK 不代替确认。外部写入仍经原 CommitCoordinator 按目标能力发布，prepared 记录必须依原材料和回执对账。 | [局部核验](../demiflow/execution/checkpoint/operator_validation.py)、[结果发布](../demiflow/execution/checkpoint/operator_publication.py)、[原提交](../demiflow/execution/checkpoint/commit.py) |
 | 14　运行产物存储 | 按 ArtifactRef 保存和校验有界字节，管理引用、租约、释放与安全回收。 | 存储对字节与引用负责，ResultRef、ArtifactRef 保留生产者、输入、程序和环境来源。sink、Notebook 和查询分别确认自己的结果发布，产品核验后登记引用。 状态制品与 dataflow 字节对象沿各自存储写入。 | [对象存储](../demiflow/execution/storage/objects.py)、[引用与租约](../demiflow/execution/storage/lease.py)、[回收](../demiflow/execution/storage/gc.py) |
@@ -735,6 +735,10 @@ sequenceDiagram
 
 ##### 2.3.2.2 行处理、投递与提交
 
+**块与信用。** 长期允许停驻的 Worker 可以继续合并同一目标的记录。实际暂停、输入结束、额度不足或最早截止到达时发出尾块。普通可重放数据源向默认单并发 map 全量交付时，规划器可在现有行数和字节预算内扩大隐式传输窗口。显式窗口、业务批次、提前停止和动态选路的约束保持不变。
+
+**直连范围。** 只在算子级独立保存的完整分区 `run` 中，按同批启动、同一主机且完整驻留的内存连通分量选择。绑定后不切换交付路径。动态选路仍按原信用和已保存的分流结果执行。跨机、分块调度、提前停止、有序合并、固定批、持久增量以及写入前的有限封存使用原协议。内存输入需要完整收齐（`finite_complete`）时，算子可能持有原记录直到关闭，所在连通分量也沿用原协议。已绑定直连的分区启动时不先停驻，避免封存输入或恢复补发等待下游的流尾确认。直连 Work 退出仍要等流尾核验和真实物理释放。地址、授权与队列回执仅在本次尝试有效，恢复重新绑定，按原算子版本与缺口补发。
+
 接续分区激活，展开行处理、跨分区投递、局部确认和目标提交。Prompt 调用、跨分区传输和 sink 按实际计划参与。[2.3.2.1 从 Dataset 到可激活的分区](#2321-从-dataset-到可激活的分区)
 
 ```mermaid
@@ -743,13 +747,13 @@ sequenceDiagram
     participant W as Worker（09）
     participant O as 算子实现（10）
     participant J as 原账本或对应的具名接口
-    participant X as driver 内的 exchange
+    participant X as Exchange（11，按流部署在 Worker 或 Driver）
     participant T as 终端订阅（12）
     participant C as Checkpoint 与 CommitCoordinator
     participant K as 写出目标的 sink（12）
     participant S as 原制品与状态存储
     Note over J,C: 账本合并为一列，worker 请求事实与 driver 提交事实各用原接口
-    D->>W: 激活后开放本阶段
+    D->>W: 绑定本次 Work 的实际路由，再允许发送和恢复补发
     W->>O: 按计划传入行、批或左右分区输入及已绑定的节点接口
     opt Prompt 外部调用
         O->>J: 查请求记录，确需新调用时预留额度
@@ -762,10 +766,18 @@ sequenceDiagram
     end
     O-->>W: 结果行、批、聚合状态或错误
     opt 跨分区
-        W->>X: delivery 及 peer 定位或持久引用
-        X->>W: 通知目标分区读取
-        W->>X: 来自预期接收者的 ACK
-        X-->>W: 按通道协议归还生产者额度
+        W->>X: 先确定目标，再按该流的行数、字节和截止时间封块
+        alt 已授权的同机常驻流
+            X->>W: 生产端直接通知接收端入队，沿已绑定通道读取正文
+            W-->>X: 返回队列决定、实际消费前缀和最后视图释放
+            X-->>W: 完整接管归还信用，实际释放后解除正文持有
+            W->>D: 全部接管后按目标上报原流尾
+            D->>W: 转交原流尾，接收端核对连续进度并直回确认
+        else 其他通道
+            X->>W: 沿原路径通知目标分区读取
+            W->>X: 来自预期接收者的 ACK
+            X-->>W: 按通道协议归还生产者额度
+        end
     end
     opt 有终端订阅
         W->>X: 登记终端投递

@@ -315,8 +315,12 @@ class _EndpointBase:
             self.flush_business()
             return self._transport_rpc(command, deadline=deadline)
 
+    def prepare_peer_control(self, *, deadline):
+        from .transport_control import _command
+        return _command(self, 'prepare_peer_control', deadline=deadline)[0]
+
     def bind_transport(self, producer, receiver, *, shared_allowed, routes=(), deadline_ms,
-                       binding_schema=None):
+                       binding_schema=None, peer_control=None):
         """Install one observed pair and wait for actual acceptance.
 
         The actual current driver lanes travel in the existing v3 bind.
@@ -342,6 +346,9 @@ class _EndpointBase:
             'control_bytes': residency.budget.capacities['control'],
             'ingress_bytes': residency.budget.capacities['ingress'],
             'raw_window_bytes': driver_control_raw_window(policy), 'carrier': carrier})
+        if peer_control is not None:
+            address, grant = peer_control
+            body.update(schema='demiflow.transport_binding.v4', peer_address=address, peer_grant=grant)
         operation = identity(['transport-bind-v1', self._assignment.attempt,
                               self._allocation_id, self._boot_id, body])
         self._transport_command({'kind': 'bind_transport', 'operation_id': operation, **body},
@@ -680,7 +687,7 @@ class _EndpointBase:
                 return  # 15 authenticates the original registered capture in its transaction.
             raise DataflowError("FENCED", "Worker event differs from the dispatched work")
 
-    def assign_work(self, work, *, assignment_epoch, restore_ref=None, whole_inputs=None):
+    def assign_work(self, work, *, assignment_epoch, restore_ref=None, whole_inputs=None, wait_routes=False):
         """Send one authorized work through the original channel without waiting for startup."""
         from demiflow.execution.contracts.dataflow import PartitionWork
 
@@ -701,7 +708,8 @@ class _EndpointBase:
         binding = (work.work_id, assignment_epoch)
         dispatch = (work, assignment_epoch, restore_ref)
         if self._work_binding == binding:
-            if self._work_dispatch != dispatch or self._work_whole_inputs != registration:
+            if (self._work_dispatch != dispatch or self._work_whole_inputs != registration
+                    or self._wait_routes != wait_routes):
                 raise DataflowError('INVALID_CONTRACT', 'Original work dispatch changed its payload')
             if self._work_started:
                 return
@@ -739,6 +747,7 @@ class _EndpointBase:
                 raise DataflowError('CAPACITY_PENDING', 'Whole registration awaits original control credit', retryable=True)
             self._work_inputs_hold = held
         self._work_binding = binding
+        self._wait_routes = wait_routes
         self._work_dispatch = dispatch
         self._work_whole_inputs = registration
         command = {'kind': 'assign_work', 'work': wire, 'assignment_epoch': assignment_epoch,
@@ -749,6 +758,8 @@ class _EndpointBase:
         if registration is not None:
             from ..contracts.dataflow import thaw_json
             command['whole_inputs'] = thaw_json(registration)
+        if wait_routes:
+            command['wait_routes'] = True
         self._dispatching_work = command
         try:
             self.send_business(command)
@@ -984,6 +995,10 @@ class _EndpointBase:
                     raise DataflowError('BUDGET_EXCEEDED', 'worker activity generation exhausted')
                 self._activity_generation = generation
                 self._work_activity_binding = binding
+            return command
+        if kind == 'activate_routes':
+            if (command.get('work_id'), command.get('assignment_epoch')) != binding or not self._wait_routes:
+                raise DataflowError('FENCED', 'Route activation changed its original work')
             return command
         if kind in ('ack', 'receipt', 'work_completion_accepted', 'parked_delivery_custody', 'operator_delivery_custody'):
             work_id, epoch = command.get('work_id'), command.get('assignment_epoch')

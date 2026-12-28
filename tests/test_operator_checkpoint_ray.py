@@ -361,3 +361,13 @@ def test_ordinary_ray_run_defaults_to_independent_protocol(tmp_path, monkeypatch
     assert result.committed_output_rows == 6
     sealed = load_execution_plan(result.run_ref.directory, result.action_id, purpose='confirmed_results')
     assert sealed['physical'].operator_checkpoint is not None
+
+
+def test_resident_ray_workers_return_credit_off_driver(tmp_path, monkeypatch, ray_store):
+    from test_worker_exchange_control import observe, passthrough
+    direct, traffic = observe(monkeypatch)
+    result = data.range(24).map(passthrough, concurrency=2).run(directory=tmp_path / 'run',
+        execution=ExecutionConfig(worker_host_ref='operator-test-ray', workers=4, partitions=1,
+                                  native_resources={'max_row_bytes': 8192}))
+    assert result.committed_output_rows == 24
+    assert direct and not traffic

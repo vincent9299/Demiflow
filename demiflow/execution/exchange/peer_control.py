@@ -1,0 +1,290 @@
+"""Bounded one-way DATA / reverse receipts on installed Worker pairs.
+
+Only PeerBuffers' existing accept thread touches live network streams. A
+Worker service drains complete descriptions, never a socket or a body.
+"""
+from collections import deque
+import json
+import select
+import socket
+import struct
+import threading
+import time
+
+from ..contracts.dataflow_errors import DataflowError
+
+MAX_FRAME = 64 << 10
+_HEADER = struct.Struct('!I')
+
+
+class _Link:
+    def __init__(self, sock, grant, expires):
+        self.sock, self.grant, self.expires = sock, grant, expires
+        self.key = None
+        self.buffer = bytearray()
+        self.needed = 32
+        self.sent = deque()
+
+    def close(self):
+        self.sock.close()
+        self.grant.__exit__(None, None, None)
+
+
+class PeerControl:
+    """One bounded mailbox per physical instance. No business callbacks."""
+    def __init__(self, peer):
+        self.peer = peer
+        self.lock = threading.Lock()
+        self.listener = self.pulse = None
+        self.files = []
+        self.links = {}
+        self.allowed = {}
+        self.inbox = deque()
+        self.queued = self.received = self.descriptions = 0
+        self.failure = None
+        self.limit = min(peer._bounds.max_control_bytes, peer._bounds.max_resident_bytes // 8)
+        self.timeout = peer._bounds.timeout_ms / 1000
+
+    @property
+    def charge(self):
+        return (self.queued + self.received + self.descriptions
+                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048)
+
+    @property
+    def has_descriptor_room(self):
+        # Leave space for one more bounded transport descriptor. Application
+        # data and variable-sized attributes never enter this frame.
+        return self.descriptions + 2 * MAX_FRAME <= self.limit
+
+    def _start(self):
+        if self.pulse is None:
+            grant = self.peer._new_grant(2)
+            try:
+                pair = socket.socketpair()
+                for sock in pair:
+                    sock.setblocking(False)
+                self.pulse = pair
+                self.files.append(grant)
+            except BaseException:
+                grant.__exit__(None, None, None)
+                raise
+
+    def prepare(self):
+        with self.lock:
+            self._start()
+            if self.listener is None:
+                grant = self.peer._new_grant()
+                sock = socket.socket()
+                try:
+                    sock.bind((self.peer._host, 0))
+                    sock.listen()
+                    sock.setblocking(False)
+                except BaseException:
+                    sock.close()
+                    grant.__exit__(None, None, None)
+                    raise
+                self.files.append(grant)
+                self.listener = sock
+            host, port = self.listener.getsockname()
+            return dict(host=host, port=port)
+
+    def install(self, key, address, *, sender, local=None):
+        with self.lock:
+            if key in self.allowed:
+                return
+            if not self.has_descriptor_room:
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Peer lacks a full control descriptor slot')
+            if len(self.allowed) >= min(128, self.peer._bounds.max_pending_events):
+                raise DataflowError('RESOURCE_INFEASIBLE', 'Peer control binding table is full')
+            if address is None:
+                if local is None:
+                    raise DataflowError('FENCED', 'Local control has no authorized peer')
+                self.allowed[key] = local
+                return
+            self._start()
+            self.allowed[key] = None
+            if not sender:
+                if self.listener is None or self.listener.getsockname() != (address['host'], address['port']):
+                    raise DataflowError('FENCED', 'Receiver control endpoint changed')
+                return
+            grant = self.peer._new_grant()
+            sock = socket.socket()
+            try:
+                sock.settimeout(min(3., self.timeout))
+                sock.connect((address['host'], address['port']))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                sock.sendall(bytes.fromhex(key))
+                # An empty stream can have a reverse EOF receipt before the
+                # first DATA. Finish authentication before activation.
+                if sock.recv(1) != b'1':
+                    raise DataflowError('FENCED', 'Peer did not confirm its installed binding')
+                sock.setblocking(False)
+            except BaseException:
+                sock.close()
+                grant.__exit__(None, None, None)
+                raise
+            link = _Link(sock, grant, None)
+            link.key, link.needed = key, _HEADER.size
+            self.links[sock] = self.allowed[key] = link
+            self._notify()
+
+    def _notify(self):
+        try:
+            self.pulse[1].send(b'x')
+        except BlockingIOError:
+            pass
+
+    def send(self, key, payload):
+        # Both the business loop and the release service enqueue here.
+        with self.lock:
+            dest = self.allowed.get(key)
+            if dest is None or self.failure:
+                raise DataflowError('UNKNOWN_EFFECT', 'Peer control stream is unavailable')
+            if isinstance(dest, _Link):
+                raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode()
+                room = self.limit if 'phase' in payload else self.limit // 2
+                if len(raw) > MAX_FRAME or self.queued + len(raw) + 4 > room:
+                    raise DataflowError('BUDGET_EXCEEDED', 'Peer control send window exhausted')
+                if not dest.sent:
+                    dest.expires = time.monotonic() + self.timeout
+                dest.sent.append(memoryview(_HEADER.pack(len(raw)) + raw))
+                self.queued += len(raw) + 4
+                self._notify()
+                return
+        # Same-process control uses the registered mailbox. Never nest two
+        # peer locks, or call a runner from the opposite Worker.
+        from ..contracts.record_codec import metadata_bytes
+        with dest.lock:
+            if dest.allowed.get(key) is not self:
+                raise DataflowError('FENCED', 'Local peer control is not installed')
+            dest._put(key, payload, metadata_bytes(payload))
+        dest.peer._wake()
+
+    def _put(self, key, value, size):
+        if self.received + size > self.limit or len(self.inbox) >= self.peer._bounds.max_pending_events:
+            raise DataflowError('BUDGET_EXCEEDED', 'Peer control receive window exhausted')
+        self.received += size
+        self.inbox.append((key, value, size))
+
+    def take(self):
+        with self.lock:
+            if self.failure:
+                raise DataflowError('UNKNOWN_EFFECT', 'Worker exchange control failed') from self.failure
+            if not self.inbox:
+                return None
+            key, value, size = self.inbox.popleft()
+            self.received -= size
+        return key, json.loads(value) if type(value) is bytes else value
+
+    def _read(self, link):
+        chunk = link.sock.recv(link.needed - len(link.buffer))
+        if not chunk:
+            if link.buffer or link.needed != 4 or link.sent:
+                raise DataflowError('UNKNOWN_EFFECT', 'Interrupted peer control frame')
+            self._put(link.key, None, 0)
+            del self.links[link.sock]
+            self.allowed.pop(link.key)
+            link.close()
+            return
+        link.buffer.extend(chunk)
+        if len(link.buffer) == link.needed:
+            if link.key is None:
+                key = link.buffer.hex()
+                if key not in self.allowed or self.allowed[key] is not None:
+                    raise DataflowError('FENCED', 'Control stream lacks a fresh binding')
+                link.key, link.needed = key, 4
+                self.allowed[key] = link
+                if link.sock.send(b'1') != 1:
+                    raise DataflowError('UNKNOWN_EFFECT', 'Peer handshake could not finish')
+            elif link.needed == 4:
+                link.needed, = _HEADER.unpack(link.buffer)
+                if not 4 < link.needed <= MAX_FRAME:
+                    raise DataflowError('INVALID_CONTRACT', 'Peer control frame length out of bounds')
+            else:
+                self._put(link.key, bytes(link.buffer), link.needed)
+                link.needed = 4
+            link.buffer.clear()
+        link.expires = (None if link.needed == 4 and not link.buffer and not link.sent
+                        else time.monotonic() + self.timeout)
+
+    def poll(self, listeners):
+        if self.pulse is None or self.failure:
+            return select.select(listeners, (), (), .02)[0]
+        with self.lock:
+            read = [*listeners, self.pulse[0], *self.links]
+            if self.listener is not None:
+                read.append(self.listener)
+            write = [sock for sock, link in self.links.items() if link.sent]
+        ready, writable, _ = select.select(read, write, (), .02)
+        try:
+            with self.lock:
+                # Only the I/O owner closes a selected socket. Work cleanup
+                # has already revoked permission and verified the last write.
+                for sock, link in tuple(self.links.items()):
+                    if link.key is not None and link.key not in self.allowed:
+                        del self.links[sock]
+                        link.close()
+                for sock in ready:
+                    if sock is self.pulse[0]:
+                        sock.recv(4096)
+                    elif sock is self.listener:
+                        if len(self.links) >= len(self.allowed):
+                            raise DataflowError('FENCED', 'Unexpected control connection')
+                        grant = self.peer._new_grant()
+                        stream = None
+                        try:
+                            stream, _ = sock.accept()
+                            stream.setblocking(False)
+                            stream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                            self.links[stream] = _Link(stream, grant, time.monotonic() + self.timeout)
+                        except BaseException:
+                            if stream is not None:
+                                stream.close()
+                            grant.__exit__(None, None, None)
+                            raise
+                    elif sock in self.links:
+                        self._read(self.links[sock])
+                for sock in writable:
+                    link = self.links[sock]
+                    part = link.sent[0]
+                    count = sock.send(part)
+                    self.queued -= count
+                    if count == len(part):
+                        link.sent.popleft()
+                    else:
+                        link.sent[0] = part[count:]
+                    if not link.sent and not link.buffer and link.needed == 4:
+                        link.expires = None
+                if any(link.expires and link.expires < time.monotonic() for link in self.links.values()):
+                    raise DataflowError('DEADLINE_EXCEEDED', 'Peer control stream stalled')
+                wake = self.inbox or writable
+        except Exception as error:
+            self.failure = error
+            wake = True
+        if wake:
+            self.peer._wake()
+        return [sock for sock in ready if sock in listeners]
+
+    def retire(self):
+        """A physical instance hosts one live Work at a time."""
+        with self.lock:
+            if self.failure or self.queued or self.descriptions or any(v is not None for _, v, _ in self.inbox):
+                raise DataflowError('UNKNOWN_EFFECT', 'Peer control retired before original drain')
+            self.allowed.clear()
+            self.inbox.clear()
+            if self.pulse is not None:
+                self._notify()
+
+    def close(self):
+        with self.lock:
+            for link in self.links.values():
+                link.close()
+            self.links.clear()
+            self.allowed.clear()
+            if self.listener is not None:
+                self.listener.close()
+            for sock in self.pulse or ():
+                sock.close()
+            for grant in self.files:
+                grant.__exit__(None, None, None)
+            self.files.clear()

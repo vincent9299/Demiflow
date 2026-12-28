@@ -414,6 +414,7 @@ class PeerBuffers:
         self._active, self._outgoing = set(), OrderedDict()
         self._files = 0
         self._wakeup = None
+        self.control = None
         self._local_receiver = self._local_enqueue = None
         self._token = secrets.token_hex(32)
         self._listeners = []
@@ -480,6 +481,7 @@ class PeerBuffers:
             else:
                 native.append(memoryview(state.body))
         return (scalar + retained_buffer_bytes(tuple(native)) + allocated
+                + (self.control.charge if self.control is not None else 0)
                 + sum(size for _, size in self._receiving.values()) + self._snapshot_bytes)
 
     @property
@@ -730,10 +732,31 @@ class PeerBuffers:
             listener.close(); grant.__exit__(None, None, None)
             raise
 
+    def _control(self):
+        from .peer_control import PeerControl
+        if self.control is None:
+            self.control = PeerControl(self)
+        return self.control
+
+    def prepare_peer_control(self):
+        return self._control().prepare()
+
+    def bind_control(self, key, address, other, *, sender):
+        self._authorize(other)
+        local = None
+        if address is None:
+            with _REGISTRY_LOCK:
+                actual = _REGISTRY.get(other.identity)
+            if actual is None or actual.endpoint != other:
+                _fail('FENCED', 'Local control changed physical instance')
+            local = actual._control()
+        self._control().install(key, address, sender=sender, local=local)
+
     def _accept(self):
         while not self._stopping.is_set():
             try:
-                ready, _, _ = select.select(self._listeners, (), (), .02)
+                ready = (self.control.poll(self._listeners) if self.control is not None
+                         else select.select(self._listeners, (), (), .02)[0])
                 for listener in ready:
                     grant = self._new_grant()
                     sock = None
@@ -1309,6 +1332,8 @@ class PeerBuffers:
             if thread is not None: thread.join(timeout=_remaining(deadline))
         if any(t is not None and t.is_alive() for t in (self._thread, *self._threads)):
             _fail('UNKNOWN_EFFECT', 'transport I/O did not physically exit')
+        if self.control is not None:
+            self.control.close()
         for sock, grant, _, _ in self._outgoing.values():
             sock.close(); grant.__exit__(None, None, None)
         self._outgoing.clear()

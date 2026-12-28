@@ -94,6 +94,12 @@ class DeliveryBlocks:
                 or value['encoded_bytes'] >= logical_limit):
             self.flush_key(key)
 
+    def wait_timeout(self, maximum):
+        if not self.pending:
+            return maximum
+        due = min(value['opened'] for value in self.pending.values()) + .01
+        return min(maximum, max(0., due - monotonic()))
+
     def flush(self, *, reason, edge_id=None):
         if reason not in ('full', 'latency', 'pause', 'eoi', 'close'):
             raise DataflowError('INVALID_CONTRACT', 'Unknown original block flush boundary')
