@@ -217,5 +217,5 @@ def test_unbound_store_cannot_refund_or_reopen_per_object(retired, monkeypatch):
             report = collect(store=SimpleNamespace(store_id=store.store_id, reclamation_binding=None))
         assert report['removed'] == report['bytes'] == 0 and available() == before
         assert 'original reclamation binding' in report['blocked']
-        assert report['next_cursor'][0] == store.store_id
+        assert report['next_cursor'] == ('', '')  # No page of ineligible objects.
         assert collect(store=store)['removed'] >= len(refs)

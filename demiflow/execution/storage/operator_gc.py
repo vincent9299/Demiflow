@@ -119,12 +119,6 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
     @contextmanager
     def files(item):
         nonlocal domain, domain_store
-        # The action already opened this store against the original binding.
-        # Absence can only deny collection, never grant it. Keep visiting
-        # intents and advancing the cursor even for run-exclusive custody.
-        if store is not None and store.store_id == item['store_id'] and store.reclamation_binding is None:
-            from ..contracts.errors import UnprovenGC
-            raise UnprovenGC('Collector lacks an original reclamation binding')
         if domain_store != item['store_id']:
             # One bounded page can reuse its original live root observation.
             # Every object still holds its own EX and every SQL transaction
@@ -162,8 +156,14 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
             except Exception as error:
                 result['blocked'] = result['blocked'] or str(error)
         if scanned < max_objects:
-            rows = gc_object_page(journal, after=cursor, mode='operator_object',
-                                  action_id=action.action_id, limit=max_objects - scanned)
+            # The action has already checked this store against its original
+            # declaration. Absence only excludes new candidates. Pending
+            # intents above and other stores always use the full live proof.
+            excluded = store.store_id if store is not None and store.reclamation_binding is None else None
+            if excluded is not None:
+                result['blocked'] = result['blocked'] or 'Collector lacks an original reclamation binding'
+            rows = gc_object_page(journal, after=cursor, mode='operator_object', action_id=action.action_id,
+                                  limit=max_objects - scanned, exclude_store=excluded)
             if not rows:
                 result['next_cursor'] = ('', '')
             offset = 0
