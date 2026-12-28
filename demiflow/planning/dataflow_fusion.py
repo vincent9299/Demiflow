@@ -153,7 +153,8 @@ def local_chain(graph, adaptive):
         kinds.append(node.kernel.kind)
     if current != end or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
         return ()
-    if len(chain) < 2 and not (adaptive is None and nodes[terminal].kernel.kind == 'run'
+    if len(chain) < 2 and not (adaptive is None and nodes[source].kernel.kind == 'lance'
+                               and nodes[terminal].kernel.kind == 'run'
                                and kinds in (['SelectColumnsOp'], ['DropColumnsOp'])):
         return ()
     if kinds.count('FilterOp') > 1:
