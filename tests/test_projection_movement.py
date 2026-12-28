@@ -11,8 +11,9 @@ from test_local_segments import config, layout, LIMITS, project, segments
 from test_operator_checkpoint_execution import operator_store_capability
 
 
-def written(path, kind):
-    ds = project(data.from_items([{'id': 1}]).map(identity_row).map(identity_row))
+def written(path, kind, *, pair=True):
+    first = data.from_items([{'id': 1}]).map(identity_row)
+    ds = project(first.map(identity_row) if pair else first)
     if kind == 'lance':
         return ds.write_lance(str(path), mode='create')
     if kind == 'csv':
@@ -28,17 +29,13 @@ def test_write_stays_finite_and_only_ordinary_whole_targets_extend_the_prefix(tm
     groups = segments(graph, plan)
     assert all(writer.occurrence_id not in group for group in groups)
     maps = tuple(n.occurrence_id for n in graph.nodes[1:3])
-    shifted = (*maps, graph.nodes[3].occurrence_id)
-    if kind == 'csv':
-        assert all(group[:2] != maps for group in groups)
-    else:
-        assert groups == (shifted,)
+    assert (maps in groups) == (kind != 'csv')
     for change in (dict(commit_scope='batch'), dict(write_selection=True), dict(mode='merge'),
                    dict(output_ref='extra'), dict(request_policy='independent')):
         config = dict(thaw_json(writer.kernel.configuration), **change)
         changed = replace(writer, kernel=replace(writer.kernel, configuration=config))
         other = replace(graph, nodes=(*graph.nodes[:-2], changed, graph.nodes[-1]))
-        assert all(group[:2] != maps for group in segments(other, plan))
+        assert maps not in segments(other, plan)
 
 
 def test_writer_cannot_make_an_independent_callback_mergeable(tmp_path):
@@ -104,8 +101,9 @@ def test_filter_group_needs_the_original_complete_task():
 
 
 @pytest.mark.parametrize('kind', ['parquet', 'lance'])
+@pytest.mark.parametrize('pair', [False, True])
 def test_public_resume_after_fused_prefix_keeps_the_original_commit(
-        tmp_path, monkeypatch, operator_store_capability, kind):
+        tmp_path, monkeypatch, operator_store_capability, kind, pair):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.journal.run_journal import RunJournal
@@ -114,7 +112,8 @@ def test_public_resume_after_fused_prefix_keeps_the_original_commit(
     directory, target = tmp_path / 'run', tmp_path / ('out.' + kind)
     calls = []
     def flow():
-        ds = project(data.from_items([{'id': i, 'aux': i} for i in range(7)]).map(identity_row).map(identity_row))
+        first = data.from_items([{'id': i, 'aux': i} for i in range(7)]).map(identity_row)
+        ds = project(first.map(identity_row) if pair else first)
         return getattr(ds, 'write_' + kind)(str(target), mode='create')
 
     def interrupt(point, commit_id):
@@ -127,9 +126,9 @@ def test_public_resume_after_fused_prefix_keeps_the_original_commit(
     original = dataflow.compile_physical_dataflow
     def inspect(*args, **kwargs):
         plan = original(*args, **kwargs)
-        assert [len(s.occurrences) for s in plan.stages] == [1, 3, 1, 1, 1]
+        assert [len(s.occurrences) for s in plan.stages] == [1, 2, 2 if pair else 1, 1, 1]
         assert sum(e.routing == 'rebalance' for e in plan.exchanges) == 3
-        assert len(plan.operator_checkpoint['units']) == 7
+        assert len(plan.operator_checkpoint['units']) == (7 if pair else 6)
         return plan
 
     with monkeypatch.context() as patch:
@@ -232,14 +231,15 @@ def test_shift_preserves_bucket_rank_and_rejects_changed_routes(tmp_path):
         assert order == _bucket_order(_partition_ids('other', width))
         if width == 12:
             assert order[:5] == (0, 1, 10, 11, 2)
-    graph, plan = layout(written(tmp_path / 'out', 'parquet'), 2)
+    assert _write_projection_shift(*layout(written(tmp_path / 'pair', 'parquet'), 2)) is None
+    graph, plan = layout(written(tmp_path / 'out', 'parquet', pair=False), 2)
     shift = _write_projection_shift(graph, plan)
     for edge_id, changed in ((shift.before, {'routing': 'forward'}), (shift.after, {'routing': 'rebalance'})):
         old = plan.exchanges
         plan.exchanges = tuple(replace(e, **changed) if e.edge_id == edge_id else e for e in old)
         assert _write_projection_shift(graph, plan) is None
         plan.exchanges = old
-    graph, plan = layout(written(tmp_path / 'one', 'parquet'), 1)
+    graph, plan = layout(written(tmp_path / 'one', 'parquet', pair=False), 1)
     assert _write_projection_shift(graph, plan) is None
 
 

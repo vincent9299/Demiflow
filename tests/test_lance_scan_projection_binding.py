@@ -276,3 +276,33 @@ def test_join_projection_must_fit_original_combined_row(tmp_path, rename):
         expected[graph.nodes[-3].occurrence_id] = {'column_binding': ['id']}
     assert source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged)) == expected
     assert not source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged - 1))
+
+
+def test_join_pruning_obeys_global_collection_budget_and_retires_workers(tmp_path, monkeypatch,
+                                                                        operator_store_capability):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+
+    def source(name):
+        table = pa.table({'id': range(24), name: range(24), 'skip_' + name: range(24)})
+        src = lance.write_dataset(table, tmp_path / name)
+        return data.read_lance(src.uri, version=1)
+
+    scans, active = observe_scans(monkeypatch), []
+    start = DataflowExecution.start
+
+    def starting(owner, *args, **kwargs):
+        active.append(owner)
+        return start(owner, *args, **kwargs)
+
+    monkeypatch.setattr(DataflowExecution, 'start', starting)
+    config = ExecutionConfig(workers=16, partitions=2, memory_bytes=4 << 30, worker_mode='thread')
+    budget = dict(memory_bytes=4 << 30, max_control_bytes=192 << 20, max_batch_bytes=524288,
+                  max_row_bytes=8192, timeout_s=60)
+    with pytest.raises(DataflowError, match='effective max_bytes=128') as err, RunContext.start(
+            tmp_path / 'run', execution=config, limits=budget):
+        ds = (source('x').join(source('y'), on='id')
+              .rename_columns({'y': 'label'}).select_columns(['x', 'label']))
+        ds.take_all(max_rows=24, max_bytes=128)
+    assert err.value.code == 'BUDGET_EXCEEDED'
+    assert {tuple(names) for _, names, _ in scans} == {('id', 'x'), ('id', 'y')}
+    assert active and all(not owner._active_worker_allocations and not owner._endpoints for owner in active)

@@ -460,7 +460,9 @@ def _write_projection_shift(graph, base, *, index=None):
     The Writer still receives the same number of buckets in the same
     ordinal order. No producer callback or requested exchange moves.
     """
-    if (len(graph.nodes) not in (6, 7) or len(graph.sources) != 1 or len(graph.terminals) != 1
+    # Keep an existing Map pair together. Adding a third save to its
+    # serial path delays the writer even when fewer bytes cross the edge.
+    if (len(graph.nodes) != 6 or len(graph.sources) != 1 or len(graph.terminals) != 1
             or graph.jobs or graph.value_edges or base.chunk_policies or not base.operator_checkpoint
             or any(e.routing == 'adaptive' for e in base.exchanges)):
         return None
@@ -468,7 +470,7 @@ def _write_projection_shift(graph, base, *, index=None):
     nodes, owners, outgoing, incoming, specs = index
     writers = [o for o, n in nodes.items() if n.kernel.kind == 'WriteOp']
     prefix = _whole_write_prefix(graph, writers, index)
-    if len(prefix) != len(nodes) - 3:
+    if len(prefix) != 3:
         return None
     current, = graph.sources
     path = []
@@ -477,8 +479,8 @@ def _write_projection_shift(graph, base, *, index=None):
             return None
         current = outgoing[current][0].consumer
         path.append(current)
-    *maps, select, rename = path
-    if (any(nodes[o].kernel.kind != 'MapOp' or len(owners[o].partitions) != 1 for o in maps)
+    mapper, select, rename = path
+    if (nodes[mapper].kernel.kind != 'MapOp' or len(owners[mapper].partitions) != 1
             or nodes[select].kernel.kind != 'SelectColumnsOp' or not nodes[select].kernel.configuration['columns']
             or nodes[rename].kernel.kind != 'RenameColumnsOp'
             or outgoing[rename][0].consumer != writers[0]
@@ -493,7 +495,7 @@ def _write_projection_shift(graph, base, *, index=None):
             or len(left.consumer_partitions) != len(right.consumer_partitions)
             or _bucket_order(left.consumer_partitions) != _bucket_order(right.consumer_partitions)):
         return None
-    return _WriteShift(tuple(path[:-1]), before, after)
+    return _WriteShift((mapper, select), before, after)
 
 
 def local_segments(graph, base, *, hosts, source_domains):
