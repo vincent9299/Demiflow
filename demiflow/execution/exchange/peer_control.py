@@ -24,6 +24,18 @@ class _Link:
         self.buffer = bytearray()
         self.needed = 32
         self.sent = deque()
+        self.replaceable = None
+
+    def advance(self, count):
+        """Under the control lock, freeze any frame that has begun transmission."""
+        part = self.sent[0]
+        if count:
+            if len(self.sent) == 1:
+                self.replaceable = None
+            if count == len(part):
+                self.sent.popleft()
+            else:
+                self.sent[0] = part[count:]
 
     def close(self):
         self.sock.close()
@@ -143,12 +155,25 @@ class PeerControl:
             if isinstance(dest, _Link):
                 raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode()
                 room = self.limit if 'phase' in payload else self.limit // 2
-                if len(raw) > MAX_FRAME or self.queued + len(raw) + 4 > room:
+                # Only a real release can subsume an entirely unsent admission.
+                # Never wait for it. Queue decisions, gaps and EOF retain FIFO.
+                receipt = None
+                if payload.get('phase') == 'consumer' and payload.get('admitted') is True:
+                    receipt = (payload['delivery_id'], payload['producer_partition'], payload['consumed_rows'])
+                replace_tail = (receipt is not None and payload.get('released') is True
+                                and dest.replaceable == receipt)
+                previous = len(dest.sent[-1]) if replace_tail else 0
+                if len(raw) > MAX_FRAME or self.queued - previous + len(raw) + 4 > room:
                     raise DataflowError('BUDGET_EXCEEDED', 'Peer control send window exhausted')
                 if not dest.sent:
                     dest.expires = time.monotonic() + self.timeout
-                dest.sent.append(memoryview(_HEADER.pack(len(raw)) + raw))
-                self.queued += len(raw) + 4
+                frame = memoryview(_HEADER.pack(len(raw)) + raw)
+                if replace_tail:
+                    dest.sent[-1] = frame
+                else:
+                    dest.sent.append(frame)
+                dest.replaceable = receipt if payload.get('released') is False else None
+                self.queued += len(frame) - previous
                 self._notify()
                 return
         # Same-process control uses the registered mailbox. Never nest two
@@ -249,10 +274,7 @@ class PeerControl:
                     part = link.sent[0]
                     count = sock.send(part)
                     self.queued -= count
-                    if count == len(part):
-                        link.sent.popleft()
-                    else:
-                        link.sent[0] = part[count:]
+                    link.advance(count)
                     if not link.sent and not link.buffer and link.needed == 4:
                         link.expires = None
                 if any(link.expires and link.expires < time.monotonic() for link in self.links.values()):

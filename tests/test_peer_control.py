@@ -178,3 +178,31 @@ def test_live_tail_checks_empty_restored_and_nonempty_prefixes(frontier, last, v
         with pytest.raises(DataflowError, match='consumed prefix'):
             direct.check_end(runner, command)
         assert not sent and not direct.inputs[EDGE, 'p'].ended
+
+
+@pytest.mark.parametrize('interleave', ['none', 'short', 'other', 'queued'])
+def test_only_real_unsent_final_prefix_can_be_replaced(bounds, interleave):
+    import json
+    from demiflow.execution.exchange.peer_control import PeerControl, _Link
+    peer = PeerControl(SimpleNamespace(_bounds=bounds))
+    peer._notify = lambda: None
+    link = peer.allowed[GRANT] = _Link(None, None, None)
+    admitted = dict(phase='consumer', delivery_id=DELIVERY, producer_partition='x',
+                    consumed_rows=2, admitted=True, released=False)
+    peer.send(GRANT, admitted)
+    old = bytes(link.sent[0])
+    released = dict(admitted, released=True)
+    if interleave == 'short':
+        link.advance(1)
+        peer.queued -= 1
+    elif interleave == 'queued':
+        peer.send(GRANT, dict(phase='receiver_capacity', revision=1,
+                              schema='demiflow.receiver_admission.v1'))
+    elif interleave == 'other':
+        released['delivery_id'] = 'c' * 64
+    peer.send(GRANT, released)
+    assert peer.queued == sum(map(len, link.sent))
+    assert len(link.sent) == {'none': 1, 'short': 2, 'other': 2, 'queued': 3}[interleave]
+    if interleave != 'none':
+        assert bytes(link.sent[0]) == (old[1:] if interleave == 'short' else old)
+    assert json.loads(bytes(link.sent[-1])[4:]) == released
