@@ -187,3 +187,21 @@ def test_expired_phase_does_not_start_more_scalar_transactions(retired, monkeypa
         assert result['blocked'] and result['removed'] == result['bytes'] == 0 and not retries
         assert available() == before and store.open_file_slots == files and memory.retained == 0
         assert collect()['removed'] == 3 and store.inspect(head)
+
+
+def test_collection_reads_only_its_remaining_object_budget(retired, monkeypatch):
+    from demiflow.execution.journal import operator_gc
+    original = operator_gc.candidates
+    pages = []
+
+    def inspect(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        pages.append((kwargs['limit'], len(rows)))
+        return rows
+
+    with retired(5) as (_, store, refs, head, memory, available, collect):
+        monkeypatch.setattr(operator_gc, 'candidates', inspect)
+        result = collect(max_objects=2)
+        assert result['removed'] == 2 and result['blocked'] is None
+        assert pages == [(2, 2)]
+        assert store.inspect(head) and memory.retained == 0

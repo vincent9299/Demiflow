@@ -156,10 +156,10 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
             except Exception as error:
                 result['blocked'] = result['blocked'] or str(error)
         if scanned < max_objects:
-            rows = gc_object_page(journal, after=cursor, mode='operator_object', action_id=action.action_id)
+            rows = gc_object_page(journal, after=cursor, mode='operator_object',
+                                  action_id=action.action_id, limit=max_objects - scanned)
             if not rows:
                 result['next_cursor'] = ('', '')
-            rows = rows[:max_objects - scanned]
             offset = 0
             from .operator_gc_page import collect_new_page
             while offset < len(rows):

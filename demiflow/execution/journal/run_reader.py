@@ -1989,10 +1989,12 @@ def has_unowned_staging_reservation(journal):
         return False
 
 
-def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
+def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None, limit=64):
     """Read at most 64 candidates; only the original claim transaction authorizes GC."""
     from demiflow.execution.journal.chunk_gc import OBJECT_FIELDS
     from demiflow.execution.contracts.recovery_contract import identifier
+    if mode != 'operator_object' and limit != 64:
+        raise ValueError('Only operator GC supports a reduced page')
     if mode not in ('run_exclusive', 'chunk_object', 'operator_object'):
         raise ValueError('Unsupported GC object page mode')
     if mode in ('chunk_object', 'operator_object') and action_id is None:
@@ -2006,7 +2008,7 @@ def gc_object_page(journal, *, after, mode='run_exclusive', action_id=None):
                 'ORDER BY store_id,digest LIMIT 64', after).fetchall()
         elif mode == 'operator_object':
             from .operator_gc import candidates
-            rows = candidates(db, action_id=action_id, after=after)
+            rows = candidates(db, action_id=action_id, after=after, limit=limit)
         else:
             rows = db.execute("SELECT o.store_id,o.digest,o.bytes,o.charge_id,'chunk_object',s.scope_id,s.revision "
                 'FROM runtime_dataflow_objects o JOIN runtime_artifact_scope_members m '

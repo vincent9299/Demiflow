@@ -4,9 +4,12 @@ Admission precedes physical save. The saved request also confirms a ready
 local version; only unmet dependencies need confirm retries. Waiting for a producer never occupies a journal thread or the
 Worker's Saver. A reply is a fact about this exact candidate, not a global cut.
 """
+from typing import NamedTuple
+from collections.abc import Mapping
+
 from demiflow.resources.contracts import is_plain_mapping
 
-from .dataflow import ArtifactRef, thaw_json
+from .dataflow import ArtifactRef, PartitionWork, thaw_json
 from .dataflow_errors import DataflowError
 from .local_boundary import _Budget, _digest, _freeze, _uint
 from .operator_checkpoint import MANIFEST_MEDIA_TYPES, _candidate
@@ -88,9 +91,16 @@ def validate_operator_checkpoint_control(value, *, identity=None):
             raise DataflowError('FENCED', 'Stopped source use requires its original source unit')
 
 
+class DecodedCheckpointRequest(NamedTuple):
+    """Immutable per-dispatch facts. Live authorization still belongs to the journal."""
+
+    request: Mapping
+    work: PartitionWork | None
+
+
 def decode_operator_checkpoint_control(value, *, bounds, identity=None):
     """Detach a bounded request; do not grant work, memory, storage or commit."""
-    return decode_operator_checkpoint_request(value, bounds=bounds, identity=identity)[0]
+    return decode_operator_checkpoint_request(value, bounds=bounds, identity=identity).request
 
 
 def decode_operator_checkpoint_request(value, *, bounds, identity=None):
@@ -108,7 +118,7 @@ def decode_operator_checkpoint_request(value, *, bounds, identity=None):
         if (work.work_id != candidate['origin']['work_id']
                 or work.partition_id != candidate['unit']['partition_id']):
             raise DataflowError('FENCED', 'Operator registration changed its original work')
-    return _freeze(value), work
+    return DecodedCheckpointRequest(_freeze(value), work)
 
 
 def operator_checkpoint_receipt(*, operation_id, candidate_id, phase, status):

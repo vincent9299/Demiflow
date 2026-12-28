@@ -41,9 +41,11 @@ def require_candidate(db, *, charge_id, store_id, digest, action_id=None):
     return original
 
 
-def candidates(db, *, action_id, after):
+def candidates(db, *, action_id, after, limit=64):
     """Read one bounded page; neither a row nor its absence grants deletion."""
     identifier(action_id)
+    if type(limit) is not int or not 1 <= limit <= 64:
+        raise ValueError("Operator object page exceeds budget")
     return db.execute("SELECT o.store_id,o.digest,o.bytes,o.charge_id,'operator_object',NULL,NULL "
         'FROM runtime_dataflow_objects o JOIN runtime_dataflow_staging s ON s.reservation_id=o.charge_id '
         'WHERE s.operator_action_id=? AND s.operator_writer_retired=1 AND s.allocation_scope_id IS NULL '
@@ -62,4 +64,4 @@ def candidates(db, *, action_id, after):
         'WHERE w.store_id=o.store_id AND json_extract(w.publication,\'$.digest\')=o.digest '
         'AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_settlements d WHERE d.reservation_id=w.reservation_id)) '
         "AND NOT EXISTS (SELECT 1 FROM runtime_dataflow_gc g WHERE g.store_id=o.store_id AND g.digest=o.digest AND g.status!='done') "
-        'ORDER BY o.store_id,o.digest LIMIT 64', (action_id, *after)).fetchall()
+        'ORDER BY o.store_id,o.digest LIMIT ?', (action_id, *after, limit)).fetchall()

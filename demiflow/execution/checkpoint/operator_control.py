@@ -12,7 +12,7 @@ from demiflow.execution.contracts.dataflow import ArtifactRef, thaw_json
 from demiflow.execution.contracts.dataflow_errors import DataflowError
 from demiflow.execution.contracts.operator_checkpoint import operator_candidate_id, operator_unit_id
 from demiflow.execution.contracts.operator_checkpoint_control import (
-    decode_operator_checkpoint_request, operator_checkpoint_receipt,
+    DecodedCheckpointRequest, operator_checkpoint_receipt,
 )
 from demiflow.execution.contracts.recovery_contract import document, identity
 
@@ -48,14 +48,16 @@ class OperatorCheckpointControl:
                 and source_windows is None):
             raise DataflowError('FENCED', 'Operator control requires the original run source authority')
 
-    def dispatch(self, request, *, workspace):
+    def dispatch(self, decoded: DecodedCheckpointRequest, *, workspace):
         """Handle one authenticated request; confirm only its direct inputs."""
         deadline = time.monotonic() + self.bounds.timeout_ms / 1000
         if self.deadline is not None:
             deadline = min(deadline, self.deadline)
         if time.monotonic() >= deadline:
             raise DataflowError('DEADLINE_EXCEEDED', 'Operator control reached its original action deadline')
-        request, work = decode_operator_checkpoint_request(request, bounds=self.bounds)
+        if type(decoded) is not DecodedCheckpointRequest:
+            raise DataflowError('INVALID_CONTRACT', 'Checkpoint dispatch requires a decoded journal request')
+        request, work = decoded
         candidate = request['candidate']
         if candidate['unit']['action_id'] != self.action.action_id:
             raise DataflowError('FENCED', 'Operator control belongs to another action')
