@@ -4,6 +4,12 @@ from dataclasses import replace
 from ..contracts.dataflow_errors import DataflowError
 
 
+def terminal_manifest_reservation(*, bounds):
+    """Fixed manifest and staging allowance inside every terminal candidate."""
+    from ..storage.staging import staging_growth_step
+    return bounds.max_control_bytes + staging_growth_step(bounds.max_spill_bytes)
+
+
 def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, splits, exchanges, policy,
                                 finite_tails=False, run_close_proof=False):
     """Bound new material for one pending candidate per declared local unit.
@@ -137,7 +143,7 @@ def operator_checkpoint_storage(unit_limits, *, graph, stages, bounds, sources, 
                 # old sealed reservation arithmetic outside the v14 proof.
                 total += ((1 if value_dependencies or local_material else 2) * tail(node)
                     + forest_seal_storage_bound(bounds=replace(bounds, max_partitions=1))
-                    + bounds.max_control_bytes + extent)
+                    + terminal_manifest_reservation(bounds=bounds))
             for exchange in exchanges:
                 if (exchange.mode == 'finite_sealed' and any(edge.edge_id == exchange.edge_id
                         and edge.producer == node.occurrence_id for edge in graph.edges)):

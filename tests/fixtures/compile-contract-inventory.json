@@ -231,6 +231,7 @@
     "execution/contracts/relational_region.py",
     "operators/relational.py",
     "planning/dataflow_distribution.py",
+    "planning/dataflow_fusion.py",
     "planning/dataflow_relational_regions.py"
    ],
    "commit_scope": [

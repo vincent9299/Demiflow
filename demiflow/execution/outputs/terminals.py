@@ -1005,6 +1005,11 @@ class TerminalSubscription:
                         # A fully taken block whose views are gone is no
                         # longer held: settle it now, not after later blocks.
                         self.drain_releases()
+                        # Native rows can pin a whole batch behind a tiny
+                        # encoded slice. Yield this prefix before opening
+                        # another borrow beside the retained native views.
+                        if shared and admit_workspace is not None and held_bytes >= byte_window:
+                            break
                     continue
                 raise DataflowError('INVALID_CONTRACT', 'Live terminal input requires its declared block format')
             from .arrow_rows import PublishedArrowRows

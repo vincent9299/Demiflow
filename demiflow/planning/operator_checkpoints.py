@@ -74,6 +74,7 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     from demiflow.execution.compiler_support.capabilities import (
         operator_checkpoint_unit_limits, operator_checkpoint_stage_memory,
         operator_checkpoint_verification_memory, operator_checkpoint_storage_requirement,
+        operator_checkpoint_storage_floor,
     )
     from demiflow.execution.scheduler.dataflow_publication_budget import PublicationReservation
     from demiflow.execution.contracts.dataflow import sealed_execution_ceilings
@@ -106,6 +107,10 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
     memberships = None
     stage_groups = {stage.stage_id: _stage_group_indices(stage, groups) for stage in stages}
 
+    # One terminal must fit even at one active Work. Changing the row
+    # window or codec cannot shrink its manifest and ordinary completion.
+    terminal_too_large = (not graph.jobs and any(n.kind == 'terminal' for n in graph.nodes)
+                          and operator_checkpoint_storage_floor(bounds=bounds) > bounds.max_spill_bytes)
     trials = 0
 
     def fit(capacity, rows):
@@ -128,6 +133,9 @@ def admit_operator_checkpoint_windows(graph, floor_graph, stages, exchanges, *, 
             attempt_only_proof=capacity is not None, run_close_proof=run_close, progress_revision=5)
         if limits is None:
             return None
+        if terminal_too_large:
+            raise DataflowError('RESOURCE_INFEASIBLE',
+                'Independent checkpoint storage cannot fit its original candidate and completion bounds')
         # Revision 4 uses the existing per-work restore lifetime for every
         # action. Older sealed budgets keep their original aggregate proof.
         per_work = (next(iter(limits.values())).get('progress_revision', 0) >= 4 or graph.jobs or run_close)
