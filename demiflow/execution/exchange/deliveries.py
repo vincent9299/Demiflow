@@ -9,6 +9,15 @@ from demiflow.execution.contracts.recovery_contract import document, identity
 from demiflow.execution.contracts.transport import validate_transfer_payload, transfer_from_document, validate_edge_eoi, validate_terminal_payload, endpoint_from_document
 
 
+def _full_demand(graph):
+    if graph.jobs or any(n.kernel.kind == 'LimitOp' for n in graph.nodes):
+        return False
+    terminals = [n.kernel.kind for n in graph.nodes if n.kind == 'terminal']
+    # take_all must prove exhaustion. Its limit is an error, never a
+    # successful early stop, and the Driver still owns terminal delivery.
+    return terminals == ['take_all'] or all(kind == 'run' for kind in terminals)
+
+
 @dataclass(slots=True)
 class _Delivery:
     producer: object
@@ -236,8 +245,7 @@ class DeliveryExchange:
         physical = self._physical
         self.wait_routes = (physical.policy.provider in ('local', 'ray_core')
             and physical.operator_checkpoint is not None and not physical.chunk_policies
-            and not graph.jobs and not any(n.kind == 'terminal' and n.kernel.kind != 'run'
-                or n.kernel.kind == 'LimitOp' for n in graph.nodes)
+            and _full_demand(graph)
             and not any(s.mode == 'durable_incremental' for s in physical.exchanges)
             and any(s.mode == 'memory_incremental' and s.producer_partitions != s.consumer_partitions
                     for s in physical.exchanges))

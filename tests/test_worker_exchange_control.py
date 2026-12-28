@@ -99,3 +99,32 @@ def test_route_selection_falls_back_for_the_entire_connected_component():
     graph.nodes[-1].kernel.inputs = []
     exchange._bounds.max_open_files = 8
     assert not exchange.direct_candidates(graph, works, hosts)
+
+
+@pytest.mark.parametrize('mode,maximum', [('thread', 48), ('process', 48), ('process', 3)])
+def test_full_collection_keeps_terminal_authority(tmp_path, monkeypatch, mode, maximum):
+    direct, traffic = observe(monkeypatch)
+    cfg = ExecutionConfig(workers=16, partitions=2, worker_mode=mode,
+        memory_bytes=4 << 30, native_resources={'max_row_bytes': 8192})
+    from contextlib import nullcontext
+    outcome = pytest.raises(ValueError, match='more than the take_all limit') if maximum < 48 else nullcontext()
+    with outcome, RunContext.start(tmp_path / 'run', execution=cfg, limits=dict(
+            memory_bytes=4 << 30, max_control_bytes=192 << 20, max_row_bytes=8192, max_batch_bytes=524288)):
+        ds = data.from_items([{'id': i} for i in range(48)]).map(passthrough, concurrency=2)
+        rows = ds.take_all(max_rows=maximum, max_bytes=1 << 20)
+        assert sorted(r['id'] for r in rows) == list(range(48))
+    # Thread mode can also co-locate the terminal with the map.
+    assert len(direct) == (2 if mode == 'thread' else 3)
+    assert not [event for event in traffic if event[0] == 'data' or event[1] in ('queue_accepted', 'consumer')]
+
+
+def test_direct_collection_driver_byte_limit_aborts_with_live_senders(tmp_path, monkeypatch):
+    from demiflow.execution.contracts.dataflow_errors import DataflowError
+    direct, _ = observe(monkeypatch)
+    cfg = ExecutionConfig(workers=12, partitions=2, worker_mode='process',
+        memory_bytes=4 << 30, native_resources={'max_row_bytes': 8192})
+    with pytest.raises(DataflowError, match='effective max_bytes=128'), RunContext.start(
+            tmp_path / 'run', execution=cfg, limits=dict(memory_bytes=4 << 30, max_control_bytes=192 << 20,
+                max_row_bytes=8192, max_batch_bytes=524288, timeout_s=45)):
+        data.range(128).map(passthrough, concurrency=2).take_all(max_rows=128, max_bytes=128)
+    assert direct
