@@ -12,8 +12,11 @@ import threading
 import time
 
 from ..contracts.dataflow_errors import DataflowError
+from ..contracts.transport import decode_peer_frame, encode_peer_frame
 
 MAX_FRAME = 64 << 10
+# Two 128-byte partitions, edge digest, epoch, schema and field names.
+_ROUTE_BYTES = 640
 _HEADER = struct.Struct('!I')
 
 
@@ -51,6 +54,7 @@ class PeerControl:
         self.files = []
         self.links = {}
         self.allowed = {}
+        self.routes = {}
         self.inbox = deque()
         self.queued = self.received = self.descriptions = 0
         self.failure = None
@@ -100,10 +104,14 @@ class PeerControl:
             host, port = self.listener.getsockname()
             return dict(host=host, port=port)
 
-    def install(self, key, address, *, sender, local=None):
+    def install(self, key, address, *, sender, local=None, route=None):
         with self.lock:
             if key in self.allowed:
+                if self.routes.get(key) != route:
+                    raise DataflowError('FENCED', 'Control grant changed its installed route')
                 return
+            if key in self.routes or (route is not None and address is None):
+                raise DataflowError('FENCED', 'Single route needs a fresh socket grant')
             if not self.has_descriptor_room:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer lacks a full control descriptor slot')
             if len(self.allowed) >= min(128, self.peer._bounds.max_pending_events):
@@ -115,6 +123,8 @@ class PeerControl:
                 return
             self._start()
             self.allowed[key] = None
+            if route is not None:
+                self.routes[key] = route
             if not sender:
                 if self.listener is None or self.listener.getsockname() != (address['host'], address['port']):
                     raise DataflowError('FENCED', 'Receiver control endpoint changed')
@@ -153,7 +163,9 @@ class PeerControl:
             if dest is None or self.failure:
                 raise DataflowError('UNKNOWN_EFFECT', 'Peer control stream is unavailable')
             if isinstance(dest, _Link):
-                raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode()
+                route = self.routes.get(key)
+                raw = (encode_peer_frame(payload, route=route) if route is not None else
+                       json.dumps(payload, separators=(',', ':'), allow_nan=False).encode())
                 room = self.limit if 'phase' in payload else self.limit // 2
                 # Only a real release can subsume an entirely unsent admission.
                 # Never wait for it. Queue decisions, gaps and EOF retain FIFO.
@@ -163,7 +175,7 @@ class PeerControl:
                 replace_tail = (receipt is not None and payload.get('released') is True
                                 and dest.replaceable == receipt)
                 previous = len(dest.sent[-1]) if replace_tail else 0
-                if len(raw) > MAX_FRAME or self.queued - previous + len(raw) + 4 > room:
+                if len(raw) > MAX_FRAME - (_ROUTE_BYTES if route is not None else 0) or self.queued - previous + len(raw) + 4 > room:
                     raise DataflowError('BUDGET_EXCEEDED', 'Peer control send window exhausted')
                 if not dest.sent:
                     dest.expires = time.monotonic() + self.timeout
@@ -199,7 +211,10 @@ class PeerControl:
                 return None
             key, value, size = self.inbox.popleft()
             self.received -= size
-        return key, json.loads(value) if type(value) is bytes else value
+            route = self.routes.get(key)
+        if type(value) is bytes:
+            value = decode_peer_frame(value, route=route) if route is not None else json.loads(value)
+        return key, value
 
     def _read(self, link):
         chunk = link.sock.recv(link.needed - len(link.buffer))
@@ -226,7 +241,12 @@ class PeerControl:
                 if not 4 < link.needed <= MAX_FRAME:
                     raise DataflowError('INVALID_CONTRACT', 'Peer control frame length out of bounds')
             else:
-                self._put(link.key, bytes(link.buffer), link.needed)
+                # Reserve restored descriptor space before decode. The raw
+                # bytes may be followed by EOF before the Worker drains them.
+                size = link.needed + (_ROUTE_BYTES if link.key in self.routes else 0)
+                if size > MAX_FRAME:
+                    raise DataflowError('INVALID_CONTRACT', 'Restored control frame exceeds descriptor limit')
+                self._put(link.key, bytes(link.buffer), size)
                 link.needed = 4
             link.buffer.clear()
         link.expires = (None if link.needed == 4 and not link.buffer and not link.sent
@@ -293,6 +313,7 @@ class PeerControl:
             if self.failure or self.queued or self.descriptions or any(v is not None for _, v, _ in self.inbox):
                 raise DataflowError('UNKNOWN_EFFECT', 'Peer control retired before original drain')
             self.allowed.clear()
+            self.routes.clear()
             self.inbox.clear()
             if self.pulse is not None:
                 self._notify()
@@ -303,6 +324,7 @@ class PeerControl:
                 link.close()
             self.links.clear()
             self.allowed.clear()
+            self.routes.clear()
             if self.listener is not None:
                 self.listener.close()
             for sock in self.pulse or ():

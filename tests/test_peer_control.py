@@ -206,3 +206,27 @@ def test_only_real_unsent_final_prefix_can_be_replaced(bounds, interleave):
     if interleave != 'none':
         assert bytes(link.sent[0]) == (old[1:] if interleave == 'short' else old)
     assert json.loads(bytes(link.sent[-1])[4:]) == released
+
+
+def test_single_route_codec_has_no_in_band_route_or_fallback():
+    from demiflow.execution.contracts.transport import (
+        SINGLE_ROUTE_BINDING, decode_peer_frame, encode_peer_frame,
+    )
+    route = dict(edge_id=EDGE, producer_partition='source', target_partition='reader', route_epoch=1)
+    with pytest.raises(DataflowError):
+        reject_runtime_transport({'schema': SINGLE_ROUTE_BINDING})
+    receipt = dict(phase='consumer', delivery_id=DELIVERY, producer_partition='source',
+                   consumed_rows=2, admitted=True, released=True)
+    messages = [receipt, dict(phase='receiver_capacity', revision=1, schema='demiflow.receiver_admission.v1')]
+    for message in messages:
+        raw = encode_peer_frame(message, route=route)
+        assert b'source' not in raw and decode_peer_frame(raw, route=route) == message
+        validate_control_frame(decode_peer_frame(raw, route=route))
+    for forged in (dict(receipt, producer_partition='wrong'), dict(receipt, extra=1)):
+        with pytest.raises(DataflowError):
+            encode_peer_frame(forged, route=route)
+    for raw in (b'[4,1', b'[4,1,0]', b'[true,1]', b'[7]', b'{}', b'[5,{"k":1,"k":1}]'):
+        with pytest.raises(DataflowError):
+            decode_peer_frame(raw, route=route)
+    with pytest.raises(DataflowError):
+        validate_control_frame(decode_peer_frame(b'[4,false]', route=route))

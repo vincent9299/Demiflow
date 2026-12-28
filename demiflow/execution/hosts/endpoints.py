@@ -348,7 +348,11 @@ class _EndpointBase:
             'raw_window_bytes': driver_control_raw_window(policy), 'carrier': carrier})
         if peer_control is not None:
             address, grant = peer_control
-            body.update(schema='demiflow.transport_binding.v4', peer_address=address, peer_grant=grant)
+            from ..contracts.transport import SINGLE_ROUTE_BINDING
+            compact = (carrier == 'socket' and address is not None and len(body['routes']) == 1
+                       and producer.host_id == receiver.host_id and producer.process_key != receiver.process_key)
+            body.update(schema=SINGLE_ROUTE_BINDING if compact else 'demiflow.transport_binding.v4',
+                        peer_address=address, peer_grant=grant)
         operation = identity(['transport-bind-v1', self._assignment.attempt,
                               self._allocation_id, self._boot_id, body])
         self._transport_command({'kind': 'bind_transport', 'operation_id': operation, **body},
