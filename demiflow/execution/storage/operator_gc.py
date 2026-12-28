@@ -85,7 +85,7 @@ class _RefundPage:
 
 
 def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=('', ''), deadline=None,
-                                     metadata_holding=None):
+                                     metadata_holding=None, store=None):
     """Delete only unowned material from positively retired original writers.
 
     Use the existing root SH/object EX descriptors, quarantine/finish receipts
@@ -119,6 +119,12 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
     @contextmanager
     def files(item):
         nonlocal domain, domain_store
+        # The action already opened this store against the original binding.
+        # Absence can only deny collection, never grant it. Keep visiting
+        # intents and advancing the cursor even for run-exclusive custody.
+        if store is not None and store.store_id == item['store_id'] and store.reclamation_binding is None:
+            from ..contracts.errors import UnprovenGC
+            raise UnprovenGC('Collector lacks an original reclamation binding')
         if domain_store != item['store_id']:
             # One bounded page can reuse its original live root observation.
             # Every object still holds its own EX and every SQL transaction

@@ -205,3 +205,17 @@ def test_collection_reads_only_its_remaining_object_budget(retired, monkeypatch)
         assert result['removed'] == 2 and result['blocked'] is None
         assert pages == [(2, 2)]
         assert store.inspect(head) and memory.retained == 0
+
+
+def test_unbound_store_cannot_refund_or_reopen_per_object(retired, monkeypatch):
+    from types import SimpleNamespace
+    from demiflow.execution.storage import lease
+    with retired(4) as (_, store, refs, _, _, available, collect):
+        before = available()
+        with monkeypatch.context() as guard:
+            guard.setattr(lease, 'collector_domain', lambda *a, **kw: pytest.fail('unexpected reopen'))
+            report = collect(store=SimpleNamespace(store_id=store.store_id, reclamation_binding=None))
+        assert report['removed'] == report['bytes'] == 0 and available() == before
+        assert 'original reclamation binding' in report['blocked']
+        assert report['next_cursor'][0] == store.store_id
+        assert collect(store=store)['removed'] >= len(refs)
