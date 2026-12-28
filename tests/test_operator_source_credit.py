@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import time
 
 import pytest
+from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_request
 
 from demiflow.execution.action_driver.operator_sources import acknowledge_credit_send, source_credits
 from demiflow.execution.contracts.dataflow import thaw_json
@@ -110,7 +111,8 @@ def test_original_channel_rotates_before_saved_reply_and_refunds_only_after_real
             finally:
                 hold.release()
         def reply(event):
-            payload = control.dispatch(thaw_json(event.payload), workspace=workspace)
+            decoded = decode_operator_checkpoint_request(thaw_json(event.payload), bounds=control.bounds)
+            payload = control.dispatch(decoded, workspace=workspace)
             mailbox.deliver(ControlReply(event.operation_id, 'ok', payload, None, None))
             channel.poll()
         try:

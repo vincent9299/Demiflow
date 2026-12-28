@@ -10,6 +10,7 @@ import pytest
 
 from demiflow import data
 from demiflow.execution.checkpoint.operator_control import OperatorCheckpointControl
+from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_request
 from demiflow.execution.contracts.control_memory import journal_request_memory
 from demiflow.execution.contracts.dataflow import ControlReply, WorkerEvent, thaw_json
 from demiflow.execution.contracts.dataflow_codec import encode_wire, decode_wire, worker_rpc_id
@@ -46,6 +47,11 @@ def make_event(candidate, *, payload, operation_id=None):
         controller_epoch=origin['attempt'], payload_ref=None, payload=payload)
 
 
+def dispatch(control, payload, workspace):
+    decoded = decode_operator_checkpoint_request(payload, bounds=control.bounds)
+    return control.dispatch(decoded, workspace=workspace)
+
+
 def request(candidate, *, sequence=1, phase='confirm', **extra):
     value = dict(schema=CONTROL_SCHEMA, phase=phase, sequence=sequence, candidate=candidate, **extra)
     value['operation_id'] = identity(value)
@@ -72,25 +78,27 @@ def test_registration_reuses_decoded_work_and_keeps_original_fences(tmp_path, mo
                 decoded.append(result)
             return result
         monkeypatch.setattr(dataflow_codec, 'decode_wire', decode)
-        reply = control.dispatch(event.payload, workspace=workspace)
+        with pytest.raises(DataflowError, match="decoded journal request"):
+            control.dispatch(event.payload, workspace=workspace)
+        reply = dispatch(control, event.payload, workspace)
         assert decoded == [work]
         assert decode_operator_checkpoint_reply(reply, event.payload, bounds=execution._bounds)['status'] == 'registered'
         wrong = replace(work, partition_id='foreign')
         forged = thaw_json(event.payload)
         forged['work_wire'] = encode_wire(wrong, type_name='PartitionWork', bounds=execution._bounds).decode()
         with pytest.raises(DataflowError, match='original work'):
-            control.dispatch(forged, workspace=workspace)
+            dispatch(control, forged, workspace)
         forged = thaw_json(event.payload)
         forged['candidate']['origin']['assignment_epoch'] += 1
         with pytest.raises(DataflowError, match='FENCED'):
-            control.dispatch(forged, workspace=workspace)
+            dispatch(control, forged, workspace)
         forged = thaw_json(event.payload)
         forged['candidate']['expected_version'] = forged['candidate']['version']
         with pytest.raises(DataflowError, match='predecessor'):
-            control.dispatch(forged, workspace=workspace)
+            dispatch(control, forged, workspace)
         control.bounds = replace(execution._bounds, max_control_bytes=128)
         with pytest.raises(DataflowError, match='BUDGET_EXCEEDED'):
-            control.dispatch(event.payload, workspace=workspace)
+            dispatch(control, event.payload, workspace)
 
 
 def test_compact_receipt_still_authenticates_exact_request_and_phase():
@@ -139,29 +147,29 @@ def test_original_verification_workspace_refuses_oversize_before_recording_saved
         small = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
             workspace_bytes=1024, deadline=None)
         with pytest.raises(DataflowError, match='workspace|resident budget'):
-            small.dispatch(event.payload, workspace=workspace)
+            dispatch(small, event.payload, workspace)
         assert not held and ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds)) is None
         ledger.require_current_candidate(candidate)
         adequate = OperatorCheckpointControl(execution._action, ledger=ledger, store=execution._store,
             workspace_bytes=1 << 20, deadline=None)
-        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'confirmed'
-        assert adequate.dispatch(request(candidate, sequence=2).payload, workspace=workspace)['status'] == 'confirmed'
+        assert dispatch(adequate, event.payload, workspace)['status'] == 'confirmed'
+        assert dispatch(adequate, request(candidate, sequence=2).payload, workspace)['status'] == 'confirmed'
         assert not held and thaw_json(ledger.head(operator_unit_id(candidate['unit'], bounds=execution._bounds))) == value
         from demiflow.execution.checkpoint import operator_control
         def forbidden(*args, **kwargs):
             raise AssertionError('Repeated save attempted to read or pin retired material')
         monkeypatch.setattr(operator_control, 'validate_saved_operator_manifest', forbidden)
-        assert adequate.dispatch(event.payload, workspace=workspace)['status'] == 'confirmed'
+        assert dispatch(adequate, event.payload, workspace)['status'] == 'confirmed'
         changed = request(candidate, phase='saved', manifest_ref=asdict(replace(reference, digest='f' * 64)))
         with pytest.raises(DataflowError, match='retired or unknown'):
-            adequate.dispatch(changed.payload, workspace=workspace)
+            dispatch(adequate, changed.payload, workspace)
         following = dict(candidate, version=2, expected_version=1)
         ledger.register(following, work=work)
         cid, _, _ = persist(execution, ledger, saved_value(following, cursor=cursor(following, 0)))
         assert ledger.confirm(cid)
         ledger.finish(cid)
         with pytest.raises(DataflowError, match='retired or unknown'):
-            adequate.dispatch(event.payload, workspace=workspace)
+            dispatch(adequate, event.payload, workspace)
 
 
 def test_control_wire_is_closed_versioned_and_bound_to_original_work():

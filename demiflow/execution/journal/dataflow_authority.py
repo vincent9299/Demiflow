@@ -1365,7 +1365,9 @@ class DriverJournalService:
         return json.loads(raw) if port is None else port.decode(raw)
 
     # -- validation + fixed dispatch (H002) ---------------------------------
-    def _authorize_worker_rpc(self, event, payload, *, execution_cleanup=False):
+    def _authorize_worker_rpc(self, event, payload, *, execution_cleanup=False, for_dispatch=False):
+        # Decode within this authorization only. Never reuse admission state
+        # after a queued RPC has crossed a lease or assignment boundary.
         read_capture = event.kind == 'artifact_read' and any(
             payload.get('purpose', {}).get(key) is not None for key in ('checkpoint_id', 'operator_candidate_id'))
         artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
@@ -1385,31 +1387,34 @@ class DriverJournalService:
             # the actual staging mutation independently rechecks its purpose.
             with self._journal._execution_read(self._fence, precheck=self._check_grant) as db:
                 binding = self._worker_binding(event.allocation_id, db=db)
-                return self._authorize_worker_rpc_binding(event, payload, lease, binding,
+                result = self._authorize_worker_rpc_binding(event, payload, lease, binding,
                     cleanup=cleanup, execution_cleanup=execution_cleanup, db=db)
-        self._check_grant()
-        binding = self._worker_binding(event.allocation_id)
-        return self._authorize_worker_rpc_binding(event, payload, lease, binding,
-            cleanup=cleanup, execution_cleanup=execution_cleanup, db=None)
+        else:
+            self._check_grant()
+            binding = self._worker_binding(event.allocation_id)
+            result = self._authorize_worker_rpc_binding(event, payload, lease, binding,
+                cleanup=cleanup, execution_cleanup=execution_cleanup, db=None)
+        return result if for_dispatch else result[:2]
 
     def _authorize_worker_rpc_binding(self, event, payload, lease, binding, *, cleanup, execution_cleanup, db):
         artifact_kind = payload.get('kind') if event.kind == 'artifact' else None
         if (binding is None or binding['boot_id'] != event.boot_id or binding['fence'] != event.fence
                 or binding['action_id'] != self._action.action_id):
             raise DataflowError('FENCED', 'Worker has no current original authorization')
+        command = None
         if event.work_id is None:
             if event.assignment_epoch is not None:
                 raise DataflowError('FENCED', 'Physical journal command cannot carry an assignment epoch')
             if event.kind == 'artifact':
                 if (artifact_kind in PROGRAM_SCRATCH_CLEANUP_KINDS
                         or binding['program_loading'] and artifact_kind in PROGRAM_SCRATCH_WRITE_KINDS):
-                    return lease, binding
+                    return lease, binding, command
                 raise DataflowError('FENCED', 'Physical program loading cannot admit this artifact command')
             if event.kind == 'check_grant':
                 if payload:
                     from .restore_index_authority import authorize
                     authorize(self, event, payload, binding, db)
-                return lease, binding
+                return lease, binding, command
             raise DataflowError('FENCED', 'Worker business journal command requires its original assigned work')
         current = (binding['work_id'], binding['assignment_epoch'])
         if event.kind == 'check_grant' and ('purpose' in payload or 'restore_index' in payload):
@@ -1417,11 +1422,11 @@ class DriverJournalService:
         source = (event.work_id, event.assignment_epoch)
         operator_control = event.kind == 'operator_checkpoint'
         if operator_control:
-            from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_control
-            command = decode_operator_checkpoint_control(payload, bounds=self._bounds, identity=vars(event))
+            from demiflow.execution.contracts.operator_checkpoint_control import decode_operator_checkpoint_request
+            command = decode_operator_checkpoint_request(payload, bounds=self._bounds, identity=vars(event))
             if (self._operator_checkpoints is None
-                    or command['candidate']['unit']['action_id'] != self._action.action_id
-                    or command['candidate']['unit']['occurrence_id'] not in
+                    or command.request['candidate']['unit']['action_id'] != self._action.action_id
+                    or command.request['candidate']['unit']['occurrence_id'] not in
                         self._worker_occurrences.get((lease.allocation_id, lease.boot_id), ())):
                 raise DataflowError('FENCED', 'Operator checkpoint has no original action/occurrence binding')
         purpose = payload
@@ -1490,7 +1495,7 @@ class DriverJournalService:
             work_id=event.work_id, assignment_epoch=event.assignment_epoch, kind=event.kind, payload=payload)
         if event.operation_id != expected:
             raise DataflowError('FENCED', 'Worker journal RPC identity differs from its work or payload')
-        return lease, binding
+        return lease, binding, command
 
     def dispatch_execution_control(self, event, *, dispatch):
         """Authenticate one execution RPC and call 03's narrow 07 handler.
@@ -1556,7 +1561,7 @@ class DriverJournalService:
         payload = thaw_record_value(event.payload) if event.payload is not None else {}
         previous_dispatch = getattr(self._control_local, 'authorized_dispatch', None)
         try:
-            lease, authorization = self._authorize_worker_rpc(event, payload)
+            lease, authorization, decoded = self._authorize_worker_rpc(event, payload, for_dispatch=True)
             self._control_local.authorized_dispatch = (event, lease)
             inner_id = event.operation_id if event.work_id is None else payload.get('operation_id')
             if event.kind in REQUEST_SHARE_EVENTS:
@@ -1574,11 +1579,12 @@ class DriverJournalService:
             elif event.kind == "artifact":
                 binding = (event.allocation_id, event.boot_id, event.work_id, event.assignment_epoch,
                            authorization['revision'])
-                command = _artifact_command(payload, work_wire=event.work_id is not None)
+                command = decoded if decoded is not None else _artifact_command(
+                    payload, work_wire=event.work_id is not None)
                 reply = self.artifact(command, lease=lease, binding=binding)
                 value = {"operation_id": reply.operation_id, "present": reply.present, "charged_bytes": reply.charged_bytes}
             elif event.kind == 'operator_checkpoint':
-                value = self._operator_checkpoints.dispatch(payload, workspace=self.driver_operation_workspace)
+                value = self._operator_checkpoints.dispatch(decoded, workspace=self.driver_operation_workspace)
             elif event.kind == 'artifact_read':
                 from .storage_reads import observe
                 binding = (event.allocation_id, event.boot_id, event.work_id,

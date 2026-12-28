@@ -40,9 +40,9 @@ def retired(tmp_path, monkeypatch):
                                                    deadline=time.monotonic() + 30)
             def available():
                 return _amounts(ledger.journal)[1][plan]
-            def collect(**kwargs):
+            def collect(*, max_objects=16, **kwargs):
                 result = collect_retired_operator_material(execution._action,
-                    bounds=execution._bounds, max_objects=16, metadata_holding=memory.holding, **kwargs)
+                    bounds=execution._bounds, max_objects=max_objects, metadata_holding=memory.holding, **kwargs)
                 assert memory.retained == 0
                 return result
             yield ledger, store, refs, head, memory, available, collect

@@ -53,6 +53,12 @@ def operator_checkpoint_verification_memory(unit_limits, *, bounds, unit_counts=
         restore_memberships=restore_memberships)
 
 
+def operator_checkpoint_storage_floor(*, bounds):
+    """Return the minimum space for one terminal and its ordinary completion."""
+    from demiflow.execution.checkpoint.operator_storage_budget import terminal_manifest_reservation
+    return terminal_manifest_reservation(bounds=bounds) + checkpoint_business_minimum(bounds=bounds)
+
+
 def operator_checkpoint_storage_requirement(unit_limits, **kwargs):
     """Read 13/14's next-candidate material bound for the original plan P."""
     from demiflow.execution.checkpoint.operator_storage_budget import operator_checkpoint_storage

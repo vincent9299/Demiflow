@@ -2293,7 +2293,10 @@ class DataflowWorkerExecutor:
                         or not self._wait_routes or (self._waiting_routes is None and self._transport.direct is None)):
                     raise _dataflow_error('FENCED', 'Direct streams require independent whole work')
                 other = receiver if is_producer else producer
-                self._peer.bind_control(command['peer_grant'], command['peer_address'], other, sender=is_producer)
+                from ..contracts.transport import SINGLE_ROUTE_BINDING
+                route = routes[0] if command['schema'] == SINGLE_ROUTE_BINDING else None
+                self._peer.bind_control(command['peer_grant'], command['peer_address'], other,
+                                        sender=is_producer, route=route)
                 if self._transport.direct is None:
                     self._transport.direct = PeerDeliveries(self._transport)
                 self._transport.direct.bind(routes, other, command['peer_grant'], sender=is_producer)

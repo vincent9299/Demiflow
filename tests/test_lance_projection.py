@@ -1,4 +1,5 @@
-from demiflow.execution.pipeline.local_kernel import local_execution as _local_execution
+from demiflow.execution import ExecutionConfig
+from demiflow.execution.pipeline.run_context import RunContext
 import lance
 import pyarrow as pa
 import pytest
@@ -25,7 +26,7 @@ def test_projection_preserves_null_empty_and_pinned_version(tmp_path):
     assert sorted(actual, key=lambda r: r['id']) == rows
     assert query.to_dict()['projection'] == projection
     assert query.content_hash != LanceScanSpec(uri, version=1, projection={'n': '1'}).content_hash
-    with _local_execution(workers=2, worker_mode='thread', partitions=2):
+    with RunContext.start(tmp_path / 'read', execution=ExecutionConfig(workers=2, worker_mode='thread', partitions=2)):
         assert sorted(data.read_lance(uri, version=1, projection=projection).take_all(max_rows=1_000_000, max_bytes=1024**3), key=lambda r:r['id']) == rows
 
 

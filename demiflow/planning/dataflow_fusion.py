@@ -6,6 +6,7 @@ recovery authority. Resource grants cover the sum of all live kernel windows.
 """
 from collections import Counter
 from dataclasses import replace
+from typing import NamedTuple
 
 from ..resources.contracts import ResourceProfile
 from ..execution.contracts.dataflow import FIXED_SCAN_BATCHES
@@ -114,7 +115,7 @@ def local_chain(graph, adaptive):
     """A whole linear segment between independent source and output owners."""
     from .dataflow_place import _adjacency, _node_map, _routing
     if (graph.jobs or graph.value_edges or len(graph.sources) != 1 or len(graph.terminals) != 1
-            or len(graph.nodes) < 4 or len(graph.edges) != len(graph.nodes) - 1):
+            or len(graph.nodes) < 3 or len(graph.edges) != len(graph.nodes) - 1):
         return ()
     nodes = _node_map(graph)
     source, terminal = graph.sources[0], graph.terminals[0]
@@ -150,7 +151,11 @@ def local_chain(graph, adaptive):
         task_group = group
         chain.append(current)
         kinds.append(node.kernel.kind)
-    if current != end or len(chain) < 2 or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
+    if current != end or len(chain) != len(nodes) - (3 if adaptive is not None else 2):
+        return ()
+    if len(chain) < 2 and not (adaptive is None and nodes[source].kernel.kind == 'lance'
+                               and nodes[terminal].kernel.kind == 'run'
+                               and kinds in (['SelectColumnsOp'], ['DropColumnsOp'])):
         return ()
     if kinds.count('FilterOp') > 1:
         return tuple(chain) if adaptive is None and _complete_filter_task(chain, nodes) else ()
@@ -308,9 +313,13 @@ def group_local_stages(graph, stages, groups, *, hosts, source_domains, partial=
         aligned = ()
         if any(len(s.partitions) != len(members[0].partitions) for s in members):
             tail = _aligned_tail(graph, reference) if reference is not None else ()
-            if not tail or chain[-len(tail):] != tail:
-                return None
-            aligned = frozenset(tail[1:])
+            if tail and chain[-len(tail):] == tail:
+                aligned = frozenset(tail[1:])
+            else:
+                shift = _write_projection_shift(graph, reference) if reference is not None else None
+                if not shift or chain != shift.members:
+                    return None
+                aligned = chain[-1:]
         profile = _local_profile(nodes, members, hosts=hosts, source_domains=source_domains, aligned=aligned)
         if profile is None:
             return None
@@ -434,6 +443,61 @@ def _whole_write_prefix(graph, writers, index):
     return prefix
 
 
+class _WriteShift(NamedTuple):
+    members: tuple
+    before: str
+    after: str
+
+
+def _bucket_order(partitions):
+    ordinal = {part: i for i, part in enumerate(partitions)}
+    return tuple(ordinal[p] for p in sorted(partitions))
+
+
+def _write_projection_shift(graph, base, *, index=None):
+    """Shift only an implicit fan-out across one exact, ordered projection.
+
+    The Writer still receives the same number of buckets in the same
+    ordinal order. No producer callback or requested exchange moves.
+    """
+    # Keep an existing Map pair together. Adding a third save to its
+    # serial path delays the writer even when fewer bytes cross the edge.
+    if (len(graph.nodes) != 6 or len(graph.sources) != 1 or len(graph.terminals) != 1
+            or graph.jobs or graph.value_edges or base.chunk_policies or not base.operator_checkpoint
+            or any(e.routing == 'adaptive' for e in base.exchanges)):
+        return None
+    index = index or _local_index(graph, base)
+    nodes, owners, outgoing, incoming, specs = index
+    writers = [o for o, n in nodes.items() if n.kernel.kind == 'WriteOp']
+    prefix = _whole_write_prefix(graph, writers, index)
+    if len(prefix) != 3:
+        return None
+    current, = graph.sources
+    path = []
+    for _ in range(len(prefix)):
+        if len(outgoing[current]) != 1 or outgoing[current][0].consumer not in prefix:
+            return None
+        current = outgoing[current][0].consumer
+        path.append(current)
+    mapper, select, rename = path
+    if (nodes[mapper].kernel.kind != 'MapOp' or len(owners[mapper].partitions) != 1
+            or nodes[select].kernel.kind != 'SelectColumnsOp' or not nodes[select].kernel.configuration['columns']
+            or nodes[rename].kernel.kind != 'RenameColumnsOp'
+            or outgoing[rename][0].consumer != writers[0]
+            or any(owners[o].replica_min != 1 or owners[o].replica_target != len(owners[o].partitions)
+                   for o in path)):
+        return None
+    before, after = incoming[select][0].edge_id, outgoing[select][0].edge_id
+    left, right = specs[before], specs[after]
+    if (left.routing != 'rebalance' or right.routing != 'forward'
+            or len(left.producer_partitions) != 1 or len(right.consumer_partitions) <= 1
+            or left.consumer_partitions != right.producer_partitions
+            or len(left.consumer_partitions) != len(right.consumer_partitions)
+            or _bucket_order(left.consumer_partitions) != _bucket_order(right.consumer_partitions)):
+        return None
+    return _WriteShift((mapper, select), before, after)
+
+
 def local_segments(graph, base, *, hosts, source_domains):
     """Walk actual one-to-one memory edges. Other branches keep their own placements."""
     from .dataflow_place import _routing
@@ -461,6 +525,11 @@ def local_segments(graph, base, *, hosts, source_domains):
                 or channels[incoming[o][0].edge_id].routing == 'adaptive'):
             continue
         eligible.add(o)
+    shift = _write_projection_shift(graph, base, index=index) if writes else None
+    if (shift and eligible.issuperset(shift.members)
+            and _local_profile(nodes, [owners[o] for o in shift.members], hosts=hosts,
+                               source_domains=source_domains, aligned=shift.members[-1:])):
+        return (shift.members,)
     groups = []
     tail = _aligned_tail(graph, base, index=index)
     if tail:
@@ -541,11 +610,16 @@ def preserves_boundaries(base, trial, groups, *, graph=None):
     before = _stage_of_occurrence(base.stages)
     heads = {group[0]: group for group in groups}
     aligned, touched = set(), set()
+    shift = None
     if any(len(before[o].partitions) != len(before[g[0]].partitions) for g in groups for o in g):
         tail = _aligned_tail(graph, base) if graph is not None else ()
-        if not tail or not any(g[-len(tail):] == tail for g in groups):
-            return False
-        aligned = set(tail[1:])
+        if tail and any(g[-len(tail):] == tail for g in groups):
+            aligned = set(tail[1:])
+        else:
+            shift = _write_projection_shift(graph, base) if graph is not None else None
+            if not shift or groups != (shift.members,):
+                return False
+            aligned = {shift.members[-1]}
         touched = {e.edge_id for e in graph.edges if e.producer in aligned or e.consumer in aligned}
     if len(trial.stages) != len(base.stages) - sum(len(group) - 1 for group in groups):
         return False
@@ -570,11 +644,21 @@ def preserves_boundaries(base, trial, groups, *, graph=None):
                      or e.consumer_partitions != after[edge.consumer].partitions):
             return False
         changed = e.edge_id in touched
-        if (e.routing != ('forward' if changed else old.routing) or e.keys != old.keys or e.mode != old.mode
+        external = shift and e.edge_id == shift.after
+        routing = 'rebalance' if external else 'forward' if changed else old.routing
+        if (e.routing != routing or e.keys != old.keys or e.mode != old.mode
                 or e.route_epoch != old.route_epoch or e.scope_id != old.scope_id
                 or e.read_domain != old.read_domain or e.storage_bytes != old.storage_bytes
                 or e.transport_requirement != old.transport_requirement):
             return False
+        if external:
+            prior = original[shift.before]
+            if (len(e.producer_partitions) != 1 or e.consumer_partitions != old.consumer_partitions
+                    or not e.distribution or e.distribution.kind != 'round_robin'
+                    or e.credit_rows > min(old.credit_rows, prior.credit_rows)
+                    or e.credit_bytes > min(old.credit_bytes, prior.credit_bytes)):
+                return False
+            continue
         if e.producer_partitions != e.consumer_partitions and (
                 e.credit_rows != old.credit_rows or e.credit_bytes != old.credit_bytes):
             return False

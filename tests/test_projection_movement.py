@@ -11,8 +11,9 @@ from test_local_segments import config, layout, LIMITS, project, segments
 from test_operator_checkpoint_execution import operator_store_capability
 
 
-def written(path, kind):
-    ds = project(data.from_items([{'id': 1}]).map(identity_row).map(identity_row))
+def written(path, kind, *, pair=True):
+    first = data.from_items([{'id': 1}]).map(identity_row)
+    ds = project(first.map(identity_row) if pair else first)
     if kind == 'lance':
         return ds.write_lance(str(path), mode='create')
     if kind == 'csv':
@@ -43,7 +44,8 @@ def test_writer_cannot_make_an_independent_callback_mergeable(tmp_path):
     assert not segments(*layout(ds))
 
 
-def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
+@pytest.mark.parametrize('fields', [project, lambda ds: ds.select_columns(['id']), lambda ds: ds.drop_columns(['aux'])])
+def test_split_count_is_not_worker_width(tmp_path, monkeypatch, fields):
     import lance
     import pyarrow as pa
     from demiflow.execution.action_driver.dataflow import DataflowExecution
@@ -67,7 +69,7 @@ def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
         cfg = replace(config(), memory_bytes=memory << 20)
         with pytest.raises(Planned), RunContext.start(tmp_path / f'{parts}-{terminal}-{memory}',
                                                        execution=cfg, limits={'memory_bytes': memory << 20}):
-            x = project(data.read_lance(src.uri, version=1))
+            x = fields(data.read_lance(src.uri, version=1))
             if terminal == 'run':
                 x.run()
             else:
@@ -75,7 +77,7 @@ def test_split_count_is_not_worker_width(tmp_path, monkeypatch):
     one, visible, tight, two = plans
     assert [len(stage.partitions) for stage in one.stages] == [1, 1, 1]
     assert all(e.routing == 'forward' and e.mode == 'memory_incremental' for e in one.exchanges)
-    assert len(one.operator_checkpoint['units']) == 4
+    assert len(one.operator_checkpoint['units']) == (4 if fields is project else 3)
     assert len(visible.stages[1].partitions) == 2
     assert len(tight.stages[1].partitions) == 2
     assert len(two.splits) == 2 and len(two.stages[1].partitions) == 2
@@ -99,8 +101,9 @@ def test_filter_group_needs_the_original_complete_task():
 
 
 @pytest.mark.parametrize('kind', ['parquet', 'lance'])
+@pytest.mark.parametrize('pair', [False, True])
 def test_public_resume_after_fused_prefix_keeps_the_original_commit(
-        tmp_path, monkeypatch, operator_store_capability, kind):
+        tmp_path, monkeypatch, operator_store_capability, kind, pair):
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint import commit
     from demiflow.execution.journal.run_journal import RunJournal
@@ -109,7 +112,8 @@ def test_public_resume_after_fused_prefix_keeps_the_original_commit(
     directory, target = tmp_path / 'run', tmp_path / ('out.' + kind)
     calls = []
     def flow():
-        ds = project(data.from_items([{'id': i, 'aux': i} for i in range(7)]).map(identity_row).map(identity_row))
+        first = data.from_items([{'id': i, 'aux': i} for i in range(7)]).map(identity_row)
+        ds = project(first.map(identity_row) if pair else first)
         return getattr(ds, 'write_' + kind)(str(target), mode='create')
 
     def interrupt(point, commit_id):
@@ -122,9 +126,9 @@ def test_public_resume_after_fused_prefix_keeps_the_original_commit(
     original = dataflow.compile_physical_dataflow
     def inspect(*args, **kwargs):
         plan = original(*args, **kwargs)
-        assert [len(s.occurrences) for s in plan.stages] == [1, 2, 2, 1, 1]
+        assert [len(s.occurrences) for s in plan.stages] == [1, 2, 2 if pair else 1, 1, 1]
         assert sum(e.routing == 'rebalance' for e in plan.exchanges) == 3
-        assert len(plan.operator_checkpoint['units']) == 7
+        assert len(plan.operator_checkpoint['units']) == (7 if pair else 6)
         return plan
 
     with monkeypatch.context() as patch:
@@ -216,3 +220,48 @@ def test_left_projection_recovers_partial_results_with_both_input_ports(
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', lambda *a, **k: pytest.fail('recompiled'))
     with RunContext.resume(ref, execution=cfg):
         assert sorted(row['k'] for row in read()) == sorted([*range(16), *range(4), *range(4)])
+
+
+def test_shift_preserves_bucket_rank_and_rejects_changed_routes(tmp_path):
+    from demiflow.planning.dataflow_fusion import _bucket_order, _write_projection_shift
+    from demiflow.planning.dataflow_place import _partition_ids
+
+    for width in (1, 2, 3, 12):
+        order = _bucket_order(_partition_ids('a', width))
+        assert order == _bucket_order(_partition_ids('other', width))
+        if width == 12:
+            assert order[:5] == (0, 1, 10, 11, 2)
+    assert _write_projection_shift(*layout(written(tmp_path / 'pair', 'parquet'), 2)) is None
+    graph, plan = layout(written(tmp_path / 'out', 'parquet', pair=False), 2)
+    shift = _write_projection_shift(graph, plan)
+    for edge_id, changed in ((shift.before, {'routing': 'forward'}), (shift.after, {'routing': 'rebalance'})):
+        old = plan.exchanges
+        plan.exchanges = tuple(replace(e, **changed) if e.edge_id == edge_id else e for e in old)
+        assert _write_projection_shift(graph, plan) is None
+        plan.exchanges = old
+    graph, plan = layout(written(tmp_path / 'one', 'parquet', pair=False), 1)
+    assert _write_projection_shift(graph, plan) is None
+
+
+@pytest.mark.parametrize('kind', ['parquet', 'lance'])
+def test_single_map_projection_keeps_real_writer_order(tmp_path, kind, monkeypatch, operator_store_capability):
+    import lance
+    import pyarrow as pa
+    from demiflow.execution.action_driver import dataflow
+    from test_professional_write_api import persisted
+
+    target = tmp_path / ('out.' + kind)
+    src = lance.write_dataset(pa.table({'id': range(13), 'aux': range(13)}), tmp_path / 'input')
+    original = dataflow.compile_physical_dataflow
+    def inspect(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        assert [len(s.occurrences) for s in plan.stages] == [1, 2, 1, 1, 1]
+        assert [len(s.partitions) for s in plan.stages] == [1, 1, 3, 1, 1]
+        return plan
+
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', inspect)
+    with RunContext.start(tmp_path / 'run', limits=dict(LIMITS, max_scratch_bytes=16 << 30), execution=config(3)):
+        ds = project(data.read_lance(src.uri, version=1).map(identity_row))
+        result = getattr(ds, 'write_' + kind)(str(target), mode='create').run()
+        assert result.committed_output_rows == 13
+    assert persisted(kind, target) == [{'k': i} for p in range(3) for i in range(p, 13, 3)]

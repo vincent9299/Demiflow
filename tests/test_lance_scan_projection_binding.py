@@ -186,7 +186,7 @@ def test_direct_scan_projection_survives_multiple_transforms(tmp_path, monkeypat
     assert sum(size for _, _, size in scans) < table.nbytes // 50
 
 
-@pytest.mark.parametrize('kind', ['drop', 'rename', 'selects', 'shuffle', 'write', 'inner', 'collision'])
+@pytest.mark.parametrize('kind', ['drop', 'rename', 'selects', 'shuffle', 'write', 'inner', 'join_chain', 'shuffle_chain', 'collision'])
 def test_structural_projection_keeps_original_keys_and_failures(
         tmp_path, monkeypatch, operator_store_capability, kind):
     left = {'id': [1, 2, 3], 'body': pa.array([b'x' * 128] * 3, type=pa.binary(128)), 'k': [4, 5, 6]}
@@ -196,14 +196,17 @@ def test_structural_projection_keeps_original_keys_and_failures(
     if kind == 'collision':
         left['a'] = left['a_right'] = right['a'] = [1, 2, 3]
     src = lance.write_dataset(pa.table(left), tmp_path / 'left')
-    if kind in ('inner', 'collision'):
+    if kind in ('inner', 'join_chain', 'collision'):
         other = lance.write_dataset(pa.table(right), tmp_path / 'right')
     scans = observe_scans(monkeypatch)
-    config = ExecutionConfig(workers=8, partitions=2, memory_bytes=4 << 30, worker_mode='thread')
+    config = ExecutionConfig(workers=16 if kind == 'join_chain' else 8, partitions=2,
+                             memory_bytes=4 << 30, worker_mode='thread')
     from contextlib import nullcontext
     outcome = (pytest.raises(ValueError, match='join column collision')
                if kind == 'collision' else nullcontext())
-    budget = dict(limits(), max_batch_bytes=524288) if kind == 'shuffle' else limits()
+    budget = dict(limits(), max_batch_bytes=524288) if kind.startswith('shuffle') else limits()
+    if kind == 'join_chain':
+        budget = dict(memory_bytes=4 << 30, max_control_bytes=192 << 20, max_batch_bytes=524288, max_row_bytes=8192)
     with outcome, RunContext.start(tmp_path / 'run', limits=budget, execution=config):
         x = data.read_lance(src.uri, version=1)
         if kind == 'drop':
@@ -212,6 +215,14 @@ def test_structural_projection_keeps_original_keys_and_failures(
             x = x.rename_columns(['id', 'skip', 'k']).select_columns(['k', 'id'])
         elif kind == 'selects':
             x = x.select_columns(['body', 'k', 'id']).select_columns(['k', 'id'])
+        elif kind == 'join_chain':
+            x = (x.join(data.read_lance(other.uri, version=1), on='id')
+                 .rename_columns(['key', 'blob', 'val', 'unused', 'label'])
+                 .drop_columns(['blob', 'unused', 'key']).select_columns(['label', 'val'])
+                 .rename_columns({'val': 'k'}))
+        elif kind == 'shuffle_chain':
+            x = (x.repartition(2, shuffle=True, keys=['id']).rename_columns({'k': 'value'})
+                 .drop_columns(['body']).select_columns(['value']).rename_columns(['k']))
         elif kind == 'shuffle':
             x = x.repartition(2, shuffle=True, keys=['id']).select_columns(['k'])
         elif kind == 'write':
@@ -226,7 +237,9 @@ def test_structural_projection_keeps_original_keys_and_failures(
     columns = {tuple(names) for _, names, _ in scans}
     if kind == 'collision':
         assert columns == {tuple(left), tuple(right)}
-    elif kind == 'inner':
+    elif kind in ('inner', 'join_chain'):
+        if kind == 'join_chain':
+            assert all(list(r) == ['label', 'k'] for r in rows)
         assert columns == {('id', 'k'), ('id', 'label')}
         assert sorted((r['k'], r['label']) for r in rows) == [(4, 7), (4, 8), (5, 9)]
     else:
@@ -236,7 +249,8 @@ def test_structural_projection_keeps_original_keys_and_failures(
             assert all(list(r) == ['k', 'id'] for r in rows)
 
 
-def test_join_projection_must_fit_original_combined_row(tmp_path):
+@pytest.mark.parametrize('rename', [False, True])
+def test_join_projection_must_fit_original_combined_row(tmp_path, rename):
     from demiflow.planning.dataflow_relational_regions import source_read_bindings
     from types import SimpleNamespace
     from demiflow.execution.sources.snapshots import snapshot_source
@@ -248,11 +262,47 @@ def test_join_projection_must_fit_original_combined_row(tmp_path):
         return data.read_lance(src.uri, version=1)
 
     left, right = table('x'), table('y')
-    graph, _, bounds, _ = compiled(left.join(right, on='id').select_columns(['id']))
+    joined = left.join(right, on='id')
+    name = 'discarded_but_large' if rename else 'x'
+    if rename:
+        joined = joined.rename_columns({'x': name})
+    graph, _, bounds, _ = compiled(joined.select_columns(['id']))
     sources = [snapshot_source(ds._source, action=SimpleNamespace(action_id=graph.action_id),
                                source_id=occ, store=FakeStore(), bounds=bounds, policy=source_policy())
                for ds, occ in zip((left, right), graph.sources)]
-    merged = fixed_row_upper(pa.schema([(k, pa.int64()) for k in ('id', 'x', 'y')]))
+    merged = fixed_row_upper(pa.schema([(k, pa.int64()) for k in ('id', name, 'y')]))
     expected = {occ: {'read_columns': ['id']} for occ in graph.sources}
+    if rename:
+        expected[graph.nodes[-3].occurrence_id] = {'column_binding': ['id']}
     assert source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged)) == expected
     assert not source_read_bindings(graph, sources, bounds=replace(bounds, max_row_bytes=merged - 1))
+
+
+def test_join_pruning_obeys_global_collection_budget_and_retires_workers(tmp_path, monkeypatch,
+                                                                        operator_store_capability):
+    from demiflow.execution.action_driver.dataflow import DataflowExecution
+
+    def source(name):
+        table = pa.table({'id': range(24), name: range(24), 'skip_' + name: range(24)})
+        src = lance.write_dataset(table, tmp_path / name)
+        return data.read_lance(src.uri, version=1)
+
+    scans, active = observe_scans(monkeypatch), []
+    start = DataflowExecution.start
+
+    def starting(owner, *args, **kwargs):
+        active.append(owner)
+        return start(owner, *args, **kwargs)
+
+    monkeypatch.setattr(DataflowExecution, 'start', starting)
+    config = ExecutionConfig(workers=16, partitions=2, memory_bytes=4 << 30, worker_mode='thread')
+    budget = dict(memory_bytes=4 << 30, max_control_bytes=192 << 20, max_batch_bytes=524288,
+                  max_row_bytes=8192, timeout_s=60)
+    with pytest.raises(DataflowError, match='effective max_bytes=128') as err, RunContext.start(
+            tmp_path / 'run', execution=config, limits=budget):
+        ds = (source('x').join(source('y'), on='id')
+              .rename_columns({'y': 'label'}).select_columns(['x', 'label']))
+        ds.take_all(max_rows=24, max_bytes=128)
+    assert err.value.code == 'BUDGET_EXCEEDED'
+    assert {tuple(names) for _, names, _ in scans} == {('id', 'x'), ('id', 'y')}
+    assert active and all(not owner._active_worker_allocations and not owner._endpoints for owner in active)

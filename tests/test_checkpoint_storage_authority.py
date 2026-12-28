@@ -17,6 +17,8 @@ from demiflow.execution.storage.staging import DriverArtifactPort
 
 
 def _in_generation(tmp_path, monkeypatch, check):
+    from _checkpoint_protocol_fixtures import select_legacy_checkpoint
+    select_legacy_checkpoint(monkeypatch)
     finish = DataflowExecution._finish_publication
     checked = []
     def inspect(execution, image):

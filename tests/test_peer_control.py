@@ -178,3 +178,55 @@ def test_live_tail_checks_empty_restored_and_nonempty_prefixes(frontier, last, v
         with pytest.raises(DataflowError, match='consumed prefix'):
             direct.check_end(runner, command)
         assert not sent and not direct.inputs[EDGE, 'p'].ended
+
+
+@pytest.mark.parametrize('interleave', ['none', 'short', 'other', 'queued'])
+def test_only_real_unsent_final_prefix_can_be_replaced(bounds, interleave):
+    import json
+    from demiflow.execution.exchange.peer_control import PeerControl, _Link
+    peer = PeerControl(SimpleNamespace(_bounds=bounds))
+    peer._notify = lambda: None
+    link = peer.allowed[GRANT] = _Link(None, None, None)
+    admitted = dict(phase='consumer', delivery_id=DELIVERY, producer_partition='x',
+                    consumed_rows=2, admitted=True, released=False)
+    peer.send(GRANT, admitted)
+    old = bytes(link.sent[0])
+    released = dict(admitted, released=True)
+    if interleave == 'short':
+        link.advance(1)
+        peer.queued -= 1
+    elif interleave == 'queued':
+        peer.send(GRANT, dict(phase='receiver_capacity', revision=1,
+                              schema='demiflow.receiver_admission.v1'))
+    elif interleave == 'other':
+        released['delivery_id'] = 'c' * 64
+    peer.send(GRANT, released)
+    assert peer.queued == sum(map(len, link.sent))
+    assert len(link.sent) == {'none': 1, 'short': 2, 'other': 2, 'queued': 3}[interleave]
+    if interleave != 'none':
+        assert bytes(link.sent[0]) == (old[1:] if interleave == 'short' else old)
+    assert json.loads(bytes(link.sent[-1])[4:]) == released
+
+
+def test_single_route_codec_has_no_in_band_route_or_fallback():
+    from demiflow.execution.contracts.transport import (
+        SINGLE_ROUTE_BINDING, decode_peer_frame, encode_peer_frame,
+    )
+    route = dict(edge_id=EDGE, producer_partition='source', target_partition='reader', route_epoch=1)
+    with pytest.raises(DataflowError):
+        reject_runtime_transport({'schema': SINGLE_ROUTE_BINDING})
+    receipt = dict(phase='consumer', delivery_id=DELIVERY, producer_partition='source',
+                   consumed_rows=2, admitted=True, released=True)
+    messages = [receipt, dict(phase='receiver_capacity', revision=1, schema='demiflow.receiver_admission.v1')]
+    for message in messages:
+        raw = encode_peer_frame(message, route=route)
+        assert b'source' not in raw and decode_peer_frame(raw, route=route) == message
+        validate_control_frame(decode_peer_frame(raw, route=route))
+    for forged in (dict(receipt, producer_partition='wrong'), dict(receipt, extra=1)):
+        with pytest.raises(DataflowError):
+            encode_peer_frame(forged, route=route)
+    for raw in (b'[4,1', b'[4,1,0]', b'[true,1]', b'[7]', b'{}', b'[5,{"k":1,"k":1}]'):
+        with pytest.raises(DataflowError):
+            decode_peer_frame(raw, route=route)
+    with pytest.raises(DataflowError):
+        validate_control_frame(decode_peer_frame(b'[4,false]', route=route))

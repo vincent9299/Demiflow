@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 import re
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
     from .dataflow import ArtifactRef
 
 
+SINGLE_ROUTE_BINDING = 'demiflow.transport_binding.v5'
 CARRIERS = frozenset({'local_ref', 'local_channel', 'shm', 'tcp'})
 FORMATS = frozenset({'records', 'record_frames', 'buffer_views'})
 TERMINAL_ROUTE_EPOCH = 0  # Explicitly no ExchangeSpec edge, never plan_revision.
@@ -216,7 +218,7 @@ def reject_runtime_transport(value):
             if item.peer is not None:
                 _fail('live peer cannot enter a recovery image')
         elif isinstance(item, Mapping):
-            if (item.get('schema') in ('demiflow.peer.v2', 'demiflow.transport_binding.v4')
+            if (item.get('schema') in ('demiflow.peer.v2', 'demiflow.transport_binding.v4', SINGLE_ROUTE_BINDING)
                     or 'peer_grant' in item or 'peer_address' in item
                     or item.get('schema') == 'demiflow.transfer_block.v1' and item.get('peer') is not None):
                 _fail('live peer cannot enter a recovery image')
@@ -306,9 +308,9 @@ def decode_transport_binding(command):
     if versioned:
         fields.add('schema')
         if command['schema'] not in ('demiflow.transport_binding.v2', 'demiflow.transport_binding.v3',
-                                     'demiflow.transport_binding.v4'):
+                                     'demiflow.transport_binding.v4', SINGLE_ROUTE_BINDING):
             _fail('unsupported transport binding schema')
-        if command['schema'] == 'demiflow.transport_binding.v4':
+        if command['schema'] in ('demiflow.transport_binding.v4', SINGLE_ROUTE_BINDING):
             fields.update(('peer_address', 'peer_grant'))
             _sha256(command.get('peer_grant'), 'peer control grant')
             if command.get('peer_address') is not None:
@@ -327,6 +329,11 @@ def decode_transport_binding(command):
         _fail('transport binding has invalid shared flag/routes')
     if receiver is None and (command['shared_allowed'] or command['routes']):
         _fail('endpoint initialization cannot grant a peer or route')
+    if command.get('schema') == SINGLE_ROUTE_BINDING and (
+            len(command['routes']) != 1 or command['peer_address'] is None
+            or command['control_limits']['carrier'] != 'socket'
+            or producer.host_id != receiver.host_id or producer.process_key == receiver.process_key):
+        _fail('single-route encoding requires a local inter-process socket')
     if len(command['routes']) > 65536:
         raise DataflowError('BUDGET_EXCEEDED', 'transport route metadata exceeds structural bound')
     routes, seen = [], set()
@@ -447,6 +454,56 @@ def validate_transport_ack(payload):
             _fail('acknowledgement flags must be bool')
         if payload['released'] and not payload['admitted']:
             _fail('released acknowledgement requires admission')
+
+
+# Only values reconstructed from the installed unique route or the phase
+# are implicit. Never compact a locator, a sequence, or a release decision.
+_ADMISSION = {'schema': 'demiflow.receiver_admission.v1'}
+_PEER_LAYOUTS = (
+    ({}, ('producer_partition', 'target_partition', 'edge_id', 'route_epoch'),
+     ('delivery_id', 'first_route_sequence', 'last_route_sequence', 'block')),
+    ({'phase': 'consumer'}, ('producer_partition',), ('delivery_id', 'consumed_rows', 'admitted', 'released')),
+    ({**_ADMISSION, 'phase': 'queue_accepted'}, ('producer_partition',), ('delivery_id', 'revision')),
+    ({**_ADMISSION, 'phase': 'queue_deferred'}, ('producer_partition',), ('delivery_id', 'revision')),
+    ({**_ADMISSION, 'phase': 'receiver_capacity'}, (), ('revision',)),
+    ({'phase': 'stream_end'}, (), ('tail',)),
+)
+_PEER_CODES = {fixed.get('phase'): i for i, (fixed, _, _) in enumerate(_PEER_LAYOUTS)}
+
+
+def encode_peer_frame(payload, *, route):
+    code = _PEER_CODES.get(payload.get('phase'))
+    if code is None:
+        _fail('unknown single-route phase')
+    fixed, implied, fields = _PEER_LAYOUTS[code]
+    if (len(payload) != len(fixed) + len(implied) + len(fields)
+            or any(payload.get(k) != v for k, v in fixed.items())
+            or any(type(payload.get(k)) is not type(route[k]) or payload[k] != route[k] for k in implied)
+            or any(k not in payload for k in fields)):
+        _fail('frame differs from its installed single route')
+    return json.dumps([code, *(payload[k] for k in fields)], separators=(',', ':'), allow_nan=False).encode()
+
+
+def _unique_fields(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        _fail('repeated peer frame field')
+    return obj
+
+
+def decode_peer_frame(raw, *, route):
+    # The Worker still validates the complete envelope and the live owner.
+    try:
+        values = json.loads(raw, object_pairs_hook=_unique_fields)
+    except (ValueError, RecursionError):
+        _fail('invalid single-route encoding')
+    if (type(values) is not list or not values or type(values[0]) is not int
+            or not 0 <= values[0] < len(_PEER_LAYOUTS)):
+        _fail('invalid single-route phase')
+    fixed, implied, fields = _PEER_LAYOUTS[values[0]]
+    if len(values) != 1 + len(fields):
+        _fail('unexpected single-route frame size')
+    return {**fixed, **{k: route[k] for k in implied}, **dict(zip(fields, values[1:]))}
 
 
 def validate_control_frame(payload):

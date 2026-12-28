@@ -172,6 +172,12 @@ def _build_read_columns(source, names, nodes, outgoing, build_path):
 
 def _field_bindings(source, names, required, projections):
     bindings = {source: {'read_columns': [name for name in names if name in required]}}
+    bindings.update(_projection_bindings(required, projections))
+    return bindings
+
+
+def _projection_bindings(required, projections):
+    bindings = {}
     for node, inputs, outputs in projections:
         kind, config = node.kernel.kind, node.kernel.configuration
         if kind == 'LimitOp':
@@ -242,6 +248,25 @@ def _direct_projection(graph, snapshots, bounds):
     return {source: {'read_columns': columns}} if columns else {}
 
 
+def _field_path(start, origins, links, nodes, remaining):
+    """Resolve the original ordered schema before dropping any physical input."""
+    from .dataflow_fusion import _FIELD_OPS
+    steps = []
+    edge = links[start]
+    while nodes[edge.consumer].kernel.kind in _FIELD_OPS:
+        node = nodes[edge.consumer]
+        remaining -= len(origins)
+        if remaining < 0 or edge.input_port != 'main' or node.kernel.effect != 'pure' or not origins:
+            return None
+        outputs = _column_lineage(node.kernel, origins)
+        if not outputs:
+            return None
+        steps.append((node, origins, outputs))
+        origins = outputs
+        edge = links[edge.consumer]
+    return edge, origins, steps, remaining
+
+
 def _structural_projection(graph, snapshots, bounds):
     """Push a proved field subset through a single-use chain, up to one finite boundary."""
     from ..execution.compiler_support.dataflow_native import fixed_scan_schema
@@ -269,35 +294,31 @@ def _structural_projection(graph, snapshots, bounds):
         schema = fixed_scan_schema(snap, bounds=bounds)
         if schema is None:
             return {}
-        origins = {name: name for name in schema.names}
-        steps = []
-        edge = links[snap.source_id]
-        while nodes[edge.consumer].kernel.kind in _FIELD_OPS:
-            node = nodes[edge.consumer]
-            remaining -= len(origins)
-            if (remaining < 0 or edge.input_port != 'main' or node.kernel.effect != 'pure'
-                    or not origins):
-                return {}
-            outputs = _column_lineage(node.kernel, origins)
-            if not outputs:
-                return {}
-            steps.append((node, origins, outputs))
-            origins = outputs
-            edge = links[edge.consumer]
+        path = _field_path(snap.source_id, {k: k for k in schema.names}, links, nodes, remaining)
+        if not path:
+            return {}
+        edge, origins, steps, remaining = path
         if edge.input_port in paths or end is not None and edge.consumer != end:
             return {}
         end = edge.consumer
         paths[edge.input_port] = (snap.source_id, schema, origins, steps)
+    suffix = []
     if nodes[end].kernel.kind in ('join', 'RepartitionOp'):
-        out = links[end]
-        select = nodes[out.consumer].kernel
-        if (out.input_port != 'main' or select.kind != 'SelectColumnsOp'
-                or select.effect != 'pure'):
+        relation = _relation_columns(nodes[end].kernel, paths, bounds)
+        if not relation:
             return {}
-        needed = _relation_columns(nodes[end].kernel, paths, select.configuration['columns'], bounds)
-        if not needed:
+        schema, keys = relation
+        path = _field_path(end, {k: k for k in schema.names}, links, nodes, remaining)
+        if not path:
             return {}
-        end = links[out.consumer].consumer
+        edge, fields, suffix, remaining = path
+        if not suffix or edge.input_port != 'main' or not _original_fields_fit(schema, suffix, bounds):
+            return {}
+        # A non-key name belongs to exactly one port. Shared keys must
+        # survive on both inputs even when the output immediately drops them.
+        live = set(fields.values()) | keys
+        needed = {port: live & names.keys() for port, (_, _, names, _) in paths.items()}
+        end = edge.consumer
     elif set(paths) == {'main'}:
         _, _, fields, _ = paths['main']
         needed = {'main': fields.keys()}
@@ -317,6 +338,8 @@ def _structural_projection(graph, snapshots, bounds):
             return {}
         result.update(_field_bindings(source, schema.names, required, steps))
     if result:
+        if suffix:
+            result.update(_projection_bindings(live, suffix))
         # The complete map is optional and must fit alongside the envelope.
         # The admitted structural shapes carry no generated seeds or service bindings.
         capacity = min(bounds.max_control_bytes, bounds.max_state_bytes) - 1024
@@ -343,22 +366,20 @@ def _original_fields_fit(schema, steps, bounds):
     return True
 
 
-def _relation_columns(kernel, paths, selected, bounds):
-    """Keep every key. Resolve the full output namespace before pruning either side."""
+def _relation_columns(kernel, paths, bounds):
+    """Resolve the full output namespace and original keys before pruning either side."""
     import pyarrow as pa
     from ..execution.compiler_support.dataflow_native import fixed_row_fits
     c = kernel.configuration
-    wanted = set(selected)
-    if not wanted or len(wanted) != len(selected):
-        return None
     if kernel.kind == 'RepartitionOp':
         keys = set(c.get('keys') or ())
         if set(paths) != {'main'} or not keys or not c.get('shuffle') or c.get('sort'):
             return None
-        _, _, origins, _ = paths['main']
-        if (keys | wanted) <= origins.keys():
-            return {'main': keys | wanted}
-        return None
+        _, schema, origins, _ = paths['main']
+        if not keys <= origins.keys():
+            return None
+        fields = [schema.field(origin).with_name(name) for name, origin in origins.items()]
+        return pa.schema(fields), keys
     keys = tuple(c.get('on') or ())
     if (set(paths) != {'left', 'right'} or c.get('kind') != 'keyed' or c.get('how') != 'inner'
             or not keys or len(set(keys)) != len(keys) or tuple(c.get('right_on') or keys) != keys):
@@ -366,7 +387,7 @@ def _relation_columns(kernel, paths, selected, bounds):
     _, ls, left, _ = paths['left']
     _, rs, right, _ = paths['right']
     # Removing even an unused name can hide a suffix collision in merge_join_rows.
-    if (left.keys() & right.keys() != set(keys) or not wanted <= (left.keys() | right.keys())
+    if (left.keys() & right.keys() != set(keys)
             or any(not pa.types.is_integer(ls.field(left[k]).type)
                    or ls.field(left[k]).type != rs.field(right[k]).type for k in keys)):
         return None
@@ -374,7 +395,7 @@ def _relation_columns(kernel, paths, selected, bounds):
     fields.extend(rs.field(origin).with_name(name) for name, origin in right.items() if name not in left)
     if len(fields) * 64 > min(bounds.max_nodes, 65536) or not fixed_row_fits(pa.schema(fields), bounds=bounds):
         return None
-    return {'left': set(keys) | (wanted & left.keys()), 'right': set(keys) | (wanted & right.keys())}
+    return pa.schema(fields), set(keys)
 
 
 def _exclusion_read_bindings(graph, scan_columns):

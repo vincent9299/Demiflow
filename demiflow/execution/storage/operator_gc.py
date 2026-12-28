@@ -85,7 +85,7 @@ class _RefundPage:
 
 
 def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=('', ''), deadline=None,
-                                     metadata_holding=None):
+                                     metadata_holding=None, store=None):
     """Delete only unowned material from positively retired original writers.
 
     Use the existing root SH/object EX descriptors, quarantine/finish receipts
@@ -156,10 +156,16 @@ def collect_retired_operator_material(action, *, bounds, max_objects=8, cursor=(
             except Exception as error:
                 result['blocked'] = result['blocked'] or str(error)
         if scanned < max_objects:
-            rows = gc_object_page(journal, after=cursor, mode='operator_object', action_id=action.action_id)
+            # The action has already checked this store against its original
+            # declaration. Absence only excludes new candidates. Pending
+            # intents above and other stores always use the full live proof.
+            excluded = store.store_id if store is not None and store.reclamation_binding is None else None
+            if excluded is not None:
+                result['blocked'] = result['blocked'] or 'Collector lacks an original reclamation binding'
+            rows = gc_object_page(journal, after=cursor, mode='operator_object', action_id=action.action_id,
+                                  limit=max_objects - scanned, exclude_store=excluded)
             if not rows:
                 result['next_cursor'] = ('', '')
-            rows = rows[:max_objects - scanned]
             offset = 0
             from .operator_gc_page import collect_new_page
             while offset < len(rows):

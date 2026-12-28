@@ -12,8 +12,11 @@ import threading
 import time
 
 from ..contracts.dataflow_errors import DataflowError
+from ..contracts.transport import decode_peer_frame, encode_peer_frame
 
 MAX_FRAME = 64 << 10
+# Two 128-byte partitions, edge digest, epoch, schema and field names.
+_ROUTE_BYTES = 640
 _HEADER = struct.Struct('!I')
 
 
@@ -24,6 +27,18 @@ class _Link:
         self.buffer = bytearray()
         self.needed = 32
         self.sent = deque()
+        self.replaceable = None
+
+    def advance(self, count):
+        """Under the control lock, freeze any frame that has begun transmission."""
+        part = self.sent[0]
+        if count:
+            if len(self.sent) == 1:
+                self.replaceable = None
+            if count == len(part):
+                self.sent.popleft()
+            else:
+                self.sent[0] = part[count:]
 
     def close(self):
         self.sock.close()
@@ -39,6 +54,7 @@ class PeerControl:
         self.files = []
         self.links = {}
         self.allowed = {}
+        self.routes = {}
         self.inbox = deque()
         self.queued = self.received = self.descriptions = 0
         self.failure = None
@@ -48,7 +64,7 @@ class PeerControl:
     @property
     def charge(self):
         return (self.queued + self.received + self.descriptions
-                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048)
+                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048 + len(self.routes) * 1024)
 
     @property
     def has_descriptor_room(self):
@@ -88,13 +104,17 @@ class PeerControl:
             host, port = self.listener.getsockname()
             return dict(host=host, port=port)
 
-    def install(self, key, address, *, sender, local=None):
+    def install(self, key, address, *, sender, local=None, route=None):
         with self.lock:
             if key in self.allowed:
+                if self.routes.get(key) != route:
+                    raise DataflowError('FENCED', 'Control grant changed its installed route')
                 return
+            if key in self.routes or (route is not None and address is None):
+                raise DataflowError('FENCED', 'Single route needs a fresh socket grant')
             if not self.has_descriptor_room:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer lacks a full control descriptor slot')
-            if len(self.allowed) >= min(128, self.peer._bounds.max_pending_events):
+            if max(len(self.allowed), len(self.routes)) >= min(128, self.peer._bounds.max_pending_events):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer control binding table is full')
             if address is None:
                 if local is None:
@@ -103,6 +123,8 @@ class PeerControl:
                 return
             self._start()
             self.allowed[key] = None
+            if route is not None:
+                self.routes[key] = route
             if not sender:
                 if self.listener is None or self.listener.getsockname() != (address['host'], address['port']):
                     raise DataflowError('FENCED', 'Receiver control endpoint changed')
@@ -141,14 +163,30 @@ class PeerControl:
             if dest is None or self.failure:
                 raise DataflowError('UNKNOWN_EFFECT', 'Peer control stream is unavailable')
             if isinstance(dest, _Link):
-                raw = json.dumps(payload, separators=(',', ':'), allow_nan=False).encode()
+                route = self.routes.get(key)
+                raw = (encode_peer_frame(payload, route=route) if route is not None else
+                       json.dumps(payload, separators=(',', ':'), allow_nan=False).encode())
                 room = self.limit if 'phase' in payload else self.limit // 2
-                if len(raw) > MAX_FRAME or self.queued + len(raw) + 4 > room:
+                # Only a real release can subsume an entirely unsent admission.
+                # Never wait for it. Queue decisions, gaps and EOF retain FIFO.
+                receipt = None
+                if payload.get('phase') == 'consumer' and payload.get('admitted') is True:
+                    receipt = (payload['delivery_id'], payload['producer_partition'], payload['consumed_rows'])
+                replace_tail = (receipt is not None and payload.get('released') is True
+                                and dest.replaceable == receipt)
+                previous = len(dest.sent[-1]) if replace_tail else 0
+                restored = len(raw) + (_ROUTE_BYTES if route is not None else 0)
+                if restored > MAX_FRAME or self.queued - previous + len(raw) + _HEADER.size > room:
                     raise DataflowError('BUDGET_EXCEEDED', 'Peer control send window exhausted')
                 if not dest.sent:
                     dest.expires = time.monotonic() + self.timeout
-                dest.sent.append(memoryview(_HEADER.pack(len(raw)) + raw))
-                self.queued += len(raw) + 4
+                frame = memoryview(_HEADER.pack(len(raw)) + raw)
+                if replace_tail:
+                    dest.sent[-1] = frame
+                else:
+                    dest.sent.append(frame)
+                dest.replaceable = receipt if payload.get('released') is False else None
+                self.queued += len(frame) - previous
                 self._notify()
                 return
         # Same-process control uses the registered mailbox. Never nest two
@@ -174,7 +212,10 @@ class PeerControl:
                 return None
             key, value, size = self.inbox.popleft()
             self.received -= size
-        return key, json.loads(value) if type(value) is bytes else value
+            route = self.routes.pop(key, None) if value is None else self.routes.get(key)
+        if type(value) is bytes:
+            value = decode_peer_frame(value, route=route) if route is not None else json.loads(value)
+        return key, value
 
     def _read(self, link):
         chunk = link.sock.recv(link.needed - len(link.buffer))
@@ -201,7 +242,12 @@ class PeerControl:
                 if not 4 < link.needed <= MAX_FRAME:
                     raise DataflowError('INVALID_CONTRACT', 'Peer control frame length out of bounds')
             else:
-                self._put(link.key, bytes(link.buffer), link.needed)
+                # Reserve restored descriptor space before decode. The raw
+                # bytes may be followed by EOF before the Worker drains them.
+                size = link.needed + (_ROUTE_BYTES if link.key in self.routes else 0)
+                if size > MAX_FRAME:
+                    raise DataflowError('INVALID_CONTRACT', 'Restored control frame exceeds descriptor limit')
+                self._put(link.key, bytes(link.buffer), size)
                 link.needed = 4
             link.buffer.clear()
         link.expires = (None if link.needed == 4 and not link.buffer and not link.sent
@@ -249,10 +295,7 @@ class PeerControl:
                     part = link.sent[0]
                     count = sock.send(part)
                     self.queued -= count
-                    if count == len(part):
-                        link.sent.popleft()
-                    else:
-                        link.sent[0] = part[count:]
+                    link.advance(count)
                     if not link.sent and not link.buffer and link.needed == 4:
                         link.expires = None
                 if any(link.expires and link.expires < time.monotonic() for link in self.links.values()):
@@ -271,6 +314,7 @@ class PeerControl:
             if self.failure or self.queued or self.descriptions or any(v is not None for _, v, _ in self.inbox):
                 raise DataflowError('UNKNOWN_EFFECT', 'Peer control retired before original drain')
             self.allowed.clear()
+            self.routes.clear()
             self.inbox.clear()
             if self.pulse is not None:
                 self._notify()
@@ -281,6 +325,7 @@ class PeerControl:
                 link.close()
             self.links.clear()
             self.allowed.clear()
+            self.routes.clear()
             if self.listener is not None:
                 self.listener.close()
             for sock in self.pulse or ():
