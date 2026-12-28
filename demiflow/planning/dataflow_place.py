@@ -2959,7 +2959,13 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
     if _local_baseline is not None:
         # A larger combined work buffer must not silently increase prefetch
         # at an external endpoint. Final layout binding may still refuse it.
+        from .dataflow_fusion import _write_projection_shift
         prior = {e.edge_id: e for e in _local_baseline.exchanges}
+        shift = _write_projection_shift(graph, _local_baseline)
+        if shift and _local_groups == (shift.members,):
+            left, right = prior[shift.before], prior[shift.after]
+            prior[shift.after] = replace(right, credit_rows=min(left.credit_rows, right.credit_rows),
+                                         credit_bytes=min(left.credit_bytes, right.credit_bytes))
         exchanges = tuple(replace(e, credit_bytes=min(e.credit_bytes, prior[e.edge_id].credit_bytes),
                                   credit_rows=min(e.credit_rows, prior[e.edge_id].credit_rows))
                           if e.producer_partitions != e.consumer_partitions else e for e in exchanges)

@@ -28,13 +28,17 @@ def test_write_stays_finite_and_only_ordinary_whole_targets_extend_the_prefix(tm
     groups = segments(graph, plan)
     assert all(writer.occurrence_id not in group for group in groups)
     maps = tuple(n.occurrence_id for n in graph.nodes[1:3])
-    assert (maps in groups) == (kind != 'csv')
+    shifted = (*maps, graph.nodes[3].occurrence_id)
+    if kind == 'csv':
+        assert all(group[:2] != maps for group in groups)
+    else:
+        assert groups == (shifted,)
     for change in (dict(commit_scope='batch'), dict(write_selection=True), dict(mode='merge'),
                    dict(output_ref='extra'), dict(request_policy='independent')):
         config = dict(thaw_json(writer.kernel.configuration), **change)
         changed = replace(writer, kernel=replace(writer.kernel, configuration=config))
         other = replace(graph, nodes=(*graph.nodes[:-2], changed, graph.nodes[-1]))
-        assert maps not in segments(other, plan)
+        assert all(group[:2] != maps for group in segments(other, plan))
 
 
 def test_writer_cannot_make_an_independent_callback_mergeable(tmp_path):
@@ -123,7 +127,7 @@ def test_public_resume_after_fused_prefix_keeps_the_original_commit(
     original = dataflow.compile_physical_dataflow
     def inspect(*args, **kwargs):
         plan = original(*args, **kwargs)
-        assert [len(s.occurrences) for s in plan.stages] == [1, 2, 2, 1, 1]
+        assert [len(s.occurrences) for s in plan.stages] == [1, 3, 1, 1, 1]
         assert sum(e.routing == 'rebalance' for e in plan.exchanges) == 3
         assert len(plan.operator_checkpoint['units']) == 7
         return plan
