@@ -165,13 +165,14 @@ def _movable_work(node):
             == binding_adapter_for(kernel.kind, FIXED_LOOKUP_ADAPTER))
 
 
-def _adaptive_input(graph):
+def _adaptive_input(graph, *, fields=False, projection=False):
     """Only an unordered, exact row operation ending in a discard/count run.
 
     Neither pure Python declarations nor replayable requests prove that a
     change of partition preserves the original invocation identity.
     """
-    if graph.jobs or len(graph.sources) != 1 or len(graph.edges) != len(graph.nodes) - 1:
+    if (graph.jobs or graph.value_edges or len(graph.sources) != 1 or len(graph.terminals) != 1
+            or len(graph.edges) != len(graph.nodes) - 1):
         return None
     nodes = _node_map(graph)
     inputs = {edge.consumer: edge for edge in graph.edges}
@@ -181,7 +182,31 @@ def _adaptive_input(graph):
     if terminal is None or terminal.occurrence_id not in inputs:
         return None
     node = nodes[inputs[terminal.occurrence_id].producer]
-    if not _movable_work(node) or not _independent_row_work(node):
+    if projection:
+        if len(graph.nodes) != 4:
+            return None
+        # Retain the exact original producer. Only change the existing
+        # unkeyed fan-out into a final field adapter.
+        from .dataflow_fusion import _FIELD_OPS, _local_member
+        before = inputs.get(node.occurrence_id)
+        if (before is None or node.kernel.kind not in _FIELD_OPS or not _local_member(node)
+                or _routing(node, before.input_port) != ('forward', ())):
+            return None
+        producer = nodes[before.producer].kernel
+        if (producer.kind != 'MapOp' or not producer.configuration.get('streaming_map')
+                or producer.configuration.get('task_group') or producer.configuration.get('thread_attempt')
+                or producer.configuration.get('concurrency_group') or producer.configuration.get('node_concurrency')):
+            return None
+    elif fields:
+        from .dataflow_fusion import _FIELD_OPS, _local_member
+        seen = set()
+        while node.kernel.kind in _FIELD_OPS:
+            occ = node.occurrence_id
+            if occ in seen or occ not in inputs or not _local_member(node):
+                return None
+            seen.add(occ)
+            node = nodes[inputs[occ].producer]
+    if (not projection and not _movable_work(node)) or not _independent_row_work(node):
         return None
     config = node.kernel.configuration
     facts = config['execution_contract']
@@ -196,6 +221,51 @@ def _adaptive_input(graph):
                    for n in graph.nodes)):
         return None
     return inputs.get(node.occurrence_id)
+
+
+def _adaptive_receivers(graph, edge):
+    # _adaptive_input has proved a unique, incremental chain ending in run.
+    outputs = {e.producer: e for e in graph.edges}
+    receiver = edge.consumer
+    members = set()
+    while receiver in outputs:
+        if receiver in members:
+            raise _error('INVALID_CONTRACT', 'Cyclic adaptive chain')
+        members.add(receiver)
+        receiver = outputs[receiver].consumer
+    return members
+
+
+def _valid_adaptive_layout(graph, stages, exchanges, residency):
+    routes = [e for e in exchanges if e.routing == 'adaptive']
+    if not routes:
+        return True
+    edge = _adaptive_input(graph, fields=True)
+    if edge is None:
+        edge = _adaptive_input(graph, projection=True)
+        if edge is None or len(routes[0].producer_partitions) != 1:
+            return False
+    if len(routes) != 1 or edge.edge_id != routes[0].edge_id:
+        return False
+    spec = routes[0]
+    owners = _stage_of_occurrence(stages)
+    width = len(spec.consumer_partitions)
+    if (edge.consumer not in owners or edge.producer not in owners
+            or spec.mode != _MEMORY_MODE or spec.keys or width < 2
+            or owners[edge.consumer].occurrences != (edge.consumer,)
+            or owners[edge.consumer].partitions != spec.consumer_partitions
+            or owners[edge.producer].partitions != spec.producer_partitions):
+        return False
+    members = _adaptive_receivers(graph, edge)
+    if any(o not in owners or owners[o].replica_target != width or len(owners[o].partitions) != width for o in members):
+        return False
+    group = {owners[o].stage_id for o in members}
+    if not any(group.issubset(ids) for ids in residency.simultaneous_groups):
+        return False
+    channels = {e.edge_id: e for e in exchanges}
+    return all(e.edge_id in channels and channels[e.edge_id].routing == 'forward' and channels[e.edge_id].mode == _MEMORY_MODE
+               and not channels[e.edge_id].keys for e in graph.edges
+               if e.producer in members and e.consumer in members)
 
 
 def _partitioned_key_work(node):
@@ -238,9 +308,11 @@ def partition_stages(
     policy: RuntimePolicy,
     bounds: Bounds,
     adaptive_input=None,
+    adaptive_width=None,
 ) -> tuple[StageSpec, ...]:
     nodes = _node_map(graph)
     partitions = max(1, min(policy.default_partitions, bounds.max_partitions))
+    receivers = _adaptive_receivers(graph, adaptive_input) if adaptive_input else ()
     stages = []
     for occ in _topo_order(graph):
         node = nodes[occ]
@@ -248,9 +320,10 @@ def partition_stages(
         stage_id = "stage-" + occ
         count = partitions if (node.kind == 'source' or _independent_row_work(node)
                                or _partitioned_key_work(node)) else 1
-        if _movable_work(node):
-            count = (min(count, policy.max_replicas, policy.max_active_workers or count)
-                     if adaptive_input and adaptive_input.consumer == occ else 1)
+        if occ in receivers:
+            count = min(count, policy.max_replicas, policy.max_active_workers or count, adaptive_width or count)
+        elif _movable_work(node):
+            count = 1
         # A sealed thread_attempt borrows the authenticated driver's live
         # declaration, not a second independent resident state owner. Keep the
         # original profile (including its function image allowance), input,
@@ -595,8 +668,9 @@ def plan_exchanges(
                     or len(consumer_stage.partitions) < 2 or len(consumer_stage.occurrences) != 1):
                 raise _error('RESOURCE_INFEASIBLE', 'Adaptive input needs independent resident receivers')
             routing = 'adaptive'
-            depth = config.get('queue_depth') or config.get('concurrency') or 1
-            edge_credit_rows = min(edge_credit_rows, max(1, depth // len(producer_stage.partitions)))
+            if _movable_work(consumer_node):
+                depth = config.get('queue_depth') or config.get('concurrency') or 1
+                edge_credit_rows = min(edge_credit_rows, max(1, depth // len(producer_stage.partitions)))
         if routing == "forward" and len(producer_stage.partitions) != len(consumer_stage.partitions):
             routing = "rebalance"
         scope_id = "scope-" + edge.edge_id if mode == "finite_sealed" else None
@@ -1361,14 +1435,9 @@ def validate_physical_dataflow(graph: DataflowGraph, physical: PhysicalDataflow,
         validate_physical_identity(graph, physical)
         return
     _validate_execution_terminals(graph)
-    for exchange in physical.exchanges:
-        if exchange.routing != 'adaptive':
-            continue
-        edge = _adaptive_input(graph)
-        if (edge is None or edge.edge_id != exchange.edge_id or physical.operator_checkpoint is None
-                or physical.chunk_policies or exchange.mode != _MEMORY_MODE or exchange.keys
-                or not any(stage.occurrences == (edge.consumer,) and stage.replica_target
-                           == len(stage.partitions) >= 2 for stage in physical.stages)):
+    if any(e.routing == 'adaptive' for e in physical.exchanges):
+        if (physical.operator_checkpoint is None or physical.chunk_policies
+                or not _valid_adaptive_layout(graph, physical.stages, physical.exchanges, physical.residency)):
             raise _error('INVALID_CONTRACT', 'Adaptive input lacks an exact resident row adapter')
     from .operator_checkpoints import validate_operator_checkpoint_topology, validate_operator_checkpoint_resources
     validate_operator_checkpoint_topology(graph, physical)
@@ -2180,7 +2249,7 @@ def compile_physical_dataflow(
         return seal_execution_proofs(graph, candidate, execution=execution, hosts=hosts,
             source_domains=source_domains, node_groups=execution.node_groups, full_width=full_width)
 
-    def try_groups(groups, adaptive, *, reference=None):
+    def try_layout(groups, adaptive, *, reference=None, width=None, source_width=None):
         # One optional physical solve. A local refusal must not trigger the
         # normal control-width search, change transport, or displace a reader.
         from .dataflow_fusion import preserves_boundaries
@@ -2189,11 +2258,12 @@ def compile_physical_dataflow(
                 hosts=hosts, bounds=bounds, constants_ref=constants_ref, finite_spool_bound=finite_spool_bound,
                 source_domains=source_domains, execution=execution, _operator_checkpoints=True,
                 check_deadline=check_deadline, _adaptive_edge=adaptive, _measured_terminal=adaptive is not None,
+                _adaptive_width=width, _source_width=source_width,
                 _local_groups=groups, _local_baseline=reference)
             if candidate is None or candidate.operator_checkpoint is None:
                 return None
             if reference is None and (any(e.mode != _MEMORY_MODE for e in candidate.exchanges)
-                    or any(s.replica_target != len(s.partitions) for s in candidate.stages)
+                    or (groups and any(s.replica_target != len(s.partitions) for s in candidate.stages))
                     or (adaptive is not None and not any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
                                                         for e in candidate.exchanges))):
                 return None
@@ -2205,7 +2275,11 @@ def compile_physical_dataflow(
             if not unsupported and error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             return None
-        return sealed if reference is None or preserves_boundaries(reference, sealed, groups, graph=graph) else None
+        if reference is None:
+            return sealed
+        if not groups:
+            return sealed if _same_projection_layout(reference, sealed, adaptive.edge_id) else None
+        return sealed if preserves_boundaries(reference, sealed, groups, graph=graph) else None
 
     # The whole-chain fast path may be the only feasible plan. Keep its
     # precedence and spend the optional attempt at most once per action.
@@ -2220,10 +2294,50 @@ def compile_physical_dataflow(
         adaptive = _preferred_adaptive_input(graph, policy, bounds)
         chain = local_chain(graph, adaptive)
         if chain:
-            candidate = try_groups((chain,), adaptive)
+            candidate = try_layout((chain,), adaptive)
             if candidate is not None:
                 return candidate
             allow_local = False
+
+    def optional_local(base):
+        # This reference may still lack a feasible driver control layout.
+        # Only a separately sealed trial can be returned from this function.
+        if not allow_local or base.policy != policy or any(e.mode == 'durable_incremental' for e in base.exchanges):
+            return None
+        # Do not replace a finite-memory algorithm or retry adaptive admission.
+        if any(port.requirement == 'finite_complete' for n in graph.nodes for port in n.kernel.inputs):
+            finite = {e.edge_id for e in base.exchanges if e.mode == 'finite_sealed'}
+            nodes = _node_map(graph)
+            if any(e.edge_id not in finite and _input_port(nodes[e.consumer], e.input_port).requirement == 'finite_complete'
+                   for e in graph.edges):
+                return None
+        chosen = next((e for e in base.exchanges if e.routing == 'adaptive'), None)
+        edge = next((e for e in graph.edges if e.edge_id == chosen.edge_id), None) if chosen else None
+        from .dataflow_fusion import local_segments
+        if check_deadline is not None:
+            check_deadline()
+        groups = local_segments(graph, base, hosts=hosts, source_domains=source_domains)
+        return try_layout(groups, edge, reference=base,
+            width=len(chosen.consumer_partitions) if chosen else None) if groups else None
+
+    # One extra solve on the original graph. Keep the established direct
+    # Lookup and local-chain selection unless the full receiver group cannot fit.
+    extended = _preferred_adaptive_input(graph, policy, bounds, fields=True) if (
+        _operator_checkpoints and _try_local) else None
+    if extended is not None:
+        count = len(_adaptive_receivers(graph, extended))
+        width = maximum = min(policy.default_partitions, policy.max_replicas, bounds.max_partitions)
+        available = policy.max_active_workers
+        # The source and run terminal each need a slot. This trial has one
+        # separate stage per field. The real placement remains authoritative.
+        if available and width * count + 2 > available:
+            width = 2
+        narrow = width < maximum
+        if (count > 1 or narrow) and (not available or width * count + 2 <= available):
+            source_width = 1 if available and width * count + 1 + len(splits) > available else None
+            extra = try_layout((), extended, width=width, source_width=source_width)
+            if extra is not None:
+                return optional_local(extra) or extra
 
     restricted = False
     try:
@@ -2258,27 +2372,6 @@ def compile_physical_dataflow(
                     raise
                 raise refused from exc
 
-    def optional_local(base):
-        # This reference may still lack a feasible driver control layout.
-        # Only a separately sealed trial can be returned from this function.
-        if not allow_local or base.policy != policy or any(e.mode == 'durable_incremental' for e in base.exchanges):
-            return None
-        # Do not replace a finite-memory algorithm or retry adaptive admission.
-        if any(port.requirement == 'finite_complete' for n in graph.nodes for port in n.kernel.inputs):
-            finite = {e.edge_id for e in base.exchanges if e.mode == 'finite_sealed'}
-            nodes = _node_map(graph)
-            if any(e.edge_id not in finite and _input_port(nodes[e.consumer], e.input_port).requirement == 'finite_complete'
-                   for e in graph.edges):
-                return None
-        if adaptive is not None and not any(e.edge_id == adaptive.edge_id and e.routing == 'adaptive'
-                                            for e in base.exchanges):
-            return None
-        from .dataflow_fusion import local_segments
-        if check_deadline is not None:
-            check_deadline()
-        groups = local_segments(graph, base, hosts=hosts, source_domains=source_domains)
-        return try_groups(groups, adaptive, reference=base) if groups else None
-
     if source_domains is not None or restricted:
         prove_hosts(physical)
     try:
@@ -2306,7 +2399,39 @@ def compile_physical_dataflow(
             _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline, _try_local=False)
 
     trial = optional_local(base)
-    return trial if trial is not None else base
+    if trial is not None:
+        return trial
+    if (_operator_checkpoints and _try_local and extended is None and not restricted
+            and policy.durability != 'durable' and len(graph.nodes) == 4
+            and all(len(s.occurrences) == 1 for s in base.stages)
+            and all(e.mode == _MEMORY_MODE for e in base.exchanges)):
+        edge = _adaptive_input(graph, projection=True)
+        spec = next((e for e in base.exchanges if edge and e.edge_id == edge.edge_id), None)
+        if (spec and spec.routing == 'rebalance' and len(spec.producer_partitions) == 1
+                and len(spec.consumer_partitions) > 1):
+            # A known small input with no row expansion cannot exhaust
+            # even one receiver's credit. Keep the cheap round-robin plan.
+            source, = base.sources
+            rows = source.immutable_identity.get('count') if source.kind == 'range' else None
+            cardinality = _node_map(graph)[edge.producer].kernel.configuration['execution_contract']['output_cardinality']
+            if (cardinality in ('one', 'at_most_one') and type(rows) is int
+                    and rows <= spec.credit_rows and rows * bounds.max_row_bytes <= spec.credit_bytes):
+                return base
+            # Reuse the original save window and cap all prefetch at its
+            # baseline. Only the choice of destination can change.
+            return try_layout((), edge, reference=base, width=len(spec.consumer_partitions)) or base
+    return base
+
+
+def _same_projection_layout(base, candidate, edge_id):
+    # Do not pay for a different placement or another physical handoff.
+    def shape(plan):
+        return (plan.policy, plan.residency.simultaneous_groups,
+                [(s.occurrences, s.partitions, s.replica_target) for s in plan.stages],
+                [(e.edge_id, e.mode, e.producer_partitions, e.consumer_partitions, e.transport_requirement,
+                  e.credit_rows, e.credit_bytes, e.routing if e.edge_id != edge_id else None) for e in plan.exchanges])
+    return (any(e.edge_id == edge_id and e.routing == 'adaptive' for e in candidate.exchanges)
+            and shape(base) == shape(candidate))
 
 
 def _restricted_transport_selection(graph, snapshots, splits, *, policy, hosts, bounds, constants_ref,
@@ -2520,11 +2645,11 @@ def _validate_execution_progress(graph, physical, *, bound=True):
             or plain(physical.residency.execution_group_progress) != plain(group_progress)):
         raise _error('INVALID_CONTRACT', 'Sealed execution progress differs from its original declarations')
 
-def _preferred_adaptive_input(graph, policy, bounds):
+def _preferred_adaptive_input(graph, policy, bounds, *, fields=False):
     if (policy.durability != 'durable'
             and (policy.max_active_workers is None or policy.max_active_workers >= 4)
             and min(policy.default_partitions, policy.max_replicas, bounds.max_partitions) > 1):
-        return _adaptive_input(graph)
+        return _adaptive_input(graph, fields=fields)
     return None
 
 
@@ -2796,7 +2921,7 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
                       _source_width=None, _ordered_finite=False, _measured_terminal=False,
                       source_domains=None, _preserve_chunk_sources=False, _finite_memory=False, execution=None,
                       _capture_preferences=True, _finite_finish_material=False, _operator_checkpoints=False,
-                      _preserve_finite_suffix=False, _adaptive_edge=None,
+                      _preserve_finite_suffix=False, _adaptive_edge=None, _adaptive_width=None,
                       check_deadline=None, _trial=None, _local_groups=(), _local_baseline=None) -> PhysicalDataflow | None:
     if check_deadline is not None:
         check_deadline()
@@ -2827,7 +2952,8 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
     # domain is still a required capability of this plan (infer_recovery).
     all_splits = tuple(splits)
     splits = tuple(split for split in splits if split.source_id not in refs)
-    stages = partition_stages(graph, policy=policy, bounds=bounds, adaptive_input=_adaptive_edge)
+    stages = partition_stages(graph, policy=policy, bounds=bounds, adaptive_input=_adaptive_edge,
+                              adaptive_width=_adaptive_width)
     stages = _refine_source_partitions(graph, stages, splits, snapshots, policy, bounds, _source_width)
     # Optional co-location must fit the same caller ceiling as the original
     # allocation scope. Project capacity only for planning; real providers keep
@@ -2988,7 +3114,7 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
                 proof = admit_operator_checkpoint_windows(declared_graph, graph, candidate, selected_exchanges,
                     hosts=hosts, bounds=bounds, policy=policy, sources=snapshots, splits=splits,
                     constants_ref=constants_ref, source_domains=source_domains, check_deadline=check_deadline,
-                    fixed_window=fixed_window, bounded_format=aligned_scan is not None)
+                    fixed_window=fixed_window, bounded_format=aligned_scan is not None or _adaptive_width is not None)
                 admitted = (candidate, selected_exchanges, proof)
             return admitted[2]
     try:
@@ -3160,6 +3286,9 @@ def _place_whole(graph, snapshots, splits, *, policy, hosts, bounds, constants_r
                 _ordered_finite=True, source_domains=source_domains, execution=execution,
                 _operator_checkpoints=_operator_checkpoints, check_deadline=check_deadline)
     stages = _seal_whole_replica_targets(stages, residency, source_snapshots=snapshots)
+    if _adaptive_edge is not None and (not any(e.routing == 'adaptive' for e in exchanges)
+            or not _valid_adaptive_layout(declared_graph, stages, exchanges, residency)):
+        raise _error('RESOURCE_INFEASIBLE', 'Adaptive receiver chain cannot remain resident')
     fixed_costs = {}
     if execution is not None:
         from .dataflow_compositions import physical_instance_overhead

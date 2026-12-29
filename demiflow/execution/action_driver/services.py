@@ -162,9 +162,10 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
             store = final
         from demiflow.execution.hosts.endpoints import _startup_remaining
         read_proof, record_proof = _domain_proof_callbacks(action, store, bounds, deadline=deadline)
+        peers = []
         hosts = driver_hosts(action, policy, store, bounds, provider=resources.provider,
                              deadline_ms=_startup_remaining(deadline),
-                             read_domain_proof=read_proof, record_domain_proof=record_proof)
+                             read_domain_proof=read_proof, record_domain_proof=record_proof, peer_facts_out=peers)
         _startup_remaining(deadline)
         if binding is not None:
             # A prior database declaration is not today's host visibility proof.
@@ -173,6 +174,7 @@ def make_driver_services(action: "RunAction", *, policy: RuntimePolicy, bounds: 
                                                request_shares=run.get_request_shares(bounds=bounds))
         return DriverServices(action=action, journal_service=journal_service, store=store,
                               resources=resources, policy=policy, bounds=bounds, hosts=hosts,
+                              peer_control_hosts=tuple(peers),
                               clock_ms=lambda: int(time.time() * 1000), job_resources=job_resources, job_gpu=job_gpu,
                               diagnostics=getattr(run.execution, 'diagnostics', ()),
                               diagnostic_buffer_bytes=getattr(run.execution, 'diagnostic_buffer_bytes', 0),

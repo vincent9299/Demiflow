@@ -9,23 +9,32 @@ from demiflow.execution.contracts.dataflow_errors import DataflowError
 from test_operator_checkpoint_execution import operator_store_capability
 
 
-def test_adaptive_lookup_cold_resume(tmp_path, monkeypatch, operator_store_capability):
+@pytest.mark.parametrize('suffix,partitions,workers', [(False, 2, 6), (True, 2, 12), (False, 4, 4), (True, 4, 10)])
+def test_adaptive_lookup_cold_resume(tmp_path, monkeypatch, operator_store_capability, suffix, partitions, workers):
     import lance
     import pyarrow as pa
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.checkpoint.coordinator import DataflowCheckpointCoordinator
     from demiflow.operators.lookup import LanceLookup
     from demiflow.planning.dataflow_place import validate_physical_dataflow
+    from demiflow.execution.pipeline.run_context import RunContext
 
     uri = str(tmp_path / 'source.lance')
     rows = list(range(16))
     lance.write_dataset(pa.table({'id': rows, 'v': [3 * i for i in rows]}), uri)
-    config = ExecutionConfig(workers=6, partitions=2, worker_mode='thread', block_size=4,
+    original_shape = not suffix and partitions == 2
+    limits = {'memory_bytes': 4 << 30, 'max_control_bytes': 192 << 20, 'checkpoint_unconfirmed_rows': 2}
+    config = ExecutionConfig(workers=workers, partitions=partitions, worker_mode='thread', block_size=4,
+        **({} if original_shape else {'memory_bytes': limits['memory_bytes']}),
         batch_rows=1, native_resources={'max_row_bytes': 8192})
 
     def pipeline():
-        return data.range(len(rows)).map_lookup({'uri': uri, 'version': 1}, on='id',
+        ds = data.range(len(rows)).map_lookup({'uri': uri, 'version': 1}, on='id',
             columns=['v'], concurrency=1, max_bytes=4096, queue_depth=4)
+
+        if suffix:
+            return ds.select_columns(['id', 'matches']).rename_columns({'matches': 'hits'}).drop_columns(['id'])
+        return ds
 
     seen = set()
     lookup = LanceLookup.lookup
@@ -59,18 +68,30 @@ def test_adaptive_lookup_cold_resume(tmp_path, monkeypatch, operator_store_capab
     with monkeypatch.context() as fault:
         fault.setattr(dataflow.DataflowExecution, '_pump_once', stop_after_save)
         with pytest.raises(RuntimeError, match='confirmed original routes') as error:
-            pipeline().run(execution=config, directory=tmp_path / 'run')
+            if original_shape:
+                pipeline().run(execution=config, directory=tmp_path / 'run')
+            else:
+                with RunContext.start(tmp_path / 'run', execution=config, limits=limits) as run:
+                    ref = run.ref
+                    pipeline().run()
     owner, = interrupted
     plan = owner._physical
     edge, = [e for e in plan.exchanges if e.routing == 'adaptive']
-    assert edge.credit_rows == 2 and len(edge.consumer_partitions) == 2
+    assert edge.credit_rows == max(1, 4 // len(edge.producer_partitions)) and len(edge.consumer_partitions) == 2
+    if suffix:
+        assert all(len(s.partitions) == s.replica_target == 2 for s in plan.stages[1:-1])
+        assert all(e.routing == 'forward' for e in plan.exchanges[1:-1])
     assert edge.distribution.kind == 'unknown' and plan.operator_checkpoint is not None
     assert not plan.chunk_policies
     with pytest.raises(DataflowError, match='Adaptive'):
         validate_physical_dataflow(owner._graph, replace(plan, operator_checkpoint=None))
     monkeypatch.setattr(dataflow, 'compile_physical_dataflow', forbidden)
-    result = pipeline().run(resume=error.value.run_ref)
-    assert result.run_ref == error.value.run_ref
+    if original_shape:
+        result = pipeline().run(resume=error.value.run_ref)
+        assert result.run_ref == error.value.run_ref
+    else:
+        with RunContext.resume(ref, execution=config):
+            result = pipeline().run()
     assert result.completion == 'source_exhausted' and result.committed_output_rows == len(rows)
     assert seen == set(rows)
 
@@ -250,3 +271,46 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
         assert result.committed_output_rows == 32 and checked == set(range(32))
     current = {grant for e, grant in bindings if e == adaptive.edge_id}
     assert previous and current and previous.isdisjoint(current)
+
+
+@pytest.mark.parametrize('fits', [True, False])
+def test_existing_unkeyed_fanout_preserves_the_original_producer(tmp_path, monkeypatch, operator_store_capability, fits):
+    from dataset_run_fixture import identity_row
+    from demiflow.execution.action_driver import dataflow
+    from demiflow.execution.pipeline.run_context import RunContext
+    from demiflow.planning import dataflow_place as placement
+
+    config = ExecutionConfig(workers=8, partitions=2, worker_mode='thread', block_size=4, batch_rows=1,
+                             memory_bytes=4 << 30, native_resources={'max_row_bytes': 8192})
+    limits = {'memory_bytes': 4 << 30, 'max_control_bytes': 192 << 20, 'checkpoint_unconfirmed_rows': 2}
+    if not fits:
+        limits.update(max_row_bytes=8192, max_batch_bytes=16384)
+    plans = []
+    original = dataflow.compile_physical_dataflow
+
+    def observe(graph, *args, **kwargs):
+        plan = original(graph, *args, **kwargs)
+        plans.append((graph, plan))
+        return plan
+
+    def pipeline():
+        return data.range(16).map(identity_row, concurrency=2).select_columns(['id'])
+
+    monkeypatch.setattr(dataflow, 'compile_physical_dataflow', observe)
+    with RunContext.start(tmp_path / 'run', execution=config, limits=limits):
+        assert pipeline().run().committed_output_rows == 16
+    (graph, plan), = plans
+    if fits:
+        assert [e.routing for e in plan.exchanges] == ['rebalance'] * 3
+        return
+    assert [e.routing for e in plan.exchanges] == ['rebalance', 'adaptive', 'rebalance']
+    first, selected, _ = plan.exchanges
+    assert len(first.consumer_partitions) == len(selected.producer_partitions) == 1
+    assert len(selected.consumer_partitions) == 2 and selected.distribution.kind == 'unknown'
+    placement.validate_physical_dataflow(graph, plan)
+    with pytest.raises(DataflowError, match='Adaptive'):
+        placement.validate_physical_dataflow(graph, replace(plan, exchanges=(
+            replace(first, routing='adaptive'), *plan.exchanges[1:])))
+    with pytest.raises(DataflowError, match='Adaptive'):
+        placement.validate_physical_dataflow(graph, replace(plan, stages=(
+            *plan.stages[:2], replace(plan.stages[2], replica_target=1), plan.stages[3])))

@@ -120,6 +120,38 @@ class TransportEndpoint:
         return kind, self.allocation_id or self.controller_id, self.boot_id, self.process_key
 
 
+def same_process(left, right):
+    """Two observed endpoints share a process only on the same host."""
+    return left.host_id == right.host_id and left.process_key == right.process_key
+
+
+def valid_peer_ipv4(value):
+    from ipaddress import IPv4Address
+    try:
+        address = IPv4Address(value)
+    except ValueError:
+        return False
+    return (str(address) == value and not (address.is_unspecified or address.is_loopback
+            or address.is_multicast or address.is_reserved or address.is_link_local))
+
+
+@dataclass(frozen=True)
+class PeerControlHost:
+    """Attempt-local observation matched to a trusted deployment, never a grant."""
+
+    host_id: str
+    domain: str
+    ipv4: str
+    host_birth: str
+    runtime_revision: str
+
+    def __post_init__(self):
+        for key, value in vars(self).items():
+            _text(value, key)
+        if not valid_peer_ipv4(self.ipv4):
+            _fail('Peer control requires a specific remote IPv4 address')
+
+
 def endpoint_document(endpoint):
     """Return the closed JSON projection used by locators and control bindings."""
     if type(endpoint) is not TransportEndpoint:
@@ -329,6 +361,11 @@ def decode_transport_binding(command):
         _fail('transport binding has invalid shared flag/routes')
     if receiver is None and (command['shared_allowed'] or command['routes']):
         _fail('endpoint initialization cannot grant a peer or route')
+    if 'peer_grant' in command and (
+            receiver is None or producer.controller_id is not None or receiver.controller_id is not None
+            or (command['peer_address'] is None) != same_process(producer, receiver)
+            or (producer.host_id != receiver.host_id and command['shared_allowed'])):
+        _fail('Peer control transport differs from observed Worker locality')
     if command.get('schema') == SINGLE_ROUTE_BINDING and (
             len(command['routes']) != 1 or command['peer_address'] is None
             or command['control_limits']['carrier'] != 'socket'

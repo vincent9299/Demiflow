@@ -315,6 +315,23 @@ class _EndpointBase:
             self.flush_business()
             return self._transport_rpc(command, deadline=deadline)
 
+    def peer_control_host(self, view):
+        self.validate_execution_view(view)
+        host_id = view.assignment.lease.host_id
+        peer = next((p for p in self._services.peer_control_hosts if p.host_id == host_id), None)
+        if peer is not None:
+            if self._services.policy.provider == 'native_remote':
+                if self._services.resources.provider.peer_control_host(host_id) != peer:
+                    raise DataflowError('FENCED', 'Native peer control observation expired')
+            elif self._services.policy.provider == 'ray_core':
+                from .ray_connection import validate_ray_connection
+                validate_ray_connection(self._services.action.context.worker_host.control)
+                if host_id != 'ray-' + peer.host_birth:
+                    raise DataflowError('FENCED', 'Ray peer control node changed')
+            else:
+                return None
+        return peer
+
     def prepare_peer_control(self, *, deadline):
         from .transport_control import _command
         return _command(self, 'prepare_peer_control', deadline=deadline)[0]

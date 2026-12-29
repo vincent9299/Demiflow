@@ -42,6 +42,19 @@ class NativeWorkerProvider(WorkerAuthorityFacts):
         self._control = self
         self._work_authorities = {}
 
+    def peer_control_host(self, host_id):
+        from ..contracts.transport import PeerControlHost, valid_peer_ipv4
+        session = self._sessions.get(host_id)
+        if session is None or session.closed or not session.data_network:
+            return None
+        birth = session.observation
+        if birth.host_id != host_id:
+            raise DataflowError('FENCED', 'Native control session changed host')
+        domain, address = session.data_network
+        if not valid_peer_ipv4(address):
+            return None
+        return PeerControlHost(host_id, domain, address, birth.boot_id, birth.runtime_revision)
+
     def verifies_running_observation(self, scope_id, allocation_id, boot_id, observation, *, work_authority):
         """Use the same authenticated native session and original launch report."""
         if not running_observation(allocation_id, boot_id, observation, work_authority=work_authority):

@@ -322,8 +322,20 @@ class _OriginalNativeExit:
 
     def verify_confirmed_allocation(self,row,coverage,*,deadline):
         binding,session=self._original_session(row['scope_id'],row['allocation_id'],deadline=deadline)
+        uid = row['document'].get('provider_uid')
+        if uid is None and row['document'].get('evidence_ref') != 'never-spawned:' + row['allocation_id']:
+            # Driver loss between launch and receipt leaves the original
+            # resource row REQUESTED. Recover the UID only from the same
+            # authenticated, now retired host unit. The final probe still
+            # independently compares process.json, boot and spec.
+            retired = session.inspect(row['scope_id'], row['allocation_id'], deadline=deadline)
+            if (retired.get('phase') != 'TERMINATED' or retired.get('observation') != 'FRESH'
+                    or retired.get('worker_boot_id') != binding['worker_boot']
+                    or not retired.get('provider_uid')):
+                raise ResourceError('CLEANUP_UNCONFIRMED', 'Original native birth not verified')
+            uid = retired['provider_uid']
         result=session.probe_unit_exit(dict(scope_id=row['scope_id'],allocation_id=row['allocation_id'],
-            worker_boot_id=binding['worker_boot'],provider_uid=row['document'].get('provider_uid'),
+            worker_boot_id=binding['worker_boot'],provider_uid=uid,
             complete_zero=(coverage.get('coverage')=='complete_v3' and coverage.get('total_count')==0)),deadline=deadline)
         if result!={'confirmed':True}:
             raise ResourceError('CLEANUP_UNCONFIRMED','Original native subtree coverage remains unknown')

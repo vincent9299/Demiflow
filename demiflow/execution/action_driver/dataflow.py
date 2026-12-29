@@ -996,6 +996,64 @@ class DataflowExecution:
                 self._bind_transport(producer.transport_endpoint(deadline_ms=remaining()),
                     self._controller_transport.endpoint, deadline_ms=remaining())
 
+    def _prepare_peer_routes(self, works, starting, deadline):
+        """Prepare an entire candidate cohort before dispatching any grant."""
+        from ..contracts.transport import same_process
+        exchange = self._exchange
+        if not exchange.wait_routes or not starting:
+            return set(), {}
+        endpoints = {w.partition_id: self._by_partition[w.partition_id] for w in works}
+        views = {p: endpoint.execution_view() for p, endpoint in endpoints.items()}
+        hosts = {p: view.assignment.lease.host_id for p, view in views.items()}
+        peers = {}
+        eligible = set()
+        if self._services.peer_control_hosts:
+            for work in starting:
+                p = work.partition_id
+                fact = endpoints[p].peer_control_host(views[p])
+                if fact is not None:
+                    peers[p] = fact
+            eligible = {(p, q) for p, q in exchange.admitted_pairs()
+                        if p in peers and q in peers and peers[p].domain == peers[q].domain
+                        and peers[p].runtime_revision == peers[q].runtime_revision}
+        candidates = exchange.direct_candidates(self._graph, starting, hosts, eligible_pairs=eligible)
+        if not candidates:
+            return set(), {}
+        try:
+            exchange.check_direct_growth(candidates)
+        except DataflowError as error:
+            if error.code != 'CAPACITY_PENDING':
+                raise
+            return set(), {}
+        addresses, unavailable = {}, set()
+        # No business frames or grants until all listeners are proven. A
+        # prepared but unused listener is still charged to its owning instance.
+        for p, q in sorted(candidates):
+            producer = endpoints[p].transport_endpoint(deadline_ms=_startup_remaining(deadline))
+            receiver = endpoints[q].transport_endpoint(deadline_ms=_startup_remaining(deadline))
+            if (producer.host_id, receiver.host_id) != (hosts[p], hosts[q]):
+                raise DataflowError('FENCED', 'Route host differs from admitted allocation')
+            if same_process(producer, receiver) or q in unavailable:
+                continue
+            if receiver.identity not in addresses:
+                try:
+                    addresses[receiver.identity] = endpoints[q].prepare_peer_control(deadline=deadline)
+                except DataflowError as error:
+                    if error.code != 'UNSUPPORTED_CAPABILITY':
+                        raise
+                    unavailable.add(q)
+                    continue
+            if hosts[p] != hosts[q] and addresses[receiver.identity]['host'] != peers[q].ipv4:
+                raise DataflowError('FENCED', 'Control listener differs from approved receiver')
+        for p in {p for pair in candidates for p in pair}:
+            endpoints[p].validate_execution_view(views[p])
+            if p in peers and endpoints[p].peer_control_host(views[p]) != peers[p]:
+                raise DataflowError('FENCED', 'Worker changed during route preparation')
+        if unavailable:
+            candidates = exchange.direct_candidates(self._graph, starting, hosts,
+                eligible_pairs=eligible, unavailable=unavailable)
+        return candidates, addresses
+
     def _bind_live_transport(self, *, deadline, starting=()):
         """Install only the sealed routes of the currently assigned work."""
         if self._policy.provider == 'ray_core' and self._control_residency is not None:
@@ -1036,10 +1094,8 @@ class DataflowExecution:
         installed = set()
         # Only choose new peer routes for an entire component starting
         # together. A later assignment can never upgrade a running stream.
-        candidates = self._exchange.direct_candidates(self._graph, starting, {
-            work.partition_id: self._by_partition[work.partition_id].execution_view().assignment.lease.host_id
-            for work in works}) if self._exchange.wait_routes else set()
-        addresses = {}
+        from ..contracts.transport import same_process
+        candidates, addresses = self._prepare_peer_routes(works, starting, deadline)
         for spec in self._physical.exchanges:
             if spec.mode == 'finite_sealed':
                 continue
@@ -1060,10 +1116,8 @@ class DataflowExecution:
                     control = self._exchange.live_control((spec.edge_id, partition, target))
                     if control is None and (partition, target) in candidates:
                         import secrets
-                        if source.process_key != dest.process_key and dest.identity not in addresses:
-                            addresses[dest.identity] = receiver.prepare_peer_control(deadline=deadline)
-                        control = (addresses.get(dest.identity) if source.process_key != dest.process_key
-                                   else None, secrets.token_hex(32))
+                        control = (None if same_process(source, dest) else addresses[dest.identity],
+                                   secrets.token_hex(32))
                     self._bind_transport(source, dest, deadline_ms=remaining(), peer_control=control)
                     installed.add(pair)
         if self._terminal.closed:
@@ -1137,10 +1191,14 @@ class DataflowExecution:
         if peer_control is not None:
             for route in routes:
                 route['producer_partition'] = source_work.partition_id
-            self._exchange.bind_direct(producer, receiver, routes, control=peer_control)
+            self._exchange.check_direct_binding(producer, receiver, routes, control=peer_control)
         for endpoint in (consumer, sender):
             endpoint.bind_transport(producer, receiver, shared_allowed=shared,
                 routes=tuple(routes), deadline_ms=_startup_remaining(deadline), peer_control=peer_control)
+        if peer_control is not None:
+            sender.validate_execution_view(source_view)
+            consumer.validate_execution_view(target_view)
+            self._exchange.bind_direct(producer, receiver, routes, control=peer_control)
 
     def _prepare_work_restore(self, work, stage, *, refresh=False, recovery_member=None, lease=None):
         if self._operator_checkpoint is not None:
@@ -1530,7 +1588,7 @@ class DataflowExecution:
         # No delivery exists before prepare/start. Install the intersected live
         # ceiling, including the remaining timeout on a resumed host attempt.
         self._exchange = DeliveryExchange(bounds=self._bounds, physical=physical, store=self._store)
-        self._exchange.prepare_routes(graph)
+        self._exchange.prepare_routes(graph, remote_ready=bool(self._services.peer_control_hosts))
         self._native_limits = intersect_native_limits(physical.policy.native_limits, self._native_limits)
         self._native_guard = NativeBudgetGuard(self._native_limits)
         limits = [v for v in (self._active_worker_limit, physical.policy.max_active_workers) if v is not None]
@@ -5231,11 +5289,15 @@ class DataflowExecution:
             deadline=time.monotonic() + deadline_ms / 1000))
         for endpoint in endpoints:
             cleanup(lambda: self._drain_worker_observations(endpoint))
-        for endpoint in endpoints:
-            def retire():
-                if not endpoint.retire_transport_readers(deadline_ms=deadline_ms):
-                    raise DataflowError('UNKNOWN_EFFECT', 'Original transport pair has not actually drained')
-            cleanup(retire)
+        # A close retry may follow confirmed physical exit of the entire
+        # scope and disposal of its host bindings. Reader retention was
+        # settled by the provider before releasing those allocations.
+        if self._scheduler is None or not self._scheduler.physical_exit_confirmed:
+            for endpoint in endpoints:
+                def retire():
+                    if not endpoint.retire_transport_readers(deadline_ms=deadline_ms):
+                        raise DataflowError('UNKNOWN_EFFECT', 'Original transport pair has not actually drained')
+                cleanup(retire)
         if self._scope_open and self._scheduler is not None:
             try:
                 self._scheduler.close(deadline_ms=deadline_ms,

@@ -741,7 +741,7 @@ class PeerBuffers:
     def prepare_peer_control(self):
         return self._control().prepare()
 
-    def bind_control(self, key, address, other, *, sender, route=None):
+    def bind_control(self, key, address, other, *, sender, route=None, binding=None):
         self._authorize(other)
         local = None
         if address is None:
@@ -750,7 +750,8 @@ class PeerBuffers:
             if actual is None or actual.endpoint != other:
                 _fail('FENCED', 'Local control changed physical instance')
             local = actual._control()
-        self._control().install(key, address, sender=sender, local=local, route=route)
+        self._control().install(key, address, sender=sender, local=local, route=route,
+                                binding=(other, binding))
 
     def _accept(self):
         while not self._stopping.is_set():

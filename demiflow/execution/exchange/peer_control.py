@@ -20,6 +20,18 @@ _ROUTE_BYTES = 640
 _HEADER = struct.Struct('!I')
 
 
+def fits_remote_window(bounds, streams, incoming_rows, upstream):
+    # One unresolved descriptor and one tail per logical stream. Prefixes
+    # are bounded by row credit. Delayed releases are bounded by each
+    # producer's physical publication table, independently of row credit.
+    limit = min(bounds.max_control_bytes, bounds.max_resident_bytes // 8)
+    replies = incoming_rows + upstream * bounds.max_pending_events + 4 * streams
+    # Identifiers are restricted ASCII, the three ACK shapes fit 1 KiB.
+    # Use the complete frame ceiling for tails and descriptions.
+    return (streams <= bounds.max_pending_events
+            and streams * 2 * (MAX_FRAME + _HEADER.size) + replies * 1024 <= limit // 2)
+
+
 class _Link:
     def __init__(self, sock, grant, expires):
         self.sock, self.grant, self.expires = sock, grant, expires
@@ -54,6 +66,7 @@ class PeerControl:
         self.files = []
         self.links = {}
         self.allowed = {}
+        self.installed = {}
         self.routes = {}
         self.inbox = deque()
         self.queued = self.received = self.descriptions = 0
@@ -64,7 +77,8 @@ class PeerControl:
     @property
     def charge(self):
         return (self.queued + self.received + self.descriptions
-                + len(self.links) * (MAX_FRAME + 1024) + len(self.allowed) * 2048 + len(self.routes) * 1024)
+                + len(self.links) * (MAX_FRAME + 1024) + max(len(self.allowed), len(self.installed)) * 2048
+                + len(self.routes) * 1024)
 
     @property
     def has_descriptor_room(self):
@@ -104,30 +118,34 @@ class PeerControl:
             host, port = self.listener.getsockname()
             return dict(host=host, port=port)
 
-    def install(self, key, address, *, sender, local=None, route=None):
+    def install(self, key, address, *, sender, local=None, route=None, binding=None):
         with self.lock:
-            if key in self.allowed:
-                if self.routes.get(key) != route:
+            endpoint = None if address is None else (address['host'], address['port'])
+            installed = (sender, endpoint, binding)
+            if key in self.installed:
+                if key not in self.allowed or self.installed[key] != installed or self.routes.get(key) != route:
                     raise DataflowError('FENCED', 'Control grant changed its installed route')
                 return
             if key in self.routes or (route is not None and address is None):
                 raise DataflowError('FENCED', 'Single route needs a fresh socket grant')
             if not self.has_descriptor_room:
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer lacks a full control descriptor slot')
-            if max(len(self.allowed), len(self.routes)) >= min(128, self.peer._bounds.max_pending_events):
+            if max(len(self.allowed), len(self.routes), len(self.installed)) >= min(128, self.peer._bounds.max_pending_events):
                 raise DataflowError('RESOURCE_INFEASIBLE', 'Peer control binding table is full')
             if address is None:
                 if local is None:
                     raise DataflowError('FENCED', 'Local control has no authorized peer')
+                self.installed[key] = installed
                 self.allowed[key] = local
                 return
+            if not sender and (self.listener is None or self.listener.getsockname() != endpoint):
+                raise DataflowError('FENCED', 'Receiver control endpoint changed')
             self._start()
             self.allowed[key] = None
             if route is not None:
                 self.routes[key] = route
             if not sender:
-                if self.listener is None or self.listener.getsockname() != (address['host'], address['port']):
-                    raise DataflowError('FENCED', 'Receiver control endpoint changed')
+                self.installed[key] = installed
                 return
             grant = self.peer._new_grant()
             sock = socket.socket()
@@ -147,6 +165,7 @@ class PeerControl:
                 raise
             link = _Link(sock, grant, None)
             link.key, link.needed = key, _HEADER.size
+            self.installed[key] = installed
             self.links[sock] = self.allowed[key] = link
             self._notify()
 
@@ -210,8 +229,11 @@ class PeerControl:
                 raise DataflowError('UNKNOWN_EFFECT', 'Worker exchange control failed') from self.failure
             if not self.inbox:
                 return None
+            paused = self.pulse is not None and not self._read_room()
             key, value, size = self.inbox.popleft()
             self.received -= size
+            if paused and self._read_room():
+                self._notify()
             route = self.routes.pop(key, None) if value is None else self.routes.get(key)
         if type(value) is bytes:
             value = decode_peer_frame(value, route=route) if route is not None else json.loads(value)
@@ -253,11 +275,19 @@ class PeerControl:
         link.expires = (None if link.needed == 4 and not link.buffer and not link.sent
                         else time.monotonic() + self.timeout)
 
+    def _read_room(self):
+        return (len(self.inbox) < self.peer._bounds.max_pending_events
+                and self.received + MAX_FRAME <= self.limit)
+
     def poll(self, listeners):
         if self.pulse is None or self.failure:
             return select.select(listeners, (), (), .02)[0]
         with self.lock:
-            read = [*listeners, self.pulse[0], *self.links]
+            read = [*listeners, self.pulse[0]]
+            # Leave complete frames in TCP while the bounded inbox is full.
+            # Pending handshakes never depend on business consumption.
+            read.extend(sock for sock, link in self.links.items()
+                        if link.key is None or self._read_room())
             if self.listener is not None:
                 read.append(self.listener)
             write = [sock for sock, link in self.links.items() if link.sent]
@@ -289,14 +319,20 @@ class PeerControl:
                             grant.__exit__(None, None, None)
                             raise
                     elif sock in self.links:
-                        self._read(self.links[sock])
+                        link = self.links[sock]
+                        if link.key is None or self._read_room():
+                            self._read(link)
                 for sock in writable:
-                    link = self.links[sock]
+                    link = self.links.get(sock)
+                    if link is None:
+                        continue  # read may have observed EOF in this poll
                     part = link.sent[0]
                     count = sock.send(part)
                     self.queued -= count
                     link.advance(count)
-                    if not link.sent and not link.buffer and link.needed == 4:
+                    if count and link.sent:
+                        link.expires = time.monotonic() + self.timeout
+                    elif not link.sent and not link.buffer and link.needed == 4:
                         link.expires = None
                 if any(link.expires and link.expires < time.monotonic() for link in self.links.values()):
                     raise DataflowError('DEADLINE_EXCEEDED', 'Peer control stream stalled')
@@ -314,6 +350,7 @@ class PeerControl:
             if self.failure or self.queued or self.descriptions or any(v is not None for _, v, _ in self.inbox):
                 raise DataflowError('UNKNOWN_EFFECT', 'Peer control retired before original drain')
             self.allowed.clear()
+            self.installed.clear()
             self.routes.clear()
             self.inbox.clear()
             if self.pulse is not None:
@@ -325,6 +362,7 @@ class PeerControl:
                 link.close()
             self.links.clear()
             self.allowed.clear()
+            self.installed.clear()
             self.routes.clear()
             if self.listener is not None:
                 self.listener.close()

@@ -679,6 +679,42 @@ class RunResourceState:
                 and type(evidence) is str and bool(evidence)
                 and not evidence.startswith('never-spawned:'))
 
+    def confirmed_unstarted_worker(self, *, run_id, allocation_id, boot_id, fence, recovery_fence, bounds):
+        """Accept only authenticated native non-admission for source inventory.
+
+        This is not a physical exit, work receipt or proof of external effects.
+        The registered placeholder never received any work.
+        """
+        from demiflow.resources.contracts import validate_unit_exit_verification
+        scope_doc = self._document_column('s.document', bounded=True)
+        observation_doc = self._document_column('a.document', bounded=True)
+        with self.journal._connection() as db:
+            if not self._tables_exist(db):
+                return False
+            row = db.execute('SELECT s.scope_id,a.spec_hash,' + scope_doc + ',' + observation_doc +
+                ' FROM resource_allocations a JOIN resource_scopes s ON s.scope_id=a.scope_id '
+                "WHERE a.allocation_id=? AND s.run_id=? AND a.phase='REQUESTED' AND a.cleanup='CONFIRMED' "
+                "AND s.state='CLOSED'", (allocation_id, run_id)).fetchone()
+        if row is None:
+            return False
+        scope, observed = (self._read_document(value, bounded=True) for value in row[2:])
+        if type(scope) is not dict or type(observed) is not dict:
+            return False
+        provider = scope.get('provider_binding')
+        if (scope.get('scope_id') != row[0] or scope.get('run_id') != run_id
+                or scope.get('authority_ref') != fence or type(provider) is not dict
+                or provider.get('provider') != 'native_remote' or type(provider.get('native_attempt')) is not int
+                or observed.get('phase') != 'REQUESTED' or observed.get('cleanup') != 'CONFIRMED'
+                or observed.get('allocation_id') != allocation_id
+                or observed.get('provider_uid') is not None or observed.get('boot_id') is not None
+                or observed.get('evidence_ref') != 'never-spawned:' + allocation_id):
+            return False
+        proof = validate_unit_exit_verification(observed.get('unit_exit_verification'), bounds=bounds,
+            run_id=run_id, scope_id=row[0], allocation_id=allocation_id, boot_id=boot_id, spec_hash=row[1],
+            prior_attempt=provider['native_attempt'], fence=recovery_fence, member_count=0)
+        return (proof is not None and proof['evidence_kind'] == 'complete_zero_intents'
+                and proof['exit_evidence_ref'] == observed['evidence_ref'])
+
     def read_cleanup_allocation(self, scope_id, allocation_id):
         """Original immutable request and charge for scoped exit verification."""
         identifier(scope_id); identifier(allocation_id)

@@ -23,6 +23,7 @@ from .native_deployment import NativeWorkerDeployment, NativeWorkerHost, native_
 from .remote_session import RemoteHostRef
 
 _SCHEMA = 'demiflow.pipeline-worker-admission.v1'
+_PEER_SCHEMA = 'demiflow.pipeline-worker-admission.v2'
 _MAX_BYTES = 256 * 1024
 _MAX_DEPLOYMENTS = 32
 _BINDINGS = ContextVar('demiflow_pipeline_worker_binding', default=None)
@@ -61,6 +62,9 @@ class PipelineWorkerDeployment:
     provider: str
     namespace: str = ''
     native: NativeWorkerDeployment | None = None
+    # Installation opts the listed hosts into one isolated network allowing
+    # bidirectional ephemeral ports. Absent on legacy and local deployments.
+    peer_control_network: tuple[str, tuple[tuple[str, str], ...]] | None = None
 
     def __post_init__(self):
         identifier(self.reference)
@@ -77,6 +81,22 @@ class PipelineWorkerDeployment:
             raise ValueError('Only native Workers accept a native deployment')
         if self.provider != 'ray_core' and self.namespace:
             raise ValueError('Only Ray Core Workers accept a connection namespace')
+        network = self.peer_control_network
+        if network is not None:
+            if (self.provider == 'local' or type(network) is not tuple or len(network) != 2
+                    or type(network[1]) is not tuple or not 2 <= len(network[1]) <= 64):
+                raise ValueError('Invalid installed peer control network')
+            domain, entries = network
+            identifier(domain)
+            from ..contracts.transport import valid_peer_ipv4
+            for entry in entries:
+                if type(entry) is not tuple or len(entry) != 2 or any(type(s) is not str for s in entry):
+                    raise ValueError('Invalid installed peer control host')
+                identifier(entry[0])
+                if not valid_peer_ipv4(entry[1]):
+                    raise ValueError('Peer control requires a specific remote IPv4 address')
+            if len(dict(entries)) != len(entries) or len({ip for _, ip in entries}) != len(entries):
+                raise ValueError('Repeated peer control host or address')
         document(self.to_dict(), _MAX_BYTES)
 
     def to_dict(self):
@@ -86,16 +106,28 @@ class PipelineWorkerDeployment:
             native = dict(reference=self.native.reference, shared_root=str(self.native.shared_root),
                 bindings_root=str(self.native.bindings_root), hosts=[
                     dict(reference=asdict(host.reference), python=host.python) for host in self.native.hosts])
-        return dict(reference=self.reference, version=self.version, provider=self.provider,
-                    namespace=self.namespace, native=native)
+        result = dict(reference=self.reference, version=self.version, provider=self.provider,
+                      namespace=self.namespace, native=native)
+        if self.peer_control_network is not None:
+            domain, entries = self.peer_control_network
+            result['peer_control_network'] = dict(domain=domain, hosts=[list(pair) for pair in entries])
+        return result
 
     @classmethod
     def from_dict(cls, value):
         """Decode only a trusted host configuration or the sealed inherited FD."""
         document(value, _MAX_BYTES)
-        if type(value) is not dict or set(value) != {'reference', 'version', 'provider', 'namespace', 'native'}:
+        fields = {'reference', 'version', 'provider', 'namespace', 'native'}
+        if type(value) is not dict or set(value) not in (fields, fields | {'peer_control_network'}):
             raise ValueError('Invalid installed Worker binding fields')
         values = dict(value)
+        if 'peer_control_network' in values:
+            network = values['peer_control_network']
+            if (type(network) is not dict or set(network) != {'domain', 'hosts'}
+                    or type(network['hosts']) is not list or not 2 <= len(network['hosts']) <= 64
+                    or any(type(pair) is not list or len(pair) != 2 for pair in network['hosts'])):
+                raise ValueError('Invalid peer control installation fields')
+            values['peer_control_network'] = network['domain'], tuple(map(tuple, network['hosts']))
         native = values['native']
         if native is not None:
             if (type(native) is not dict or set(native) != {'reference', 'shared_root', 'bindings_root', 'hosts'}
@@ -259,7 +291,8 @@ def pipeline_run_directory(binding):
 @contextmanager
 def worker_admission_fd(request, binding):
     """Create, seal and own the one inherited launch FD; never publish credentials."""
-    raw = document(dict(schema=_SCHEMA, request_digest=hashlib.sha256(document(request, 65536)).hexdigest(),
+    schema = _PEER_SCHEMA if binding.peer_control_network is not None else _SCHEMA
+    raw = document(dict(schema=schema, request_digest=hashlib.sha256(document(request, 65536)).hexdigest(),
                         binding=binding.to_dict(), binding_digest=binding.digest), _MAX_BYTES)
     descriptor = _admission_memfd()
     try:
@@ -293,10 +326,12 @@ def inherited_worker_admission(descriptor, request_value):
         value = json.loads(raw)
         document(value, _MAX_BYTES)
         if (type(value) is not dict or set(value) != {'schema', 'request_digest', 'binding', 'binding_digest'}
-                or value['schema'] != _SCHEMA
+                or value['schema'] not in (_SCHEMA, _PEER_SCHEMA)
                 or value['request_digest'] != hashlib.sha256(document(request_value, 65536)).hexdigest()):
             raise ValueError('Worker admission does not match this Driver request')
         binding = PipelineWorkerDeployment.from_dict(value['binding'])
+        if (value['schema'] == _PEER_SCHEMA) != (binding.peer_control_network is not None):
+            raise ValueError('Worker network authorization differs from admission version')
         if binding.digest != value['binding_digest']:
             raise ValueError('Worker admission configuration identity differs')
     finally:

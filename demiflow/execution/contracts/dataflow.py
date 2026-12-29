@@ -3068,6 +3068,7 @@ class DriverServices:
     exchange_shared_min_bytes: int = 1 << 20
     diagnostics: tuple[tuple[str, float], ...] = ()
     diagnostic_buffer_bytes: int = 0
+    peer_control_hosts: tuple[PeerControlHost, ...] = ()
 
     def __post_init__(self):
         from .diagnostics import diagnostic_selection
@@ -3078,6 +3079,13 @@ class DriverServices:
         if not isinstance(self.bounds, Bounds):
             raise _err("DriverServices.bounds must be a Bounds")
         object.__setattr__(self, "hosts", _tuple(self.hosts, "DriverServices.hosts", lambda v, l: _is_host(v, l)))
+        peers = self.peer_control_hosts
+        revisions = {h.host_id: h.runtime_revision for h in self.hosts}
+        if (type(peers) is not tuple or len(peers) > min(len(revisions), 64)
+                or any(type(p) is not PeerControlHost or revisions.get(p.host_id) != p.runtime_revision for p in peers)
+                or len({p.host_id for p in peers}) != len(peers)
+                or len({p.ipv4 for p in peers}) != len(peers) or len({p.domain for p in peers}) > 1):
+            raise _err('Invalid or repeated peer control host observation')
 
 
 def _is_host(value, label):
@@ -4175,5 +4183,5 @@ MIN_TERMINAL_INDEX = 3072  # First block and its first forest root.
 
 # One neutral import surface for planning and execution consumers. The value
 # modules below contain no transport service, allocation or runtime authority.
-from .transport import TransportEndpoint, TransferBlock
+from .transport import PeerControlHost, TransportEndpoint, TransferBlock
 from .buffer_layout import BufferBlock, BufferRowRef, describe_buffer_block, restore_buffer_block
