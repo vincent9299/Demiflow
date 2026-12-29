@@ -20,8 +20,9 @@ from test_operator_checkpoint_journal import participants, output, persist, save
 
 
 def original(execution, count=24):
-    ledger, members = participants(execution)
-    candidate, _ = members['source']
+    ledger, members = participants(execution, declare_only=True)
+    candidate, work = members['source']
+    ledger.register(candidate, work=work)
     outputs = [output(execution, candidate, [i, i + count])[0] for i in range(count)]
     value = dict(outputs[0], coverage=[[0, 2 * count]],
                  segments=sorted((part for item in outputs for part in item['segments']),
