@@ -23,6 +23,25 @@ def git(repo, *args, success=True):
     return result
 
 
+def guard_receipt(repo, directory):
+    policy = gate.release_scope
+    files = policy.roster(gate.git(repo, 'ls-tree', '-r', '--name-only', 'HEAD').splitlines())
+    tree = gate.git(repo, 'rev-parse', 'HEAD^{tree}')
+    groups = [list(policy.FAST), [f for f in files if f not in policy.FAST]]
+    identity = dict(tree=tree, groups=groups, parents=gate.git(repo, 'show', '-s', '--format=%P').split(),
+                    target=str((directory/'gate.json').resolve()), policy=gate.digest(Path(policy.__file__)))
+    batches = []
+    for group in groups:
+        items = [f + '::test_example' for f in group]
+        reports = [dict(nodeid=n, when=phase, outcome='passed') for n in items for phase in ('setup','call','teardown')]
+        raw = dict(files=group, identity=policy.digest(identity), returncode=0, collection_errors=[],
+                   deselected=[], items=items, reports=reports)
+        batches.append(dict(raw, sha256=policy.digest(raw)))
+    return dict(schema=policy.SCHEMA, state='passed', identity=identity, batches=batches,
+                git_tree=tree, ok=True, tree_bound=True, frozen_differences=[], missing_guards=[],
+                guard_files=files, tests=dict(passed=len(files), returncode=0, failed=[], skipped=0))
+
+
 @pytest.fixture
 def checkout(tmp_path):
     repo = tmp_path / 'repo'
@@ -33,7 +52,13 @@ def checkout(tmp_path):
     known = 'docs/engine-known-state/fixture.json'
     (repo / known).parent.mkdir(parents=True)
     save(repo / known, {'lanes': {'standard': {'collection': {'files': {}}}}, 'entries': []})
-    git(repo, 'add', 'docs')
+    (repo / 'tests').mkdir()
+    for name in gate.release_scope.GUARDS:
+        (repo / name.replace('*', 'fixture')).write_text('def test_example(): pass')
+    for name in gate.release_scope.FROZEN:
+        (repo / name).parent.mkdir(exist_ok=True, parents=True)
+        (repo / name).write_bytes((Path(__file__).resolve().parents[1] / name).read_bytes())
+    git(repo, 'add', 'docs', 'tests', 'demiflow')
     git(repo, 'commit', '-qm', 'base')
     base = gate.commit(repo, 'HEAD')
     git(repo, 'switch', '-qc', 'candidate')
@@ -47,9 +72,7 @@ def checkout(tmp_path):
     directory.mkdir(parents=True)
     report = directory / 'review.md'
     report.write_text('Reviewed the fixed candidate against the design and the failure cases.')
-    merge = {'git_tree': gate.git(repo, 'rev-parse', 'HEAD^{tree}'), 'ok': True, 'tree_bound': True,
-             'frozen_differences': [], 'missing_guards': [], 'guard_files': ['tests/test_release_gate.py'],
-             'tests': {'passed': 2, 'returncode': 0, 'failed': [], 'skipped': 0}}
+    merge = guard_receipt(repo, directory)
     pub = dict(main_tag=name, release_commit=head, tested_commit=head, previous_commit=base, known_state=known,
                gate_receipts=[save(directory / 'gate.json', merge)], lane_receipts=[], differences={}, exceptions={},
                review=dict(commit=head, architecture='passed', quality='passed', reviewer='owner', evidence=gate.ref(report)),
@@ -85,8 +108,7 @@ def test_ordered_review_blocks_main_tag_and_push_until_changed_fix(checkout, tmp
         gate.check(repo, records, head)
     pub.update(tested_commit=fixed, release_commit=fixed)
     pub['review']['commit'] = fixed
-    receipt = gate.read(directory / 'gate.json')
-    receipt['git_tree'] = gate.git(repo, 'rev-parse', 'HEAD^{tree}')
+    receipt = guard_receipt(repo, directory)
     pub['gate_receipts'] = [save(directory / 'gate.json', receipt)]
     save(directory / 'publication.json', pub)
     git(repo, 'update-ref', 'refs/heads/main', fixed)
@@ -216,3 +238,33 @@ def test_execution_receipts_must_cover_the_collected_scope(checkout):
     save(directory / 'publication.json', pub)
     with pytest.raises((KeyError, ValueError)):
         gate.check(repo, records, head)
+
+
+@pytest.mark.parametrize('fault', ['roster', 'omit', 'duplicate', 'legacy', 'count', 'phase', 'parent', 'other'])
+def test_installed_gate_reconstructs_required_coverage(checkout, fault):
+    repo, records, directory, pub = checkout
+    path = directory / 'gate.json'
+    report = gate.read(path)
+    if fault == 'roster':
+        report['guard_files'].pop()
+    if fault == 'omit':
+        report['batches'].pop()
+    if fault == 'duplicate':
+        report['batches'][1] = report['batches'][0]
+    if fault == 'legacy':
+        del report['schema']
+    if fault == 'count':
+        report['tests']['passed'] += 1
+    if fault == 'phase':
+        batch = report['batches'][0]
+        batch['reports'].pop()
+        del batch['sha256']
+        batch['sha256'] = gate.release_scope.digest(batch)
+    if fault == 'parent':
+        report['identity']['parents'] = []
+    if fault == 'other':
+        path = directory / 'different.json'
+    pub['gate_receipts'] = [save(path, report)]
+    save(directory / 'publication.json', pub)
+    with pytest.raises(ValueError):
+        gate.check(repo, records, pub['release_commit'])

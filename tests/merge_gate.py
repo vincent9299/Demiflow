@@ -1,12 +1,12 @@
-"""The fixed checks a merge into the integration line has to pass. About a minute.
+"""The fixed checks a merge into the integration line has to pass. Run the contract checks before the expensive files.
 
 usage: python tests/merge_gate.py [--list] [--json <out.json>]
 
-Run it in the tree that holds the merge result, with the interpreter the tests use. It
+Run in the candidate tree. The receipt names every file and test. The gate
 
   1. confirms in a child process that ``demiflow`` is imported from this tree,
   2. compares the frozen files with their recorded digests,
-  3. runs the guard tests in one pytest process with private temporary directories.
+  3. runs every guard in a bounded number of independent pytest processes.
 
 Exit code 0 only when all three hold. A guard file that is missing is a failure, not a skip:
 a guard that was deleted no longer guards. Skipped mandatory guards do not count as passing.
@@ -15,6 +15,10 @@ To change a frozen file or the set of guards on purpose, change FROZEN or GUARDS
 merge and say why in the commit message.
 """
 import argparse
+import concurrent.futures
+import platform
+import time
+import statistics
 import hashlib
 import json
 import os
@@ -23,131 +27,13 @@ import signal
 import subprocess
 import sys
 import tempfile
-import xml.etree.ElementTree as ElementTree
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# What may cross a package or module boundary, and the inventories that record it.
-GUARDS = (
-    # The approved public entry and professional lazy writes replace the old
-    # retired-entry assertions; default execution must never request a cut.
-    'tests/test_dataset_run_entry.py',
-    'tests/test_professional_write_api.py',
-    'tests/test_stable_handoff_api.py',
-    'tests/test_action_heartbeat.py',
-    'tests/test_journal_hot_rollback.py',
-    'tests/test_transport_cleanup_receipts.py',
-    'tests/test_public_run_report.py',
-    'tests/test_operator_checkpoint_default.py',
-    'tests/test_operator_checkpoint_fused_expansion.py',
-    'tests/test_operator_checkpoint_shared.py',
-    'tests/test_resource_passive_mapping.py',
-    'tests/test_passive_operator_identity.py',
-    'tests/test_package_dependency_ratchet.py',
-    'tests/test_package_cold_imports.py',
-    'tests/test_workbench_engine_boundary.py',
-    'tests/test_program_materials.py',
-    'tests/test_workbench_plan_details.py',
-    'tests/test_minimal_run_facts.py',
-    'tests/test_workbench_checkpoint_graph.py',
-    'tests/test_workbench_project_boundary.py',
-    'tests/test_p1_*.py',
-    'tests/test_p4_managed_cleanup.py',
-    'tests/test_compile_contract_inventory.py',
-    'tests/test_dataflow_compile_inputs.py',
-    'tests/test_dataflow_configuration.py',
-    'tests/test_pre_v3_retention.py',
-    'tests/test_public_sdk_docstrings.py',
-    'tests/test_prompt_error_table.py',
-    'tests/test_handoff_documented_flows.py',
-    'tests/test_engine_known_state.py',
-    'tests/test_merge_gate.py',
-    'tests/test_architecture_boundaries.py',
-    'tests/test_native_without_optional_carriers.py',
-    'tests/test_datafusion_execution.py',
-    'tests/test_native_queue_retirement.py',
-    'tests/test_retired_domain_contracts.py',
-    'tests/test_search_request_shares.py',
-    'tests/test_search_predicate_state.py',
-    'tests/test_search_ordinary_kernel.py',
-    'tests/test_operator_metrics.py',
-    'tests/test_runtime_v3_ray_polling.py',
-    'tests/test_graph_custom_write.py',
-    'tests/test_forge_explicit_write_submission.py',
-    'tests/test_forge_run_actor.py',
-    'tests/test_driver_control_budget.py',
-    'tests/test_control_frame_admission.py',
-    'tests/test_allocation_program_scratch.py',
-    'tests/test_driver_diagnostics_owner.py',
-    'tests/test_driver_diagnostics_production.py',
-    'tests/test_control_release_progress.py',
-    'tests/test_direct_callback_close_boundary.py',
-    'tests/test_local_delivery_pause_order.py',
-    'tests/test_artifact_object_leases.py',
-    'tests/test_chunk_object_reconciliation.py',
-    'tests/test_chunk_scope_accounting.py',
-    'tests/test_ordered_union.py',
-    'tests/test_checkpoint_rpc_read_admission.py',
-    'tests/test_independent_source_residency.py',
-    'tests/test_source_domain_candidates.py',
-    'tests/test_common_document_read.py',
-    'tests/test_read_object_retirement.py',
-    'tests/test_chunk_local_boundary.py',
-    'tests/test_chunk_snapshot_material.py',
-    'tests/test_chunk_completed_capture.py',
-    'tests/test_whole_replica_targets.py',
-    'tests/test_replica_target_candidates.py',
-    'tests/test_incremental_suffix_capabilities.py',
-    'tests/test_incremental_single_worker_capabilities.py',
-    'tests/test_collect_flow_contract.py',
-    'tests/test_runtime_v3_codec_profile_groups.py',
-    'tests/test_stream_threads.py',
-    'tests/test_unified_map_callbacks.py',
-    'tests/test_unified_map_batches.py',
-    'tests/test_execution_control_route.py',
-    'tests/test_execution_control_sdk.py',
-    'tests/test_execution_slots_runtime.py',
-    'tests/test_execution_shares.py',
-    'tests/test_map_fetch_local_source.py',
-    'tests/test_control_response_decode.py',
-    'tests/test_failure_workspace_bound.py',
-    'tests/test_operator_failure_boundary.py',
-    'tests/test_physical_history_projection.py',
-    'tests/test_chunk_scope_custody.py',
-    'tests/test_chunk_source_reader.py',
-    'tests/test_chunk_control.py',
-    'tests/test_chunk_input.py',
-    'tests/test_chunk_assignment.py',
-    'tests/test_chunk_source_runtime.py',
-    'tests/test_chunk_output.py',
-    'tests/test_chunk_terminal_publication.py',
-    'tests/test_output_manifest_v4.py',
-    'tests/test_output_schema_evolution.py',
-    'tests/test_output_combine_v4.py',
-    'tests/test_output_v4_closure.py',
-    'tests/test_checkpoint_publication_membership.py',
-    'tests/test_checkpoint_trigger_contract.py',
-    'tests/test_chunk_publication_capture.py',
-    'tests/test_drained_terminal_output.py',
-    'tests/test_chunk_work_release.py',
-    'tests/test_chunk_work_authority.py',
-    'tests/test_chunk_delivery_lifetime.py',
-    'tests/test_chunk_driver_handoff.py',
-    'tests/test_shared_control_failure_workspace.py',
-    'tests/test_write_selection_projection.py',
-    'tests/test_forge_release_boundaries.py',
-    'tests/test_release_gate.py',
-    'tests/test_m16_contract_boundaries.py',
-)
-
-# The remaining frozen owners. The four business queue implementations were
-# retired together with their SDK/driver/wire consumers by decision D15.
-FROZEN = {'demiflow/execution/contracts/exchange.py': 'ef3eebd8df881b09f62e86002924fde991e276f499cd27e9b6bcf359ec0f84ce',
- 'demiflow/planning/dag.py': 'be22c2dc4914e24731cc68690949ddc07481f53112b500562c8946bb7ed65728',
- # Additive passive is_plain_mapping port: returns bool, never a resource or
- # mutable backing. The guard above rejects custom mappings without hooks.
- 'demiflow/resources/contracts.py': '3b31db09374f687d8c9f2090a38ff612befdc91087904e1c722406c380ee20e2'}
+sys.path.insert(0, str(ROOT / 'tools'))
+import release_scope as scope
+from release_scope import GUARDS, FROZEN
 
 PRIVATE_DIRECTORIES = {'DEMIFLOW_RESOURCE_ROOT': 'resources', 'DEMIFLOW_RESOURCE_HOME': 'home',
                        'DEMIFLOW_FORGE_DOMAIN': 'forge', 'DEMIFLOW_LOCATION_CACHE': 'locations'}
@@ -177,7 +63,12 @@ def frozen_differences(root, frozen=FROZEN):
 
 def environment(root, scratch):
     env = dict(os.environ)
-    env.pop('PYTEST_ADDOPTS', None)
+    for key in ('PYTEST_ADDOPTS', 'PYTEST_PLUGINS', 'PYTEST_CURRENT_TEST', 'DEMIFLOW_DEPLOYMENT_DEVICE_INVENTORY'):
+        env.pop(key, None)
+    home = scratch / 'user'
+    home.mkdir(parents=True)
+    env.update(HOME=str(home), XDG_CACHE_HOME=str(home / '.cache'), XDG_CONFIG_HOME=str(home / '.config'),
+               XDG_DATA_HOME=str(home / '.local/share'), OPENBLAS_NUM_THREADS='1')
     temporary = scratch / 'scratch'
     temporary.mkdir(parents=True, exist_ok=True)
     env.update(PYTHONPATH=os.pathsep.join((str(root), str(root / 'tests'))), PYTHONDONTWRITEBYTECODE='1',
@@ -198,32 +89,64 @@ def imported_from(root, python, env):
     return Path(child.stdout.strip()).resolve(), ''
 
 
-def read_junit(path):
-    counts = {'passed': 0, 'skipped': 0}
-    failed = []
-    if not path.is_file():
-        return counts, failed
-    for case in ElementTree.parse(path).getroot().iter('testcase'):
-        kinds = {child.tag for child in case}
-        nodeid = f"{case.get('classname', '')}::{case.get('name', '')}"
-        if kinds & {'failure', 'error'}:
-            failed.append(nodeid)
-        elif 'skipped' in kinds:
-            counts['skipped'] += 1
-        else:
-            counts['passed'] += 1
-    return counts, failed
+def runtime_identity(python):
+    """Ignore volatile shell state, but bind interpreter, installed packages and execution options."""
+    script = ('import importlib.metadata as m, json, sys;'
+              'print(json.dumps([sys.version, sorted((d.name,d.version) for d in m.distributions())]))')
+    packages = subprocess.check_output([python, '-I', '-B', '-c', script])
+    keys = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'PYTHONHASHSEED', 'CUDA_VISIBLE_DEVICES')
+    options = {k:v for k,v in os.environ.items() if k in keys or k.startswith(('DEMIFLOW_', 'RAY_'))}
+    return dict(python=str(python), packages=hashlib.sha256(packages).hexdigest(), uid=os.getuid(),
+                platform=platform.platform(), host=platform.node(), options=scope.digest(options))
 
 
-def run_guards(root, python, files, env, scratch):
-    """One pytest process over the guard files: counts, failed test ids, return code."""
-    report = scratch / 'guards.xml'
-    child = subprocess.run([python, '-P', '-B', '-m', 'pytest', '-q', '-p', 'no:cacheprovider',
-                            '--basetemp', str(scratch / 'pytest'), '--junitxml', str(report), *files],
-                           cwd=root, env=env, capture_output=True, text=True)
-    counts, failed = read_junit(report)
-    tail = child.stdout.strip().splitlines()[-1:] if child.stdout.strip() else []
-    return {'returncode': child.returncode, **counts, 'failed': failed, 'summary': tail[0] if tail else ''}
+def available_jobs(requested):
+    """Use a single process on small hosts and when the effective limits are unknown."""
+    if requested == 1:
+        return 1
+    try:
+        if len(os.sched_getaffinity(0)) < 4:
+            return 1
+        limit = Path('/sys/fs/cgroup')
+        quota, period = (limit/'cpu.max').read_text().split()
+        if quota != 'max' and int(quota) < 4 * int(period):
+            return 1
+        free = int(Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()[0]) * 1024
+        cap = (limit/'memory.max').read_text().strip()
+        if cap != 'max':
+            stats = dict(row.split() for row in (limit/'memory.stat').read_text().splitlines())
+            free = min(free, int(cap) - int((limit/'memory.current').read_text()) + int(stats['inactive_file']))
+        return 2 if free >= 8 * 1024**3 else 1
+    except (AttributeError, OSError, ValueError, KeyError, IndexError):
+        return 1
+
+
+def schedule(files, jobs, timings=None):
+    """Keep whole files together. Historical durations affect placement only."""
+    fast = [f for f in scope.FAST if f in files]
+    remaining = [f for f in files if f not in fast]
+    if jobs == 1 or len(remaining) < 2:
+        return [group for group in (fast, remaining) if group]
+    costs = {}
+    if timings:
+        prior = json.loads(Path(timings).read_bytes())
+        if prior.get('schema') == scope.SCHEMA:
+            for batch in prior['batches']:
+                for row in batch['reports']:
+                    f = row['nodeid'].split('::', 1)[0]
+                    costs[f] = costs.get(f, 0.) + row['seconds']
+        else:  # Older gate-cases.json uses dotted JUnit names.
+            for name, row in prior.items():
+                f = 'tests/' + name.split('::')[0].split('.')[1] + '.py'
+                costs[f] = costs.get(f, 0.) + float(row['seconds'])
+    typical = statistics.median(costs.values()) if costs else 1.
+    loads = [0., 0.]
+    owners = {}
+    for f in sorted(remaining, key=lambda f: -costs.get(f, typical)):
+        i = loads.index(min(loads))
+        owners[f] = i
+        loads[i] += max(.001, costs.get(f, typical))
+    return ([fast] if fast else []) + [[f for f in remaining if owners[f] == i] for i in (0, 1)]
 
 
 def staged_tree(root):
@@ -237,28 +160,142 @@ def staged_tree(root):
     return subprocess.check_output(['git', 'write-tree'], cwd=root, text=True).strip()
 
 
-def gate(root=ROOT, python=sys.executable, patterns=GUARDS, frozen=FROZEN, scratch_parent='/tmp'):
-    scratch = Path(tempfile.mkdtemp(prefix='demiflow-gate-', dir=scratch_parent))
-    try:
+def parents(root):
+    if not (root / '.git').exists():
+        return []
+    head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+    merge = subprocess.check_output(['git', 'rev-parse', '--git-path', 'MERGE_HEAD'], cwd=root, text=True).strip()
+    path = root / merge
+    return [head] + (path.read_text().splitlines() if path.exists() else [])
+
+
+def save(path, data):
+    with tempfile.NamedTemporaryFile('w', dir=path.parent, delete=False) as out:
+        json.dump(data, out, ensure_ascii=False, separators=(',', ':'))
+    os.replace(out.name, path)
+
+
+def run_guards(root, python, files, scratch, identity):
+    """Each process owns its HOME, resource ledgers, caches and temporary directories."""
+    env = environment(root, scratch)
+    dest = scratch / 'inventory.json'
+    code = ('import sys;sys.path.append(sys.argv[1]);'
+            'from runtime_v3_regression_inventory import run_guard;'
+            'sys.exit(run_guard(sys.argv[2],sys.argv[3:]))')
+    cmd = [python, '-P', '-B', '-c', code, str(ROOT / 'tests'), str(dest),
+           '-q', '-p', 'no:cacheprovider', '--basetemp', str(scratch / 'pytest'), *files]
+    start = time.monotonic()
+    child = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)
+    tail = (child.stdout + child.stderr).strip()
+    raw = json.loads(dest.read_bytes()) if dest.exists() else dict(
+        items=[], reports=[], collection_errors=['missing pytest report'], deselected=[])
+    raw.update(files=files, identity=scope.digest(identity), returncode=child.returncode,
+               seconds=round(time.monotonic()-start, 3), temporary=str(scratch),
+               summary=tail.splitlines()[-1] if tail else '')
+    if child.returncode:
+        raw['diagnostic'] = tail[-8000:]
+    raw['sha256'] = scope.digest(raw)
+    return raw
+
+
+def execute(root, python, scratch, result, output, resume):
+    identity = result['identity']
+    groups = identity['groups']
+    completed = {}
+    if resume:
+        old = json.loads(output.read_bytes())
+        if (old['identity'] != identity or not identity['tree'] or old['schema'] != scope.SCHEMA
+                or old.get('state') not in ('interrupted', 'passed')):
+            raise ValueError('Cannot reuse a failed, unrelated or changed candidate')
+        if old['state'] == 'passed':
+            scope.verify_coverage(old, result['guard_files'], identity['parents'])
+        for batch in old['batches']:
+            index = groups.index(batch['files'])
+            if index in completed:
+                raise ValueError('Duplicate batch')
+            scope.verified(batch, identity, groups[index])
+            completed[index] = batch
+    result.update(state='interrupted', reused=sorted(completed), batches=[])
+    print('Guard files per process:', [len(g) for g in groups], 'reused batches:', sorted(completed), flush=True)
+
+    def run(index):
+        return run_guards(root, python, groups[index], scratch / str(index), identity)
+
+    def record(index, batch):
+        completed[index] = batch
+        result['batches'] = [completed[i] for i in sorted(completed)]
+        try:
+            scope.verified(batch, identity, groups[index])
+        except ValueError as exc:
+            result.update(state='failed', reason=str(exc))
+        print('Batch', index, batch['summary'], flush=True)
+        if batch.get('diagnostic'):
+            print(batch['diagnostic'], flush=True)
+        if output:
+            save(output, result)  # A durable prefix of completed batches, never a green gate.
+
+    fast = groups[0][0] in scope.FAST
+    if fast and 0 not in completed:
+        record(0, run(0))
+    if result['state'] != 'failed':
+        pending = [i for i in range(len(groups)) if i not in completed]
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            futures = {pool.submit(run, i): i for i in pending}
+            for future in concurrent.futures.as_completed(futures):
+                record(futures[future], future.result())
+    result['batches'] = [completed[i] for i in sorted(completed)]
+    counts = dict(passed=0, skipped=0, failed=[], returncode=0, summary='')
+    for batch in result['batches']:
+        counts['returncode'] = counts['returncode'] or batch['returncode']
+        counts['summary'] += batch['summary'] + '\n'
+        try:
+            values = scope.summary(batch)
+        except ValueError as exc:
+            counts['failed'].append(str(exc))
+        else:
+            for key, value in values.items():
+                counts[key] += value
+    result['tests'] = counts
+
+
+def gate(root=ROOT, python=sys.executable, patterns=GUARDS, frozen=FROZEN, scratch_parent='/tmp',
+         *, jobs=2, timings=None, output=None, resume=False):
+    start = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix='demiflow-gate-', dir=scratch_parent) as directory:
+        scratch = Path(directory)
         before = staged_tree(root)
-        env = environment(root, scratch)
         files, missing = guard_files(root, patterns)
-        origin, reason = imported_from(root, python, env)
+        origin, reason = imported_from(root, python, environment(root, scratch / 'check'))
         bound = origin is not None and origin.is_relative_to(root.resolve())
-        result = {'tree': str(root), 'imported_from': str(origin) if origin else reason, 'tree_bound': bound,
-                  'frozen_differences': [list(item) for item in frozen_differences(root, frozen)],
-                  'missing_guards': missing, 'guard_files': files}
-        result['tests'] = run_guards(root, python, files, env, scratch) if files and bound else None
-        tests = result['tests']
-        after = staged_tree(root)
-        result['git_tree'] = before if before == after else None
-        result['ok'] = bool((result['git_tree'] or not (root / '.git').exists()) and bound and not result['frozen_differences'] and not missing
-                            and tests and tests['returncode'] == 0 and not tests['failed']
-                            and tests['skipped'] == 0 and tests['passed'] > 0)
-        result['diagnostics'] = {'status': 'not_requested'}
+        result = dict(schema=scope.SCHEMA, tree=str(root), imported_from=str(origin) if origin else reason,
+                      tree_bound=bound, frozen_differences=[list(item) for item in frozen_differences(root, frozen)],
+                      missing_guards=missing, guard_files=files, git_tree=before, ok=False, tests=None,
+                      diagnostics={'status':'not_requested'}, state='failed')
+        if patterns == GUARDS:
+            for f in scope.RETIRED:
+                if os.path.lexists(root / f):
+                    result['frozen_differences'].append([f, 'retired', 'present'])
+            if before:
+                names = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', 'HEAD', '--', 'tests'],
+                                                cwd=root, text=True).splitlines()
+                missing.extend(f for f in scope.roster(names) if f not in files and f not in missing)
+        if (not bound or not files or missing or result['frozen_differences']
+                or (not before and ((root / '.git').exists() or patterns == GUARDS))):
+            return result
+        identity = dict(root=str(root.resolve()), tree=before, parents=parents(root),
+                        target=str(output.resolve()) if output else None, groups=schedule(files, jobs, timings),
+                        env=runtime_identity(python), policy=hashlib.sha256(Path(scope.__file__).read_bytes()).hexdigest())
+        result['identity'] = identity
+        execute(root, python, scratch, result, output, resume)
+        if (before != staged_tree(root) or parents(root) != identity['parents']
+                or runtime_identity(python) != identity['env']):
+            result.update(git_tree=None, state='failed', reason='Candidate changed during guard execution')
+        if result['state'] != 'failed':
+            if patterns == GUARDS:
+                scope.verify_coverage(result, files, identity['parents'])
+            result.update(ok=True, state='passed')
+        result['seconds'] = round(time.monotonic() - start, 3)
         return result
-    finally:
-        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def diagnostics_process(command):
@@ -347,6 +384,8 @@ def describe(result):
         lines.append('frozen files: unchanged')
     for pattern in result['missing_guards']:
         lines.append(f'GUARD MISSING: {pattern}')
+    if result.get('reason'):
+        lines.append(result['reason'])
     tests = result['tests']
     if tests is None:
         lines.append('guard tests: not run')
@@ -370,7 +409,11 @@ def describe(result):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--list', action='store_true', help='print the guard files and frozen files, run nothing')
-    parser.add_argument('--json', metavar='OUT', help='also write the result as JSON')
+    parser.add_argument('--json', type=Path, metavar='OUT', help='external receipt, checkpointed after each batch')
+    parser.add_argument('--plan', action='store_true', help='show the complete batch plan without running tests')
+    parser.add_argument('--jobs', type=int, choices=(1, 2), default=2, help='maximum parallel guard processes')
+    parser.add_argument('--timings', type=Path, help='previous merge gate or gate-cases JSON, only for balancing')
+    parser.add_argument('--resume', action='store_true', help='reuse successful batches from this exact invocation')
     parser.add_argument('--diagnostics-base', help='full released-main commit SHA; report only')
     parser.add_argument('--diagnostics-candidate', help='full candidate commit or staged tree SHA; report only')
     parser.add_argument('--diagnostics-dir', help='new external report directory; never overwrite')
@@ -379,12 +422,27 @@ def main(argv=None):
         files, missing = guard_files(ROOT)
         print('\n'.join(files + [f'(missing) {pattern}' for pattern in missing] + sorted(FROZEN)))
         return 0
-    result = gate()
+    jobs = available_jobs(options.jobs)
+    if options.plan:
+        files, missing = guard_files(ROOT)
+        print(json.dumps(dict(groups=schedule(files, jobs, options.timings), missing=missing), indent=1))
+        return int(bool(missing))
+    if options.resume and not options.json:
+        parser.error('--resume requires the original --json path')
+    if options.json and options.json.resolve().is_relative_to(ROOT.resolve()):
+        parser.error('Store receipts outside the candidate checkout')
+    if options.json and options.json.exists() and not options.resume:
+        parser.error('Use a new output path or --resume for the same interrupted invocation')
+    prior_passed = options.resume and json.loads(options.json.read_bytes()).get('state') == 'passed'
+    try:
+        result = gate(jobs=jobs, timings=options.timings, output=options.json, resume=options.resume)
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        parser.error(str(exc))
     result['diagnostics'] = run_diagnostics(ROOT, sys.executable, options.diagnostics_base,
                                             options.diagnostics_candidate, options.diagnostics_dir)
     print(describe(result))
-    if options.json:
-        Path(options.json).write_text(json.dumps(result, indent=1) + '\n')
+    if options.json and not prior_passed and not (options.resume and result['tests'] is None):
+        save(options.json, result)
     return 0 if result['ok'] else 1
 
 

@@ -71,7 +71,7 @@ def test_a_deleted_guard_file_is_a_failure_not_a_skip(tmp_path):
     result = run(root, ('tests/test_a.py', 'tests/test_gone.py', 'tests/test_p9_*.py'), tmp_path)
     assert not result['ok']
     assert result['missing_guards'] == ['tests/test_gone.py', 'tests/test_p9_*.py']
-    assert result['tests']['passed'] == 1  # the guards that exist still ran
+    assert result['tests'] is None  # invalid roster stops before pytest
 
 
 def test_a_changed_or_missing_frozen_file_fails_the_gate(tmp_path):
@@ -170,7 +170,7 @@ def test_cli_exit_and_guard_ok_are_independent_of_diagnostics(tmp_path, monkeypa
     root = tree(tmp_path, tests={'test_a.py': PASSING if guard_passes else FAILING})
     real_result = run(root, ('tests/test_a.py',), tmp_path)
     assert real_result['ok'] == guard_passes
-    monkeypatch.setattr(merge_gate, 'gate', lambda: real_result)
+    monkeypatch.setattr(merge_gate, 'gate', lambda **kwargs: real_result)
     def runner(command):
         if diagnostic_completes:
             return diagnostic_reply(command)
@@ -225,3 +225,92 @@ def test_staged_tree_binds_the_index_and_rejects_unstaged_inputs(tmp_path):
 def test_original_search_sender_state_and_observation_contracts_are_mandatory():
     assert {'tests/test_search_request_shares.py', 'tests/test_search_predicate_state.py',
             'tests/test_search_ordinary_kernel.py', 'tests/test_operator_metrics.py'} <= set(merge_gate.GUARDS)
+
+
+def test_fast_failure_never_starts_slow_batch(tmp_path):
+    fast = merge_gate.scope.FAST[0]
+    root = tree(tmp_path, tests={Path(fast).name: FAILING,
+                                 'test_late.py': "raise RuntimeError('must not collect')"})
+    result = run(root, ('tests/test_late.py', fast), tmp_path)
+    assert not result['ok'] and result['state'] == 'failed'
+    assert [b['files'] for b in result['batches']] == [[fast]]
+    assert result['tests']['failed'] == [fast + '::test_breaks']
+
+
+def test_schedule_keeps_files_once_and_retains_every_mandatory_guard():
+    files, _ = merge_gate.guard_files(ROOT)
+    assert merge_gate.scope.roster(files) == files
+    assert len(merge_gate.schedule(files, 1)) == 2
+    fast, left, right = merge_gate.schedule(files, 2)
+    assert set(fast) == set(merge_gate.scope.FAST)
+    assert sorted(fast + left + right) == sorted(files)
+    assert abs(len(left)-len(right)) <= 1
+    assert not any(f in left + right for f in fast)
+
+
+def test_interrupted_batch_reuse_binds_tree_environment_and_reports(tmp_path, monkeypatch):
+    fast = merge_gate.scope.FAST[0]
+    marker = tmp_path/'ran'
+    content = f"""import os
+def test_once():
+    with open({str(marker)!r}, 'a') as f:
+        f.write(os.environ['DEMIFLOW_RESOURCE_ROOT'] + ' ' + os.environ['HOME'] + '\\n')
+"""
+    root = tree(tmp_path, tests={Path(fast).name:content, 'test_left.py':content, 'test_right.py':content})
+    for args in [('init', '-q'), ('add', '.'), ('-c', 'user.name=fixture', '-c', 'user.email=test@example.org',
+                                            'commit', '-qm', 'base')]:
+        subprocess.run(['git', *args], cwd=root, check=True)
+    out = tmp_path/'check.json'
+    def check(resume):
+        return merge_gate.gate(root, sys.executable, (fast, 'tests/test_left.py', 'tests/test_right.py'),
+                               RECORDED, tmp_path, output=out, resume=resume)
+    real_run = merge_gate.run_guards
+    def interrupt(*args):
+        if args[2] != [fast]:
+            raise InterruptedError()
+        return real_run(*args)
+    monkeypatch.setattr(merge_gate, 'run_guards', interrupt)
+    with pytest.raises(InterruptedError):
+        check(False)
+    assert not json.loads(out.read_bytes())['ok']
+    monkeypatch.setattr(merge_gate, 'run_guards', real_run)
+    result = check(True)
+    assert result['ok'] and result['reused'] == [0] and result['tests']['passed'] == 3
+    roots = marker.read_text().splitlines()
+    assert len(roots) == 3 and len(set(roots)) == 3
+    assert len({row.split()[1] for row in roots}) == 3
+    merge_gate.save(out, result)
+    assert check(True)['reused'] == [0, 1, 2]
+    assert marker.read_text().splitlines() == roots
+    with monkeypatch.context() as changed:
+        changed.setenv('DEMIFLOW_V3_PROVIDER', 'ray_core')
+        with pytest.raises(ValueError, match='Cannot reuse'):
+            check(True)
+    result['batches'][1]['reports'].pop()
+    merge_gate.save(out, result)
+    with pytest.raises(ValueError, match='evidence changed'):
+        check(True)
+    (root/'new').touch()
+    subprocess.run(['git', 'add', 'new'], cwd=root, check=True)
+    with pytest.raises(ValueError, match='Cannot reuse'):
+        check(True)
+
+
+def test_invalid_collection_or_unexpected_pass_cannot_hide_in_totals(tmp_path):
+    root = tree(tmp_path, tests={'test_zero.py': '', 'test_live.py': PASSING})
+    result = merge_gate.gate(root, sys.executable, ('tests/test_zero.py', 'tests/test_live.py'),
+                             RECORDED, tmp_path, jobs=1)
+    assert not result['ok'] and 'collection' in result['reason']
+    item = 'tests/test_live.py::test_holds'
+    reports = [dict(nodeid=item, when=w, outcome='passed') for w in ('setup', 'call', 'teardown')]
+    batch = dict(items=[item], reports=reports, collection_errors=[], deselected=[], files=['tests/test_live.py'])
+    for change in (dict(reports=reports[:-1]), dict(reports=reports+[reports[1]]),
+                   dict(items=[item,item]), dict(deselected=[item]),
+                   dict(reports=[reports[0],dict(reports[1], wasxfail='reason'),reports[2]])):
+        with pytest.raises(ValueError):
+            merge_gate.scope.summary(dict(batch, **change))
+
+
+def test_small_cpu_affinity_falls_back_to_one_process(monkeypatch):
+    monkeypatch.setattr(merge_gate.os, 'sched_getaffinity', lambda pid:{0, 1})
+    assert merge_gate.available_jobs(2) == 1
