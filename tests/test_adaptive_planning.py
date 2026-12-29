@@ -273,7 +273,8 @@ def test_two_local_segments_preserve_adaptive_route_across_resume(tmp_path, monk
     assert previous and current and previous.isdisjoint(current)
 
 
-def test_existing_unkeyed_fanout_preserves_the_original_producer(tmp_path, monkeypatch, operator_store_capability):
+@pytest.mark.parametrize('fits', [True, False])
+def test_existing_unkeyed_fanout_preserves_the_original_producer(tmp_path, monkeypatch, operator_store_capability, fits):
     from dataset_run_fixture import identity_row
     from demiflow.execution.action_driver import dataflow
     from demiflow.execution.pipeline.run_context import RunContext
@@ -282,6 +283,8 @@ def test_existing_unkeyed_fanout_preserves_the_original_producer(tmp_path, monke
     config = ExecutionConfig(workers=8, partitions=2, worker_mode='thread', block_size=4, batch_rows=1,
                              memory_bytes=4 << 30, native_resources={'max_row_bytes': 8192})
     limits = {'memory_bytes': 4 << 30, 'max_control_bytes': 192 << 20, 'checkpoint_unconfirmed_rows': 2}
+    if not fits:
+        limits.update(max_row_bytes=8192, max_batch_bytes=16384)
     plans = []
     original = dataflow.compile_physical_dataflow
 
@@ -297,6 +300,9 @@ def test_existing_unkeyed_fanout_preserves_the_original_producer(tmp_path, monke
     with RunContext.start(tmp_path / 'run', execution=config, limits=limits):
         assert pipeline().run().committed_output_rows == 16
     (graph, plan), = plans
+    if fits:
+        assert [e.routing for e in plan.exchanges] == ['rebalance'] * 3
+        return
     assert [e.routing for e in plan.exchanges] == ['rebalance', 'adaptive', 'rebalance']
     first, selected, _ = plan.exchanges
     assert len(first.consumer_partitions) == len(selected.producer_partitions) == 1

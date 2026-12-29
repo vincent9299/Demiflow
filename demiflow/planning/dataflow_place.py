@@ -2275,7 +2275,11 @@ def compile_physical_dataflow(
             if not unsupported and error.code not in ('RESOURCE_INFEASIBLE', 'BUDGET_EXCEEDED'):
                 raise
             return None
-        return sealed if reference is None or preserves_boundaries(reference, sealed, groups, graph=graph) else None
+        if reference is None:
+            return sealed
+        if not groups:
+            return sealed if _same_projection_layout(reference, sealed, adaptive.edge_id) else None
+        return sealed if preserves_boundaries(reference, sealed, groups, graph=graph) else None
 
     # The whole-chain fast path may be the only feasible plan. Keep its
     # precedence and spend the optional attempt at most once per action.
@@ -2405,9 +2409,17 @@ def compile_physical_dataflow(
         spec = next((e for e in base.exchanges if edge and e.edge_id == edge.edge_id), None)
         if (spec and spec.routing == 'rebalance' and len(spec.producer_partitions) == 1
                 and len(spec.consumer_partitions) > 1):
-            candidate = try_layout((), edge, width=len(spec.consumer_partitions))
-            if candidate and _same_projection_layout(base, candidate, edge.edge_id):
-                return candidate
+            # A known small input with no row expansion cannot exhaust
+            # even one receiver's credit. Keep the cheap round-robin plan.
+            source, = base.sources
+            rows = source.immutable_identity.get('count') if source.kind == 'range' else None
+            cardinality = _node_map(graph)[edge.producer].kernel.configuration['execution_contract']['output_cardinality']
+            if (cardinality in ('one', 'at_most_one') and type(rows) is int
+                    and rows <= spec.credit_rows and rows * bounds.max_row_bytes <= spec.credit_bytes):
+                return base
+            # Reuse the original save window and cap all prefetch at its
+            # baseline. Only the choice of destination can change.
+            return try_layout((), edge, reference=base, width=len(spec.consumer_partitions)) or base
     return base
 
 
@@ -2417,7 +2429,7 @@ def _same_projection_layout(base, candidate, edge_id):
         return (plan.policy, plan.residency.simultaneous_groups,
                 [(s.occurrences, s.partitions, s.replica_target) for s in plan.stages],
                 [(e.edge_id, e.mode, e.producer_partitions, e.consumer_partitions, e.transport_requirement,
-                  e.routing if e.edge_id != edge_id else None) for e in plan.exchanges])
+                  e.credit_rows, e.credit_bytes, e.routing if e.edge_id != edge_id else None) for e in plan.exchanges])
     return (any(e.edge_id == edge_id and e.routing == 'adaptive' for e in candidate.exchanges)
             and shape(base) == shape(candidate))
 
