@@ -241,16 +241,17 @@ class DeliveryExchange:
         self._checkpoint_output_works = proved
         self._trim_recent()
 
-    def prepare_routes(self, graph):
+    def prepare_routes(self, graph, *, remote_ready=False):
         physical = self._physical
-        self.wait_routes = (physical.policy.provider in ('local', 'ray_core')
+        self.wait_routes = ((physical.policy.provider in ('local', 'ray_core')
+                             or (remote_ready and physical.policy.provider == 'native_remote'))
             and physical.operator_checkpoint is not None and not physical.chunk_policies
             and _full_demand(graph)
             and not any(s.mode == 'durable_incremental' for s in physical.exchanges)
             and any(s.mode == 'memory_incremental' and s.producer_partitions != s.consumer_partitions
                     for s in physical.exchanges))
 
-    def direct_candidates(self, graph, works, hosts):
+    def direct_candidates(self, graph, works, hosts, *, eligible_pairs=(), unavailable=()):
         """Only entire co-resident memory components with full demand.
 
         A component cannot need an intermediate park to let an absent
@@ -263,7 +264,7 @@ class DeliveryExchange:
         live = {w.partition_id for w in works if w.chunk is None}
         nodes = {n.occurrence_id: n for n in graph.nodes}
         specs = {s.edge_id: s for s in physical.exchanges}
-        excluded = set()
+        excluded = set(unavailable)
         adjacent = {}
         for edge in graph.edges:
             spec = specs[edge.edge_id]
@@ -278,7 +279,7 @@ class DeliveryExchange:
             if spec.producer_partitions == spec.consumer_partitions:
                 continue
             both = set(spec.producer_partitions + spec.consumer_partitions)
-            if (not both <= live or len({hosts[p] for p in both}) != 1
+            if (not both <= live
                     or consumer.kind == 'WriteOp' or spec.chunk_domain_id is not None
                     or any(p.ordering != 'none' for p in consumer.inputs)
                     or consumer.configuration.get('execution_contract', {}).get('batch_membership') == 'fixed'):
@@ -286,8 +287,31 @@ class DeliveryExchange:
             for p in both:
                 adjacent.setdefault(p, []).append(both)
         from collections import Counter
-        pairs = {
-            (lane[2], lane[3]) for lane in self._admission_lanes if lane[0] == 'edge'}
+        pairs = self.admitted_pairs()
+        remote = set()
+        for p, q in pairs:
+            if p not in hosts or q not in hosts:
+                excluded.update((p, q))
+            elif hosts[p] != hosts[q]:
+                if (p, q) not in eligible_pairs:
+                    excluded.update((p, q))
+                remote.update((p, q))
+        if remote - excluded:
+            # Admission lanes already enumerate actual forward pairs and
+            # every possible adaptive destination (including empty streams).
+            from .peer_control import fits_remote_window
+            streams, credits, upstream = Counter(), Counter(), Counter()
+            for lane in self._admission_lanes:
+                if lane[0] == 'edge':
+                    _, edge_id, p, q = lane
+                    streams[p] += 1
+                    streams[q] += 1
+                    credits[q] += specs[edge_id].credit_rows
+            for _, q in pairs:
+                upstream[q] += 1
+            for p in remote - excluded:
+                if not fits_remote_window(self._bounds, streams[p], credits[p], upstream[p]):
+                    excluded.add(p)
         for part, count in Counter(p for pair in pairs for p in pair).items():
             # Include listeners, wake sockets, outstanding body fetches and
             # at least one response slot per live physical neighbour.
@@ -303,6 +327,17 @@ class DeliveryExchange:
                 excluded.update(group)
         return {(p, q) for p, q in pairs if p in adjacent and q in adjacent}
 
+    def admitted_pairs(self):
+        return {lane[2:] for lane in self._admission_lanes if lane[0] == 'edge'}
+
+    def check_direct_growth(self, pairs):
+        # All lanes are already unique. No admission RPC is issued between
+        # this check and the serial install, which rechecks the actual entries.
+        count = sum(1 for lane in self._admission_lanes if lane[0] == 'edge'
+                    and lane[2:] in pairs and lane[1:] not in self._direct_streams)
+        if count:
+            self._check_control_growth(2048 * count)
+
     def direct_partitions(self):
         """Partitions bound to a fully resident live component in this phase."""
         return {part for _, producer, receiver in self._direct_streams
@@ -312,7 +347,8 @@ class DeliveryExchange:
         binding = self._direct_streams.get(key)
         return binding[-1] if binding is not None else None
 
-    def bind_direct(self, producer, receiver, routes, *, control):
+    def check_direct_binding(self, producer, receiver, routes, *, control):
+        additions = {}
         for route in routes:
             key = route['edge_id'], route['producer_partition'], route['target_partition']
             if ('edge', *key) not in self._admission_lanes:
@@ -322,8 +358,13 @@ class DeliveryExchange:
             if old is not None and old != value:
                 raise DataflowError('FENCED', 'Live stream cannot change its physical binding')
             if old is None:
-                self._check_control_growth(2048)
-                self._direct_streams[key] = value
+                additions[key] = value
+        if additions:
+            self._check_control_growth(2048 * len(additions))
+        return additions
+
+    def bind_direct(self, producer, receiver, routes, *, control):
+        self._direct_streams.update(self.check_direct_binding(producer, receiver, routes, control=control))
 
     def _trim_recent(self):
         live_receivers = {entry.receiver_identity for entry in self._inflight.values()}

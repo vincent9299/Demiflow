@@ -2296,7 +2296,7 @@ class DataflowWorkerExecutor:
                 from ..contracts.transport import SINGLE_ROUTE_BINDING
                 route = routes[0] if command['schema'] == SINGLE_ROUTE_BINDING else None
                 self._peer.bind_control(command['peer_grant'], command['peer_address'], other,
-                                        sender=is_producer, route=route)
+                                        sender=is_producer, route=route, binding=routes)
                 if self._transport.direct is None:
                     self._transport.direct = PeerDeliveries(self._transport)
                 self._transport.direct.bind(routes, other, command['peer_grant'], sender=is_producer)

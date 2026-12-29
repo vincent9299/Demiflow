@@ -149,9 +149,39 @@ def original_job_resources(run, scope_id):
     return ResourceManager(LocalResourceProvider(LocalCapacityPool(domain / 'capacity', capacity=capacity),
                         ManagedProcessUnit(units), device_pool=devices), state)
 
+def _peer_hosts(control, provider, hosts, ray_addresses):
+    """Intersect current provider observations with the original installation."""
+    from .pipeline_deployment import PipelineWorkerDeployment
+    from .ray_connection import RayCoreConnection, validate_ray_connection
+    from ..contracts.transport import PeerControlHost
+    ray = type(control) is RayCoreConnection
+    binding = control.deployment if ray else control
+    if type(binding) is not PipelineWorkerDeployment or binding.peer_control_network is None:
+        return ()
+    if ray:
+        validate_ray_connection(control)
+    domain, pairs = binding.peer_control_network
+    permitted = dict(pairs)
+    peers = []
+    for host in hosts:
+        key = host.host_id
+        if key not in permitted or host.provider != binding.provider:
+            continue
+        if ray:
+            if ray_addresses.get(key) != permitted[key]:
+                continue
+            peer = PeerControlHost(key, domain, permitted[key], key.removeprefix('ray-'), host.runtime_revision)
+        else:
+            peer = provider.peer_control_host(key)
+        if (peer and peer.domain == domain and peer.ipv4 == permitted[key]
+                and peer.runtime_revision == host.runtime_revision):
+            peers.append(peer)
+    return tuple(peers) if len(peers) >= 2 else ()
+
+
 def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactStore,
                   bounds: Bounds, *, provider=None, deadline_ms,
-                  read_domain_proof, record_domain_proof) -> tuple[HostDescriptor, ...]:
+                  read_domain_proof, record_domain_proof, peer_facts_out=None) -> tuple[HostDescriptor, ...]:
     if type(deadline_ms) is not int or deadline_ms <= 0:
         raise DataflowError('DEADLINE_EXCEEDED', 'Host preparation has no remaining deadline')
     if not callable(read_domain_proof) or not callable(record_domain_proof):
@@ -162,6 +192,7 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
     from .domain_probe import remaining
     remaining(deadline)
     revision = platform_identity()
+    ray_addresses = {}
     remaining(deadline)
     if policy.provider == "local":
         from demiflow.execution.hosts.capacity import local_capacity
@@ -174,7 +205,8 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
             logical_resources={key: float(value) for key, value in capacity.items()},
             isolation_capabilities=("cpu-map", "stream")),)
     elif policy.provider == "ray_core":
-        hosts = _ray_hosts(policy, revision, provider=provider, deadline=deadline, bounds=bounds)
+        hosts = _ray_hosts(policy, revision, provider=provider, deadline=deadline, bounds=bounds,
+                           addresses=ray_addresses)
     elif policy.provider == "native_remote":
         if provider is None:
             raise DataflowError('UNSUPPORTED_CAPABILITY', 'Native hosts require prior deployment authentication')
@@ -223,6 +255,8 @@ def driver_hosts(action: "RunAction", policy: RuntimePolicy, store: RunArtifactS
         # Keep the original bounded host inventory for passive bootstrap
         # queries. Looking up argv must neither call Ray nor observe new hosts.
         provider._placement_host_ids = frozenset(host.host_id for host in verified)
+    if peer_facts_out is not None and policy.provider != 'local':
+        peer_facts_out.extend(_peer_hosts(run.worker_host.control, provider, verified, ray_addresses))
     return tuple(verified)
 
 
@@ -324,10 +358,11 @@ def _ray_nodes(*, deadline, bounds):
     if len(response.node_info_list) > bounds.max_partitions:
         raise DataflowError('BUDGET_EXCEEDED', 'Ray host inventory exceeds the original host bound')
     return tuple({'Alive': item.state == GcsNodeInfo.ALIVE, 'NodeID': item.node_id.hex(),
-                  'Resources': dict(item.resources_total)} for item in response.node_info_list)
+                  'Resources': dict(item.resources_total),
+                  'Address': getattr(item, 'node_manager_address', None)} for item in response.node_info_list)
 
 
-def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None, deadline, bounds) -> tuple[HostDescriptor, ...]:
+def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None, deadline, bounds, addresses=None) -> tuple[HostDescriptor, ...]:
     hosts = []
     for node in _ray_nodes(deadline=deadline, bounds=bounds):
         if not node.get("Alive"):
@@ -340,6 +375,8 @@ def _ray_hosts(policy: RuntimePolicy, revision: str, *, provider=None, deadline,
         if resources['CPU'] == 0 or resources['memory'] == 0:
             continue
         host_id = "ray-" + node["NodeID"]
+        if addresses is not None:
+            addresses[host_id] = node.get('Address')
         admitted_gpus = provider.device_host_capacity(host_id) if provider is not None else 0
         hosts.append(HostDescriptor(
             host_id=host_id, provider="ray_core", runtime_revision=revision,

@@ -389,6 +389,7 @@ class HostSession:
         self._nonce = secrets.token_hex(32)
         self._pipes = _FramedPipes(process.stdout.fileno(), process.stdin.fileno())
         self._observation = None
+        self._data_network = None
 
     @property
     def closed(self):
@@ -543,6 +544,10 @@ class HostSession:
             raise
         return result
 
+    @property
+    def data_network(self):
+        return None if self.closed else self._data_network
+
     def describe_host(self, *, deadline):
         result = self._resource("describe_host", {}, deadline)
         try:
@@ -556,6 +561,7 @@ class HostSession:
         except DataflowError:
             self.close()
             raise
+        self._data_network = (domain, address) if address else None
         return result
 
     def describe_and_normalize(self, scope_id, request, *, deadline):
