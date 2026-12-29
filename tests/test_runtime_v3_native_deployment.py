@@ -140,7 +140,7 @@ from demiflow.execution.pipeline.run_context import RunContext
 root, fault, input_style = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 deployment, remote_session._start_transport, _ = _managed_host(root)
 reconcile = NativeWorkerProvider.reconcile_claim
-finish_publication = DataflowExecution._finish_publication
+pump = DataflowExecution._pump_once
 settings = {'execution': _configured_hosts(deployment)}
 
 def stop(scope, allocation):
@@ -155,11 +155,16 @@ def crash_after_birth(provider, operation, *, deadline):
         stop(operation['scope_id'], operation['allocation_id'])
     return report
 
-def crash_after_cut(execution, image):
-    if not image.cut.final:
+def crash_after_head(execution, **kwargs):
+    result = pump(execution, **kwargs)
+    with execution._action.context.journal._connection() as db:
+        saved = db.execute("SELECT 1 FROM runtime_operator_checkpoints WHERE action_id=? AND head IS NOT NULL "
+            "AND json_extract(head,'$.source_cursor.next_sequence')>0 "
+            "AND json_extract(head,'$.state_refs.terminal') IS NULL LIMIT 1", (execution._action.action_id,)).fetchone()
+    if saved and execution._endpoints:
         allocation, worker = next(iter(execution._endpoints.items()))
         stop(worker._scope_id, allocation)
-    return finish_publication(execution, image)
+    return result
 
 with native_worker_deployments([deployment]), RunContext.start(
         deployment.shared_root / 'run', limits=_RUN_LIMITS, **settings
@@ -170,7 +175,7 @@ with native_worker_deployments([deployment]), RunContext.start(
     if fault in ('before-send', 'birth'):
         NativeWorkerProvider.reconcile_claim = crash_after_birth
     else:
-        DataflowExecution._finish_publication = crash_after_cut
+        DataflowExecution._pump_once = crash_after_head
     _second_action()
 raise AssertionError('the Driver did not reach the injected crash window')
 '''
@@ -205,7 +210,7 @@ def test_original_run_can_resume_before_its_first_native_host_contact(tmp_path, 
 
 
 @pytest.mark.parametrize(('fault', 'input_style'), (
-    ('before-send', 'stored'), ('birth', 'stored'), ('confirmed-cut', 'stored'), ('confirmed-cut', 'config'),
+    ('before-send', 'stored'), ('birth', 'stored'), ('confirmed-head', 'stored'), ('confirmed-head', 'config'),
 ))
 def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_path, monkeypatch, fault, input_style):
     _stop_driver(tmp_path, fault, input_style)
@@ -219,8 +224,11 @@ def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_p
     original = journal.execution_commits('action-1')
     assert original and all(item['status'] == 'acked' for item in original)
     interrupted = journal.execution_commits('action-2')
-    assert bool(interrupted) == (fault == 'confirmed-cut')
-    assert all(item['status'] == 'acked' for item in interrupted)
+    assert not interrupted  # No terminal commit or coordinated cut.
+    with journal._connection() as db:
+        heads = db.execute('SELECT COUNT(*) FROM runtime_operator_checkpoints '
+                           'WHERE action_id=? AND head IS NOT NULL', ('action-2',)).fetchone()[0]
+    assert bool(heads) == (fault == 'confirmed-head')
     assert [scope['scope_id'] for scope in RunResourceState(journal).unfinished_scopes(run_id)] == [worker['scope']]
     settings = {}
     if input_style == 'config':
@@ -237,23 +245,34 @@ def test_driver_exit_reconciles_original_allocation_before_action_recovery(tmp_p
     def resume():
         with native_worker_deployments([deployment]), RunContext.resume(reference, **settings) as run:
             assert run.attempt == 2
-            assert RunResourceState(run.journal).cleanup_complete(worker['scope'])
+            resources = RunResourceState(run.journal)
+            assert resources.cleanup_complete(worker['scope'])
+            if fault == 'before-send':
+                from demiflow.planning.dataflow_policy import resolve_runtime_policy
+                from demiflow.resources.contracts import ResourceError
+                with run.journal._connection() as db:
+                    fence, boot = db.execute("SELECT json_extract(s.document,'$.authority_ref'),"
+                        "json_extract(a.document,'$.unit_exit_verification.boot_id') FROM resource_allocations a "
+                        "JOIN resource_scopes s USING(scope_id) WHERE a.allocation_id=?",
+                        (worker['allocation'],)).fetchone()
+                birth = dict(fence=fence, allocation_id=worker['allocation'], boot_id=boot, run_id=run_id)
+                assert boot and not resources.confirmed_work_exit(**birth, registered_boot=boot)
+                proof = dict(birth, recovery_fence=run.fence,
+                             bounds=resolve_runtime_policy({}, {}, provider='native_remote')[1])
+                assert resources.confirmed_unstarted_worker(**proof)
+                assert not resources.confirmed_unstarted_worker(**dict(proof, fence='foreign'))
+                with pytest.raises(ResourceError, match='changed its original'):
+                    resources.confirmed_unstarted_worker(**dict(proof, boot_id='other-boot'))
             assert len(children) == 1 and children[0].poll() is not None
             assert _first_action() == [{'id': 0}, {'id': 1}]
             assert run.journal.execution_commits('action-1') == original
             assert _second_action() == [{'id': value} for value in range(32)]
             assert len(children) == 2 and children[1].poll() is None
 
-    if not interrupted:
-        with pytest.raises(DataflowError, match='No committed cut with journal proof'):
-            resume()
-    else:
-        resume()
-        assert journal.execution_commits('action-2')[:len(interrupted)] == interrupted
-
+    resume()
     assert all(child.poll() is not None for child in children)
     assert RunResourceState(journal).unfinished_scopes(run_id) == []
-    assert journal.execution_status()['status'] == ('succeeded' if interrupted else 'failed')
+    assert journal.execution_status()['status'] == 'succeeded'
 
 
 def test_unconfirmed_host_closure_cannot_mark_a_run_succeeded(tmp_path, monkeypatch):

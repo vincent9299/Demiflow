@@ -607,9 +607,14 @@ def _source_recovery_disposed(context, kind, row, state, bounds, page):
         if type(worker) is not dict or not all(type(worker.get(key)) is str for key in ('fence', 'boot_id')):
             raise DataflowError('INCOMPATIBLE_HISTORY', 'Original worker lost its physical birth identity')
         from demiflow.execution.hosts.run_state import RunResourceState
-        return RunResourceState(context.journal).confirmed_work_exit(run_id=context.ref.run_id,
-            fence=worker['fence'], allocation_id=row['allocation_id'], boot_id=worker['boot_id'],
-            registered_boot=worker['boot_id'])
+        resources = RunResourceState(context.journal)
+        identity = dict(run_id=context.ref.run_id, fence=worker['fence'],
+                        allocation_id=row['allocation_id'], boot_id=worker['boot_id'])
+        if resources.confirmed_work_exit(**identity, registered_boot=worker['boot_id']):
+            return True
+        return (worker.get('business_enabled') is False and worker.get('program_loading') is False
+                and all(k in worker and worker[k] is None for k in ('assignment_epoch', 'work_id', 'partition_id'))
+                and resources.confirmed_unstarted_worker(**identity, recovery_fence=context.fence, bounds=bounds))
     raise DataflowError('INTERNAL_PROTOCOL', 'Unknown original source recovery inventory kind')
 
 
