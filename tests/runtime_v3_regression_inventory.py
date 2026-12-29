@@ -140,7 +140,7 @@ def run_guard(destination, args):
     plugin = Inventory(root)
     code = pytest.main(args, plugins=[plugin])
     result = dict(items=[item['nodeid'] for item in plugin.items], reports=plugin.reports,
-                  collection_errors=plugin.collection, deselected=plugin.deselected)
+                  collection_errors=plugin.collection, deselected=plugin.deselected, subtests=plugin.subtests)
     Path(destination).write_text(json.dumps(result))
     return int(code)
 

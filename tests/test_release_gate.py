@@ -28,16 +28,17 @@ def guard_receipt(repo, directory):
     files = policy.roster(gate.git(repo, 'ls-tree', '-r', '--name-only', 'HEAD').splitlines())
     tree = gate.git(repo, 'rev-parse', 'HEAD^{tree}')
     groups = [list(policy.FAST), [f for f in files if f not in policy.FAST]]
-    identity = dict(tree=tree, groups=groups, parents=gate.git(repo, 'show', '-s', '--format=%P').split(),
+    identity = dict(root=str(repo), env=dict(packages='fixture', options='fixture'),
+                    tree=tree, groups=groups, parents=gate.git(repo, 'show', '-s', '--format=%P').split(),
                     target=str((directory/'gate.json').resolve()), policy=gate.digest(Path(policy.__file__)))
     batches = []
     for group in groups:
         items = [f + '::test_example' for f in group]
         reports = [dict(nodeid=n, when=phase, outcome='passed') for n in items for phase in ('setup','call','teardown')]
         raw = dict(files=group, identity=policy.digest(identity), returncode=0, collection_errors=[],
-                   deselected=[], items=items, reports=reports)
+                   deselected=[], subtests={}, items=items, reports=reports)
         batches.append(dict(raw, sha256=policy.digest(raw)))
-    return dict(schema=policy.SCHEMA, state='passed', identity=identity, batches=batches,
+    return dict(schema=policy.SCHEMA, tree=str(repo), state='passed', identity=identity, batches=batches,
                 git_tree=tree, ok=True, tree_bound=True, frozen_differences=[], missing_guards=[],
                 guard_files=files, tests=dict(passed=len(files), returncode=0, failed=[], skipped=0))
 

@@ -286,6 +286,10 @@ def test_once():
         changed.setenv('DEMIFLOW_V3_PROVIDER', 'ray_core')
         with pytest.raises(ValueError, match='Cannot reuse'):
             check(True)
+    with monkeypatch.context() as changed:
+        changed.setenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD', '0' if merge_gate.os.getenv('PYTEST_DISABLE_PLUGIN_AUTOLOAD') == '1' else '1')
+        with pytest.raises(ValueError, match='Cannot reuse'):
+            check(True)
     result['batches'][1]['reports'].pop()
     merge_gate.save(out, result)
     with pytest.raises(ValueError, match='evidence changed'):
@@ -303,8 +307,8 @@ def test_invalid_collection_or_unexpected_pass_cannot_hide_in_totals(tmp_path):
     assert not result['ok'] and 'collection' in result['reason']
     item = 'tests/test_live.py::test_holds'
     reports = [dict(nodeid=item, when=w, outcome='passed') for w in ('setup', 'call', 'teardown')]
-    batch = dict(items=[item], reports=reports, collection_errors=[], deselected=[], files=['tests/test_live.py'])
-    for change in (dict(reports=reports[:-1]), dict(reports=reports+[reports[1]]),
+    batch = dict(items=[item], reports=reports, subtests={}, collection_errors=[], deselected=[], files=['tests/test_live.py'])
+    for change in (dict(subtests={item:1}), dict(reports=reports[:-1]), dict(reports=reports+[reports[1]]),
                    dict(items=[item,item]), dict(deselected=[item]),
                    dict(reports=[reports[0],dict(reports[1], wasxfail='reason'),reports[2]])):
         with pytest.raises(ValueError):

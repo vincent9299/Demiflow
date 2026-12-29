@@ -1,6 +1,6 @@
 """The fixed checks a merge into the integration line has to pass. Run the contract checks before the expensive files.
 
-usage: python tests/merge_gate.py [--list] [--json <out.json>]
+usage: python tests/merge_gate.py [--list | --plan] [--jobs 1|2] [--timings FILE] [--json OUT [--resume]]
 
 Run in the candidate tree. The receipt names every file and test. The gate
 
@@ -11,22 +11,21 @@ Run in the candidate tree. The receipt names every file and test. The gate
 Exit code 0 only when all three hold. A guard file that is missing is a failure, not a skip:
 a guard that was deleted no longer guards. Skipped mandatory guards do not count as passing.
 
-To change a frozen file or the set of guards on purpose, change FROZEN or GUARDS in the same
-merge and say why in the commit message.
+Changes to the frozen inputs or guard list require a policy review of tools/release_scope.py.
 """
 import argparse
 import concurrent.futures
-import platform
-import time
-import statistics
 import hashlib
 import json
 import os
-import shutil
+import platform
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -68,7 +67,7 @@ def environment(root, scratch):
     home = scratch / 'user'
     home.mkdir(parents=True)
     env.update(HOME=str(home), XDG_CACHE_HOME=str(home / '.cache'), XDG_CONFIG_HOME=str(home / '.config'),
-               XDG_DATA_HOME=str(home / '.local/share'), OPENBLAS_NUM_THREADS='1')
+               XDG_DATA_HOME=str(home / '.local/share'))
     temporary = scratch / 'scratch'
     temporary.mkdir(parents=True, exist_ok=True)
     env.update(PYTHONPATH=os.pathsep.join((str(root), str(root / 'tests'))), PYTHONDONTWRITEBYTECODE='1',
@@ -94,8 +93,9 @@ def runtime_identity(python):
     script = ('import importlib.metadata as m, json, sys;'
               'print(json.dumps([sys.version, sorted((d.name,d.version) for d in m.distributions())]))')
     packages = subprocess.check_output([python, '-I', '-B', '-c', script])
-    keys = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'PYTHONHASHSEED', 'CUDA_VISIBLE_DEVICES')
-    options = {k:v for k,v in os.environ.items() if k in keys or k.startswith(('DEMIFLOW_', 'RAY_'))}
+    keys = ('PATH', 'LANG', 'LC_ALL', 'TZ', 'CUDA_VISIBLE_DEVICES', 'VIRTUAL_ENV')
+    options = {k: v for k, v in os.environ.items()
+               if k in keys or k.startswith(('DEMIFLOW_', 'RAY_', 'PYTHON', 'PYTEST_'))}
     return dict(python=str(python), packages=hashlib.sha256(packages).hexdigest(), uid=os.getuid(),
                 platform=platform.platform(), host=platform.node(), options=scope.digest(options))
 
@@ -175,21 +175,23 @@ def save(path, data):
     os.replace(out.name, path)
 
 
-def run_guards(root, python, files, scratch, identity):
+def run_guards(root, python, files, scratch, identity, stop):
     """Each process owns its HOME, resource ledgers, caches and temporary directories."""
     env = environment(root, scratch)
     dest = scratch / 'inventory.json'
+    junit = scratch / 'guards.xml'
     code = ('import sys;sys.path.append(sys.argv[1]);'
             'from runtime_v3_regression_inventory import run_guard;'
             'sys.exit(run_guard(sys.argv[2],sys.argv[3:]))')
     cmd = [python, '-P', '-B', '-c', code, str(ROOT / 'tests'), str(dest),
-           '-q', '-p', 'no:cacheprovider', '--basetemp', str(scratch / 'pytest'), *files]
+           '-q', '-p', 'no:cacheprovider', '--basetemp', str(scratch / 'pytest'), '--junitxml', str(junit), *files]
     start = time.monotonic()
-    child = subprocess.run(cmd, cwd=root, env=env, capture_output=True, text=True)
+    child = supervised(cmd, cwd=root, env=env, stop=stop)
     tail = (child.stdout + child.stderr).strip()
     raw = json.loads(dest.read_bytes()) if dest.exists() else dict(
         items=[], reports=[], collection_errors=['missing pytest report'], deselected=[])
-    raw.update(files=files, identity=scope.digest(identity), returncode=child.returncode,
+    raw.update(stdout=child.stdout, stderr=child.stderr, junit=junit.read_text() if junit.exists() else '',
+               files=files, identity=scope.digest(identity), returncode=child.returncode,
                seconds=round(time.monotonic()-start, 3), temporary=str(scratch),
                summary=tail.splitlines()[-1] if tail else '')
     if child.returncode:
@@ -205,6 +207,9 @@ def execute(root, python, scratch, result, output, resume):
     if resume:
         old = json.loads(output.read_bytes())
         if (old['identity'] != identity or not identity['tree'] or old['schema'] != scope.SCHEMA
+                or old['git_tree'] != identity['tree'] or old['guard_files'] != result['guard_files']
+                or not old['tree_bound'] or old['missing_guards'] or old['frozen_differences']
+                or old['ok'] != (old['state'] == 'passed')
                 or old.get('state') not in ('interrupted', 'passed')):
             raise ValueError('Cannot reuse a failed, unrelated or changed candidate')
         if old['state'] == 'passed':
@@ -218,8 +223,10 @@ def execute(root, python, scratch, result, output, resume):
     result.update(state='interrupted', reused=sorted(completed), batches=[])
     print('Guard files per process:', [len(g) for g in groups], 'reused batches:', sorted(completed), flush=True)
 
+    stop = threading.Event()
+
     def run(index):
-        return run_guards(root, python, groups[index], scratch / str(index), identity)
+        return run_guards(root, python, groups[index], scratch / str(index), identity, stop)
 
     def record(index, batch):
         completed[index] = batch
@@ -240,9 +247,12 @@ def execute(root, python, scratch, result, output, resume):
     if result['state'] != 'failed':
         pending = [i for i in range(len(groups)) if i not in completed]
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            futures = {pool.submit(run, i): i for i in pending}
-            for future in concurrent.futures.as_completed(futures):
-                record(futures[future], future.result())
+            try:
+                futures = {pool.submit(run, i): i for i in pending}
+                for future in concurrent.futures.as_completed(futures):
+                    record(futures[future], future.result())
+            finally:
+                stop.set()  # Interrupt only our pytest groups before the executor waits for them.
     result['batches'] = [completed[i] for i in sorted(completed)]
     counts = dict(passed=0, skipped=0, failed=[], returncode=0, summary='')
     for batch in result['batches']:
@@ -299,12 +309,22 @@ def gate(root=ROOT, python=sys.executable, patterns=GUARDS, frozen=FROZEN, scrat
 
 
 def diagnostics_process(command):
-    """Supervise only the independent diagnostic process and its Git child."""
+    return supervised(command, timeout=90)
+
+
+def supervised(command, *, timeout=None, stop=None, **kwargs):
+    """Reap only the process group launched here, including on a gate interruption."""
     child = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             text=True, start_new_session=True)
+                             text=True, start_new_session=True, **kwargs)
     try:
-        stdout, stderr = child.communicate(timeout=90)
-        return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+        while stop is None or not stop.is_set():
+            try:
+                stdout, stderr = child.communicate(timeout=timeout if stop is None else 1)
+                return subprocess.CompletedProcess(command, child.returncode, stdout, stderr)
+            except subprocess.TimeoutExpired:
+                if stop is None:
+                    raise
+        raise InterruptedError('Guard execution cancelled')
     finally:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGTERM)
@@ -433,8 +453,8 @@ def main(argv=None):
         parser.error('Store receipts outside the candidate checkout')
     if options.json and options.json.exists() and not options.resume:
         parser.error('Use a new output path or --resume for the same interrupted invocation')
-    prior_passed = options.resume and json.loads(options.json.read_bytes()).get('state') == 'passed'
     try:
+        prior_passed = options.resume and json.loads(options.json.read_bytes()).get('state') == 'passed'
         result = gate(jobs=jobs, timings=options.timings, output=options.json, resume=options.resume)
     except (ValueError, KeyError, TypeError, OSError) as exc:
         parser.error(str(exc))
@@ -447,4 +467,8 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    def terminate(signum, frame):
+        raise SystemExit(128 + signum)
+
+    signal.signal(signal.SIGTERM, terminate)
     sys.exit(main())

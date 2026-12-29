@@ -156,10 +156,19 @@ def summary(batch):
     if (len(by_node) != len(items) or not items or batch['collection_errors'] or batch['deselected']
             or {node.split('::', 1)[0] for node in items} != set(batch['files'])):
         raise ValueError('Incomplete or duplicate guard collection')
+    subtests = {}
     for report in reports:
         if report['nodeid'] not in by_node:
             raise ValueError('Unexpected guard report')
-        by_node[report['nodeid']].append(report)
+        node = report['nodeid']
+        if 'subtest' in report:
+            sub = report['subtest']
+            subtests[node] = subtests.get(node, 0) + 1
+            if sub['schema'] != 'pytest.subtest.v1' or sub['index'] != subtests[node]:
+                raise ValueError('Invalid subtest sequence for ' + node)
+        by_node[node].append(report)
+    if subtests != batch['subtests']:
+        raise ValueError('Incomplete guard subtests')
     failed, skipped = [], 0
     for node, phases in by_node.items():
         ordinary = [p['when'] for p in phases if 'subtest' not in p]
@@ -189,6 +198,7 @@ def verify_coverage(result, files, parents):
     """Used both at merge time and by the independent installed validator."""
     identity = result['identity']
     if (result['schema'] != SCHEMA or identity['parents'] != parents
+            or identity['root'] != result['tree'] or not identity['env']['packages'] or not identity['env']['options']
             or identity['tree'] != result['git_tree'] or result['guard_files'] != files):
         raise ValueError('Guard candidate or roster mismatch')
     groups = identity['groups']
@@ -198,5 +208,6 @@ def verify_coverage(result, files, parents):
     if len(result['batches']) != len(groups):
         raise ValueError('Missing guard batch')
     total = sum(verified(batch, identity, group) for batch, group in zip(result['batches'], groups))
-    if total != result['tests']['passed']:
+    tests = result['tests']
+    if total != tests['passed'] or tests['returncode'] or tests['failed'] or tests['skipped']:
         raise ValueError('Guard passed count mismatch')
