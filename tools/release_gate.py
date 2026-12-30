@@ -15,6 +15,7 @@ from uuid import uuid4
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[1] / 'tests')]
 import engine_known_state as known_state
 import operator_gate
+import release_scope
 
 
 def git(repo, *args):
@@ -176,6 +177,31 @@ def check_lanes(base, publication, known, head, tested):
     return covered_tests
 
 
+def check_guard_scope(repo, head, previous, base, gate, evidence):
+    """Rebuild mandatory coverage with the installed policy, never with a candidate's imports."""
+    if 'schema' not in gate:
+        # Only pre-migration releases, already on main with their original annotated tag.
+        tag = 'refs/tags/' + base.name
+        require(ancestor(repo, head, 'refs/heads/main') and git(repo, 'cat-file', '-t', tag) == 'tag'
+                and commit(repo, tag) == head and not git(repo, 'ls-tree', head, 'tools/release_scope.py'),
+                'Legacy gate cannot approve a new release')
+        return
+    path = (base / evidence['path']).resolve()
+    require(path.is_relative_to(base.resolve()) and gate['identity']['target'] == str(path),
+            'Guard receipt belongs to another release')
+    require(gate['identity']['policy'] == digest(Path(release_scope.__file__)) and gate['state'] == 'passed',
+            'Wrong guard policy or incomplete execution')
+    def roster(rev):
+        return release_scope.roster(git(repo, 'ls-tree', '-r', '--name-only', rev, '--', 'tests').splitlines())
+    files = roster(head)
+    require(set(roster(previous)) <= set(files), 'A mandatory guard was removed')
+    require(not git(repo, 'ls-tree', head, '--', *release_scope.RETIRED), 'Retired path restored')
+    for name, expected in release_scope.FROZEN.items():
+        content = subprocess.check_output(['git', '-C', repo, 'show', head + ':' + name])
+        require(hashlib.sha256(content).hexdigest() == expected, 'Frozen file changed: ' + name)
+    release_scope.verify_coverage(gate, files, git(repo, 'show', '-s', '--format=%P', head).split())
+
+
 def check(repo, records, revision, tag=None, *, operator_policy=None):
     head = commit(repo, revision)
     tree = git(repo, 'rev-parse', head + '^{tree}')
@@ -208,6 +234,7 @@ def check(repo, records, revision, tag=None, *, operator_policy=None):
                 and not gate['frozen_differences'] and gate['guard_files'] and tests['returncode'] == 0
                 and tests['passed'] > 0 and not tests['failed'] and tests['skipped'] == 0,
                 'Merge gate did not pass on the release tree')
+        check_guard_scope(repo, head, previous, base, gate, evidence)
     known = json.loads(git(repo, 'show', tested + ':' + pub['known_state']))
     changed = git(repo, 'diff', '--name-only', previous, head).splitlines()
     require(changed, 'Release has no changed files')
@@ -275,6 +302,7 @@ def install(repo, records, *, operator_policy=None):
         scripts[hook] = body
     write_file(program.with_name('engine_known_state.py'), Path(known_state.__file__).read_bytes())
     write_file(program.with_name('operator_gate.py'), Path(operator_gate.__file__).read_bytes())
+    write_file(program.with_name('release_scope.py'), Path(release_scope.__file__).read_bytes())
     write_file(program, Path(__file__).read_bytes())
     for hook, body in scripts.items():
         write_file(hook, body, 0o755)

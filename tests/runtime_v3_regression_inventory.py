@@ -24,7 +24,7 @@ def snapshot():
     explicitly instead of silently disappearing from the provenance boundary.
     """
     package = 'tests/runtime_v3_package/'
-    roots = ['demiflow', 'tests', 'examples', 'tools/forge_analysis', 'tools/release_gate.py', 'pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini',
+    roots = ['demiflow', 'tests', 'examples', 'tools/forge_analysis', 'tools/release_gate.py', 'tools/release_scope.py', 'tools/operator_gate.py', 'pyproject.toml', 'pytest.ini', 'setup.cfg', 'tox.ini',
              package.rstrip('/')]
     listed = subprocess.check_output(['git', 'ls-files', '-z', '--cached', '--others',
                                       '--exclude-standard', '--', *roots], cwd=ROOT)
@@ -77,7 +77,8 @@ def assert_private():
 
 
 class Inventory:
-    def __init__(self):
+    def __init__(self, root=ROOT):
+        self.root = root
         self.items = []
         self.collection = []
         self.deselected = []
@@ -85,7 +86,7 @@ class Inventory:
         self.subtests = {}
 
     def pytest_collection_finish(self, session):
-        self.items = [{'nodeid': item.nodeid, 'file': str(item.path.relative_to(ROOT)),
+        self.items = [{'nodeid': item.nodeid, 'file': str(item.path.relative_to(self.root)),
                        'line': item.location[1] + 1,
                        'fixtures': list(item.fixturenames),
                        # Literal parametrize payloads can be many MiB. Exact
@@ -127,6 +128,21 @@ class Inventory:
             value['subtest'] = {'schema': 'pytest.subtest.v1', 'index': index,
                                 'message': context.msg, 'parameters': dict(context.kwargs)}
         self.reports.append(value)
+
+
+def run_guard(destination, args):
+    """A staged merge has no commit yet. Its parent binds the Git tree, not HEAD."""
+    import demiflow
+    import pytest
+    root = Path.cwd().resolve()
+    if not Path(demiflow.__file__).resolve().is_relative_to(root):
+        raise RuntimeError('Guard imported a different checkout')
+    plugin = Inventory(root)
+    code = pytest.main(args, plugins=[plugin])
+    result = dict(items=[item['nodeid'] for item in plugin.items], reports=plugin.reports,
+                  collection_errors=plugin.collection, deselected=plugin.deselected, subtests=plugin.subtests)
+    Path(destination).write_text(json.dumps(result))
+    return int(code)
 
 
 def run(destination, args):
